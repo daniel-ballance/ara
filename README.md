@@ -133,7 +133,7 @@ ssh -N -L 8765:127.0.0.1:8765 user@remote-host
 
 ### Agent Spec ([src/ara/agents/ara.yaml](src/ara/agents/ara.yaml))
 
-[src/ara/main.py](src/ara/main.py) dynamically resolves any `pydantic_ai_harness` capability listed in YAML (including a YAML adapter for `FallbackCompaction`), so you can edit [ara.yaml](src/ara/agents/ara.yaml) without modifying Python.
+[src/ara/main.py](src/ara/main.py) dynamically resolves any `pydantic_ai_harness` capability listed in YAML (with compatibility shims quarantined under [src/ara/_shims/main/](src/ara/_shims/main/)), so you can edit [ara.yaml](src/ara/agents/ara.yaml) without modifying Python.
 
 By default, **all** Ara tools (`read_file`, `write_file`, `edit_file`, `list_files`, `grep`, and `shell` via `fold_into_code_mode: true`) are routed through `CodeMode`'s `run_code` Monty sandbox with `eager: true` and `speculate: declared` (with read-only tools tagged `read_only: true`).
 
@@ -161,14 +161,18 @@ Managed via `pydantic-settings` (reads environment variables and `.env`):
 src/ara/
 ├── __init__.py
 ├── settings.py                 # pydantic-settings typed config (ARA_*)
-├── main.py                     # YAML-driven Agent loader + FallbackCompaction adapter
+├── main.py                     # YAML-driven Agent loader
 ├── cli.py                      # Typer + Rich CLI, Pax passthrough, --web-remote
+├── _shims/                     # Quarantined upstream compatibility shims (`rg "SHIM\(" src/`)
+│   ├── main/                   # Harness YAML-spec adapters (1 module per gap)
+│   └── cli/                    # Pax/Click launcher, passthrough, and --web-remote shims
 ├── agents/
 │   └── ara.yaml                # Default agent spec (CodeMode, FileSystem, Shell, Compaction)
 ├── plugins/
 │   └── providers.py            # Pax Plugin registering ModelProvider, PluginLogin, /sync-models
 └── providers/
     ├── __init__.py             # Lazy registry, genai-prices context windows, /model sync & defaults
+    ├── _common.py              # Shared stdlib + core pydantic_ai message/tool helpers
     ├── _storage.py             # OS keyring + 0600 JSON credential store
     ├── _mcp_bridge.py          # Reusable localhost Streamable HTTP FastMCP tool bridge
     ├── chatgpt/                # OpenAICodexProvider/Model branded as `chatgpt:`

@@ -73,10 +73,12 @@ PROVIDER_SETTINGS_FAMILY: dict[str, str] = {
 def lookup_context_window(canonical_provider: str, model_name: str) -> int | None:
     """Look up a model's `context_window` from `genai-prices` using its canonical provider.
 
-    Pydantic AI fills `context_window` automatically only for built-in providers;
-    custom providers (`claude:`, `google-ai:`) call this in `model_profile()` so
-    Pax's status bar and `ClearToolResults`/`FallbackCompaction` know the real
-    token limit instead of showing `?`.
+    SHIM(pydantic-ai): Pydantic AI fills `context_window` automatically only for
+    built-in providers; custom providers (`chatgpt:`, `claude:`, `google-ai:`)
+    call this in `model_profile()` so Pax's status bar and compaction thresholds
+    know the real token limit instead of showing `?`.
+    Remove when: Pydantic AI populates `context_window` from `canonical_system`
+    automatically for custom providers.
     """
     try:
         from genai_prices.data_snapshot import get_snapshot
@@ -326,8 +328,66 @@ async def sync_models_to_pax(
     return models
 
 
+def ensure_initial_models_synced(store: object) -> None:
+    """Populate Pax's `/model` list once for any signed-in Ara provider missing entries."""
+    import asyncio
+    from typing import Any
+
+    from ara.providers._storage import JsonCredentialStore
+
+    pax_store: Any = store
+    existing = pax_store.models()
+    prefixes_present = {m.partition(":")[0].partition("@")[0] for m in existing}
+
+    to_sync: list[str] = []
+    if "chatgpt" not in prefixes_present:
+        try:
+            from ara.providers.chatgpt import has_chatgpt_credentials
+
+            if has_chatgpt_credentials()[0]:
+                to_sync.append("chatgpt")
+        except ImportError:
+            pass
+    if "x" not in prefixes_present and JsonCredentialStore().has("x"):
+        to_sync.append("x")
+    if "claude" not in prefixes_present:
+        try:
+            from ara.providers.claude import is_claude_authenticated
+
+            if is_claude_authenticated():
+                to_sync.append("claude")
+        except ImportError:
+            pass
+    if "google-ai" not in prefixes_present:
+        try:
+            from ara.providers.google_ai import has_antigravity_credentials
+
+            if has_antigravity_credentials():
+                to_sync.append("google-ai")
+        except ImportError:
+            pass
+
+    if not to_sync:
+        return
+
+    async def _run() -> None:
+        for prefix in to_sync:
+            await sync_models_to_pax(prefix, store=store)
+
+    try:
+        asyncio.run(_run())
+    except Exception:
+        pass
+
+
 def replace_codex_models_in_pax(*, store: object | None = None) -> int:
-    """Replace saved `openai-codex:*` models (and saved default) with `chatgpt:*` in Pax."""
+    """Replace saved `openai-codex:*` models (and saved default) with `chatgpt:*` in Pax.
+
+    SHIM(pydantic-ai-pax): Rewrites saved `openai-codex:*` rows in Pax's
+    `SettingsStore` to `chatgpt:*` (changing the active default first so
+    `remove_model` allows deletion and dropping the codex-only `codex_speed` key).
+    Remove when: Users no longer have legacy `openai-codex:*` entries to migrate.
+    """
     from pydantic_ai_pax.config.settings_store import SettingsStore
 
     target_store = store if isinstance(store, SettingsStore) else SettingsStore()

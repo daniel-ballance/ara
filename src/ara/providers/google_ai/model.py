@@ -35,17 +35,10 @@ from acp import Client, schema
 from pydantic_ai.exceptions import ModelAPIError, UserError
 from pydantic_ai.messages import (
     ModelMessage,
-    ModelRequest,
     ModelResponse,
     ModelResponseStreamEvent,
     NativeToolCallPart,
     NativeToolReturnPart,
-    RetryPromptPart,
-    SystemPromptPart,
-    TextPart,
-    ToolCallPart,
-    ToolReturnPart,
-    UserPromptPart,
 )
 from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.native_tools import AbstractNativeTool, WebSearchTool
@@ -54,11 +47,13 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RequestUsage
 
-from ara.providers._mcp_bridge import (
-    FastMCPToolBridge,
-    ToolResultPayload,
-    serialize_tool_return,
+from ara.providers._common import (
+    extract_instructions,
+    extract_latest_tool_returns,
+    extract_latest_user_prompt,
+    serialize_history_seed,
 )
+from ara.providers._mcp_bridge import FastMCPToolBridge
 from ara.providers.google_ai.auth import PROVIDER_NAME, subprocess_env
 from ara.providers.google_ai.provider import GoogleAIProvider
 
@@ -132,85 +127,15 @@ _QueueItem = (
 )
 
 
-def _extract_instructions(messages: Sequence[ModelMessage]) -> str:
-    chunks: list[str] = []
-    for msg in messages:
-        if isinstance(msg, ModelRequest):
-            if msg.instructions:
-                chunks.append(msg.instructions)
-            for part in msg.parts:
-                if isinstance(part, SystemPromptPart) and part.content:
-                    chunks.append(part.content)
-    deduped: list[str] = []
-    for chunk in chunks:
-        if not deduped or deduped[-1] != chunk:
-            deduped.append(chunk)
-    return "\n\n".join(deduped)
-
-
-def _format_user_part(part: UserPromptPart) -> str:
-    content = part.content
-    if isinstance(content, str):
-        return content
-    return "\n".join(
-        item if isinstance(item, str) else f"[{type(item).__name__}]" for item in content
-    )
-
-
-def _extract_latest_tool_returns(messages: Sequence[ModelMessage]) -> list[ToolResultPayload]:
-    if not messages or not isinstance(messages[-1], ModelRequest):
-        return []
-    payloads: list[ToolResultPayload] = []
-    for part in messages[-1].parts:
-        if isinstance(part, (ToolReturnPart, RetryPromptPart)) and part.tool_name:
-            payloads.append(serialize_tool_return(part))
-    return payloads
-
-
-def _extract_latest_user_prompt(messages: Sequence[ModelMessage]) -> str:
-    if not messages or not isinstance(messages[-1], ModelRequest):
-        return ""
-    texts: list[str] = []
-    for part in messages[-1].parts:
-        if isinstance(part, UserPromptPart):
-            texts.append(_format_user_part(part))
-        elif isinstance(part, RetryPromptPart):
-            texts.append(part.model_response())
-    return "\n\n".join(t for t in texts if t)
-
-
-def _serialize_history_seed(messages: Sequence[ModelMessage]) -> str:
-    if len(messages) <= 1:
-        return _extract_latest_user_prompt(messages)
-
-    lines: list[str] = ["<conversation_history>"]
-    for msg in messages[:-1]:
-        if isinstance(msg, ModelRequest):
-            for part in msg.parts:
-                if isinstance(part, UserPromptPart):
-                    lines.append(f"User: {_format_user_part(part)}")
-                elif isinstance(part, (ToolReturnPart, RetryPromptPart)):
-                    payload = serialize_tool_return(part)
-                    lines.append(f"ToolResult({payload.tool_name}): {payload.content}")
-        elif isinstance(msg, ModelResponse):
-            for part in msg.parts:
-                if isinstance(part, TextPart) and part.content:
-                    lines.append(f"Assistant: {part.content}")
-                elif isinstance(part, ToolCallPart):
-                    lines.append(f"ToolCall({part.tool_name}): {part.args_as_json_str()}")
-    lines.append("</conversation_history>")
-
-    latest = _extract_latest_user_prompt(messages)
-    if latest:
-        lines.append("")
-        lines.append(latest)
-    return "\n".join(lines)
-
-
 def _match_ara_tool_name(
     raw_name: str | None, *, server_name: str, registered: set[str]
 ) -> str | None:
-    """Normalize MCP tool names across ACP prefixes (`mcp__ara__x`, `mcp_ara_x`, `ara__x`, `ara:x`, `ara/x`, `x`)."""
+    """Normalize MCP tool names across ACP prefixes (`mcp__ara__x`, `mcp_ara_x`, `ara__x`, `ara:x`, `ara/x`, `x`).
+
+    SHIM(agy-acp): ACP `ToolCallStart`/`request_permission` may prefix MCP tool
+    names inconsistently across versions/surfaces.
+    Remove when: `agy acp` standardizes MCP tool naming in ACP updates.
+    """
     if not raw_name:
         return None
     for prefix in (
@@ -351,8 +276,9 @@ class _AraACPClient(Client):
             if raw_input is None:
                 return
             args = dict(raw_input) if isinstance(raw_input, dict) else {"input": raw_input}
-            # Antigravity injects a synthetic `toolSummary` field into MCP tool calls
-            # for its own UI; strip it when the Ara tool schema doesn't declare it.
+            # SHIM(agy-acp): Antigravity injects a synthetic `toolSummary` field
+            # into MCP tool calls for its own UI; strip it when undeclared.
+            # Remove when: `agy acp` stops adding extra keys to MCP tool arguments.
             allowed_props = self._session.registered_tool_properties.get(ara_tool)
             if (
                 isinstance(args, dict)
@@ -572,6 +498,8 @@ class _AntigravityACPSession:
                 system_prompt=sys_prompt,
             )
             model_cfg_id, _ = _extract_model_options(session_resp.config_options)
+            # SHIM(agy-acp): Probe candidate ACP config IDs for thinking/reasoning control.
+            # Remove when: `agy acp` documents a single stable thinking config_id.
             self._thinking_config_id = next(
                 (
                     str(getattr(opt, "id", None) or getattr(opt, "config_id", ""))
@@ -616,7 +544,7 @@ class _AntigravityACPSession:
         model_settings: ModelSettings | None,
         model_request_parameters: ModelRequestParameters,
     ) -> None:
-        instructions = _extract_instructions(messages)
+        instructions = extract_instructions(messages)
         newly_started = await self.ensure_connected(
             messages=messages,
             instructions=instructions,
@@ -625,7 +553,7 @@ class _AntigravityACPSession:
         await self._apply_model_settings(model_settings)
         self._seen_message_count = len(messages)
 
-        tool_returns = _extract_latest_tool_returns(messages)
+        tool_returns = extract_latest_tool_returns(messages)
         if self._turn_in_progress and tool_returns and not newly_started:
             self.bridge.deliver_tool_results(tool_returns)
             return
@@ -641,9 +569,9 @@ class _AntigravityACPSession:
             self._seen_message_count = len(messages)
 
         prompt_text = (
-            _serialize_history_seed(messages)
+            serialize_history_seed(messages)
             if newly_started
-            else _extract_latest_user_prompt(messages)
+            else extract_latest_user_prompt(messages)
         )
         self._drain_queue()
         if self._client is not None:

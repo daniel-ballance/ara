@@ -47,18 +47,10 @@ from claude_agent_sdk import (
 from pydantic_ai.exceptions import ModelAPIError, UserError
 from pydantic_ai.messages import (
     ModelMessage,
-    ModelRequest,
     ModelResponse,
     ModelResponseStreamEvent,
     NativeToolCallPart,
     NativeToolReturnPart,
-    RetryPromptPart,
-    SystemPromptPart,
-    TextPart,
-    ThinkingPart,
-    ToolCallPart,
-    ToolReturnPart,
-    UserPromptPart,
 )
 from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.native_tools import AbstractNativeTool, WebFetchTool, WebSearchTool
@@ -67,11 +59,13 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RequestUsage
 
-from ara.providers._mcp_bridge import (
-    FastMCPToolBridge,
-    ToolResultPayload,
-    serialize_tool_return,
+from ara.providers._common import (
+    extract_instructions,
+    extract_latest_tool_returns,
+    extract_latest_user_prompt,
+    serialize_history_seed,
 )
+from ara.providers._mcp_bridge import FastMCPToolBridge
 from ara.providers.claude.auth import PROVIDER_NAME, sdk_env
 from ara.providers.claude.provider import ClaudeProvider
 
@@ -172,94 +166,6 @@ class _StepBoundary:
     turn_complete: bool  # True after ResultMessage; False when paused for ToolCallPart
     finish_reason: Literal["stop", "tool_call", "length", "error"] = "stop"
     error: str | None = None
-
-
-def _extract_instructions(messages: Sequence[ModelMessage]) -> str:
-    """Collect Pydantic AI system instructions/prompts from `messages`."""
-    chunks: list[str] = []
-    for msg in messages:
-        if isinstance(msg, ModelRequest):
-            if msg.instructions:
-                chunks.append(msg.instructions)
-            for part in msg.parts:
-                if isinstance(part, SystemPromptPart) and part.content:
-                    chunks.append(part.content)
-    # Deduplicate adjacent identical blocks while preserving order.
-    deduped: list[str] = []
-    for chunk in chunks:
-        if not deduped or deduped[-1] != chunk:
-            deduped.append(chunk)
-    return "\n\n".join(deduped)
-
-
-def _format_user_part(part: UserPromptPart) -> str:
-    content = part.content
-    if isinstance(content, str):
-        return content
-    pieces: list[str] = []
-    for item in content:
-        if isinstance(item, str):
-            pieces.append(item)
-        else:
-            pieces.append(f"[{type(item).__name__}]")
-    return "\n".join(pieces)
-
-
-def _extract_latest_tool_returns(messages: Sequence[ModelMessage]) -> list[ToolResultPayload]:
-    """Return tool results from the final `ModelRequest` if it carries tool returns."""
-    if not messages or not isinstance(messages[-1], ModelRequest):
-        return []
-    payloads: list[ToolResultPayload] = []
-    for part in messages[-1].parts:
-        if isinstance(part, (ToolReturnPart, RetryPromptPart)) and part.tool_name:
-            payloads.append(serialize_tool_return(part))
-    return payloads
-
-
-def _extract_latest_user_prompt(messages: Sequence[ModelMessage]) -> str:
-    """Extract the latest user prompt text from the final `ModelRequest`."""
-    if not messages or not isinstance(messages[-1], ModelRequest):
-        return ""
-    texts: list[str] = []
-    for part in messages[-1].parts:
-        if isinstance(part, UserPromptPart):
-            texts.append(_format_user_part(part))
-        elif isinstance(part, RetryPromptPart):
-            texts.append(part.model_response())
-    return "\n\n".join(t for t in texts if t)
-
-
-def _serialize_history_seed(messages: Sequence[ModelMessage]) -> str:
-    """Serialize prior turns into a compact transcript when seeding a fresh Claude session.
-
-    Used when Ara starts a brand-new Claude Code session mid-conversation (for
-    example after `FallbackCompaction`, `/rewind`, or resuming a saved Pax session).
-    """
-    if len(messages) <= 1:
-        return _extract_latest_user_prompt(messages)
-
-    lines: list[str] = ["<conversation_history>"]
-    for msg in messages[:-1]:
-        if isinstance(msg, ModelRequest):
-            for part in msg.parts:
-                if isinstance(part, UserPromptPart):
-                    lines.append(f"User: {_format_user_part(part)}")
-                elif isinstance(part, (ToolReturnPart, RetryPromptPart)):
-                    payload = serialize_tool_return(part)
-                    lines.append(f"ToolResult({payload.tool_name}): {payload.content}")
-        elif isinstance(msg, ModelResponse):
-            for part in msg.parts:
-                if isinstance(part, TextPart) and part.content:
-                    lines.append(f"Assistant: {part.content}")
-                elif isinstance(part, ToolCallPart):
-                    lines.append(f"ToolCall({part.tool_name}): {part.args_as_json_str()}")
-    lines.append("</conversation_history>")
-
-    latest = _extract_latest_user_prompt(messages)
-    if latest:
-        lines.append("")
-        lines.append(latest)
-    return "\n".join(lines)
 
 
 def _usage_from_dict(usage: dict[str, Any] | None) -> RequestUsage:
@@ -472,7 +378,7 @@ class _ClaudeSession:
         model_request_parameters: ModelRequestParameters,
     ) -> None:
         """Begin a new prompt OR resume a suspended FastMCP tool call step."""
-        instructions = _extract_instructions(messages)
+        instructions = extract_instructions(messages)
         newly_started = await self.ensure_connected(
             messages=messages,
             instructions=instructions,
@@ -481,7 +387,7 @@ class _ClaudeSession:
         )
         self._seen_message_count = len(messages)
 
-        tool_returns = _extract_latest_tool_returns(messages)
+        tool_returns = extract_latest_tool_returns(messages)
         if self._turn_in_progress and tool_returns and not newly_started:
             # Resume the suspended FastMCP tool handler(s) inside the active Claude turn.
             self.bridge.deliver_tool_results(tool_returns)
@@ -501,9 +407,9 @@ class _ClaudeSession:
             self._seen_message_count = len(messages)
 
         prompt = (
-            _serialize_history_seed(messages)
+            serialize_history_seed(messages)
             if newly_started
-            else _extract_latest_user_prompt(messages)
+            else extract_latest_user_prompt(messages)
         )
         self._drain_queue()
         self.native_call_ids.clear()

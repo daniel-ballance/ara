@@ -21,12 +21,10 @@ FastMCP server**:
 from __future__ import annotations
 
 import asyncio
-import json
 import secrets
 import socket
 from collections import defaultdict, deque
 from collections.abc import Sequence
-from dataclasses import dataclass
 from typing import Any
 
 import uvicorn
@@ -38,17 +36,15 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from pydantic_ai.messages import RetryPromptPart, ToolReturnPart
 from pydantic_ai.tools import ToolDefinition
 
+from ara.providers._common import ToolResultPayload, serialize_tool_return
 
-@dataclass(frozen=True)
-class ToolResultPayload:
-    """Serialized tool return passed back through the FastMCP bridge."""
-
-    tool_name: str
-    content: str
-    is_error: bool = False
+__all__ = (
+    "FastMCPToolBridge",
+    "ToolResultPayload",
+    "serialize_tool_return",
+)
 
 
 class _BearerAuthMiddleware:
@@ -81,26 +77,6 @@ class _BridgedTool(Tool):
             content=[TextContent(type="text", text=payload.content)],
             meta={"is_error": payload.is_error} if payload.is_error else None,
         )
-
-
-def serialize_tool_return(part: ToolReturnPart | RetryPromptPart) -> ToolResultPayload:
-    """Convert a Pydantic AI `ToolReturnPart` or `RetryPromptPart` into MCP text."""
-    if isinstance(part, RetryPromptPart):
-        return ToolResultPayload(
-            tool_name=part.tool_name or "",
-            content=f"Tool call retry requested:\n{part.model_response()}",
-            is_error=True,
-        )
-
-    content = part.content
-    if isinstance(content, str):
-        text = content
-    elif isinstance(content, (dict, list, int, float, bool)) or content is None:
-        text = json.dumps(content, ensure_ascii=False, default=str)
-    else:
-        text = part.model_response_str()
-
-    return ToolResultPayload(tool_name=part.tool_name, content=text, is_error=False)
 
 
 class FastMCPToolBridge:
@@ -161,6 +137,9 @@ class FastMCPToolBridge:
         """Mirror `tool_defs` onto the live FastMCP server (add/update/remove)."""
         desired = {td.name: td for td in tool_defs}
 
+        # SHIM(fastmcp): Reach into `local_provider.remove_tool` to replace/prune
+        # dynamic tool schemas on a running FastMCP instance.
+        # Remove when: `FastMCP` exposes a public `remove_tool()` / `replace_tool()` API.
         for obsolete in self._registered_tools - desired.keys():
             try:
                 self._mcp.local_provider.remove_tool(obsolete)
@@ -210,8 +189,9 @@ class FastMCPToolBridge:
             lifespan="on",
         )
         self._server = uvicorn.Server(config)
-        # Prevent uvicorn from installing process-wide SIGINT/SIGTERM handlers
-        # that would conflict with Pax's own terminal signal handling.
+        # SHIM(uvicorn): Prevent uvicorn from installing process-wide SIGINT/SIGTERM
+        # handlers that conflict with Pax's terminal signal handling.
+        # Remove when: `uvicorn.Config` supports disabling signal handler installation.
         self._server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
         self._serve_task = asyncio.create_task(self._server.serve(sockets=[sock]))
 

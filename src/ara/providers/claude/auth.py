@@ -43,11 +43,15 @@ class ClaudeBinaryInfo:
 
 
 def _find_bundled_cli() -> Path | None:
-    """Locate the Claude Code binary bundled inside `claude-agent-sdk`, if present."""
+    """Locate the Claude Code binary bundled inside `claude-agent-sdk`, if present.
+
+    SHIM(claude-agent-sdk): Calls private `SubprocessCLITransport._find_bundled_cli(object())`
+    to locate `<pkg>/_bundled/claude` without constructing a full transport.
+    Remove when: `claude-agent-sdk` exposes a public helper for its bundled CLI path.
+    """
     try:
         from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
 
-        # `_find_bundled_cli` checks `<pkg>/_bundled/claude` without needing an initialized transport.
         found = SubprocessCLITransport._find_bundled_cli(object())  # type: ignore[arg-type]
         return Path(found) if found else None
     except Exception:
@@ -100,10 +104,10 @@ def subprocess_env() -> dict[str, str]:
 def sdk_env() -> dict[str, str]:
     """Build `ClaudeAgentOptions.env` overrides that prevent Claude Code from reading API keys.
 
-    Because `claude-agent-sdk`'s `SubprocessCLITransport` merges `options.env` on
-    top of `os.environ` (`{**os.environ, **options.env}`), merely omitting
-    `ANTHROPIC_API_KEY` is not enough—setting it to `""` explicitly masks any
-    `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` exported in the parent shell.
+    SHIM(claude-agent-sdk): `SubprocessCLITransport` merges `options.env` on top
+    of `os.environ` (`{**os.environ, **options.env}`), so omitting keys does not
+    strip them—setting them to `""` explicitly masks parent shell API keys.
+    Remove when: `ClaudeAgentOptions` supports explicit env-var unsetting/isolation.
     """
     return {var: "" for var in _API_KEY_ENV_VARS}
 

@@ -11,6 +11,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from pydantic_ai.profiles import ModelProfile, merge_profile
+# SHIM(pydantic-ai): Import `AsyncHTTPClient` type alias from private module.
+# Remove when: `pydantic_ai.providers` exports `AsyncHTTPClient` publicly.
 from pydantic_ai.providers._openai_compatible import AsyncHTTPClient
 from pydantic_ai.providers.openai_codex import (
     OpenAICodexCredentials,

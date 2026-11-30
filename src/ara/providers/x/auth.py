@@ -24,6 +24,8 @@ from pydantic import Field, TypeAdapter, ValidationError
 from rich.console import Console
 
 from pydantic_ai.exceptions import UserError
+# SHIM(pydantic-ai): Reuse Pydantic AI's internal OAuth helper module.
+# Remove when: `pydantic_ai.providers` exports OAuth helpers publicly.
 from pydantic_ai.providers._oauth_provider import (
     CredentialsRefreshError,
     OAuthCredentialSource,

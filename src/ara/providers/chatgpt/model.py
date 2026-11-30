@@ -53,8 +53,9 @@ class ChatGPTModel(OpenAICodexModel):
 
     @classmethod
     def supported_native_tools(cls) -> frozenset[type[AbstractNativeTool]]:
-        # Live-probed against `chatgpt.com/backend-api/codex/responses`:
+        # SHIM(chatgpt-codex): Live-probed against `chatgpt.com/backend-api/codex/responses`:
         # `web_search` works natively, whereas `code_interpreter` returns 400.
+        # Remove when: `OpenAICodexModel.supported_native_tools()` matches endpoint support.
         return frozenset({WebSearchTool})
 
 

@@ -72,7 +72,12 @@ def subprocess_env() -> dict[str, str]:
 
 
 def has_antigravity_credentials() -> bool:
-    """Fast local heuristic check for an installed + signed-in Antigravity CLI."""
+    """Fast local heuristic check for an installed + signed-in Antigravity CLI.
+
+    SHIM(agy-acp): Checks whether `~/.gemini/antigravity-cli` is non-empty
+    because `agy` lacks a fast `auth status` subcommand.
+    Remove when: `agy` exposes a fast local auth-status check command.
+    """
     try:
         resolve_antigravity_binary()
     except UserError:

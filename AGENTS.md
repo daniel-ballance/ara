@@ -18,12 +18,16 @@ It prioritizes small, readable, well-commented modules that serve as a reference
 ## Repository Layout
 
 - `src/ara/agents/ara.yaml` — Declarative agent spec (`FileSystem`, `Shell`, `CodeMode`, `FallbackCompaction`, `RepoContext`, `Skills`, etc.).
-- `src/ara/main.py` — Dynamic YAML loader (`load_agent`) resolving Harness capabilities on demand from `AgentSpec`, plus `_fallback_compaction_type()` adapter for nested YAML compaction strategies. Exposes module-level `agent` for `pax --agent ara.main:agent`.
+- `src/ara/main.py` — Dynamic YAML loader (`load_agent`) resolving Harness capabilities on demand from `AgentSpec` via `ara._shims.main`. Exposes module-level `agent` for `pax --agent ara.main:agent`.
 - `src/ara/settings.py` — Typed `AraSettings` and per-provider settings (`XProviderSettings`, `ClaudeProviderSettings`, `GoogleAIProviderSettings`).
-- `src/ara/cli.py` — Typer + Rich CLI (`ara`, `ara list`, `ara providers`, `ara login`, `ara --web-remote`) with `_PaxPassthroughGroup` forwarding all Pax native flags and subcommands (`config`, `plugins`, `sessions`, `update`, `--version`, `--pax-help`, `-p`, `-c`, `--resume`, `-w`).
+- `src/ara/cli.py` — Typer + Rich CLI (`ara`, `ara list`, `ara providers`, `ara login`, `ara --web-remote`) forwarding all Pax native flags and subcommands (`config`, `plugins`, `sessions`, `update`, `--version`, `--pax-help`, `-p`, `-c`, `--resume`, `-w`).
+- `src/ara/_shims/` — Quarantined compatibility shims isolated one module per upstream gap so they can be audited or deleted (`git rm`) when upstream catches up:
+  - `main/` — Harness YAML-spec adapters (`fallback_compaction.py`, `skills.py`, `repair_tool_arguments.py`, `sub_agents.py`) behind `resolve_capability_type()`.
+  - `cli/` — Pax/Click integration shims (`passthrough.py` `PaxPassthroughGroup`, `interactive.py` direct `chat()`, `web_remote.py` `_serve_web` + host probe).
 - `src/ara/plugins/providers.py` — Pax `Plugin` (`AraProvidersPlugin`) registering `ModelProvider`, `PluginLogin`, and `/sync-models` for installed Ara providers.
 - `src/ara/providers/`
-  - `__init__.py` — Lazy provider registry (`resolve_model`), `genai-prices` `lookup_context_window()`, `discover_provider_models()`, `default_settings_for_model()`, `sync_models_to_pax()`, `replace_codex_models_in_pax()`.
+  - `__init__.py` — Lazy provider registry (`resolve_model`), `genai-prices` `lookup_context_window()`, `discover_provider_models()`, `default_settings_for_model()`, `sync_models_to_pax()`, `ensure_initial_models_synced()`, `replace_codex_models_in_pax()`.
+  - `_common.py` — Shared stdlib + core `pydantic_ai` helpers (`ToolResultPayload`, `serialize_tool_return()`, message/history flattening for stateful agentic backends) with zero optional-extra imports.
   - `_storage.py` — `JsonCredentialStore` (OS keyring with `0600` JSON fallback under `~/.config/ara/`).
   - `_mcp_bridge.py` — Reusable in-process localhost FastMCP Streamable HTTP bridge with per-session Bearer auth and queue-suspended `asyncio.Future` tool handoff.
   - `chatgpt/` — `OpenAICodexProvider` / `OpenAICodexModel` branded as `chatgpt:` (falls back to Pax's `openai-codex` credentials).
@@ -48,9 +52,12 @@ It prioritizes small, readable, well-commented modules that serve as a reference
 5. **Preserve queue-suspended tool ownership in `FastMCPToolBridge`:**
    - Never execute Ara tools inside Claude Code or Antigravity directly; always yield `ToolCallPart` back to Pydantic AI and resume the suspended FastMCP handler when Pydantic AI returns `ToolReturnPart`.
 6. **Keep provider extras lazy & optional:**
-   - Never import `claude_agent_sdk`, `acp`, or `fastmcp` at top level in `cli.py`, `main.py`, `providers/__init__.py`, or `plugins/providers.py`. Guard optional imports cleanly with helpful `uv sync --extra <name>` errors.
+   - Never import `claude_agent_sdk`, `acp`, or `fastmcp` at top level in `cli.py`, `main.py`, `_shims/`, `providers/__init__.py`, `providers/_common.py`, or `plugins/providers.py`. Guard optional imports cleanly with helpful `uv sync --extra <name>` errors.
 7. **Sanctioned protocols only:**
    - Never spoof client identity/fingerprint headers to bypass server-side checks.
+8. **Quarantine and tag shims consistently:**
+   - Place standalone Harness/Pax/Click compatibility adapters in `src/ara/_shims/main/` or `src/ara/_shims/cli/` (one module per upstream gap).
+   - Keep small, provider-local workarounds co-located with their provider and tag every shim (in `_shims/` or co-located) with `SHIM(<upstream>):` + `Remove when:` so `rg "SHIM\(" src/` always gives a live index during dependency upgrades.
 
 ## Verification Commands
 
@@ -67,4 +74,7 @@ uv run pax --version
 
 # Sync models & default settings into Pax's /model menu
 uv run ara providers --sync
+
+# Audit all quarantined and co-located upstream shims
+rg "SHIM\(" src/
 ```

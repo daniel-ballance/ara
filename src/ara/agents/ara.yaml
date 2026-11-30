@@ -39,7 +39,7 @@ capabilities:
       local: true
   - WebFetch:                 # Native on claude:/anthropic:/google:; local web_fetch fallback (folded into run_code) otherwise
       local: true
-  - SubAgents:                # Single `delegate_task` tool for isolated sub-agent runs (loaded via `_sub_agents_type()` in `main.py`)
+  - SubAgents:                # Single `delegate_task` tool for isolated sub-agent runs (shimmed via `_shims/main/sub_agents.py`)
       include_self: true      # Delegates inherit the active parent model unless a menu key below is chosen
       models:
         gpt-6.1-terra:        # Example/placeholder delegate option demonstrating custom Ara prefix + reasoning effort
@@ -89,7 +89,7 @@ capabilities:
       eager: true               # Execute completed statements while the model is still streaming
       speculate: declared       # Launch `read_only: true` / MCP `readOnlyHint` calls even earlier
   - ToolOutputLimits            # Spills oversized tool outputs and exposes `read_tool_result`/`grep_tool_result`
-  - RepairToolArguments         # Repairs malformed JSON tool arguments before schema validation (loaded via `main.py`)
+  - RepairToolArguments         # Repairs malformed JSON tool arguments before schema validation (shimmed via `_shims/main/repair_tool_arguments.py`)
   - ReportToolErrors            # Surfaces tool failures cleanly back to the model
 
   # --- Context Injections ---
@@ -117,15 +117,15 @@ capabilities:
   - ClearToolResults:           # First line of defense: prune old tool outputs at 70% context
       max_fraction: 0.7
   - NativeCompaction            # Core capability: native provider compaction on x:/openai:/anthropic:; falls through otherwise
-  - FallbackCompaction:         # Loaded via `_fallback_compaction_type()` adapter in `main.py`
+  - FallbackCompaction:         # Shimmed via `_shims/main/fallback_compaction.py`
       max_fraction: 0.85        # Trigger full compaction at 85% context; try strategies in order
       background_start: 0.9     # Preemptively start background summarization at 90% of max_fraction (~76.5% context)
       fallback_chain:
         - SummarizingCompaction:
-            max_messages: 1     # Inner trigger = 1 so it runs immediately once outer 0.85 fires
+            max_messages: 1     # SHIM(pydantic-ai-harness): inner trigger = 1 so it runs immediately once outer 0.85 fires
             keep_tokens: 50000
         - SlidingWindowCompaction:  # Fallback if summarization fails (e.g. model API error)
-            max_messages: 1
+            max_messages: 1     # SHIM(pydantic-ai-harness): inner trigger = 1 so it runs immediately once outer 0.85 fires
             keep_tokens: 50000
   - WarnNearLimits:             # Cache-friendly warning as context approaches the window limit
       max_context_fraction: 0.95

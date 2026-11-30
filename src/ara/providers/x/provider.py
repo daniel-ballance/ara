@@ -18,6 +18,8 @@ import httpx2
 
 from pydantic_ai.profiles import ModelProfile, merge_profile
 from pydantic_ai.profiles.grok import grok_model_profile
+# SHIM(pydantic-ai): Subclass Pydantic AI's internal `OAuthCredentialsProvider`.
+# Remove when: `pydantic_ai.providers` exports `OAuthCredentialsProvider` publicly.
 from pydantic_ai.providers._oauth_provider import OAuthCredentialsProvider, jwt_expires_at
 from pydantic_ai.providers._openai_compatible import AsyncHTTPClient
 from pydantic_ai.providers.openai import OpenAIProvider

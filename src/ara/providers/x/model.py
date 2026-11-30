@@ -71,8 +71,9 @@ class XModel(OpenAIResponsesModel):
 
     @cached_property
     def profile(self) -> OpenAIModelProfile:
-        # Disable Responses WebSocket mode because per-conversation cache headers
-        # (`x-grok-conv-id`) are sent per HTTP request, just like `OpenAICodexModel`.
+        # SHIM(xai-api): Disable Responses WebSocket mode so per-request
+        # `x-grok-conv-id` cache-routing headers can be sent over HTTP.
+        # Remove when: xAI supports sticky conversation routing over WebSockets.
         return cast(
             OpenAIModelProfile,
             merge_profile(
@@ -90,6 +91,10 @@ class XModel(OpenAIResponsesModel):
     def _get_native_tools(
         self, model_request_parameters: ModelRequestParameters
     ) -> list[responses.ToolParam]:
+        # SHIM(xai-api): Override OpenAIResponsesModel native-tool serialization
+        # because `api.x.ai/v1/responses` returns HTTP 400 on OpenAI's
+        # `search_context_size` (`web_search`) and `container` (`code_interpreter`).
+        # Remove when: xAI ignores OpenAI-only fields or Pydantic AI handles xAI Responses natively.
         tools: list[responses.ToolParam] = []
         for tool in model_request_parameters.native_tools:
             if isinstance(tool, WebSearchTool):
