@@ -82,6 +82,7 @@ class AraSettings(BaseSettings):
     model: str | None = None
     config_dir: Path | None = None
     web_host: str | None = None
+    refine_output: bool = False
     x: XProviderSettings = Field(default_factory=XProviderSettings)
     claude: ClaudeProviderSettings = Field(default_factory=ClaudeProviderSettings)
     google_ai: GoogleAIProviderSettings = Field(default_factory=GoogleAIProviderSettings)

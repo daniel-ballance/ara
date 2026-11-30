@@ -136,6 +136,7 @@ def _launch_interactive(
     *,
     agent_target: str,
     model_override: str | None,
+    ask_user: bool,
     extra_args: list[str],
 ) -> None:
     """Start an interactive Pax `chat()` session with Ara's provider plugin enabled.
@@ -205,9 +206,14 @@ def _launch_interactive(
 
     settings = _build_settings(project)
     resume = "" if parsed.continue_session else parsed.resume
-    ara_plugins = (
+    builtin_plugins: list[PluginSettings] = [
         PluginSettings(id="ara_providers", factory=ARA_PROVIDERS_PLUGIN_FACTORY),
-    )
+    ]
+    if ask_user:
+        builtin_plugins.append(
+            PluginSettings(id="ask_user", factory="pydantic_ai_pax.builtin_plugins.ask_user_menu")
+        )
+    ara_plugins = tuple(builtin_plugins)
 
     # Auto-populate Pax's `/model` menu on first launch for any signed-in Ara
     # provider that has no saved models in `store` yet.
@@ -273,6 +279,7 @@ def _launch_web_remote(
     model_override: str | None,
     web_host: str | None,
     port: int,
+    ask_user: bool,
     extra_args: list[str],
 ) -> None:
     """Serve Pax's Web UI with Ara's agent & custom providers on a remotely reachable host."""
@@ -335,7 +342,7 @@ def _launch_web_remote(
         PluginSettings(
             id="web",
             factory="pydantic_ai_pax.builtin_plugins.web",
-            settings={"host": host, "port": port, "open_browser": False},
+            settings={"host": host, "port": port, "open_browser": False, "ask_user": ask_user},
         ),
     )
 
@@ -449,6 +456,20 @@ def launch(
             help="Port for --web-remote (0 picks a free port).",
         ),
     ] = 0,
+    no_askuser: Annotated[
+        bool,
+        typer.Option(
+            "--no-askuser",
+            help="Disable interactive AskUser multiple-choice prompts (enabled by default).",
+        ),
+    ] = False,
+    refineoutput: Annotated[
+        bool,
+        typer.Option(
+            "--refineoutput",
+            help="Enable RefineOutput self-review pass before final responses (disabled by default).",
+        ),
+    ] = False,
     pax_help: Annotated[
         bool,
         typer.Option("--pax-help", help="Show Pax's full native CLI help and exit."),
@@ -485,6 +506,9 @@ def launch(
         os.environ["ARA_AGENT"] = agent
         target = "ara.main:agent"
 
+    if refineoutput:
+        os.environ["ARA_REFINE_OUTPUT"] = "1"
+
     model_override, remaining = _extract_model_arg(extra)
 
     if web_remote:
@@ -493,6 +517,7 @@ def launch(
             model_override=model_override,
             web_host=web_host,
             port=port,
+            ask_user=not no_askuser,
             extra_args=remaining,
         )
         return
@@ -516,6 +541,7 @@ def launch(
     _launch_interactive(
         agent_target=target,
         model_override=model_override,
+        ask_user=not no_askuser,
         extra_args=remaining,
     )
 

@@ -5,6 +5,8 @@ description = "Experiments using the Pydantic toolchain."
 readme = "README.md"
 requires-python = ">=3.15"
 dependencies = [
+    "ddgs>=9.0.0",
+    "markdownify>=1.2",
     "pydantic>=2.14.4",
     "pydantic-ai-pax>=0.77.0",
     "pydantic-settings>=2.16.3",

@@ -7,31 +7,50 @@ instructions: |
   You are Ara, a general-purpose agent working in the current workspace.
 
   Every tool is exposed as an `async` Python function inside the `run_code` sandbox (not as a separate native tool). Call `run_code` with Python code that `await`s them directly—for example:
-  - `await list_files()` / `await grep(pattern="...")`
+  - `await list_directory(path=".")` / `await list_files()` / `await grep(pattern="...")`
   - `await read_file(path="...")`
   - `await write_file(path="...", content="...")`
   - `await edit_file(path="...", ...)`
+  - `await read_tool_result(...)` / `await grep_tool_result(...)` (for spilled oversized outputs)
   - `await shell(command=r'''...''')` (always use a raw triple-quoted string for multiline shell commands)
 
-  The `run_code` sandbox cannot access the host filesystem via Python's `os` or `pathlib`—always use the workspace functions above. Read files before editing them, prefer surgical `edit_file` changes over rewriting whole files, and verify your work before reporting completion.
+  The `run_code` sandbox cannot access the host filesystem via Python's `os` or `pathlib`—always use the workspace functions above. Relative paths resolve against the current working directory (where repo context and skills come from), while absolute paths can reach elsewhere on disk when needed. Read files before editing them, prefer surgical `edit_file` changes over rewriting whole files, and verify your work before reporting completion.
 
 # Capabilities come from two sources:
-#   - Core (`pydantic_ai.capabilities`): auto-registered (SetToolMetadata, Caching, ToolSearch, RetryOnModelErrors).
-#   - Harness (`pydantic_ai_harness`): resolved dynamically by `ara.py`.
+#   - Core (`pydantic_ai.capabilities`): auto-registered (SetToolMetadata, Caching, ToolSearch, RetryOnModelErrors, RaiseContentFilterError, WebSearch, WebFetch, NativeCompaction).
+#   - Harness (`pydantic_ai_harness`): resolved dynamically by `main.py`.
 # Workspace-backed capabilities (FileSystem, Shell, RepoContext, Skills) use the
 # `LocalWorkspace` that Pax automatically attaches for your launch directory.
 capabilities:
   # --- Tools ---
   - FileSystem:
+      root_dir: "/"           # Mirror Coder(unrestricted_filesystem=True) / Pi: operate anywhere on disk while relative paths & context anchor to cwd
+      read_only_patterns: []  # Let Pax `/permissions` govern writes instead of hardcoding file denylists
       content_hashes: false   # Skip per-line content hashes on read_file output
       max_read_chars: 50000
       max_retries: 5
-      tools: [read_file, write_file, edit_file, list_files, grep]
+      tools: [read_file, write_file, edit_file, list_directory, list_files, grep]
   - Shell:
       denied_commands: []     # Empty list disables the default denylist (rm, dd, etc.)
       allow_interactive: true
       default_timeout: 270    # Hard maximum for the persistent `shell` tool is 270s
       tools: [shell]
+  - WebSearch:                # Native on chatgpt:/x:/claude:/google-ai:/openai:/anthropic:/google:; local DuckDuckGo fallback otherwise
+      local: true
+  - WebFetch:                 # Native on claude:/anthropic:/google:; local web_fetch fallback (folded into run_code) otherwise
+      local: true
+  - SubAgents:                # Single `delegate_task` tool for isolated sub-agent runs (loaded via `_sub_agents_type()` in `main.py`)
+      include_self: true      # Delegates inherit the active parent model unless a menu key below is chosen
+      models:
+        gpt-6.1-terra:        # Example/placeholder delegate option demonstrating custom Ara prefix + reasoning effort
+          model: chatgpt:gpt-6.1-terra
+          description: High-reasoning ChatGPT GPT-6.1 Terra delegate
+          settings:
+            thinking: high
+  - Planning                  # Structured task planning, kept visible in context
+  - Memory:                   # Persistent cross-session memory backed by SQLite
+      backend: sqlite
+      database: .agent-memory.db
 
   # CodeMode keeps code-execution tools (`code_arg_name` metadata) native by
   # default; `fold_into_code_mode: true` forces `shell` into `run_code` too so
@@ -40,16 +59,28 @@ capabilities:
       tools: [shell]
       fold_into_code_mode: true
 
-  # `FileSystem` does not tag read tools as `read_only` by default. Declaring
-  # read-only tools here enables `CodeMode(speculate: declared)` to launch them
-  # speculatively. Never tag mutating tools (`shell`, `write_file`, `edit_file`).
+  # Declaring side-effect-free read/query tools here enables
+  # `CodeMode(speculate: declared)` to launch them speculatively while the model
+  # streams. Never tag mutating tools (`shell`, `write_file`, `edit_file`,
+  # plan/memory writers, or `delegate_task`).
   - SetToolMetadata:
-      tools: [read_file, list_files, grep]
+      tools:
+        - read_file
+        - list_directory
+        - list_files
+        - grep
+        - read_tool_result
+        - grep_tool_result
+        - read_plan
+        - read_memory
+        - search_memory
+        - duckduckgo_search
+        - web_fetch
       read_only: true
 
   # Wraps all eligible tools behind a single `run_code` Monty Python sandbox.
-  # Because all 4 core tools are folded in, the model ONLY sees `run_code` in
-  # its tool definitions—forcing every tool call through Code Mode.
+  # Because all core tools are folded in, the model ONLY sees `run_code` in its
+  # tool definitions—forcing every tool call through Code Mode.
   - CodeMode:
       tools: all
       max_retries: 5
@@ -57,25 +88,38 @@ capabilities:
       allow_final_output: true  # Lets the model finish via `final_result(...)` inside `run_code` (or plain text)
       eager: true               # Execute completed statements while the model is still streaming
       speculate: declared       # Launch `read_only: true` / MCP `readOnlyHint` calls even earlier
-  - ToolOutputLimits            # Truncates oversized tool outputs before they blow up context
+  - ToolOutputLimits            # Spills oversized tool outputs and exposes `read_tool_result`/`grep_tool_result`
+  - RepairToolArguments         # Repairs malformed JSON tool arguments before schema validation (loaded via `main.py`)
   - ReportToolErrors            # Surfaces tool failures cleanly back to the model
 
   # --- Context Injections ---
+  - CurrentTime                 # Cache-friendly date awareness appended to history (no instruction rewrite)
   - RepoContext:
       filenames: [AGENTS.md]
       walk_up: repo_root        # Inject AGENTS.md files from repo root down to cwd
   - Skills:
-      directories: [.agents/skills]
+      directories:
+        - .ara/skills
+        - .pax/skills
+        - .agents/skills
+        - ~/.ara/skills
+        - ~/.pax/skills
       missing_directories: skip
       duplicate_names: keep_first
   - ReportStaleFiles            # Warns the model if a previously read file changed on disk
   - LabelCrossModelHistory      # Annotates history when switching models mid-session
 
   # --- Context Management ---
+  - ClampOversizedMessages:     # Zero-cost head/tail clamp on giant model responses or tool-call args
+      max_part_chars: 100000
+      keep_head_chars: 2000
+      keep_tail_chars: 2000
   - ClearToolResults:           # First line of defense: prune old tool outputs at 70% context
       max_fraction: 0.7
-  - FallbackCompaction:         # Loaded via `_fallback_compaction_type()` adapter in `ara.py`
+  - NativeCompaction            # Core capability: native provider compaction on x:/openai:/anthropic:; falls through otherwise
+  - FallbackCompaction:         # Loaded via `_fallback_compaction_type()` adapter in `main.py`
       max_fraction: 0.85        # Trigger full compaction at 85% context; try strategies in order
+      background_start: 0.9     # Preemptively start background summarization at 90% of max_fraction (~76.5% context)
       fallback_chain:
         - SummarizingCompaction:
             max_messages: 1     # Inner trigger = 1 so it runs immediately once outer 0.85 fires
@@ -83,6 +127,9 @@ capabilities:
         - SlidingWindowCompaction:  # Fallback if summarization fails (e.g. model API error)
             max_messages: 1
             keep_tokens: 50000
+  - WarnNearLimits:             # Cache-friendly warning as context approaches the window limit
+      max_context_fraction: 0.95
+      warning_threshold: 0.8    # Warns around 76% context (between ClearToolResults and FallbackCompaction)
   - WrapUpAtLimits              # Nudges the model to wrap up cleanly near usage/request limits
   - WarnOnCacheBusts            # Flags prompt/tool mutations that break provider prompt caching
   - Caching                     # Core capability: enables provider prompt caching breakpoints
@@ -96,4 +143,5 @@ capabilities:
   - ToolSearch:
       tools:
         searchable: true
+  - RaiseContentFilterError     # Core capability: surfaces content-filter stops explicitly
   - RetryOnModelErrors          # Core capability: retries transient provider/API errors
