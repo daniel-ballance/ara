@@ -39,7 +39,9 @@ from claude_agent_sdk import (
     StreamEvent,
     TextBlock,
     ThinkingBlock,
+    ToolResultBlock,
     ToolUseBlock,
+    UserMessage,
 )
 
 from pydantic_ai.exceptions import ModelAPIError, UserError
@@ -48,6 +50,8 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     ModelResponseStreamEvent,
+    NativeToolCallPart,
+    NativeToolReturnPart,
     RetryPromptPart,
     SystemPromptPart,
     TextPart,
@@ -57,6 +61,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
+from pydantic_ai.native_tools import AbstractNativeTool, WebFetchTool, WebSearchTool
 from pydantic_ai.profiles import ModelProfileSpec
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
@@ -135,6 +140,29 @@ async def discover_models(provider: ClaudeProvider | None = None) -> list[str]:
             if isinstance(slug, str) and slug:
                 names.append(slug)
     return list(dict.fromkeys(names)) or list(DEFAULT_MODELS)
+
+
+# Claude Code built-in tools we safely expose when requested via Pydantic AI
+# `native_tools` (workspace/shell/agent built-ins stay stripped via `tools=[...]`).
+_CLAUDE_NATIVE_TOOL_MAP: dict[type[AbstractNativeTool], str] = {
+    WebSearchTool: "WebSearch",
+    WebFetchTool: "WebFetch",
+}
+_CLAUDE_TOOL_TO_NATIVE_KIND: dict[str, str] = {
+    "WebSearch": WebSearchTool.kind,
+    "WebFetch": WebFetchTool.kind,
+}
+
+
+def _requested_claude_native_tools(
+    model_request_parameters: ModelRequestParameters,
+) -> tuple[str, ...]:
+    names = {
+        _CLAUDE_NATIVE_TOOL_MAP[type(tool)]
+        for tool in model_request_parameters.native_tools
+        if type(tool) in _CLAUDE_NATIVE_TOOL_MAP
+    }
+    return tuple(sorted(names))
 
 
 @dataclass(frozen=True)
@@ -296,11 +324,15 @@ class _ClaudeSession:
         self._seen_message_count: int = 0
         self._active_effort: str | None = None
         self._active_thinking: dict[str, Any] | None = None
+        self._active_native_tools: tuple[str, ...] = ()
+        # Track active native tool calls (`tool_use_id -> native_kind`) across
+        # multi-step turns where a native tool and an Ara MCP tool run together.
+        self.native_call_ids: dict[str, str] = {}
 
         # Active Claude turn pump state (alive across multiple Pydantic AI tool steps).
-        self._queue: asyncio.Queue[StreamEvent | AssistantMessage | ResultMessage | _StepBoundary | Exception] = (
-            asyncio.Queue()
-        )
+        self._queue: asyncio.Queue[
+            StreamEvent | AssistantMessage | UserMessage | ResultMessage | _StepBoundary | Exception
+        ] = asyncio.Queue()
         self._pump_task: asyncio.Task[None] | None = None
         self._turn_in_progress: bool = False
 
@@ -311,6 +343,7 @@ class _ClaudeSession:
         *,
         effort: str | None,
         thinking: dict[str, Any] | None,
+        native_tools: tuple[str, ...],
     ) -> bool:
         """Return True if the session cannot continue incrementally from `messages`."""
         if self._client is None:
@@ -324,6 +357,8 @@ class _ClaudeSession:
         if instructions != self._instructions:
             return True
         if effort != self._active_effort or thinking != self._active_thinking:
+            return True
+        if native_tools != self._active_native_tools:
             return True
         return False
 
@@ -371,7 +406,14 @@ class _ClaudeSession:
         effort, thinking = _resolve_claude_settings(
             model_settings, default_effort=self._provider.effort
         )
-        if not self.needs_reset(messages, instructions, effort=effort, thinking=thinking):
+        native_tools = _requested_claude_native_tools(model_request_parameters)
+        if not self.needs_reset(
+            messages,
+            instructions,
+            effort=effort,
+            thinking=thinking,
+            native_tools=native_tools,
+        ):
             self.bridge.sync_tools(model_request_parameters.function_tools)
             return False
 
@@ -383,17 +425,18 @@ class _ClaudeSession:
         options = ClaudeAgentOptions(
             model=self._model_name,
             cli_path=binary.path,
-            # Strip Claude Code down to a pure model + MCP tool caller:
-            tools=[],
+            # Strip Claude Code down to a pure model + Ara MCP tool caller,
+            # selectively re-enabling only explicitly requested native web tools.
+            tools=list(native_tools),
             setting_sources=[],
             skills=[],
             plugins=[],
             strict_mcp_config=True,
             verbatim_prompts=True,
             system_prompt=instructions or "You are a helpful assistant.",
-            # Allow ONLY Ara's FastMCP tools (no built-in tools exist because `tools=[]`).
+            # Allow ONLY Ara's FastMCP tools plus explicitly enabled native tools.
             permission_mode="bypassPermissions",
-            allowed_tools=[f"{self.bridge.mcp_tool_prefix()}*"],
+            allowed_tools=[f"{self.bridge.mcp_tool_prefix()}*", *native_tools],
             mcp_servers={self.bridge.server_name: self.bridge.mcp_http_config},  # type: ignore[dict-item]
             include_partial_messages=True,
             session_store=InMemorySessionStore(),
@@ -415,6 +458,7 @@ class _ClaudeSession:
         self._instructions = instructions
         self._active_effort = effort
         self._active_thinking = thinking
+        self._active_native_tools = native_tools
         self._conversation_id = next(
             (m.conversation_id for m in reversed(messages) if m.conversation_id), None
         )
@@ -462,6 +506,7 @@ class _ClaudeSession:
             else _extract_latest_user_prompt(messages)
         )
         self._drain_queue()
+        self.native_call_ids.clear()
         assert self._client is not None
         await self._client.query(prompt)
         self._turn_in_progress = True
@@ -470,18 +515,28 @@ class _ClaudeSession:
     async def _pump_response(self) -> None:
         """Background task reading `ClaudeSDKClient.receive_response()` into `self._queue`."""
         assert self._client is not None
+        mcp_prefix = self.bridge.mcp_tool_prefix()
         try:
             async for message in self._client.receive_response():
                 if isinstance(message, StreamEvent):
                     await self._queue.put(message)
                 elif isinstance(message, AssistantMessage):
                     await self._queue.put(message)
-                    # If Claude invoked any MCP tool, pause this Pydantic AI step so
-                    # Pydantic AI executes the tool while FastMCP suspends on the Future.
-                    if any(isinstance(b, ToolUseBlock) for b in message.content):
+                    # Pause this Pydantic AI step only for Ara MCP tool calls (which
+                    # suspend in FastMCPToolBridge). Native tools (`WebSearch`/`WebFetch`)
+                    # execute inside Claude Code and continue in the same turn.
+                    if any(
+                        isinstance(b, ToolUseBlock) and b.name.startswith(mcp_prefix)
+                        for b in message.content
+                    ):
                         await self._queue.put(
                             _StepBoundary(turn_complete=False, finish_reason="tool_call")
                         )
+                elif isinstance(message, UserMessage):
+                    if isinstance(message.content, list) and any(
+                        isinstance(b, ToolResultBlock) for b in message.content
+                    ):
+                        await self._queue.put(message)
                 elif isinstance(message, ResultMessage):
                     await self._queue.put(message)
                     self._turn_in_progress = False
@@ -507,7 +562,7 @@ class _ClaudeSession:
 
     async def next_event(
         self,
-    ) -> StreamEvent | AssistantMessage | ResultMessage | _StepBoundary | Exception:
+    ) -> StreamEvent | AssistantMessage | UserMessage | ResultMessage | _StepBoundary | Exception:
         return await self._queue.get()
 
 
@@ -539,6 +594,9 @@ class _ClaudeStreamedResponse(StreamedResponse):
 
     async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
         saw_stream_deltas = False
+        step_idx = 0
+        native_block_indices: set[tuple[int, int]] = set()
+        native_call_ids = self._session.native_call_ids
         bridge = self._session.bridge
 
         while True:
@@ -558,6 +616,7 @@ class _ClaudeStreamedResponse(StreamedResponse):
                 ev_type = ev.get("type")
 
                 if ev_type == "message_start":
+                    step_idx += 1
                     msg_obj = ev.get("message") or {}
                     if isinstance(msg_obj, dict):
                         if msg_id := msg_obj.get("id"):
@@ -566,15 +625,21 @@ class _ClaudeStreamedResponse(StreamedResponse):
 
                 elif ev_type == "content_block_start":
                     index = ev.get("index", 0)
+                    part_key = (step_idx, index)
                     block = ev.get("content_block") or {}
                     btype = block.get("type")
                     if btype == "tool_use":
-                        saw_stream_deltas = True
                         raw_name = str(block.get("name") or "")
+                        if raw_name in _CLAUDE_TOOL_TO_NATIVE_KIND:
+                            # Native tool (`WebSearch`/`WebFetch`): emit as `NativeToolCallPart`
+                            # once the complete `ToolUseBlock` arrives on `AssistantMessage`.
+                            native_block_indices.add(part_key)
+                            continue
+                        saw_stream_deltas = True
                         tool_name = bridge.strip_prefix(raw_name)
                         call_id = block.get("id")
                         for event in self._parts_manager.handle_tool_call_delta_events(
-                            vendor_part_id=index,
+                            vendor_part_id=part_key,
                             tool_name=tool_name,
                             args=None,
                             tool_call_id=str(call_id) if call_id else None,
@@ -583,42 +648,45 @@ class _ClaudeStreamedResponse(StreamedResponse):
                     elif btype == "text" and block.get("text"):
                         saw_stream_deltas = True
                         for event in self._parts_manager.handle_text_delta(
-                            vendor_part_id=index, content=str(block["text"])
+                            vendor_part_id=part_key, content=str(block["text"])
                         ):
                             yield event
                     elif btype == "thinking" and block.get("thinking"):
                         saw_stream_deltas = True
                         for event in self._parts_manager.handle_thinking_delta(
-                            vendor_part_id=index, content=str(block["thinking"])
+                            vendor_part_id=part_key, content=str(block["thinking"])
                         ):
                             yield event
 
                 elif ev_type == "content_block_delta":
                     index = ev.get("index", 0)
+                    part_key = (step_idx, index)
                     delta = ev.get("delta") or {}
                     dtype = delta.get("type")
                     if dtype == "text_delta" and delta.get("text"):
                         saw_stream_deltas = True
                         for event in self._parts_manager.handle_text_delta(
-                            vendor_part_id=index, content=str(delta["text"])
+                            vendor_part_id=part_key, content=str(delta["text"])
                         ):
                             yield event
                     elif dtype == "thinking_delta" and delta.get("thinking"):
                         saw_stream_deltas = True
                         for event in self._parts_manager.handle_thinking_delta(
-                            vendor_part_id=index, content=str(delta["thinking"])
+                            vendor_part_id=part_key, content=str(delta["thinking"])
                         ):
                             yield event
                     elif dtype == "signature_delta" and delta.get("signature"):
                         saw_stream_deltas = True
                         for event in self._parts_manager.handle_thinking_delta(
-                            vendor_part_id=index, signature=str(delta["signature"])
+                            vendor_part_id=part_key, signature=str(delta["signature"])
                         ):
                             yield event
                     elif dtype == "input_json_delta" and delta.get("partial_json"):
+                        if part_key in native_block_indices:
+                            continue
                         saw_stream_deltas = True
                         for event in self._parts_manager.handle_tool_call_delta_events(
-                            vendor_part_id=index,
+                            vendor_part_id=part_key,
                             args=str(delta["partial_json"]),
                         ):
                             yield event
@@ -629,30 +697,68 @@ class _ClaudeStreamedResponse(StreamedResponse):
             elif isinstance(item, AssistantMessage):
                 if item.message_id:
                     self.provider_response_id = item.message_id
+                # Always emit native web tool calls (`WebSearch`/`WebFetch`) as
+                # `NativeToolCallPart` with their complete parsed input dict.
+                for block in item.content:
+                    if isinstance(block, ToolUseBlock) and block.name in _CLAUDE_TOOL_TO_NATIVE_KIND:
+                        native_kind = _CLAUDE_TOOL_TO_NATIVE_KIND[block.name]
+                        native_call_ids[block.id] = native_kind
+                        yield self._parts_manager.handle_part(
+                            vendor_part_id=f"native-call:{block.id}",
+                            part=NativeToolCallPart(
+                                tool_name=native_kind,
+                                args=block.input,
+                                tool_call_id=block.id,
+                                provider_name=self._provider_name,
+                            ),
+                        )
                 # Fallback when `StreamEvent` partial deltas were not emitted:
                 if not saw_stream_deltas:
                     for idx, block in enumerate(item.content):
+                        part_key = (step_idx, idx)
                         if isinstance(block, ThinkingBlock):
                             for event in self._parts_manager.handle_thinking_delta(
-                                vendor_part_id=idx,
+                                vendor_part_id=part_key,
                                 content=block.thinking,
                                 signature=block.signature,
                             ):
                                 yield event
                         elif isinstance(block, TextBlock):
                             for event in self._parts_manager.handle_text_delta(
-                                vendor_part_id=idx, content=block.text
+                                vendor_part_id=part_key, content=block.text
                             ):
                                 yield event
-                        elif isinstance(block, ToolUseBlock):
+                        elif (
+                            isinstance(block, ToolUseBlock)
+                            and block.name not in _CLAUDE_TOOL_TO_NATIVE_KIND
+                        ):
                             tool_name = bridge.strip_prefix(block.name)
                             for event in self._parts_manager.handle_tool_call_delta_events(
-                                vendor_part_id=idx,
+                                vendor_part_id=part_key,
                                 tool_name=tool_name,
                                 args=json.dumps(block.input, ensure_ascii=False),
                                 tool_call_id=block.id,
                             ):
                                 yield event
+
+            elif isinstance(item, UserMessage):
+                if isinstance(item.content, list):
+                    for block in item.content:
+                        if (
+                            isinstance(block, ToolResultBlock)
+                            and block.tool_use_id in native_call_ids
+                        ):
+                            native_kind = native_call_ids[block.tool_use_id]
+                            yield self._parts_manager.handle_part(
+                                vendor_part_id=f"native-ret:{block.tool_use_id}",
+                                part=NativeToolReturnPart(
+                                    tool_name=native_kind,
+                                    content=block.content if block.content is not None else "",
+                                    tool_call_id=block.tool_use_id,
+                                    outcome="failed" if block.is_error else "success",
+                                    provider_name=self._provider_name,
+                                ),
+                            )
 
             elif isinstance(item, ResultMessage):
                 # Record final usage if we didn't receive streaming usage events.
@@ -662,6 +768,12 @@ class _ClaudeStreamedResponse(StreamedResponse):
 
 class ClaudeModel(Model):
     """Pydantic AI `Model` backed by a stripped-down Claude Code session (`claude:<model>`)."""
+
+    @classmethod
+    def supported_native_tools(cls) -> frozenset[type[AbstractNativeTool]]:
+        # Live-probed via `ClaudeAgentOptions(tools=['WebSearch', 'WebFetch'])`:
+        # both execute natively inside Claude Code while workspace tools stay stripped.
+        return frozenset({WebSearchTool, WebFetchTool})
 
     def __init__(
         self,
@@ -716,6 +828,9 @@ class ClaudeModel(Model):
         model_request_parameters: ModelRequestParameters,
         run_context: RunContext[Any] | None = None,
     ) -> AsyncIterator[StreamedResponse]:
+        model_settings, model_request_parameters = self.prepare_request(
+            model_settings, model_request_parameters
+        )
         await self._session.start_or_resume_step(
             messages=messages,
             model_settings=model_settings,

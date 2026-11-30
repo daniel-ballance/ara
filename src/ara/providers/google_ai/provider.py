@@ -47,9 +47,13 @@ class GoogleAIProvider(Provider[None]):
     def model_profile(model_name: str) -> ModelProfile | None:
         base = google_model_profile(model_name)
         window = lookup_context_window("google", model_name)
-        if window is not None:
-            return merge_profile(base, ModelProfile(context_window=window))
-        return base
+        override = ModelProfile(
+            context_window=window,
+            # `agy acp` does not advertise an ACP compaction endpoint;
+            # let `NativeCompaction` fall through cleanly to `FallbackCompaction`.
+            supports_compaction_on_demand=False,
+        )
+        return merge_profile(base, override)
 
     def __init__(
         self,

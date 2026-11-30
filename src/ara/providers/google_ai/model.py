@@ -38,6 +38,8 @@ from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     ModelResponseStreamEvent,
+    NativeToolCallPart,
+    NativeToolReturnPart,
     RetryPromptPart,
     SystemPromptPart,
     TextPart,
@@ -46,6 +48,7 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
+from pydantic_ai.native_tools import AbstractNativeTool, WebSearchTool
 from pydantic_ai.profiles import ModelProfileSpec
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
@@ -86,6 +89,25 @@ class _ToolCallEvent:
     args: dict[str, Any]
 
 
+# Antigravity built-in web search tool names translated to Pydantic AI's `WebSearchTool`.
+_AGY_WEB_SEARCH_TOOL_NAMES: frozenset[str] = frozenset({"search_web", "web_search"})
+
+
+@dataclass(frozen=True)
+class _NativeToolCallEvent:
+    tool_call_id: str
+    tool_name: str
+    args: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class _NativeToolReturnEvent:
+    tool_call_id: str
+    tool_name: str
+    content: Any
+    failed: bool = False
+
+
 @dataclass(frozen=True)
 class _UsageEvent:
     usage: RequestUsage
@@ -102,6 +124,8 @@ _QueueItem = (
     _TextChunkEvent
     | _ThoughtChunkEvent
     | _ToolCallEvent
+    | _NativeToolCallEvent
+    | _NativeToolReturnEvent
     | _UsageEvent
     | _StepBoundary
     | Exception
@@ -186,10 +210,16 @@ def _serialize_history_seed(messages: Sequence[ModelMessage]) -> str:
 def _match_ara_tool_name(
     raw_name: str | None, *, server_name: str, registered: set[str]
 ) -> str | None:
-    """Normalize MCP tool names across ACP prefixes (`mcp__ara__x`, `ara__x`, `ara:x`, `x`)."""
+    """Normalize MCP tool names across ACP prefixes (`mcp__ara__x`, `mcp_ara_x`, `ara__x`, `ara:x`, `ara/x`, `x`)."""
     if not raw_name:
         return None
-    for prefix in (f"mcp__{server_name}__", f"{server_name}__", f"{server_name}:", f"{server_name}/"):
+    for prefix in (
+        f"mcp__{server_name}__",
+        f"mcp_{server_name}_",
+        f"{server_name}__",
+        f"{server_name}:",
+        f"{server_name}/",
+    ):
         if raw_name.startswith(prefix):
             stripped = raw_name.removeprefix(prefix)
             if stripped in registered:
@@ -240,9 +270,20 @@ class _AraACPClient(Client):
     def __init__(self, *, session: _AntigravityACPSession) -> None:
         self._session = session
         self._emitted_tool_calls: set[str] = set()
+        self._emitted_native_calls: set[str] = set()
+        self._emitted_native_returns: set[str] = set()
 
     def reset_turn(self) -> None:
         self._emitted_tool_calls.clear()
+        self._emitted_native_calls.clear()
+        self._emitted_native_returns.clear()
+
+    def _is_allowed_native_web_search(self, name: str | None) -> bool:
+        return (
+            self._session.allow_native_web_search
+            and isinstance(name, str)
+            and name.lower() in _AGY_WEB_SEARCH_TOOL_NAMES
+        )
 
     async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:
         del session_id, kwargs
@@ -260,8 +301,6 @@ class _AraACPClient(Client):
 
         if isinstance(update, (schema.ToolCallStart, schema.ToolCallProgress)):
             call_id = update.tool_call_id
-            if call_id in self._emitted_tool_calls:
-                return
             candidate_name = update.name or update.title
             ara_tool = _match_ara_tool_name(
                 candidate_name,
@@ -269,11 +308,58 @@ class _AraACPClient(Client):
                 registered=self._session.registered_tool_names,
             )
             if ara_tool is None:
+                # Translate Antigravity's native `search_web` updates into Pydantic AI
+                # `NativeToolCallPart` / `NativeToolReturnPart` without pausing the turn.
+                if self._is_allowed_native_web_search(update.name):
+                    raw_input = update.raw_input
+                    args = (
+                        raw_input
+                        if isinstance(raw_input, dict)
+                        else ({"query": raw_input} if raw_input is not None else {})
+                    )
+                    if call_id not in self._emitted_native_calls:
+                        self._emitted_native_calls.add(call_id)
+                        await self._session.enqueue(
+                            _NativeToolCallEvent(
+                                tool_call_id=call_id,
+                                tool_name=WebSearchTool.kind,
+                                args=args,
+                            )
+                        )
+                    status = str(getattr(update, "status", "") or "").lower()
+                    if status in ("completed", "failed") and call_id not in self._emitted_native_returns:
+                        self._emitted_native_returns.add(call_id)
+                        raw_output = getattr(update, "raw_output", None)
+                        content = (
+                            raw_output
+                            if raw_output is not None
+                            else (update.title or "")
+                        )
+                        await self._session.enqueue(
+                            _NativeToolReturnEvent(
+                                tool_call_id=call_id,
+                                tool_name=WebSearchTool.kind,
+                                content=content,
+                                failed=(status == "failed"),
+                            )
+                        )
+                return
+
+            if call_id in self._emitted_tool_calls:
                 return
             raw_input = update.raw_input
             if raw_input is None:
                 return
-            args = raw_input if isinstance(raw_input, dict) else {"input": raw_input}
+            args = dict(raw_input) if isinstance(raw_input, dict) else {"input": raw_input}
+            # Antigravity injects a synthetic `toolSummary` field into MCP tool calls
+            # for its own UI; strip it when the Ara tool schema doesn't declare it.
+            allowed_props = self._session.registered_tool_properties.get(ara_tool)
+            if (
+                isinstance(args, dict)
+                and "toolSummary" in args
+                and (allowed_props is None or "toolSummary" not in allowed_props)
+            ):
+                args.pop("toolSummary", None)
             self._emitted_tool_calls.add(call_id)
             await self._session.enqueue(
                 _ToolCallEvent(tool_call_id=call_id, tool_name=ara_tool, args=args)
@@ -289,7 +375,7 @@ class _AraACPClient(Client):
         tool_call: schema.ToolCallUpdate,
         **kwargs: Any,
     ) -> schema.RequestPermissionResponse:
-        """Allow ONLY Ara's bridged MCP tools; deny any built-in Antigravity tool."""
+        """Allow ONLY Ara's bridged MCP tools (plus native `search_web` when requested)."""
         del session_id, kwargs
         candidate = getattr(tool_call, "name", None) or getattr(tool_call, "title", None)
         ara_tool = _match_ara_tool_name(
@@ -297,7 +383,9 @@ class _AraACPClient(Client):
             server_name=self._session.bridge.server_name,
             registered=self._session.registered_tool_names,
         )
-        if ara_tool is not None:
+        if ara_tool is not None or self._is_allowed_native_web_search(
+            getattr(tool_call, "name", None)
+        ):
             allow_opt = next(
                 (o for o in options if getattr(o, "kind", "") in ("allow_once", "allow_always")),
                 options[0] if options else None,
@@ -328,6 +416,8 @@ class _AntigravityACPSession:
         self._provider = provider
         self.bridge = FastMCPToolBridge(server_name="ara")
         self.registered_tool_names: set[str] = set()
+        self.registered_tool_properties: dict[str, set[str]] = {}
+        self.allow_native_web_search: bool = False
 
         self._stack: AsyncExitStack | None = None
         self._conn: Any = None
@@ -418,12 +508,26 @@ class _AntigravityACPSession:
         model_request_parameters: ModelRequestParameters,
     ) -> bool:
         self.registered_tool_names = {td.name for td in model_request_parameters.function_tools}
+        self.registered_tool_properties = {
+            td.name: set((td.parameters_json_schema or {}).get("properties", {}).keys())
+            for td in model_request_parameters.function_tools
+        }
+        self.allow_native_web_search = any(
+            isinstance(t, WebSearchTool) for t in model_request_parameters.native_tools
+        )
         if not self.needs_reset(messages, instructions):
             self.bridge.sync_tools(model_request_parameters.function_tools)
             return False
 
         await self.reset()
         self.registered_tool_names = {td.name for td in model_request_parameters.function_tools}
+        self.registered_tool_properties = {
+            td.name: set((td.parameters_json_schema or {}).get("properties", {}).keys())
+            for td in model_request_parameters.function_tools
+        }
+        self.allow_native_web_search = any(
+            isinstance(t, WebSearchTool) for t in model_request_parameters.native_tools
+        )
         self.bridge.sync_tools(model_request_parameters.function_tools)
         await self.bridge.start()
 
@@ -596,6 +700,7 @@ class _GoogleAIStreamedResponse(StreamedResponse):
         return self._timestamp
 
     async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
+        segment = 0
         while True:
             item = await self._session.next_event()
 
@@ -610,14 +715,37 @@ class _GoogleAIStreamedResponse(StreamedResponse):
 
             if isinstance(item, _ThoughtChunkEvent):
                 for event in self._parts_manager.handle_thinking_delta(
-                    vendor_part_id="thought", content=item.text
+                    vendor_part_id=("thought", segment), content=item.text
                 ):
                     yield event
             elif isinstance(item, _TextChunkEvent):
                 for event in self._parts_manager.handle_text_delta(
-                    vendor_part_id="text", content=item.text
+                    vendor_part_id=("text", segment), content=item.text
                 ):
                     yield event
+            elif isinstance(item, _NativeToolCallEvent):
+                segment += 1
+                yield self._parts_manager.handle_part(
+                    vendor_part_id=f"native-call:{item.tool_call_id}",
+                    part=NativeToolCallPart(
+                        tool_name=item.tool_name,
+                        args=item.args,
+                        tool_call_id=item.tool_call_id,
+                        provider_name=self._provider_name,
+                    ),
+                )
+            elif isinstance(item, _NativeToolReturnEvent):
+                segment += 1
+                yield self._parts_manager.handle_part(
+                    vendor_part_id=f"native-ret:{item.tool_call_id}",
+                    part=NativeToolReturnPart(
+                        tool_name=item.tool_name,
+                        content=item.content,
+                        tool_call_id=item.tool_call_id,
+                        outcome="failed" if item.failed else "success",
+                        provider_name=self._provider_name,
+                    ),
+                )
             elif isinstance(item, _ToolCallEvent):
                 for event in self._parts_manager.handle_tool_call_delta_events(
                     vendor_part_id=item.tool_call_id,
@@ -632,6 +760,12 @@ class _GoogleAIStreamedResponse(StreamedResponse):
 
 class GoogleAIModel(Model):
     """Pydantic AI `Model` backed by Google Antigravity over ACP (`google-ai:<model>`)."""
+
+    @classmethod
+    def supported_native_tools(cls) -> frozenset[type[AbstractNativeTool]]:
+        # Live-probed against `agy acp`: Antigravity's built-in `search_web`
+        # runs natively while all file/shell/browser built-ins remain denied.
+        return frozenset({WebSearchTool})
 
     def __init__(
         self,
@@ -688,6 +822,9 @@ class GoogleAIModel(Model):
         model_request_parameters: ModelRequestParameters,
         run_context: RunContext[Any] | None = None,
     ) -> AsyncIterator[StreamedResponse]:
+        model_settings, model_request_parameters = self.prepare_request(
+            model_settings, model_request_parameters
+        )
         await self._session.start_or_resume_step(
             messages=messages,
             model_settings=model_settings,

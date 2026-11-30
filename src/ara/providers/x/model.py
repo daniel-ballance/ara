@@ -16,7 +16,14 @@ from pydantic import BaseModel, Field, ValidationError
 
 from pydantic_ai.exceptions import ModelAPIError, UserError
 from pydantic_ai.messages import ModelRequest, ModelResponse
+from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.models.openai import OpenAIResponsesModel, OpenAIResponsesModelSettings
+from pydantic_ai.native_tools import (
+    AbstractNativeTool,
+    CodeExecutionTool,
+    WebSearchTool,
+    XSearchTool,
+)
 from pydantic_ai.profiles import ModelProfileSpec, merge_profile
 from pydantic_ai.profiles.openai import OpenAIModelProfile
 from pydantic_ai.providers import Provider
@@ -26,6 +33,7 @@ from ara.providers.x.provider import XProvider
 
 if TYPE_CHECKING:
     from openai import AsyncOpenAI
+    from openai.types import responses
 
 # Flagship Grok slugs shown in `/model add` and saved after `/login x`.
 DEFAULT_MODELS: tuple[str, ...] = (
@@ -72,6 +80,47 @@ class XModel(OpenAIResponsesModel):
                 OpenAIModelProfile(openai_responses_supports_websocket=False),
             ),
         )
+
+    @classmethod
+    def supported_native_tools(cls) -> frozenset[type[AbstractNativeTool]]:
+        # Live-probed against `api.x.ai/v1/responses`: `web_search`, `x_search`,
+        # and `code_interpreter` all execute natively (alongside `/responses/compact`).
+        return frozenset({WebSearchTool, XSearchTool, CodeExecutionTool})
+
+    def _get_native_tools(
+        self, model_request_parameters: ModelRequestParameters
+    ) -> list[responses.ToolParam]:
+        tools: list[responses.ToolParam] = []
+        for tool in model_request_parameters.native_tools:
+            if isinstance(tool, WebSearchTool):
+                # xAI's `/v1/responses` accepts `{"type": "web_search"}` (plus optional
+                # `filters.allowed_domains` / `user_location`), but rejects OpenAI's
+                # `search_context_size` field with 400.
+                w_param: dict[str, object] = {"type": "web_search"}
+                if tool.allowed_domains:
+                    w_param["filters"] = {"allowed_domains": list(tool.allowed_domains)}
+                if tool.user_location:
+                    w_param["user_location"] = {"type": "approximate", **tool.user_location}
+                tools.append(cast("responses.ToolParam", w_param))
+            elif isinstance(tool, XSearchTool):
+                x_param: dict[str, object] = {"type": "x_search"}
+                if getattr(tool, "allowed_x_handles", None):
+                    x_param["allowed_x_handles"] = list(tool.allowed_x_handles)  # type: ignore[arg-type]
+                if getattr(tool, "excluded_x_handles", None):
+                    x_param["excluded_x_handles"] = list(tool.excluded_x_handles)  # type: ignore[arg-type]
+                if getattr(tool, "from_date", None):
+                    x_param["from_date"] = str(tool.from_date)
+                if getattr(tool, "to_date", None):
+                    x_param["to_date"] = str(tool.to_date)
+                tools.append(cast("responses.ToolParam", x_param))
+            elif isinstance(tool, CodeExecutionTool):
+                # xAI accepts bare `{"type": "code_interpreter"}` (no OpenAI `container` field).
+                tools.append(cast("responses.ToolParam", {"type": "code_interpreter"}))
+            else:
+                raise UserError(
+                    f"`{tool.__class__.__name__}` is not supported by `XModel`."
+                )
+        return tools
 
     @property
     def batch_max_requests(self) -> None:

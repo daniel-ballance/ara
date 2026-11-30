@@ -47,9 +47,13 @@ class ClaudeProvider(Provider[None]):
     def model_profile(model_name: str) -> ModelProfile | None:
         base = anthropic_model_profile(model_name)
         window = lookup_context_window("anthropic", model_name)
-        if window is not None:
-            return merge_profile(base, ModelProfile(context_window=window))
-        return base
+        override = ModelProfile(
+            context_window=window,
+            # Claude Code has no stateless `/compact` returning a portable CompactionPart;
+            # let `NativeCompaction` fall through cleanly to `FallbackCompaction`.
+            supports_compaction_on_demand=False,
+        )
+        return merge_profile(base, override)
 
     def __init__(
         self,

@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Literal
 
 from pydantic_ai.models.openai_codex import OpenAICodexModel
+from pydantic_ai.native_tools import AbstractNativeTool, WebSearchTool
 from pydantic_ai.profiles import ModelProfileSpec
 from pydantic_ai.providers import Provider
 from pydantic_ai.settings import ModelSettings
@@ -49,6 +50,12 @@ class ChatGPTModel(OpenAICodexModel):
             profile=profile,
             settings=settings,
         )
+
+    @classmethod
+    def supported_native_tools(cls) -> frozenset[type[AbstractNativeTool]]:
+        # Live-probed against `chatgpt.com/backend-api/codex/responses`:
+        # `web_search` works natively, whereas `code_interpreter` returns 400.
+        return frozenset({WebSearchTool})
 
 
 async def discover_models(provider: ChatGPTProvider | None = None) -> list[str]:
