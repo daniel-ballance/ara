@@ -11,9 +11,11 @@ Remove when: Pax exposes a structured programmatic CLI invocation API.
 """
 
 import sys
+from pathlib import Path
 from typing import Any
 
 import typer
+from pydantic import BaseModel, ValidationError
 from typer.core import TyperGroup
 
 # PEP 810 (Python 3.15): keep `uv run ara --help`, `list`, and `providers`
@@ -65,6 +67,79 @@ def is_pax_no_agent_invocation(args: list[str]) -> bool:
 def uses_pax_cli_only_flags(args: list[str]) -> bool:
     """Return True when `args` asks for a Pax CLI feature (headless, worktree, etc.)."""
     return any(arg.split("=", 1)[0] in _PAX_CLI_ONLY_FLAGS for arg in args)
+
+
+class PaxSessionOptions(BaseModel):
+    """Typed Pax session flags shared by interactive and `--web-remote` launchers."""
+
+    continue_session: bool = False
+    resume: str | None = None
+    session_id: str | None = None
+    fork_session: bool = False
+    request_limit: int | None = None
+    database: Path | None = None
+
+    @property
+    def resolved_resume(self) -> str | None:
+        """Map `-c/--continue` to Pax's empty-string resume sentinel."""
+        return "" if self.continue_session else self.resume
+
+
+def extract_pax_session_options(args: list[str]) -> tuple[PaxSessionOptions, list[str]]:
+    """Parse known Pax session flags from forwarded `args`, returning `(options, unknown)`."""
+    raw: dict[str, Any] = {}
+    unknown: list[str] = []
+    i = 0
+
+    def _consume_value(flag: str, inline: str | None) -> str:
+        nonlocal i
+        if inline is not None:
+            i += 1
+            return inline
+        if i + 1 >= len(args):
+            raise ValueError(f"Option `{flag}` requires a value.")
+        value = args[i + 1]
+        i += 2
+        return value
+
+    while i < len(args):
+        arg = args[i]
+        flag, has_eq, inline = arg.partition("=")
+        inline_val = inline if has_eq else None
+
+        if arg in ("-c", "--continue"):
+            raw["continue_session"] = True
+            i += 1
+        elif arg == "--fork-session":
+            raw["fork_session"] = True
+            i += 1
+        elif flag == "--resume":
+            if inline_val is not None:
+                raw["resume"] = inline_val
+                i += 1
+            elif i + 1 < len(args) and not args[i + 1].startswith("-"):
+                raw["resume"] = args[i + 1]
+                i += 2
+            else:
+                raw["resume"] = ""
+                i += 1
+        elif flag == "--session-id":
+            raw["session_id"] = _consume_value(flag, inline_val)
+        elif flag == "--request-limit":
+            raw["request_limit"] = _consume_value(flag, inline_val)
+        elif flag == "--database":
+            raw["database"] = _consume_value(flag, inline_val)
+        else:
+            unknown.append(arg)
+            i += 1
+
+    try:
+        return PaxSessionOptions.model_validate(raw), unknown
+    except ValidationError as exc:
+        detail = "; ".join(
+            f"{'.'.join(str(p) for p in err['loc'])}: {err['msg']}" for err in exc.errors()
+        )
+        raise ValueError(f"Invalid Pax session option ({detail}).") from None
 
 
 def extract_model_arg(args: list[str]) -> tuple[str | None, list[str]]:

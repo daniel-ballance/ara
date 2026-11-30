@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from ara.providers.x.auth import (
     DEFAULT_AUTH_ISSUER,
     DEFAULT_BASE_URL,
@@ -19,6 +21,9 @@ from ara.providers.x.auth import (
 )
 from ara.providers.x.model import DEFAULT_MODELS, XModel, discover_models
 from ara.providers.x.provider import XProvider
+
+if TYPE_CHECKING:
+    from pydantic_ai.settings import ModelSettings
 
 __all__ = (
     "DEFAULT_AUTH_ISSUER",
@@ -46,11 +51,16 @@ __all__ = (
 _PROVIDERS: dict[str, XProvider] = {}
 
 
-def build_model(model_name: str, *, profile: str | None = None) -> XModel:
+def build_model(
+    model_name: str,
+    *,
+    profile: str | None = None,
+    settings: ModelSettings | None = None,
+) -> XModel:
     """Build an `XModel` for `model_name`, reusing the cached `XProvider` for `profile`."""
     key = account_name(profile)
     provider = _PROVIDERS.get(key)
     if provider is None:
         provider = XProvider(profile=profile)
         _PROVIDERS[key] = provider
-    return XModel(model_name, provider=provider)
+    return XModel(model_name, provider=provider, settings=settings)

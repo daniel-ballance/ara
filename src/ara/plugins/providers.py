@@ -198,38 +198,12 @@ class AraProvidersPlugin(Plugin):
 
     def get_commands(self) -> Sequence[Command]:
         async def _sync_models(_args: list[str]) -> str:
-            from ara.providers import sync_models_to_pax
-            from ara.providers._storage import JsonCredentialStore
+            from ara.providers import signed_in_providers, sync_models_to_pax
 
             added: list[str] = []
-            try:
-                from ara.providers.chatgpt import has_chatgpt_credentials
-
-                signed_in, _ = has_chatgpt_credentials()
-                if signed_in:
-                    cg_models = await sync_models_to_pax("chatgpt")
-                    added.append(f"chatgpt ({len(cg_models)})")
-            except ImportError:
-                pass
-            if JsonCredentialStore().has("x"):
-                x_models = await sync_models_to_pax("x")
-                added.append(f"x ({len(x_models)})")
-            try:
-                from ara.providers.claude import is_claude_authenticated
-
-                if is_claude_authenticated():
-                    c_models = await sync_models_to_pax("claude")
-                    added.append(f"claude ({len(c_models)})")
-            except ImportError:
-                pass
-            try:
-                from ara.providers.google_ai import has_antigravity_credentials
-
-                if has_antigravity_credentials():
-                    g_models = await sync_models_to_pax("google-ai")
-                    added.append(f"google-ai ({len(g_models)})")
-            except ImportError:
-                pass
+            for prefix in signed_in_providers():
+                models = await sync_models_to_pax(prefix)
+                added.append(f"{prefix} ({len(models)})")
             if not added:
                 return (
                     "No signed-in Ara providers found. "

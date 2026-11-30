@@ -29,10 +29,9 @@ from ara.providers.x.auth import (
     StoredXCredentialSource,
     XCredentials,
     XCredentialSource,
-    default_base_url,
-    default_client_id,
     refresh_credentials,
 )
+from ara.settings import XProviderSettings
 
 if TYPE_CHECKING:
     from openai import AsyncOpenAI
@@ -89,8 +88,9 @@ class XProvider(OAuthCredentialsProvider[XCredentials]):
         assert openai_client is None or base_url is None, (
             "Cannot provide both `openai_client` and `base_url`"
         )
-        self._base_url = (base_url or default_base_url()).rstrip("/")
-        self._client_id = client_id or default_client_id()
+        settings = XProviderSettings() if (base_url is None or client_id is None) else None
+        self._base_url = (base_url or settings.base_url).rstrip("/")  # type: ignore[union-attr]
+        self._client_id = client_id or settings.client_id  # type: ignore[union-attr]
         self._token_url = token_url
         super().__init__(
             credentials,

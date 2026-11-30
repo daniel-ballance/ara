@@ -9,13 +9,16 @@ Remove when: `pax --agent` supports custom plugin lists without loading `coder`
 and respects agent-owned `CodeMode`.
 """
 
-import argparse
 import asyncio
 import os
 from pathlib import Path
 from typing import Any
 
-from ara._shims.cli.passthrough import exec_pax
+import typer
+from rich.console import Console
+
+from ara._shims.cli.passthrough import exec_pax, extract_pax_session_options
+from ara.settings import load_dotenv_into_environ
 
 
 def launch_interactive(
@@ -24,35 +27,29 @@ def launch_interactive(
     model_override: str | None,
     ask_user: bool,
     extra_args: list[str],
+    console: Console | None = None,
 ) -> None:
     """Start an interactive Pax `chat()` session with Ara's provider plugin enabled."""
-    from dotenv import find_dotenv, load_dotenv
     from pydantic_ai.usage import UsageLimits
     from pydantic_ai_pax import chat
     from pydantic_ai_pax.__main__ import quiet_telemetry_logs
     from pydantic_ai_pax.cli.agent_import import import_agent
-    from pydantic_ai_pax.config import PluginSettings, resolve_settings
+    from pydantic_ai_pax.config import resolve_settings
     from pydantic_ai_pax.config.project_settings import load_project_settings
     from pydantic_ai_pax.config.settings_store import SettingsStore
     from pydantic_ai_pax.ui.stderr_relay import relay_stderr
 
-    from ara._shims.cli import ARA_PROVIDERS_PLUGIN_FACTORY
+    from ara._shims.cli import build_ara_pax_plugins
     from ara.providers import ensure_initial_models_synced
 
-    dotenv_path = find_dotenv(usecwd=True)
-    if dotenv_path and Path(dotenv_path).is_file():
-        load_dotenv(dotenv_path)
+    load_dotenv_into_environ()
     os.environ["PYDANTIC_AI_NO_BANNER"] = "1"
 
-    # Parse the interactive Pax session flags so `-c`, `--resume`, `--database`, etc. work.
-    parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("-c", "--continue", dest="continue_session", action="store_true")
-    parser.add_argument("--resume", nargs="?", const="")
-    parser.add_argument("--session-id")
-    parser.add_argument("--fork-session", action="store_true")
-    parser.add_argument("--request-limit", type=int)
-    parser.add_argument("--database", type=Path)
-    parsed, unknown = parser.parse_known_args(extra_args)
+    try:
+        parsed, unknown = extract_pax_session_options(extra_args)
+    except ValueError as exc:
+        (console or Console()).print(f"[bold red]{exc}[/bold red]")
+        raise typer.Exit(code=1) from None
 
     # If any unfamiliar Pax flag was passed, fall back to Pax's native CLI.
     if unknown:
@@ -86,15 +83,7 @@ def launch_interactive(
         return resolved.model_copy(update={"model": None}) if use_agent_model else resolved
 
     settings = _build_settings(project)
-    resume = "" if parsed.continue_session else parsed.resume
-    builtin_plugins: list[PluginSettings] = [
-        PluginSettings(id="ara_providers", factory=ARA_PROVIDERS_PLUGIN_FACTORY),
-    ]
-    if ask_user:
-        builtin_plugins.append(
-            PluginSettings(id="ask_user", factory="pydantic_ai_pax.builtin_plugins.ask_user_menu")
-        )
-    ara_plugins = tuple(builtin_plugins)
+    ara_plugins = build_ara_pax_plugins(ask_user=ask_user)
 
     # Auto-populate Pax's `/model` menu on first launch for any signed-in Ara
     # provider that has no saved models in `store` yet.
@@ -110,7 +99,7 @@ def launch_interactive(
                 store=store,
                 builtin_plugins=ara_plugins,
                 project=project,
-                resume=resume,
+                resume=parsed.resolved_resume,
                 load_plugins=True,
                 session_id=parsed.session_id,
                 fork_session=parsed.fork_session,

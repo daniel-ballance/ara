@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import time
 import webbrowser
-from dataclasses import KW_ONLY, asdict, dataclass, field
+from dataclasses import KW_ONLY, dataclass, field
 from datetime import UTC, datetime
 from time import monotonic
 from typing import Annotated, Any, Protocol
@@ -33,36 +33,19 @@ from pydantic_ai.providers._oauth_provider import (
     post_token_request,
 )
 
+from ara.providers._http import managed_async_http_client
 from ara.providers._storage import JsonCredentialStore
 from ara.settings import XProviderSettings
 
 PROVIDER_NAME = "x"
 
-# Defaults for SpaceXSI / xAI OAuth ("The X Subscription"), all overridable via
-# constructor kwargs or `pydantic-settings` (`ARA_X_AUTH_URL`, `ARA_X_CLIENT_ID`,
-# `ARA_X_BASE_URL`, `ARA_X_SCOPE`).
-DEFAULT_AUTH_ISSUER = "https://auth.x.ai"
-DEFAULT_DEVICE_URL = "https://auth.x.ai/oauth2/device/code"
-DEFAULT_TOKEN_URL = "https://auth.x.ai/oauth2/token"
-DEFAULT_BASE_URL = "https://api.x.ai/v1"
-DEFAULT_CLIENT_ID = "b1a00492-073a-47ea-816f-4c329264a828"
-DEFAULT_SCOPE = "openid profile email offline_access grok-cli:access api:access"
-
-
-def default_auth_issuer() -> str:
-    return XProviderSettings().auth_url
-
-
-def default_client_id() -> str:
-    return XProviderSettings().client_id
-
-
-def default_base_url() -> str:
-    return XProviderSettings().base_url
-
-
-def default_scope() -> str:
-    return XProviderSettings().scope
+# Single source of truth in `XProviderSettings` (overridable via `ARA_X_*`, `.env`, or TOML).
+DEFAULT_AUTH_ISSUER: str = str(XProviderSettings.model_fields["auth_url"].default)
+DEFAULT_DEVICE_URL: str = f"{DEFAULT_AUTH_ISSUER}/oauth2/device/code"
+DEFAULT_TOKEN_URL: str = f"{DEFAULT_AUTH_ISSUER}/oauth2/token"
+DEFAULT_BASE_URL: str = str(XProviderSettings.model_fields["base_url"].default)
+DEFAULT_CLIENT_ID: str = str(XProviderSettings.model_fields["client_id"].default)
+DEFAULT_SCOPE: str = str(XProviderSettings.model_fields["scope"].default)
 
 
 def account_name(profile: str | None = None) -> str:
@@ -104,7 +87,7 @@ class XCredentials:
         return datetime.fromtimestamp(self.expires_at, tz=UTC)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return _credentials_ta.dump_python(self, mode="json")
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> XCredentials:
@@ -197,8 +180,9 @@ async def refresh_credentials(
     token_url: str | None = None,
 ) -> XCredentials:
     """Exchange `credentials.refresh_token` for a fresh set of `XCredentials`."""
-    resolved_token_url = token_url or f"{default_auth_issuer().rstrip('/')}/oauth2/token"
-    resolved_client_id = client_id or default_client_id()
+    settings = XProviderSettings() if (token_url is None or client_id is None) else None
+    resolved_token_url = token_url or f"{settings.auth_url}/oauth2/token"  # type: ignore[union-attr]
+    resolved_client_id = client_id or settings.client_id  # type: ignore[union-attr]
     data = await post_token_request(
         resolved_token_url,
         {
@@ -232,11 +216,12 @@ class XOAuthFlow:
         token_url: str | None = None,
         http_client: httpx2.AsyncClient | None = None,
     ) -> None:
-        self._client_id = (client_id or default_client_id()).strip()
+        settings = XProviderSettings()
+        self._client_id = (client_id or settings.client_id).strip()
         if not self._client_id:
             raise UserError("`client_id` must be a non-empty OAuth client ID.")
-        self._scope = scope if scope is not None else default_scope()
-        self._issuer = (issuer or default_auth_issuer()).rstrip("/")
+        self._scope = scope if scope is not None else settings.scope
+        self._issuer = (issuer or settings.auth_url).rstrip("/")
         self._device_url = device_url
         self._token_url = token_url
         self._http_client = http_client
@@ -270,26 +255,16 @@ class XOAuthFlow:
         self._token_url = token_url
         return device_url, token_url
 
-    async def _post_form(self, url: str, data: dict[str, str]) -> httpx2.Response:
-        headers = {"Accept": "application/json"}
-        if self._http_client is not None:
-            return await self._http_client.post(url, data=data, headers=headers)
-        async with httpx2.AsyncClient(timeout=httpx2.Timeout(timeout=30, connect=5)) as client:
-            return await client.post(url, data=data, headers=headers)
-
     async def start(self) -> XDeviceAuthorization:
         """Request a device code challenge from xAI's authorization server."""
         self._authorization = None
-        if self._http_client is not None:
-            device_url, _ = await self._discover_endpoints(self._http_client)
-        else:
-            async with httpx2.AsyncClient(timeout=httpx2.Timeout(timeout=10, connect=5)) as client:
-                device_url, _ = await self._discover_endpoints(client)
-
-        response = await self._post_form(
-            device_url,
-            {"client_id": self._client_id, "scope": self._scope},
-        )
+        async with managed_async_http_client(self._http_client) as client:
+            device_url, _ = await self._discover_endpoints(client)
+            response = await client.post(
+                device_url,
+                data={"client_id": self._client_id, "scope": self._scope},
+                headers={"Accept": "application/json"},
+            )
         received_at = monotonic()
         if response.status_code >= 400:
             raise UserError(
@@ -315,39 +290,45 @@ class XOAuthFlow:
 
         try:
             with anyio.fail_after(max(0.0, deadline - monotonic())):
-                while True:
-                    await anyio.sleep(interval)
-                    response = await self._post_form(
-                        self.token_url,
-                        {
-                            "client_id": self._client_id,
-                            "device_code": challenge.device_code,
-                            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-                        },
-                    )
-                    try:
-                        result = _token_poll_ta.validate_json(response.content)
-                    except ValidationError as exc:
-                        raise UserError(
-                            f"xAI token endpoint returned an invalid response (HTTP {response.status_code})."
-                        ) from exc
+                async with managed_async_http_client(self._http_client) as client:
+                    while True:
+                        await anyio.sleep(interval)
+                        response = await client.post(
+                            self.token_url,
+                            data={
+                                "client_id": self._client_id,
+                                "device_code": challenge.device_code,
+                                "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                            },
+                            headers={"Accept": "application/json"},
+                        )
+                        try:
+                            result = _token_poll_ta.validate_json(response.content)
+                        except ValidationError as exc:
+                            raise UserError(
+                                f"xAI token endpoint returned an invalid response (HTTP {response.status_code})."
+                            ) from exc
 
-                    if isinstance(result, _TokenResponse):
-                        return _credentials_from_token_response(result)
+                        if isinstance(result, _TokenResponse):
+                            return _credentials_from_token_response(result)
 
-                    if result.error == "authorization_pending":
-                        continue
-                    if result.error == "slow_down":
-                        interval += 5
-                        continue
-                    if result.error == "expired_token":
-                        raise UserError("The X login code expired before authorization completed. Try again.")
-                    if result.error == "access_denied":
-                        raise UserError("The X login was cancelled or denied.")
-                    detail = result.error_description or result.error
-                    raise UserError(f"xAI OAuth login failed: {detail}")
+                        if result.error == "authorization_pending":
+                            continue
+                        if result.error == "slow_down":
+                            interval += 5
+                            continue
+                        if result.error == "expired_token":
+                            raise UserError(
+                                "The X login code expired before authorization completed. Try again."
+                            )
+                        if result.error == "access_denied":
+                            raise UserError("The X login was cancelled or denied.")
+                        detail = result.error_description or result.error
+                        raise UserError(f"xAI OAuth login failed: {detail}")
         except TimeoutError:
-            raise UserError("The X login code expired before authorization completed. Try again.") from None
+            raise UserError(
+                "The X login code expired before authorization completed. Try again."
+            ) from None
 
 
 class StoredXCredentialSource:
@@ -367,16 +348,26 @@ class StoredXCredentialSource:
         return self._account
 
     async def load(self) -> XCredentials:
-        data = await anyio.to_thread.run_sync(self._store.load_json, self._account)
-        if data is None:
+        try:
+            creds = await anyio.to_thread.run_sync(
+                self._store.load_model, self._account, _credentials_ta
+            )
+        except ValidationError as exc:
+            raise UserError(
+                f"Stored `{PROVIDER_NAME}` credentials are malformed. "
+                f"Run `/login {PROVIDER_NAME}` or `uv run ara login {PROVIDER_NAME}` to sign in again."
+            ) from exc
+        if creds is None:
             raise UserError(
                 f"Not signed in to `{self._account}`. "
                 f"Run `/login {self._account}` in Pax or `uv run ara login {self._account}` first."
             )
-        return XCredentials.from_dict(data)
+        return creds
 
     async def save(self, credentials: XCredentials) -> None:
-        await anyio.to_thread.run_sync(self._store.save_json, self._account, credentials.to_dict())
+        await anyio.to_thread.run_sync(
+            self._store.save_model, self._account, credentials, _credentials_ta
+        )
 
 
 async def login_interactive(

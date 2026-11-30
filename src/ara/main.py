@@ -20,7 +20,8 @@ from pydantic_ai.agent.spec import AgentSpec, CapabilitySpec
 from pydantic_ai.capabilities import CAPABILITY_TYPES, AbstractCapability
 from pydantic_ai.models import Model
 
-from ara._shims.main import resolve_capability_type
+from ara._shims.main import has_capability_shim, resolve_capability_type
+from ara._shims.main.sub_agents import AraModelResolver
 from ara.providers import is_ara_model, resolve_model
 from ara.settings import get_settings
 
@@ -47,9 +48,12 @@ def load_agent(
     seen: set[str] = set()
 
     for cap in spec.capabilities:
+        if cap.name in seen:
+            continue
         # Core capabilities (e.g. Caching, SetToolMetadata, ToolSearch) are
-        # already registered by Pydantic AI; skip them and avoid duplicates.
-        if cap.name in CAPABILITY_TYPES or cap.name in seen:
+        # already registered by Pydantic AI unless Ara explicitly shims them
+        # (e.g. ModelFallback / FileUnderstanding for custom Ara prefixes).
+        if cap.name in CAPABILITY_TYPES and not has_capability_shim(cap.name):
             continue
         cls = resolve_capability_type(cap.name)
         if cls is not None:
@@ -79,7 +83,12 @@ def load_agent(
             )
             custom.append(refine_cls)
 
-    return Agent.from_spec(spec, custom_capability_types=custom, model=resolved_model)
+    return Agent.from_spec(
+        spec,
+        custom_capability_types=custom,
+        model=resolved_model,
+        capabilities=[AraModelResolver()],
+    )
 
 
 AGENTS_DIR = Path(__file__).parent / "agents"

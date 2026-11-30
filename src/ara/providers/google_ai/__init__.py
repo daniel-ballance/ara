@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from ara.providers.google_ai.auth import (
     PROVIDER_NAME,
     AntigravityBinaryInfo,
@@ -12,6 +14,9 @@ from ara.providers.google_ai.auth import (
 )
 from ara.providers.google_ai.model import DEFAULT_MODELS, GoogleAIModel, discover_models
 from ara.providers.google_ai.provider import GoogleAIProvider
+
+if TYPE_CHECKING:
+    from pydantic_ai.settings import ModelSettings
 
 __all__ = (
     "DEFAULT_MODELS",
@@ -32,8 +37,12 @@ __all__ = (
 _MODELS: dict[str, GoogleAIModel] = {}
 
 
-def build_model(model_name: str) -> GoogleAIModel:
+def build_model(
+    model_name: str, *, settings: ModelSettings | None = None
+) -> GoogleAIModel:
     """Build or reuse a `GoogleAIModel` for `model_name`."""
+    if settings is not None:
+        return GoogleAIModel(model_name, settings=settings)
     model = _MODELS.get(model_name)
     if model is None:
         model = GoogleAIModel(model_name)

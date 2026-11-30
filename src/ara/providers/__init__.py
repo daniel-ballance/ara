@@ -20,6 +20,7 @@ from pydantic_ai.exceptions import UserError
 
 if TYPE_CHECKING:
     from pydantic_ai.models import Model
+    from pydantic_ai.settings import ModelSettings
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -30,6 +31,32 @@ class ProviderSpec:
     extra: str
     module: str
     summary: str
+    supports_profiles: bool = False
+
+
+@dataclass(frozen=True, kw_only=True)
+class ProviderStatus:
+    """Installation and authentication state for a single Ara provider."""
+
+    prefix: str
+    installed: bool
+    signed_in: bool
+    source: str | None = None
+    error: str | None = None
+
+    @property
+    def rich_status(self) -> str:
+        """Rich-markup status label for CLI tables."""
+        if self.error:
+            return f"[red]{self.error}[/red]"
+        if not self.installed:
+            return "[dim]extra not installed[/dim]"
+        if self.signed_in:
+            suffix = f" [dim]({self.source})[/dim]" if self.source else ""
+            return f"[green]signed in[/green]{suffix}"
+        if self.source:
+            return f"[yellow]installed ({self.source}, not signed in)[/yellow]"
+        return "[yellow]ready (not signed in)[/yellow]"
 
 
 # Order determines display order in `ara` help/plugins.
@@ -39,12 +66,14 @@ PROVIDERS: dict[str, ProviderSpec] = {
         extra="chatgpt",
         module="ara.providers.chatgpt",
         summary="OpenAI ChatGPT subscription (Codex backend branded as chatgpt:)",
+        supports_profiles=True,
     ),
     "x": ProviderSpec(
         prefix="x",
         extra="x",
         module="ara.providers.x",
         summary="SpaceXSI / xAI Grok models via The X Subscription (OAuth)",
+        supports_profiles=True,
     ),
     "claude": ProviderSpec(
         prefix="claude",
@@ -111,7 +140,9 @@ def is_ara_model(model_ref: str) -> bool:
     return parsed is not None and parsed[0] in PROVIDERS
 
 
-def resolve_model(model_ref: str) -> Model:
+def resolve_model(
+    model_ref: str, *, settings: ModelSettings | None = None
+) -> Model:
     """Resolve `PROVIDER[@PROFILE]:MODEL` for an Ara provider into a Pydantic AI `Model`.
 
     Lazily imports only the requested provider subpackage so missing optional
@@ -134,7 +165,7 @@ def resolve_model(model_ref: str) -> Model:
                 f"Provider `{prefix}` requires optional dependencies. "
                 f"Install them with: uv sync --extra {spec.extra}"
             ) from exc
-        return build_chatgpt_model(model_name, profile=profile)
+        return build_chatgpt_model(model_name, profile=profile, settings=settings)
 
     if prefix == "x":
         try:
@@ -144,7 +175,7 @@ def resolve_model(model_ref: str) -> Model:
                 f"Provider `{prefix}` requires optional dependencies. "
                 f"Install them with: uv sync --extra {spec.extra}"
             ) from exc
-        return build_model(model_name, profile=profile)
+        return build_model(model_name, profile=profile, settings=settings)
 
     if prefix == "claude":
         try:
@@ -154,7 +185,7 @@ def resolve_model(model_ref: str) -> Model:
                 f"Provider `{prefix}` requires optional dependencies. "
                 f"Install them with: uv sync --extra {spec.extra}"
             ) from exc
-        return build_claude_model(model_name)
+        return build_claude_model(model_name, settings=settings)
 
     if prefix == "google-ai":
         try:
@@ -164,7 +195,7 @@ def resolve_model(model_ref: str) -> Model:
                 f"Provider `{prefix}` requires optional dependencies. "
                 f"Install them with: uv sync --extra {spec.extra}"
             ) from exc
-        return build_google_ai_model(model_name)
+        return build_google_ai_model(model_name, settings=settings)
 
     raise UserError(
         f"Provider `{prefix}` is reserved in Ara ({spec.summary}) and not implemented yet."
@@ -328,45 +359,124 @@ async def sync_models_to_pax(
     return models
 
 
+def check_provider_status(prefix: str, *, store: object | None = None) -> ProviderStatus:
+    """Inspect install and sign-in status for `prefix` without importing other extras."""
+    from ara.providers._storage import JsonCredentialStore
+
+    cred_store = store if isinstance(store, JsonCredentialStore) else JsonCredentialStore()
+
+    if prefix == "chatgpt":
+        try:
+            from ara.providers.chatgpt import has_chatgpt_credentials
+
+            ok, source = has_chatgpt_credentials(store=cred_store)
+        except ImportError:
+            return ProviderStatus(prefix=prefix, installed=False, signed_in=False)
+        except Exception as exc:
+            return ProviderStatus(prefix=prefix, installed=True, signed_in=False, error=str(exc))
+        return ProviderStatus(
+            prefix=prefix, installed=True, signed_in=ok, source=source if ok else None
+        )
+
+    if prefix == "x":
+        try:
+            import ara.providers.x  # noqa: F401
+        except ImportError:
+            return ProviderStatus(prefix=prefix, installed=False, signed_in=False)
+        return ProviderStatus(prefix=prefix, installed=True, signed_in=cred_store.has("x"))
+
+    if prefix == "claude":
+        try:
+            from ara.providers.claude import is_claude_authenticated, resolve_claude_binary
+
+            binary = resolve_claude_binary()
+            ok = is_claude_authenticated()
+        except ImportError:
+            return ProviderStatus(prefix=prefix, installed=False, signed_in=False)
+        except Exception as exc:
+            return ProviderStatus(prefix=prefix, installed=True, signed_in=False, error=str(exc))
+        return ProviderStatus(prefix=prefix, installed=True, signed_in=ok, source=binary.source)
+
+    if prefix == "google-ai":
+        try:
+            from ara.providers.google_ai import (
+                has_antigravity_credentials,
+                resolve_antigravity_binary,
+            )
+
+            binary = resolve_antigravity_binary()
+            ok = has_antigravity_credentials()
+        except ImportError:
+            return ProviderStatus(prefix=prefix, installed=False, signed_in=False)
+        except Exception as exc:
+            return ProviderStatus(prefix=prefix, installed=True, signed_in=False, error=str(exc))
+        return ProviderStatus(prefix=prefix, installed=True, signed_in=ok, source=binary.source)
+
+    return ProviderStatus(prefix=prefix, installed=False, signed_in=False)
+
+
+def signed_in_providers(*, store: object | None = None) -> list[str]:
+    """Return prefixes of all installed Ara providers with active credentials."""
+    from ara.providers._storage import JsonCredentialStore
+
+    cred_store = store if isinstance(store, JsonCredentialStore) else JsonCredentialStore()
+    return [
+        prefix
+        for prefix in PROVIDERS
+        if check_provider_status(prefix, store=cred_store).signed_in
+    ]
+
+
+async def login_provider(
+    prefix: str,
+    *,
+    profile: str | None = None,
+    console: object | None = None,
+) -> str:
+    """Run interactive login for `prefix`, lazily importing only that provider's extra."""
+    spec = PROVIDERS.get(prefix)
+    if spec is None:
+        supported = ", ".join(PROVIDERS)
+        raise UserError(
+            f"Unsupported provider {prefix!r}. Currently implemented: {supported} "
+            "(use `/login` inside Pax for Pax built-ins)."
+        )
+
+    try:
+        if prefix == "chatgpt":
+            from ara.providers.chatgpt import login_interactive
+        elif prefix == "x":
+            from ara.providers.x import login_interactive
+        elif prefix == "claude":
+            from ara.providers.claude import login_interactive
+        elif prefix == "google-ai":
+            from ara.providers.google_ai import login_interactive
+        else:
+            raise UserError(f"Provider `{prefix}` does not support `login`.")
+    except ImportError as exc:
+        raise UserError(
+            f"Missing `{spec.extra}` extra. Run `uv sync --extra {spec.extra}` first."
+        ) from exc
+
+    if spec.supports_profiles:
+        return await login_interactive(profile=profile, console=console)  # type: ignore[arg-type]
+    return await login_interactive(console=console)  # type: ignore[arg-type]
+
+
 def ensure_initial_models_synced(store: object) -> None:
     """Populate Pax's `/model` list once for any signed-in Ara provider missing entries."""
     import asyncio
     from typing import Any
 
-    from ara.providers._storage import JsonCredentialStore
-
     pax_store: Any = store
     existing = pax_store.models()
     prefixes_present = {m.partition(":")[0].partition("@")[0] for m in existing}
 
-    to_sync: list[str] = []
-    if "chatgpt" not in prefixes_present:
-        try:
-            from ara.providers.chatgpt import has_chatgpt_credentials
-
-            if has_chatgpt_credentials()[0]:
-                to_sync.append("chatgpt")
-        except ImportError:
-            pass
-    if "x" not in prefixes_present and JsonCredentialStore().has("x"):
-        to_sync.append("x")
-    if "claude" not in prefixes_present:
-        try:
-            from ara.providers.claude import is_claude_authenticated
-
-            if is_claude_authenticated():
-                to_sync.append("claude")
-        except ImportError:
-            pass
-    if "google-ai" not in prefixes_present:
-        try:
-            from ara.providers.google_ai import has_antigravity_credentials
-
-            if has_antigravity_credentials():
-                to_sync.append("google-ai")
-        except ImportError:
-            pass
-
+    to_sync = [
+        prefix
+        for prefix in signed_in_providers()
+        if prefix not in prefixes_present
+    ]
     if not to_sync:
         return
 

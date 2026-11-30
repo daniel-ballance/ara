@@ -87,6 +87,7 @@ dependencies = [
     { name = "pydantic-ai-pax" },
     { name = "pydantic-settings" },
     { name = "rich" },
+    { name = "stackone-defender" },
     { name = "typer" },
 ]
 
@@ -137,6 +138,7 @@ requires-dist = [
     { name = "pydantic-ai-pax", specifier = ">=0.77.0" },
     { name = "pydantic-settings", specifier = ">=2.16.3" },
     { name = "rich", specifier = ">=15.0.0" },
+    { name = "stackone-defender", specifier = ">=0.7.0" },
     { name = "typer", specifier = ">=0.29.3" },
 ]
 provides-extras = ["chatgpt", "x", "claude", "google-ai", "all"]
@@ -1974,6 +1976,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/12/c0/eb8c9eec5c0e29ce2a1c4d4654ddfb06c77b52b4db63ab40226198456be6/sse_starlette-3.7.1.tar.gz", hash = "sha256:9a8256e3e80a0fdc8d1dec14f2bb0b3f304c99f23a6d4d26c61ff50145761597", size = 45764, upload-time = "2026-11-22T19:19:59.535Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/78/4d/6b0380b7dbb965b84c3368c0bfd85aa6ba1b9b825e9b8f42b8643efbab11/sse_starlette-3.7.1-py3-none-any.whl", hash = "sha256:c1bb3af0508c6c24cd4ab6257047654bbec01456a424bed36b36e8020cd7a37f", size = 18969, upload-time = "2026-11-22T19:19:58.344Z" },
+]
+
+[[package]]
+name = "stackone-defender"
+version = "0.9.6"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/3c/5c/35d20c8c865102c0885fa3ee79bc3f9434f19a0b58d154b45be739576624/stackone_defender-0.9.6.tar.gz", hash = "sha256:e7b0063e4857b00698e92d18334f069fcff366eb770440ff6b54645f0a23743c", size = 18583942, upload-time = "2026-11-18T17:10:20.437Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b6/2f/e50891b8e1e0e3f7ee8f71c29885392fa856b5d66adfc5d614962df131f1/stackone_defender-0.9.6-py3-none-any.whl", hash = "sha256:671dee28cdbf10c106a73e3d4d07c0afe0aae96db65cc1dfc607f138e9605916", size = 18396870, upload-time = "2026-11-18T17:10:17.534Z" },
 ]
 
 [[package]]

@@ -8,16 +8,19 @@ Linux/SSH/container environments where no keyring daemon is running.
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
+
+from pydantic import TypeAdapter
+from pydantic_core import from_json, to_json
 
 from ara.settings import get_settings
 
 _SERVICE = "ara"
 _logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 
 def config_dir() -> Path:
@@ -82,7 +85,7 @@ def _keyring_delete(account: str) -> None:
 
 
 class JsonCredentialStore:
-    """Persist small JSON credential dictionaries keyed by account (`x`, `x@work`, ...)."""
+    """Persist small JSON credential payloads keyed by account (`x`, `x@work`, ...)."""
 
     def __init__(self, *, fallback_dir: Path | None = None, use_keyring: bool = True) -> None:
         self._fallback_dir = fallback_dir
@@ -94,8 +97,8 @@ class JsonCredentialStore:
             return self._fallback_dir / f"credentials-{safe}.json"
         return credentials_path(account)
 
-    def load_json(self, account: str) -> dict[str, Any] | None:
-        """Load stored JSON for `account`, checking keyring first and then the private file."""
+    def load_raw(self, account: str) -> str | None:
+        """Load raw stored text for `account`, checking keyring first then the private file."""
         raw: str | None = None
         if self._use_keyring:
             raw = _keyring_get(account)
@@ -103,19 +106,39 @@ class JsonCredentialStore:
             path = self._path(account)
             if path.is_file():
                 raw = path.read_text(encoding="utf-8")
-        if not raw:
-            return None
-        data = json.loads(raw)
-        return data if isinstance(data, dict) else None
+        return raw or None
 
-    def save_json(self, account: str, data: dict[str, Any]) -> None:
-        """Persist `data` to the OS keyring, falling back to a `0600` file if unavailable."""
-        payload = json.dumps(data, indent=2)
+    def save_raw(self, account: str, payload: str) -> None:
+        """Persist raw `payload` to the OS keyring, falling back to a `0600` file if unavailable."""
         if self._use_keyring and _keyring_set(account, payload):
             # Remove any stale plaintext fallback file once saved in the keyring.
             self._path(account).unlink(missing_ok=True)
             return
         _write_private(self._path(account), payload)
+
+    def load_model(self, account: str, adapter: TypeAdapter[_T]) -> _T | None:
+        """Load and validate a Pydantic-typed credential payload for `account`."""
+        raw = self.load_raw(account)
+        if raw is None:
+            return None
+        return adapter.validate_json(raw)
+
+    def save_model(self, account: str, value: _T, adapter: TypeAdapter[_T]) -> None:
+        """Serialize a Pydantic-typed credential payload and persist it securely."""
+        payload = adapter.dump_json(value, indent=2).decode("utf-8")
+        self.save_raw(account, payload)
+
+    def load_json(self, account: str) -> dict[str, Any] | None:
+        """Load stored JSON dict for `account`, checking keyring first and then the private file."""
+        raw = self.load_raw(account)
+        if raw is None:
+            return None
+        data = from_json(raw)
+        return data if isinstance(data, dict) else None
+
+    def save_json(self, account: str, data: dict[str, Any]) -> None:
+        """Persist `data` to the OS keyring, falling back to a `0600` file if unavailable."""
+        self.save_raw(account, to_json(data, indent=2).decode("utf-8"))
 
     def delete(self, account: str) -> None:
         """Remove stored credentials for `account` from both keyring and fallback file."""

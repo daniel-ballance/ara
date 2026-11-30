@@ -8,14 +8,17 @@ Remove when: Pax exposes a public `serve_web()` API supporting custom agents,
 plugin selection, bind-host overrides, and `open_browser=False`.
 """
 
-import argparse
 import asyncio
 import os
 import socket
 from pathlib import Path
 from typing import Any
 
+import typer
 from rich.console import Console
+
+from ara._shims.cli.passthrough import extract_pax_session_options
+from ara.settings import get_settings, load_dotenv_into_environ
 
 
 def detect_remote_host(explicit_host: str | None = None) -> tuple[str, str]:
@@ -29,15 +32,13 @@ def detect_remote_host(explicit_host: str | None = None) -> tuple[str, str]:
       3. Outbound interface IP via non-transmitting UDP socket probe.
       4. Fallback to `127.0.0.1` (for SSH local port forwarding).
     """
-    from ara.settings import get_settings
-
-    configured = explicit_host or get_settings().web_host
+    settings = get_settings()
+    configured = explicit_host or settings.web_host
     if configured:
         return configured.strip(), "configured"
 
-    ssh_conn = os.getenv("SSH_CONNECTION", "").split()
-    if len(ssh_conn) >= 3 and ssh_conn[2]:
-        return ssh_conn[2], "SSH_CONNECTION"
+    if settings.ssh_server_ip:
+        return settings.ssh_server_ip, "SSH_CONNECTION"
 
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
@@ -62,12 +63,11 @@ def launch_web_remote(
     console: Console,
 ) -> None:
     """Serve Pax's Web UI with Ara's agent & custom providers on a remotely reachable host."""
-    from dotenv import find_dotenv, load_dotenv
     from pydantic_ai.usage import UsageLimits
     from pydantic_ai_pax.__main__ import quiet_telemetry_logs
     from pydantic_ai_pax.cli.agent_import import import_agent
     from pydantic_ai_pax.cli.web import _serve_web
-    from pydantic_ai_pax.config import PluginSettings, resolve_settings
+    from pydantic_ai_pax.config import resolve_settings
     from pydantic_ai_pax.config.project_settings import (
         load_project_settings,
         with_current_approvals,
@@ -76,21 +76,17 @@ def launch_web_remote(
     from pydantic_ai_pax.runtime.session_runtime import create_shell
     from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
 
-    from ara._shims.cli import ARA_PROVIDERS_PLUGIN_FACTORY
+    from ara._shims.cli import build_ara_pax_plugins
     from ara.providers import ensure_initial_models_synced
 
-    dotenv_path = find_dotenv(usecwd=True)
-    if dotenv_path and Path(dotenv_path).is_file():
-        load_dotenv(dotenv_path)
+    load_dotenv_into_environ()
     os.environ["PYDANTIC_AI_NO_BANNER"] = "1"
 
-    parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--resume")
-    parser.add_argument("--session-id")
-    parser.add_argument("--fork-session", action="store_true")
-    parser.add_argument("--request-limit", type=int)
-    parser.add_argument("--database", type=Path)
-    parsed, _ = parser.parse_known_args(extra_args)
+    try:
+        parsed, _ = extract_pax_session_options(extra_args)
+    except ValueError as exc:
+        console.print(f"[bold red]{exc}[/bold red]")
+        raise typer.Exit(code=1) from None
 
     host, host_source = detect_remote_host(web_host)
     loaded_agent = import_agent(agent_target)
@@ -115,15 +111,10 @@ def launch_web_remote(
         resolved = resolve_settings(overrides, stored=True)
         return resolved.model_copy(update={"model": None}) if use_agent_model else resolved
 
-    # Load Ara's providers + Pax's web UI + session persistence (no stock `coder` plugin).
-    web_plugins = (
-        PluginSettings(id="ara_providers", factory=ARA_PROVIDERS_PLUGIN_FACTORY),
-        PluginSettings(id="persistence", factory="pydantic_ai_pax.runtime.sessions"),
-        PluginSettings(
-            id="web",
-            factory="pydantic_ai_pax.builtin_plugins.web",
-            settings={"host": host, "port": port, "open_browser": False, "ask_user": ask_user},
-        ),
+    # Load Ara's providers + Pax's non-colliding host plugins + Web UI (no stock `coder` plugin).
+    web_plugins = build_ara_pax_plugins(
+        ask_user=ask_user,
+        web_settings={"host": host, "port": port, "open_browser": False},
     )
 
     launched_in = Path.cwd().resolve()
@@ -188,7 +179,7 @@ def launch_web_remote(
             await _serve_web(
                 shell,
                 console=console,
-                resume=parsed.resume,
+                resume=parsed.resolved_resume,
                 resume_from=None,
                 session_id=parsed.session_id,
                 fork_session=parsed.fork_session,

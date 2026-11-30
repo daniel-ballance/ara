@@ -168,6 +168,7 @@ def launch(
         model_override=model_override,
         ask_user=not no_askuser,
         extra_args=remaining,
+        console=console,
     )
 
 
@@ -211,6 +212,7 @@ def list_providers(
     """Show Ara's custom subscription providers, extras, and sign-in status."""
     from ara.providers import (
         PROVIDERS,
+        check_provider_status,
         replace_codex_models_in_pax,
         sync_models_to_pax,
     )
@@ -226,58 +228,15 @@ def list_providers(
     signed_in: list[str] = []
 
     for spec in PROVIDERS.values():
-        if spec.prefix == "chatgpt":
-            try:
-                from ara.providers.chatgpt import has_chatgpt_credentials
-
-                ok, source = has_chatgpt_credentials(store=store)
-                if ok:
-                    status = f"[green]signed in[/green] [dim]({source})[/dim]"
-                    signed_in.append("chatgpt")
-                else:
-                    status = "[yellow]ready (not signed in)[/yellow]"
-            except ImportError:
-                status = "[dim]extra not installed[/dim]"
-        elif spec.prefix == "x":
-            if store.has("x"):
-                status = "[green]signed in[/green]"
-                signed_in.append("x")
-            else:
-                status = "[yellow]ready (not signed in)[/yellow]"
-        elif spec.prefix == "claude":
-            try:
-                from ara.providers.claude import is_claude_authenticated, resolve_claude_binary
-
-                binary = resolve_claude_binary()
-                if is_claude_authenticated():
-                    status = f"[green]signed in[/green] [dim]({binary.source})[/dim]"
-                    signed_in.append("claude")
-                else:
-                    status = f"[yellow]installed ({binary.source}, not signed in)[/yellow]"
-            except ImportError:
-                status = "[dim]extra not installed[/dim]"
-            except Exception as exc:
-                status = f"[red]{exc}[/red]"
-        elif spec.prefix == "google-ai":
-            try:
-                from ara.providers.google_ai import (
-                    has_antigravity_credentials,
-                    resolve_antigravity_binary,
-                )
-
-                binary = resolve_antigravity_binary()
-                if has_antigravity_credentials():
-                    status = f"[green]signed in[/green] [dim]({binary.source})[/dim]"
-                    signed_in.append("google-ai")
-                else:
-                    status = f"[yellow]installed ({binary.source}, not signed in)[/yellow]"
-            except ImportError:
-                status = "[dim]extra not installed[/dim]"
-            except Exception as exc:
-                status = f"[red]{exc}[/red]"
-        else:
-            status = "[dim]planned[/dim]"
-        table.add_row(f"{spec.prefix}:", f"uv sync --extra {spec.extra}", status, spec.summary)
+        status = check_provider_status(spec.prefix, store=store)
+        if status.signed_in:
+            signed_in.append(spec.prefix)
+        table.add_row(
+            f"{spec.prefix}:",
+            f"uv sync --extra {spec.extra}",
+            status.rich_status,
+            spec.summary,
+        )
 
     console.print(table)
 
@@ -315,97 +274,32 @@ def login(
     ] = "x",
 ) -> None:
     """Sign in to an Ara subscription provider and populate Pax's `/model` menu."""
-    from ara.providers import sync_models_to_pax
+    from ara.providers import PROVIDERS, login_provider, sync_models_to_pax
 
     provider, sep, profile = target.partition("@")
     resolved_profile = profile or None if sep else None
 
-    if provider == "chatgpt":
-        from ara.providers.chatgpt import login_interactive as login_chatgpt
+    if provider not in PROVIDERS:
+        names = ", ".join(f"[cyan]{p}[/cyan]" for p in PROVIDERS)
+        console.print(
+            f"[bold red]Unsupported provider for `ara login`:[/bold red] {provider!r}\n"
+            f"Currently implemented: {names} (use `/login` inside Pax for Pax built-ins)."
+        )
+        raise typer.Exit(code=1)
 
-        async def _do_chatgpt() -> tuple[str, list[str]]:
-            msg = await login_chatgpt(profile=resolved_profile, console=console)
-            models = await sync_models_to_pax("chatgpt", profile=resolved_profile)
-            return msg, models
+    async def _do_login() -> tuple[str, list[str]]:
+        msg = await login_provider(provider, profile=resolved_profile, console=console)
+        models = await sync_models_to_pax(provider, profile=resolved_profile)
+        return msg, models
 
-        try:
-            message, models = asyncio.run(_do_chatgpt())
-        except Exception as exc:
-            console.print(f"[bold red]Login failed:[/bold red] {exc}")
-            raise typer.Exit(code=1) from None
-        console.print(f"[bold green]{message}[/bold green]")
-        console.print(f"[dim]Added {len(models)} models to Pax's /model menu.[/dim]")
-        return
+    try:
+        message, models = asyncio.run(_do_login())
+    except Exception as exc:
+        console.print(f"[bold red]Login failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from None
 
-    if provider == "x":
-        from ara.providers.x import login_interactive
-
-        async def _do_x() -> tuple[str, list[str]]:
-            msg = await login_interactive(profile=resolved_profile, console=console)
-            models = await sync_models_to_pax("x", profile=resolved_profile)
-            return msg, models
-
-        try:
-            message, models = asyncio.run(_do_x())
-        except Exception as exc:
-            console.print(f"[bold red]Login failed:[/bold red] {exc}")
-            raise typer.Exit(code=1) from None
-        console.print(f"[bold green]{message}[/bold green]")
-        console.print(f"[dim]Added {len(models)} models to Pax's /model menu.[/dim]")
-        return
-
-    if provider == "claude":
-        try:
-            from ara.providers.claude import login_interactive as login_claude
-        except ImportError:
-            console.print(
-                "[bold red]Missing `claude` extra.[/bold red] Run [cyan]uv sync --extra claude[/cyan] first."
-            )
-            raise typer.Exit(code=1) from None
-
-        async def _do_claude() -> tuple[str, list[str]]:
-            msg = await login_claude(console=console)
-            models = await sync_models_to_pax("claude")
-            return msg, models
-
-        try:
-            message, models = asyncio.run(_do_claude())
-        except Exception as exc:
-            console.print(f"[bold red]Login failed:[/bold red] {exc}")
-            raise typer.Exit(code=1) from None
-        console.print(f"[bold green]{message}[/bold green]")
-        console.print(f"[dim]Added {len(models)} models to Pax's /model menu.[/dim]")
-        return
-
-    if provider == "google-ai":
-        try:
-            from ara.providers.google_ai import login_interactive as login_google_ai
-        except ImportError:
-            console.print(
-                "[bold red]Missing `google-ai` extra.[/bold red] Run [cyan]uv sync --extra google-ai[/cyan] first."
-            )
-            raise typer.Exit(code=1) from None
-
-        async def _do_google_ai() -> tuple[str, list[str]]:
-            msg = await login_google_ai(console=console)
-            models = await sync_models_to_pax("google-ai")
-            return msg, models
-
-        try:
-            message, models = asyncio.run(_do_google_ai())
-        except Exception as exc:
-            console.print(f"[bold red]Login failed:[/bold red] {exc}")
-            raise typer.Exit(code=1) from None
-        console.print(f"[bold green]{message}[/bold green]")
-        console.print(f"[dim]Added {len(models)} models to Pax's /model menu.[/dim]")
-        return
-
-    console.print(
-        f"[bold red]Unsupported provider for `ara login`:[/bold red] {provider!r}\n"
-        "Currently implemented: [cyan]chatgpt[/cyan], [cyan]x[/cyan], [cyan]claude[/cyan], [cyan]google-ai[/cyan] "
-        "(use `/login` inside Pax for Pax built-ins)."
-    )
-    raise typer.Exit(code=1)
+    console.print(f"[bold green]{message}[/bold green]")
+    console.print(f"[dim]Added {len(models)} models to Pax's /model menu.[/dim]")
 
 
 # --- Pax native subcommands (forwarded without `--agent`) ---

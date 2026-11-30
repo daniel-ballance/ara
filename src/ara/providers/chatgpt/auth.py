@@ -7,15 +7,12 @@ so users already signed in to `openai-codex` don't have to sign in twice.
 
 from __future__ import annotations
 
-import json
-import os
 import webbrowser
-from dataclasses import asdict
-from pathlib import Path
 from typing import Literal
 
 import anyio
 from pydantic import TypeAdapter
+from pydantic_core import from_json
 from rich.console import Console
 
 from pydantic_ai.exceptions import UserError
@@ -26,6 +23,7 @@ from pydantic_ai.providers.openai_codex import (
 )
 
 from ara.providers._storage import JsonCredentialStore
+from ara.settings import ChatGPTProviderSettings
 
 PROVIDER_NAME = "chatgpt"
 _CODEX_ACCOUNT_PREFIX = "openai-codex"
@@ -63,7 +61,7 @@ def _save_pax_codex_credentials(
     try:
         from pydantic_ai_pax.config.credential_store import replace_credentials
 
-        payload = _CREDENTIALS_TA.dump_json(credentials).decode()
+        payload = _CREDENTIALS_TA.dump_json(credentials).decode("utf-8")
         replace_credentials(value=payload, account=_codex_account_name(profile))
     except Exception:
         pass
@@ -71,12 +69,11 @@ def _save_pax_codex_credentials(
 
 def _load_codex_cli_credentials() -> OpenAICodexCredentials | None:
     """Read-only fallback to Codex CLI's `~/.codex/auth.json`."""
-    codex_home = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex")
-    path = codex_home / "auth.json"
+    path = ChatGPTProviderSettings().resolved_codex_home / "auth.json"
     if not path.is_file():
         return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = from_json(path.read_bytes())
         return OpenAICodexCredentials.from_codex_cli_auth(data)
     except Exception:
         return None
@@ -116,10 +113,12 @@ class ChatGPTCredentialSource(OpenAICodexCredentialSource):
         self._origin: Literal["ara", "pax", "codex-cli"] | None = None
 
     async def load(self) -> OpenAICodexCredentials:
-        data = await anyio.to_thread.run_sync(self._store.load_json, self._account)
-        if data is not None:
+        creds = await anyio.to_thread.run_sync(
+            self._store.load_model, self._account, _CREDENTIALS_TA
+        )
+        if creds is not None:
             self._origin = "ara"
-            return _CREDENTIALS_TA.validate_python(data)
+            return creds
 
         pax_creds = await anyio.to_thread.run_sync(
             _load_pax_codex_credentials, self._profile
@@ -147,7 +146,7 @@ class ChatGPTCredentialSource(OpenAICodexCredentialSource):
             )
             return
         await anyio.to_thread.run_sync(
-            self._store.save_json, self._account, asdict(credentials)
+            self._store.save_model, self._account, credentials, _CREDENTIALS_TA
         )
 
 
@@ -176,5 +175,5 @@ async def login_interactive(
     creds = await flow.exchange_code_from_callback()
 
     cred_store = store or JsonCredentialStore()
-    await anyio.to_thread.run_sync(cred_store.save_json, target, asdict(creds))
+    await anyio.to_thread.run_sync(cred_store.save_model, target, creds, _CREDENTIALS_TA)
     return f"Signed in to {target} (ChatGPT subscription)."

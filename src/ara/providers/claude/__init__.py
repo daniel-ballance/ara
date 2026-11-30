@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from ara.providers.claude.auth import (
     PROVIDER_NAME,
     ClaudeBinaryInfo,
@@ -13,6 +15,9 @@ from ara.providers.claude.auth import (
 )
 from ara.providers.claude.model import DEFAULT_MODELS, ClaudeModel, discover_models
 from ara.providers.claude.provider import ClaudeProvider
+
+if TYPE_CHECKING:
+    from pydantic_ai.settings import ModelSettings
 
 __all__ = (
     "DEFAULT_MODELS",
@@ -34,8 +39,12 @@ __all__ = (
 _MODELS: dict[str, ClaudeModel] = {}
 
 
-def build_model(model_name: str) -> ClaudeModel:
+def build_model(
+    model_name: str, *, settings: ModelSettings | None = None
+) -> ClaudeModel:
     """Build or reuse a `ClaudeModel` for `model_name`."""
+    if settings is not None:
+        return ClaudeModel(model_name, settings=settings)
     model = _MODELS.get(model_name)
     if model is None:
         model = ClaudeModel(model_name)

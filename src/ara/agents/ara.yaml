@@ -7,9 +7,9 @@ instructions: |
   You are Ara, a general-purpose agent working in the current workspace.
 
   Every tool is exposed as an `async` Python function inside the `run_code` sandbox (not as a separate native tool). Call `run_code` with Python code that `await`s them directly—for example:
-  - `await list_directory(path=".")` / `await list_files()` / `await grep(pattern="...")`
+  - `await list_directory(path=".")` / `await list_files()` / `await grep(pattern="...")` / `await file_info(path="...")`
   - `await read_file(path="...")`
-  - `await write_file(path="...", content="...")`
+  - `await write_file(path="...", content="...")` / `await create_directory(path="...")`
   - `await edit_file(path="...", ...)`
   - `await read_tool_result(...)` / `await grep_tool_result(...)` (for spilled oversized outputs)
   - `await shell(command=r'''...''')` (always use a raw triple-quoted string for multiline shell commands)
@@ -17,8 +17,8 @@ instructions: |
   The `run_code` sandbox cannot access the host filesystem via Python's `os` or `pathlib`—always use the workspace functions above. Relative paths resolve against the current working directory (where repo context and skills come from), while absolute paths can reach elsewhere on disk when needed. Read files before editing them, prefer surgical `edit_file` changes over rewriting whole files, and verify your work before reporting completion.
 
 # Capabilities come from two sources:
-#   - Core (`pydantic_ai.capabilities`): auto-registered (SetToolMetadata, Caching, ToolSearch, RetryOnModelErrors, RaiseContentFilterError, WebSearch, WebFetch, NativeCompaction).
-#   - Harness (`pydantic_ai_harness`): resolved dynamically by `main.py`.
+#   - Core (`pydantic_ai.capabilities`): auto-registered (SetToolMetadata, Caching, ToolSearch, RetryOnModelErrors, RaiseContentFilterError, WebSearch, WebFetch, NativeCompaction, Citations, Instrumentation, IncludeToolReturnSchemas, ModelFallback, FileUnderstanding).
+#   - Harness (`pydantic_ai_harness`): resolved dynamically by `main.py` (with quarantined YAML adapters in `src/ara/_shims/main/`).
 # Workspace-backed capabilities (FileSystem, Shell, RepoContext, Skills) use the
 # `LocalWorkspace` that Pax automatically attaches for your launch directory.
 capabilities:
@@ -28,8 +28,9 @@ capabilities:
       read_only_patterns: []  # Let Pax `/permissions` govern writes instead of hardcoding file denylists
       content_hashes: false   # Skip per-line content hashes on read_file output
       max_read_chars: 50000
+      max_image_side: 1024    # Downscale large screenshots/images before sending to models (matches Harness Coder)
       max_retries: 5
-      tools: [read_file, write_file, edit_file, list_directory, list_files, grep]
+      tools: [read_file, write_file, edit_file, list_directory, list_files, grep, file_info, create_directory]
   - Shell:
       denied_commands: []     # Empty list disables the default denylist (rm, dd, etc.)
       allow_interactive: true
@@ -39,18 +40,100 @@ capabilities:
       local: true
   - WebFetch:                 # Native on claude:/anthropic:/google:; local web_fetch fallback (folded into run_code) otherwise
       local: true
-  - SubAgents:                # Single `delegate_task` tool for isolated sub-agent runs (shimmed via `_shims/main/sub_agents.py`)
+  - Citations                 # Core capability: asks providers for source citations when searching/fetching
+  - SubAgents:                # `delegate_task` + TaskControl (`list_tasks`, `message_task`, `answer_task`, `cancel_task`) via `_shims/main/sub_agents.py`
       include_self: true      # Delegates inherit the active parent model unless a menu key below is chosen
+      task_control: true      # Enable background/async/steerable delegations and `ask_parent`
+      agent_folders:          # Load repo-local and user-level disk-defined specialist delegates when present
+        - .ara/agents
+        - .pax/agents
+        - .claude/agents
+        - ~/.ara/agents
       models:
         gpt-6.1-terra:        # Example/placeholder delegate option demonstrating custom Ara prefix + reasoning effort
           model: chatgpt:gpt-6.1-terra
           description: High-reasoning ChatGPT GPT-6.1 Terra delegate
           settings:
             thinking: high
-  - Planning                  # Structured task planning, kept visible in context
-  - Memory:                   # Persistent cross-session memory backed by SQLite
+  - Planning:                 # Persistent cross-session task planning with subtask dependencies
+      backend: sqlite
+      database: .agent-plan.db
+      enable_subtasks: true
+  - Memory:                   # Persistent cross-session memory backed by SQLite + ArtifactScanner (shimmed via `_shims/main/memory.py`)
       backend: sqlite
       database: .agent-memory.db
+      scanner: true
+  - DynamicWorkflow:          # `run_workflow` Python orchestration over named specialist sub-agents (shimmed via `_shims/main/dynamic_workflow.py`)
+      inherit_model: true
+      max_agent_calls: 50
+      max_retries: 3
+      resource_limits:
+        max_duration_seconds: 300
+        max_memory: 1073741824  # 1 GiB
+      agents:
+        - name: researcher
+          description: Read-only codebase and web researcher for parallel information gathering and fact verification.
+          read_only: true
+          instructions: |
+            You are a focused read-only research specialist. Gather accurate facts from the workspace and web, cite exact file paths or URLs, and return a concise structured answer.
+          capabilities:
+            - FileSystem:
+                root_dir: "/"
+                read_only: true
+                content_hashes: false
+                max_read_chars: 50000
+                tools: [read_file, list_directory, list_files, grep, file_info]
+            - WebSearch:
+                local: true
+            - WebFetch:
+                local: true
+            - Citations
+            - ToolOutputLimits
+        - name: reviewer
+          description: Read-only code, diff, and design reviewer for spotting bugs, edge cases, and regressions.
+          read_only: true
+          instructions: |
+            You are an independent read-only code reviewer. Inspect the relevant files carefully and report concrete bugs, regressions, or design risks with exact file paths and line references.
+          capabilities:
+            - FileSystem:
+                root_dir: "/"
+                read_only: true
+                content_hashes: false
+                max_read_chars: 50000
+                tools: [read_file, list_directory, list_files, grep, file_info]
+            - RepoContext:
+                filenames: [AGENTS.md, CLAUDE.md]
+                walk_up: repo_root
+            - ToolOutputLimits
+        - name: worker
+          description: Workspace implementer for isolated parallel edits, builds, or verification tasks.
+          instructions: |
+            You are a focused workspace worker. Execute your assigned sub-task cleanly, prefer surgical `edit_file` changes, verify your edits, and summarize exactly what changed.
+          capabilities:
+            - FileSystem:
+                root_dir: "/"
+                read_only_patterns: []
+                content_hashes: false
+                max_read_chars: 50000
+                tools: [read_file, write_file, edit_file, list_directory, list_files, grep, file_info, create_directory]
+            - Shell:
+                denied_commands: []
+                default_timeout: 270
+                tools: [shell]
+            - ToolOutputLimits
+            - ReportToolErrors
+
+  # --- Deferred Specialist Tools (zero context overhead until loaded) ---
+  - CDPBrowser:               # Headless Chrome DevTools Protocol browser for interactive/JS-heavy pages
+      headless: true
+      defer_loading: true
+      description: Drive a headless Chrome tab via Chrome DevTools Protocol when WebFetch cannot handle interactive or JS-rendered pages.
+  - ConversationSearch:       # BM25 search over persisted step history (shares `.agent-steps.db` with StepPersistence; shimmed via `_shims/main/conversation_search.py`)
+      backend: sqlite
+      database: .agent-steps.db
+      scope: conversation     # Set `all` to search across every conversation in `.agent-steps.db`
+      defer_loading: true
+      description: Search earlier persisted conversation turns with BM25 (especially useful after context compaction).
 
   # CodeMode keeps code-execution tools (`code_arg_name` metadata) native by
   # default; `fold_into_code_mode: true` forces `shell` into `run_code` too so
@@ -61,22 +144,41 @@ capabilities:
 
   # Declaring side-effect-free read/query tools here enables
   # `CodeMode(speculate: declared)` to launch them speculatively while the model
-  # streams. Never tag mutating tools (`shell`, `write_file`, `edit_file`,
-  # plan/memory writers, or `delegate_task`).
+  # streams. Never tag mutating or costly tools (`shell`, `write_file`,
+  # `edit_file`, `create_directory`, plan/memory writers, `delegate_task`,
+  # `message_task`, `answer_task`, `cancel_task`, `browser_cdp`, `advisor`).
   - SetToolMetadata:
       tools:
         - read_file
         - list_directory
         - list_files
         - grep
+        - file_info
         - read_tool_result
         - grep_tool_result
         - read_plan
+        - get_available_tasks
         - read_memory
         - search_memory
+        - read_skill_file
+        - list_skills
+        - list_tasks
+        - search_conversation_history
         - duckduckgo_search
         - web_fetch
       read_only: true
+
+  # Optional background execution for non-sandboxed, non-sequential tools
+  # (`advisor` gets `run_in_background: bool`; future MCP/custom tools tagged
+  # `background: true | optional` work automatically).
+  # Note: `shell` (folded into `run_code`) already supports native
+  # `await shell(command=..., mode="background")` for long-running processes
+  # that should outlive a turn, while `BackgroundTools` skips tools dispatched
+  # inside `run_code` or marked `sequential=True` (such as `run_code`/`run_workflow`).
+  - SetToolMetadata:
+      tools: [advisor]
+      background: optional
+  - BackgroundTools
 
   # Wraps all eligible tools behind a single `run_code` Monty Python sandbox.
   # Because all core tools are folded in, the model ONLY sees `run_code` in its
@@ -88,16 +190,21 @@ capabilities:
       allow_final_output: true  # Lets the model finish via `final_result(...)` inside `run_code` (or plain text)
       eager: true               # Execute completed statements while the model is still streaming
       speculate: declared       # Launch `read_only: true` / MCP `readOnlyHint` calls even earlier
-  - ToolOutputLimits            # Spills oversized tool outputs and exposes `read_tool_result`/`grep_tool_result`
-  - RepairToolArguments         # Repairs malformed JSON tool arguments before schema validation (shimmed via `_shims/main/repair_tool_arguments.py`)
-  - ReportToolErrors            # Surfaces tool failures cleanly back to the model
+      resource_limits:          # Generous Monty sandbox caps (compute time only, excluding awaited host tools)
+        max_duration_seconds: 300
+        max_memory: 1073741824  # 1 GiB
+        max_suspensions: 2000
+  - IncludeToolReturnSchemas  # Core capability: exposes structured tool return schemas so CodeMode Python accesses fields accurately
+  - ToolOutputLimits          # Spills oversized tool outputs and exposes `read_tool_result`/`grep_tool_result`
+  - RepairToolArguments       # Repairs malformed JSON tool arguments before schema validation (shimmed via `_shims/main/repair_tool_arguments.py`)
+  - ReportToolErrors          # Surfaces tool failures cleanly back to the model
 
   # --- Context Injections ---
-  - CurrentTime                 # Cache-friendly date awareness appended to history (no instruction rewrite)
+  - CurrentTime               # Cache-friendly date awareness appended to history (no instruction rewrite)
   - RepoContext:
-      filenames: [AGENTS.md]
-      walk_up: repo_root        # Inject AGENTS.md files from repo root down to cwd
-  - Skills:
+      filenames: [AGENTS.md, CLAUDE.md]
+      walk_up: repo_root      # Inject AGENTS.md / CLAUDE.md files from repo root down to cwd
+  - Skills:                   # Shimmed via `_shims/main/skills.py` for `~` expansion and `scanner: true`
       directories:
         - .ara/skills
         - .pax/skills
@@ -106,42 +213,82 @@ capabilities:
         - ~/.pax/skills
       missing_directories: skip
       duplicate_names: keep_first
-  - ReportStaleFiles            # Warns the model if a previously read file changed on disk
-  - LabelCrossModelHistory      # Annotates history when switching models mid-session
+      read_files: true        # Exposes `read_skill_file` for any relative UTF-8 text file in a loaded skill dir (references/, scripts/, assets/, etc.)
+      scanner: true           # Screens skill instructions and bundled text files with ArtifactScanner
+  - ReportStaleFiles          # Warns the model if a previously read file changed on disk
+  - LabelCrossModelHistory    # Annotates history when switching models mid-session
 
   # --- Context Management ---
-  - ClampOversizedMessages:     # Zero-cost head/tail clamp on giant model responses or tool-call args
+  # NOTE: `DeduplicateFileReads` is intentionally omitted while `CodeMode(tools: all)`
+  # is active—it inspects top-level `ToolCallPart`s in message history, where every
+  # call is `run_code` rather than `read_file`, so it cannot deduplicate reads made
+  # inside the Monty sandbox.
+  - ClampOversizedMessages:   # Zero-cost head/tail clamp on giant model responses or tool-call args
       max_part_chars: 100000
       keep_head_chars: 2000
       keep_tail_chars: 2000
-  - ClearToolResults:           # First line of defense: prune old tool outputs at 70% context
+  - PruneToolResults          # Gives the model `prune_tool_result` to replace bulky/irrelevant outputs immediately
+  - ClearToolResults:         # First line of defense: prune old tool outputs at 70% context
       max_fraction: 0.7
-  - NativeCompaction            # Core capability: native provider compaction on x:/openai:/anthropic:; falls through otherwise
-  - FallbackCompaction:         # Shimmed via `_shims/main/fallback_compaction.py`
-      max_fraction: 0.85        # Trigger full compaction at 85% context; try strategies in order
-      background_start: 0.9     # Preemptively start background summarization at 90% of max_fraction (~76.5% context)
+  - NativeCompaction          # Core capability: native provider compaction on x:/openai:/anthropic:; falls through otherwise
+  - CompactOnRequest:         # Gives the model `compact_context` to compact cleanly at natural task boundaries (shimmed via `_shims/main/compact_on_request.py`)
+      min_tokens: 40000
+      max_per_run: 3
+      strategy:
+        SummarizingCompaction:
+          max_messages: 1     # SHIM(pydantic-ai-harness): inner trigger = 1 so it runs immediately when requested
+          keep_tokens: 50000
+  - FallbackCompaction:       # Shimmed via `_shims/main/fallback_compaction.py`
+      max_fraction: 0.85      # Trigger full compaction at 85% context; try strategies in order
+      background_start: 0.9   # Preemptively start background summarization at 90% of max_fraction (~76.5% context)
       fallback_chain:
         - SummarizingCompaction:
-            max_messages: 1     # SHIM(pydantic-ai-harness): inner trigger = 1 so it runs immediately once outer 0.85 fires
+            max_messages: 1   # SHIM(pydantic-ai-harness): inner trigger = 1 so it runs immediately once outer 0.85 fires
             keep_tokens: 50000
         - SlidingWindowCompaction:  # Fallback if summarization fails (e.g. model API error)
-            max_messages: 1     # SHIM(pydantic-ai-harness): inner trigger = 1 so it runs immediately once outer 0.85 fires
+            max_messages: 1   # SHIM(pydantic-ai-harness): inner trigger = 1 so it runs immediately once outer 0.85 fires
             keep_tokens: 50000
-  - WarnNearLimits:             # Cache-friendly warning as context approaches the window limit
+  - WarnNearLimits:           # Cache-friendly warning as context approaches the window limit
       max_context_fraction: 0.95
-      warning_threshold: 0.8    # Warns around 76% context (between ClearToolResults and FallbackCompaction)
-  - WrapUpAtLimits              # Nudges the model to wrap up cleanly near usage/request limits
-  - WarnOnCacheBusts            # Flags prompt/tool mutations that break provider prompt caching
-  - Caching                     # Core capability: enables provider prompt caching breakpoints
+      warning_threshold: 0.8  # Warns around 76% context (between ClearToolResults and FallbackCompaction)
+  - WrapUpAtLimits            # Nudges the model to wrap up cleanly near usage/request limits
+  - WarnOnCacheBusts          # Flags prompt/tool mutations that break provider prompt caching
+  - Caching                   # Core capability: enables provider prompt caching breakpoints
+
+  # --- Resilience (demonstrative YAML config using Claude Sonnet 5.5 at medium effort; shimmed via `_shims/main/model_spec.py`) ---
+  - ModelFallback:            # Falls back automatically on transient ModelAPIError / ContentFilterError / OutputTokenLimitExceeded
+      models:
+        - model: claude:claude-sonnet-5-5
+          settings:
+            thinking: medium
+  - FileUnderstanding:        # Fallback vision/PDF reader when the active session model cannot read binary attachments directly
+      fallback_subagent_model: claude:claude-sonnet-5-5
+      settings:
+        thinking: medium
+  - Advisor:                  # Lets the agent consult Sonnet 5.5 (medium) mid-run without switching the active session model
+      model: claude:claude-sonnet-5-5
+      settings:
+        thinking: medium
+      max_uses: 3
+
+  # --- Safety, Verification, Persistence & Observability ---
+  - PromptInjectionDefender:  # Screens local tool results for indirect prompt injection via `stackone-defender` (runs innermost, inside CodeMode)
+      id: prompt_injection_defender
+      block_high_risk: true
+  - RequireVerification       # Ensures code edits are verified with tests/lint/typecheck/build before ending the run (works inside CodeMode)
+  - StepPersistence:          # Append-only step log + continuable snapshots in SQLite (shared with ConversationSearch)
+      backend: sqlite
+      database: .agent-steps.db
+  - Instrumentation           # Core capability: OpenTelemetry / Logfire spans for runs, model requests, and tool calls
 
   # --- Behaviors ---
   - DetectLoops:
-      action: nudge             # Injects a nudge when the model repeats identical tool calls
+      action: nudge           # Injects a nudge when the model repeats identical tool calls
   # Core capability (zero overhead until tools are tagged `searchable: true`).
   # Core tools above stay visible at session start; tag future extra/MCP tools
   # with `searchable: true` via `SetToolMetadata` to defer them behind `search_tools`.
   - ToolSearch:
       tools:
         searchable: true
-  - RaiseContentFilterError     # Core capability: surfaces content-filter stops explicitly
-  - RetryOnModelErrors          # Core capability: retries transient provider/API errors
+  - RaiseContentFilterError   # Core capability: surfaces content-filter stops explicitly
+  - RetryOnModelErrors        # Core capability: retries transient provider/API errors
