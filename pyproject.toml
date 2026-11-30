@@ -1,0 +1,48 @@
+[project]
+name = "ara"
+version = "0.1.0"
+description = "Experiments using the Pydantic toolchain."
+readme = "README.md"
+requires-python = ">=3.15"
+dependencies = [
+    "pydantic>=2.14.4",
+    "pydantic-ai-pax>=0.77.0",
+    "pydantic-settings>=2.16.3",
+    "rich>=15.0.0",
+    "typer>=0.29.3",
+]
+
+# Split dependencies by provider so each backend only installs what it needs:
+#   uv sync --extra x
+#   uv sync --extra claude
+#   uv sync --extra google-ai
+#   uv sync --extra all
+[project.optional-dependencies]
+chatgpt = [
+    "httpx2>=2.0.0",
+    "keyring>=25.0.0",
+    "openai>=3.0.0",
+]
+x = [
+    "httpx2>=2.0.0",
+    "keyring>=25.0.0",
+    "openai>=3.0.0",
+]
+claude = [
+    "claude-agent-sdk>=0.1.0",
+    "fastmcp>=2.0.0",
+]
+google-ai = [
+    "agent-client-protocol>=0.1.0",
+    "fastmcp>=2.0.0",
+]
+all = [
+    "ara[chatgpt,x,claude,google-ai]",
+]
+
+[project.scripts]
+ara = "ara.cli:app"
+
+[build-system]
+requires = ["uv_build>=0.11.0,<0.14.0"]
+build-backend = "uv_build"
