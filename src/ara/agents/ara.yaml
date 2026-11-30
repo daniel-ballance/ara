@@ -1,0 +1,99 @@
+# `model` is intentionally omitted: when launched via `pax --agent`, Pax uses
+# your configured Pax model (or `-m provider:model`). Set `model:` here to pin
+# a default for this agent instead.
+name: ara
+description: General purpose agent.
+instructions: |
+  You are Ara, a general-purpose agent working in the current workspace.
+
+  Every tool is exposed as an `async` Python function inside the `run_code` sandbox (not as a separate native tool). Call `run_code` with Python code that `await`s them directly—for example:
+  - `await list_files()` / `await grep(pattern="...")`
+  - `await read_file(path="...")`
+  - `await write_file(path="...", content="...")`
+  - `await edit_file(path="...", ...)`
+  - `await shell(command=r'''...''')` (always use a raw triple-quoted string for multiline shell commands)
+
+  The `run_code` sandbox cannot access the host filesystem via Python's `os` or `pathlib`—always use the workspace functions above. Read files before editing them, prefer surgical `edit_file` changes over rewriting whole files, and verify your work before reporting completion.
+
+# Capabilities come from two sources:
+#   - Core (`pydantic_ai.capabilities`): auto-registered (SetToolMetadata, Caching, ToolSearch, RetryOnModelErrors).
+#   - Harness (`pydantic_ai_harness`): resolved dynamically by `ara.py`.
+# Workspace-backed capabilities (FileSystem, Shell, RepoContext, Skills) use the
+# `LocalWorkspace` that Pax automatically attaches for your launch directory.
+capabilities:
+  # --- Tools ---
+  - FileSystem:
+      content_hashes: false   # Skip per-line content hashes on read_file output
+      max_read_chars: 50000
+      max_retries: 5
+      tools: [read_file, write_file, edit_file, list_files, grep]
+  - Shell:
+      denied_commands: []     # Empty list disables the default denylist (rm, dd, etc.)
+      allow_interactive: true
+      default_timeout: 270    # Hard maximum for the persistent `shell` tool is 270s
+      tools: [shell]
+
+  # CodeMode keeps code-execution tools (`code_arg_name` metadata) native by
+  # default; `fold_into_code_mode: true` forces `shell` into `run_code` too so
+  # builds/tests can run eagerly while the model streams.
+  - SetToolMetadata:
+      tools: [shell]
+      fold_into_code_mode: true
+
+  # `FileSystem` does not tag read tools as `read_only` by default. Declaring
+  # read-only tools here enables `CodeMode(speculate: declared)` to launch them
+  # speculatively. Never tag mutating tools (`shell`, `write_file`, `edit_file`).
+  - SetToolMetadata:
+      tools: [read_file, list_files, grep]
+      read_only: true
+
+  # Wraps all eligible tools behind a single `run_code` Monty Python sandbox.
+  # Because all 4 core tools are folded in, the model ONLY sees `run_code` in
+  # its tool definitions—forcing every tool call through Code Mode.
+  - CodeMode:
+      tools: all
+      max_retries: 5
+      max_tool_calls: 1000
+      allow_final_output: true  # Lets the model finish via `final_result(...)` inside `run_code` (or plain text)
+      eager: true               # Execute completed statements while the model is still streaming
+      speculate: declared       # Launch `read_only: true` / MCP `readOnlyHint` calls even earlier
+  - ToolOutputLimits            # Truncates oversized tool outputs before they blow up context
+  - ReportToolErrors            # Surfaces tool failures cleanly back to the model
+
+  # --- Context Injections ---
+  - RepoContext:
+      filenames: [AGENTS.md]
+      walk_up: repo_root        # Inject AGENTS.md files from repo root down to cwd
+  - Skills:
+      directories: [.agents/skills]
+      missing_directories: skip
+      duplicate_names: keep_first
+  - ReportStaleFiles            # Warns the model if a previously read file changed on disk
+  - LabelCrossModelHistory      # Annotates history when switching models mid-session
+
+  # --- Context Management ---
+  - ClearToolResults:           # First line of defense: prune old tool outputs at 70% context
+      max_fraction: 0.7
+  - FallbackCompaction:         # Loaded via `_fallback_compaction_type()` adapter in `ara.py`
+      max_fraction: 0.85        # Trigger full compaction at 85% context; try strategies in order
+      fallback_chain:
+        - SummarizingCompaction:
+            max_messages: 1     # Inner trigger = 1 so it runs immediately once outer 0.85 fires
+            keep_tokens: 50000
+        - SlidingWindowCompaction:  # Fallback if summarization fails (e.g. model API error)
+            max_messages: 1
+            keep_tokens: 50000
+  - WrapUpAtLimits              # Nudges the model to wrap up cleanly near usage/request limits
+  - WarnOnCacheBusts            # Flags prompt/tool mutations that break provider prompt caching
+  - Caching                     # Core capability: enables provider prompt caching breakpoints
+
+  # --- Behaviors ---
+  - DetectLoops:
+      action: nudge             # Injects a nudge when the model repeats identical tool calls
+  # Core capability (zero overhead until tools are tagged `searchable: true`).
+  # Core tools above stay visible at session start; tag future extra/MCP tools
+  # with `searchable: true` via `SetToolMetadata` to defer them behind `search_tools`.
+  - ToolSearch:
+      tools:
+        searchable: true
+  - RetryOnModelErrors          # Core capability: retries transient provider/API errors
