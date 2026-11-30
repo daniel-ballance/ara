@@ -58,7 +58,6 @@ def launch_web_remote(
     model_override: str | None,
     web_host: str | None,
     port: int,
-    ask_user: bool,
     extra_args: list[str],
     console: Console,
 ) -> None:
@@ -76,7 +75,7 @@ def launch_web_remote(
     from pydantic_ai_pax.runtime.session_runtime import create_shell
     from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
 
-    from ara._shims.cli import build_ara_pax_plugins
+    from ara._shims.cli import build_ara_pax_plugins, extract_agent_metadata
     from ara.providers import ensure_initial_models_synced
 
     load_dotenv_into_environ()
@@ -112,10 +111,15 @@ def launch_web_remote(
         return resolved.model_copy(update={"model": None}) if use_agent_model else resolved
 
     # Load Ara's providers + Pax's non-colliding host plugins + Web UI (no stock `coder` plugin).
-    web_plugins = build_ara_pax_plugins(
-        ask_user=ask_user,
-        web_settings={"host": host, "port": port, "open_browser": False},
-    )
+    try:
+        web_plugins = build_ara_pax_plugins(
+            agent_metadata=extract_agent_metadata(loaded_agent),
+            configured_plugins=get_settings().pax_plugins,
+            web_settings={"host": host, "port": port, "open_browser": False},
+        )
+    except ValueError as exc:
+        console.print(f"[bold red]{exc}[/bold red]")
+        raise typer.Exit(code=1) from None
 
     launched_in = Path.cwd().resolve()
 

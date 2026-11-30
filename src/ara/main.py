@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from pydantic_ai import Agent
-from pydantic_ai.agent.spec import AgentSpec, CapabilitySpec
+from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import CAPABILITY_TYPES, AbstractCapability
 from pydantic_ai.models import Model
 
@@ -30,7 +30,6 @@ def load_agent(
     path: Path,
     *,
     model: str | Model | None = None,
-    refine_output: bool = False,
 ) -> Agent[None, str]:
     """Load an Agent from a YAML spec, dynamically resolving Harness capabilities.
 
@@ -41,7 +40,7 @@ def load_agent(
 
     Also resolves Ara's custom provider prefixes (`chatgpt:`, `x:`, `claude:`,
     `google-ai:`) when set in `spec.model`, passed via `model=`, or set in
-    `ARA_MODEL`, and optionally appends `RefineOutput` when `refine_output=True`.
+    `ARA_MODEL`.
     """
     spec = AgentSpec.from_file(path)
     custom: list[type[AbstractCapability[Any]]] = []
@@ -70,19 +69,6 @@ def load_agent(
         else requested_model
     )
 
-    if refine_output and "RefineOutput" not in seen:
-        refine_cls = resolve_capability_type("RefineOutput")
-        if refine_cls is not None:
-            spec = spec.model_copy(
-                update={
-                    "capabilities": [
-                        *spec.capabilities,
-                        CapabilitySpec.model_validate("RefineOutput"),
-                    ]
-                }
-            )
-            custom.append(refine_cls)
-
     return Agent.from_spec(
         spec,
         custom_capability_types=custom,
@@ -96,13 +82,12 @@ AGENTS_DIR = Path(__file__).parent / "agents"
 _settings = get_settings()
 
 # SHIM(pydantic-ai-pax): Pax loads custom agents by importing `ara.main:agent`, so
-# CLI flags (`-a`, `--refineoutput`, and headless `-m <ara-provider>`) are passed
-# across the import boundary via `ARA_AGENT`, `ARA_REFINE_OUTPUT`, and `ARA_MODEL`.
+# CLI flags (`-a` and headless `-m <ara-provider>`) are passed across the import
+# boundary via `ARA_AGENT` and `ARA_MODEL`.
 # Remove when: `pax --agent` supports passing agent factory kwargs or plugins.
 # Note: Pax attaches a `LocalWorkspace` for the launch directory automatically.
 # Outside Pax, pass `capabilities=[LocalWorkspace(".")]` when running `agent`.
 agent = load_agent(
     AGENTS_DIR / f"{_settings.agent}.yaml",
     model=_settings.model,
-    refine_output=_settings.refine_output,
 )

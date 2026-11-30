@@ -18,14 +18,13 @@ import typer
 from rich.console import Console
 
 from ara._shims.cli.passthrough import exec_pax, extract_pax_session_options
-from ara.settings import load_dotenv_into_environ
+from ara.settings import get_settings, load_dotenv_into_environ
 
 
 def launch_interactive(
     *,
     agent_target: str,
     model_override: str | None,
-    ask_user: bool,
     extra_args: list[str],
     console: Console | None = None,
 ) -> None:
@@ -39,7 +38,7 @@ def launch_interactive(
     from pydantic_ai_pax.config.settings_store import SettingsStore
     from pydantic_ai_pax.ui.stderr_relay import relay_stderr
 
-    from ara._shims.cli import build_ara_pax_plugins
+    from ara._shims.cli import build_ara_pax_plugins, extract_agent_metadata
     from ara.providers import ensure_initial_models_synced
 
     load_dotenv_into_environ()
@@ -83,7 +82,14 @@ def launch_interactive(
         return resolved.model_copy(update={"model": None}) if use_agent_model else resolved
 
     settings = _build_settings(project)
-    ara_plugins = build_ara_pax_plugins(ask_user=ask_user)
+    try:
+        ara_plugins = build_ara_pax_plugins(
+            agent_metadata=extract_agent_metadata(loaded_agent),
+            configured_plugins=get_settings().pax_plugins,
+        )
+    except ValueError as exc:
+        (console or Console()).print(f"[bold red]{exc}[/bold red]")
+        raise typer.Exit(code=1) from None
 
     # Auto-populate Pax's `/model` menu on first launch for any signed-in Ara
     # provider that has no saved models in `store` yet.

@@ -3,6 +3,20 @@
 # a default for this agent instead.
 name: ara
 description: General purpose agent.
+
+# Optional Pax host plugins loaded by `ara` / `ara --web-remote` (schema-valid
+# `AgentSpec.metadata`; ignored outside Pax).
+# Precedence: YAML `metadata.pax_plugins` > `AraSettings.pax_plugins`
+# (`ARA_PAX_PLUGINS` / `.env` / `.ara.toml` / `~/.config/ara/config.toml`) > defaults.
+# Omit `metadata.pax_plugins` in an agent spec to inherit your TOML/env config.
+metadata:
+  pax_plugins:
+    - persistence
+    - mcp
+    - hooks
+    - notifications
+    - ask_user
+
 instructions: |
   You are Ara, a general-purpose agent working in the current workspace.
 

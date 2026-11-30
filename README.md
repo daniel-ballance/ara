@@ -137,16 +137,42 @@ ssh -N -L 8765:127.0.0.1:8765 user@remote-host
 
 By default, **all** Ara tools (`read_file`, `write_file`, `edit_file`, `list_files`, `grep`, and `shell` via `fold_into_code_mode: true`) are routed through `CodeMode`'s `run_code` Monty sandbox with `eager: true` and `speculate: declared` (with read-only tools tagged `read_only: true`).
 
-### Environment Variables ([src/ara/settings.py](src/ara/settings.py))
+### Pax Host Plugins (`metadata.pax_plugins` / TOML / Env)
 
-Managed via `pydantic-settings` (reads environment variables and `.env`):
+When launching via `ara` or `ara --web-remote`, Ara loads its provider plugin (`ara_providers`) plus non-colliding Pax host plugins (`persistence`, `mcp`, `hooks`, `notifications`, `ask_user`), omitting Pax's stock `coder`, `repo_context`, `compaction`, `refinement`, and `observability` plugins so they don't collide with [ara.yaml](src/ara/agents/ara.yaml).
+
+Plugin selection is layered (highest precedence first):
+
+1. **Agent YAML `metadata.pax_plugins`** — schema-valid `AgentSpec.metadata` for per-agent control (omit it in a YAML spec to inherit your TOML/env config):
+   ```yaml
+   metadata:
+     pax_plugins:
+       - persistence
+       - mcp
+       - hooks
+       - notifications
+       - ask_user
+   ```
+   Entries can be any built-in Pax plugin ID (e.g. `persistence`, `mcp`, `hooks`, `notifications`, `ask_user`, `herdr`, `github`, `linear`) or a `{id, factory, settings?}` mapping for custom Pax plugins. *(Avoid putting secrets in `metadata:` since Pydantic AI forwards `agent.metadata` to run telemetry.)*
+2. **Layered config (`AraSettings.pax_plugins`)** — `ARA_PAX_PLUGINS` > `.env` > `./.ara.toml` > `~/.config/ara/config.toml`:
+   ```toml
+   # ~/.config/ara/config.toml or ./.ara.toml
+   pax_plugins = ["persistence", "mcp", "hooks"]
+   ```
+3. **Built-in defaults** — `persistence`, `mcp`, `hooks`, `notifications`, `ask_user` (always with `ara_providers`; `--web-remote` attaches Pax's `web` plugin and mirrors `ask_user` into its settings).
+
+### Configuration Files & Environment Variables ([src/ara/settings.py](src/ara/settings.py))
+
+Managed via `pydantic-settings` with precedence `env > .env > ./.ara.toml > ~/.config/ara/config.toml > defaults`:
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `ARA_AGENT` | `ara` | Default YAML spec stem in `src/ara/agents/` |
 | `ARA_MODEL` | `None` | Default model override (used in headless mode) |
-| `ARA_CONFIG_DIR` | `~/.config/ara` | Per-user credential fallback directory |
+| `ARA_CONFIG_DIR` | `~/.config/ara` | Per-user config & credential fallback directory |
 | `ARA_WEB_HOST` | `None` | Default bind host for `--web-remote` |
+| `ARA_PAX_PLUGINS` | `None` | JSON list of Pax plugin IDs/mappings when not overridden in YAML `metadata.pax_plugins` |
+| `ARA_CHATGPT_CODEX_HOME` / `CODEX_HOME` | `~/.codex` | Codex CLI credential directory fallback for `chatgpt:` |
 | `ARA_X_AUTH_URL` | `https://auth.x.ai` | OAuth issuer for `x:` |
 | `ARA_X_CLIENT_ID` | *(public xAI CLI ID)* | OAuth client ID for `x:` |
 | `ARA_X_BASE_URL` | `https://api.x.ai/v1` | Inference base URL for `x:` |

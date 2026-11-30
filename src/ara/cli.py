@@ -80,20 +80,6 @@ def launch(
             help="Port for --web-remote (0 picks a free port).",
         ),
     ] = 0,
-    no_askuser: Annotated[
-        bool,
-        typer.Option(
-            "--no-askuser",
-            help="Disable interactive AskUser multiple-choice prompts (enabled by default).",
-        ),
-    ] = False,
-    refineoutput: Annotated[
-        bool,
-        typer.Option(
-            "--refineoutput",
-            help="Enable RefineOutput self-review pass before final responses (disabled by default).",
-        ),
-    ] = False,
     pax_help: Annotated[
         bool,
         typer.Option("--pax-help", help="Show Pax's full native CLI help and exit."),
@@ -130,9 +116,6 @@ def launch(
         os.environ["ARA_AGENT"] = agent
         target = "ara.main:agent"
 
-    if refineoutput:
-        os.environ["ARA_REFINE_OUTPUT"] = "1"
-
     model_override, remaining = extract_model_arg(extra)
 
     if web_remote:
@@ -141,7 +124,6 @@ def launch(
             model_override=model_override,
             web_host=web_host,
             port=port,
-            ask_user=not no_askuser,
             extra_args=remaining,
             console=console,
         )
@@ -166,7 +148,6 @@ def launch(
     launch_interactive(
         agent_target=target,
         model_override=model_override,
-        ask_user=not no_askuser,
         extra_args=remaining,
         console=console,
     )

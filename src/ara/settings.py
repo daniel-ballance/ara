@@ -199,7 +199,7 @@ class GoogleAIProviderSettings(_AraBaseSettings):
 
 
 class AraSettings(_AraBaseSettings):
-    """Top-level Ara settings (`ARA_AGENT`, `ARA_MODEL`, `ARA_CONFIG_DIR`, `ARA_WEB_HOST`, `ARA_REFINE_OUTPUT`)."""
+    """Top-level Ara settings (`ARA_AGENT`, `ARA_MODEL`, `ARA_CONFIG_DIR`, `ARA_WEB_HOST`, `ARA_PAX_PLUGINS`)."""
 
     _nested_sections: ClassVar[tuple[str, ...]] = ("chatgpt", "x", "claude", "google_ai")
 
@@ -215,7 +215,7 @@ class AraSettings(_AraBaseSettings):
     model: str | None = None
     config_dir: Path | None = None
     web_host: str | None = None
-    refine_output: bool = False
+    pax_plugins: list[str | dict[str, Any]] | None = None
     xdg_config_home: Path | None = Field(default=None, validation_alias="XDG_CONFIG_HOME")
     ssh_connection: str | None = Field(default=None, validation_alias="SSH_CONNECTION")
     chatgpt: ChatGPTProviderSettings = Field(default_factory=ChatGPTProviderSettings)
