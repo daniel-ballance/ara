@@ -10,7 +10,8 @@ wheels/
 # Virtual environments
 .venv
 
-# Local agent SQLite stores (Memory, Planning, StepPersistence / ConversationSearch)
+# Local agent SQLite stores (Memory, Planning, StepPersistence / ConversationSearch, Workbench MCP)
 .agent-memory.db*
 .agent-plan.db*
 .agent-steps.db*
+.ara-workbench.db*
