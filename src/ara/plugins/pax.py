@@ -29,6 +29,7 @@ _KNOWN_PAX_PLUGIN_FACTORIES: dict[str, str] = {
     "ara_providers": ARA_PROVIDERS_PLUGIN_FACTORY,
     "persistence": "pydantic_ai_pax.runtime.sessions",
     "mcp": "pydantic_ai_pax.mcp",
+    "mcp_extensions": "ara._shims.mcp.plugin:AraMCPExtensionsPlugin",
     "hooks": "pydantic_ai_pax.builtin_plugins.hooks",
     "notifications": "pydantic_ai_pax.builtin_plugins.notifications",
     "ask_user": "pydantic_ai_pax.builtin_plugins.ask_user_menu",

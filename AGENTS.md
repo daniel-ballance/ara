@@ -11,9 +11,9 @@ It prioritizes small, readable, well-commented modules that serve as a reference
 
 - **Python 3.15+** — PEP 810 `lazy import` / `lazy from ... import ...` is enabled and used to keep CLI startup fast and optional provider extras isolated.
 - **Package manager / build backend:** `uv` + `uv_build` (`src/` layout).
-- **CLI:** `typer` + `rich` (`ara = "ara.cli:app"` in `pyproject.toml`).
+- **CLI:** `typer` + `rich` (`ara = "ara.cli:app"`, `ara-mcp-workbench = "ara.mcp.workbench:main"` in `pyproject.toml`).
 - **Config:** `pydantic-settings` in `src/ara/settings.py` (never scatter raw `os.getenv("ARA_...")` calls).
-- **Optional dependencies:** Provider-specific packages belong in `[project.optional-dependencies]` (`chatgpt`, `x`, `claude`, `google-ai`, `all`), not in core `dependencies`.
+- **Optional dependencies:** Provider- and MCP-extension-specific packages belong in `[project.optional-dependencies]` (`chatgpt`, `x`, `claude`, `google-ai`, `mcp`, `all`), not in core `dependencies`.
 
 ## Repository Layout
 
@@ -21,12 +21,15 @@ It prioritizes small, readable, well-commented modules that serve as a reference
 - `src/ara/main.py` — Dynamic YAML loader (`load_agent`) resolving Harness capabilities on demand from `AgentSpec` via `ara._shims.main`. Exposes module-level `agent` for `pax --agent ara.main:agent`.
 - `src/ara/settings.py` — Typed `AraSettings` and per-provider settings (`ChatGPTProviderSettings`, `XProviderSettings`, `ClaudeProviderSettings`, `GoogleAIProviderSettings`) via `pydantic-settings` with layered TOML config (`~/.config/ara/config.toml` + `.ara.toml`), `.env`, and env vars.
 - `src/ara/cli.py` — Typer + Rich CLI (`ara`, `ara list`, `ara providers`, `ara login`, `ara --web-remote`) forwarding all Pax native flags and subcommands (`config`, `plugins`, `sessions`, `update`, `--version`, `--pax-help`, `-p`, `-c`, `--resume`, `-w`).
+- `src/ara/mcp/` — Pure, portable FastMCP 4 (MCP 2.0 `2026-07-28`) reference servers with **zero Ara shims**:
+  - `workbench.py` — SQLite-backed workspace notes & durable background job server (`ara-mcp-workbench`, stdio + Streamable HTTP) demonstrating typed Pydantic `outputSchema`, `ToolAnnotations`, `TasksExtension` (SEP-2663) + `EventsExtension` (SEP-3415 push completion), `ctx.elicit()`, `SkillCatalogProvider` (`io.modelcontextprotocol/skills`), resources/templates, and prompts.
 - `src/ara/_shims/` — Quarantined compatibility shims isolated one module per upstream gap so they can be audited or deleted (`git rm`) when upstream catches up:
   - `main/` — Harness/Core YAML-spec adapters (`_artifact_scanner.py`, `_models.py`, `_spec.py`, `cdp_browser.py`, `compact_on_request.py`, `conversation_search.py`, `dynamic_workflow.py`, `fallback_compaction.py`, `memory.py`, `model_spec.py`, `repair_tool_arguments.py`, `skills.py`, `sub_agents.py`) behind `resolve_capability_type()` and `build_agent_from_spec()`.
   - `cli/` — Pax/Click integration shims (`_session.py`, `passthrough.py` `PaxPassthroughGroup` + `PaxSessionOptions`, `interactive.py` direct `chat()`, `web_remote.py` `_serve_web` + host probe).
+  - `mcp/` — MCP 2.0 client/host shims (`events.py` SEP-3415 push subscriber + zero-poll `MCPTaskEventBridge` in `wait` & `fire_and_wake` modes, `elicitation.py` `ctx.elicit` -> `AskUser`, `skills.py` `MCPSkillsCapability`, `resources_prompts.py` `MCPResourcesAndPromptsCapability`, `plugin.py` `AraMCPExtensionsPlugin` registered as `mcp_extensions`).
 - `src/ara/plugins/`
   - `providers.py` — Pax `Plugin` (`AraProvidersPlugin`) registering `ModelProvider`, `PluginLogin`, and `/sync-models` for installed Ara providers.
-  - `pax.py` — Layered Pax host-plugin resolution (`build_ara_pax_plugins()`: YAML `metadata.pax_plugins` > `AraSettings.pax_plugins` > defaults).
+  - `pax.py` — Layered Pax host-plugin resolution (`build_ara_pax_plugins()`: YAML `metadata.pax_plugins` > `AraSettings.pax_plugins` > defaults; knows `mcp_extensions` -> `ara._shims.mcp.plugin:AraMCPExtensionsPlugin`).
 - `src/ara/providers/`
   - `__init__.py` — Lazy provider registry (`resolve_model`, `check_provider_status`, `signed_in_providers`, `login_provider`), `genai-prices` `lookup_context_window()`, `discover_provider_models()`, `default_settings_for_model()`, `sync_models_to_pax()`, `ensure_initial_models_synced()`, `replace_codex_models_in_pax()`.
   - `_common.py` — Shared stdlib + core `pydantic_ai` helpers (`ToolResultPayload`, `serialize_tool_return()`, message/history flattening for stateful agentic backends) with zero optional-extra imports.
@@ -55,12 +58,13 @@ It prioritizes small, readable, well-commented modules that serve as a reference
    - Do not add `DeduplicateFileReads` while `CodeMode(tools: all)` is active: it inspects top-level `ToolCallPart`s in message history (`run_code`), so it cannot deduplicate `read_file` calls executed inside the Monty sandbox.
 5. **Preserve queue-suspended tool ownership in `FastMCPToolBridge`:**
    - Never execute Ara tools inside Claude Code or Antigravity directly; always yield `ToolCallPart` back to Pydantic AI and resume the suspended FastMCP handler when Pydantic AI returns `ToolReturnPart`.
-6. **Keep provider extras lazy & optional:**
-   - Never import `claude_agent_sdk`, `acp`, or `fastmcp` at top level in `cli.py`, `main.py`, `_shims/`, `providers/__init__.py`, `providers/_common.py`, or `plugins/providers.py`. Guard optional imports cleanly with helpful `uv sync --extra <name>` errors.
+6. **Keep provider & MCP extras lazy & optional:**
+   - Never import `claude_agent_sdk`, `acp`, `fastmcp`, `fastmcp_tasks`, or `fastmcp_events` at top level in `cli.py`, `main.py`, `_shims/__init__.py`, `_shims/mcp/__init__.py`, `mcp/__init__.py`, `providers/__init__.py`, `providers/_common.py`, or `plugins/providers.py`. Guard optional imports cleanly with helpful `uv sync --extra <name>` errors.
 7. **Sanctioned protocols only:**
    - Never spoof client identity/fingerprint headers to bypass server-side checks.
-8. **Quarantine and tag shims consistently:**
-   - Place standalone Harness/Pax/Click compatibility adapters in `src/ara/_shims/main/` or `src/ara/_shims/cli/` (one module per upstream gap).
+8. **Quarantine and tag shims consistently (and keep MCP servers shim-free):**
+   - Place standalone Harness/Pax/Click/MCP compatibility adapters in `src/ara/_shims/main/`, `src/ara/_shims/cli/`, or `src/ara/_shims/mcp/` (one module per upstream gap).
+   - Keep MCP servers in `src/ara/mcp/` 100% pure, portable MCP 2.0 / FastMCP 4 with zero Ara shims; all client/host extension bridges live in `src/ara/_shims/mcp/`.
    - Keep small, provider-local workarounds co-located with their provider and tag every shim (in `_shims/` or co-located) with `SHIM(<upstream>):` + `Remove when:` so `rg "SHIM\(" src/` always gives a live index during dependency upgrades.
 9. **Library standardization:**
    - **CLI:** `typer` + `rich` (no `argparse`; don't use `pydantic-settings`'s `CliApp`).
@@ -105,6 +109,7 @@ uv run ara list
 uv run ara providers
 uv run ara --version
 uv run pax --version
+uv run ara-mcp-workbench --help
 
 # Sync models & default settings into Pax's /model menu
 uv run ara providers --sync

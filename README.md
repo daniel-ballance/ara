@@ -20,6 +20,7 @@ uv sync --extra chatgpt     # OpenAI ChatGPT subscription (chatgpt:)
 uv sync --extra x           # SpaceXSI / xAI The X Subscription (x:)
 uv sync --extra claude      # Anthropic Claude subscription via Claude Agent SDK + FastMCP (claude:)
 uv sync --extra google-ai   # Google Antigravity via ACP + FastMCP (google-ai:)
+uv sync --extra mcp         # Reference FastMCP 4 (MCP 2.0) server + Tasks/Events shims
 ```
 
 *(If you also want metered `xai:` API-key access via Pydantic AI's built-in xAI provider, add `xai-sdk`: `uv add xai-sdk`. The `openai`, `anthropic`, and `google-genai` SDKs are already included.)*
@@ -180,6 +181,32 @@ Managed via `pydantic-settings` with precedence `env > .env > ./.ara.toml > ~/.c
 | `ARA_CLAUDE_EFFORT` | `None` | Default Claude effort level |
 | `ARA_GOOGLE_AI_CLI_PATH` | `None` | Explicit `agy` binary path |
 | `ARA_GOOGLE_AI_DISABLE_TELEMETRY` | `true` | Pass `--disable-telemetry` to `agy acp` |
+| `ARA_MCP_WORKBENCH_DATABASE` | `.ara-workbench.db` | SQLite path for the `ara-mcp-workbench` reference MCP server |
+
+## Reference FastMCP 4 Server & MCP 2.0 Extension Shims
+
+[src/ara/mcp/workbench.py](src/ara/mcp/workbench.py) is a pure, standalone **FastMCP 4 / MCP 2.0 (`2026-07-28`)** reference server ("Ara Workbench") with zero Ara-specific shims—it works identically with `fastmcp.Client`, plain `pydantic-ai` (`MCPToolset`), Pax `/mcp`, Claude Code, or Cursor:
+
+- **Typed Pydantic v2 `BaseModel` I/O & `outputSchema`** → automatically feeds Pydantic AI's `IncludeToolReturnSchemas` and `CodeMode` (`run_code`).
+- **Explicit MCP `ToolAnnotations`** (`readOnlyHint`, `idempotentHint`, `destructiveHint`) → `readOnlyHint=True` automatically unlocks `CodeMode(speculate: declared)` without manual `SetToolMetadata` rules.
+- **Tasks (`io.modelcontextprotocol/tasks`, SEP-2663) + Events (`io.modelcontextprotocol/events`, SEP-3415)** → `run_job` runs as a durable background task (`task=True`) and emits a typed `job.completed` event on finish/failure so subscribed hosts wake up over push with **zero polling**.
+- **Interactive Elicitation (`ctx.elicit`), MCP Skills (`io.modelcontextprotocol/skills` via `SkillCatalogProvider`), Resources/Templates (`workbench://stats`, `workbench://notes/{note_id}`), and Prompts (`triage_notes`)**, backed by lifespan-managed SQLite.
+
+```bash
+# Run over stdio (drop-in for `.mcp.json` or Pax `/mcp install`)
+uv run ara-mcp-workbench
+
+# Or run over Streamable HTTP (for `MCP(url=...)` in YAML or remote clients)
+uv run ara-mcp-workbench --transport http --host 127.0.0.1 --port 8765
+```
+
+To light up MCP 2.0 extensions that upstream `pydantic-ai` / `pydantic-ai-pax` do not wire natively yet, Ara quarantines four single-purpose shims under [src/ara/_shims/mcp/](src/ara/_shims/mcp/) (re-exported via the opt-in `mcp_extensions` Pax plugin):
+
+- [events.py](src/ara/_shims/mcp/events.py) — `MCPEventSubscriber` (SEP-3415 push listener) + `MCPTaskEventBridge` supporting both **zero-poll `wait`** (via `pydantic_ai.external_events`) and **non-blocking `fire_and_wake`** (waking Pax via `host.submit_prompt`).
+- [elicitation.py](src/ara/_shims/mcp/elicitation.py) — `make_ask_user_elicitation_handler()` bridging `ctx.elicit()` to Harness/Pax `AskUser` inline prompts.
+- [skills.py](src/ara/_shims/mcp/skills.py) — `MCPSkillsCapability` discovering `io.modelcontextprotocol/skills` as deferred `read_only` tools.
+- [resources_prompts.py](src/ara/_shims/mcp/resources_prompts.py) — `MCPResourcesAndPromptsCapability` exposing MCP resources, URI templates, and prompts as `read_only` tools for `CodeMode`.
+- [plugin.py](src/ara/_shims/mcp/plugin.py) — `AraMCPExtensionsPlugin` (`mcp_extensions` in `metadata.pax_plugins` / `.ara.toml`), adding status-bar indicators, `/mcp-events`, and `/mcp-prompt`.
 
 ## Architecture
 
@@ -191,14 +218,19 @@ src/ara/
 ├── cli.py                      # Typer + Rich CLI, Pax passthrough, --web-remote
 ├── _shims/                     # Quarantined upstream compatibility shims (`rg "SHIM\(" src/`)
 │   ├── main/                   # Harness YAML-spec adapters (1 module per gap)
-│   └── cli/                    # Pax/Click launcher, passthrough, and --web-remote shims
+│   ├── cli/                    # Pax/Click launcher, passthrough, and --web-remote shims
+│   └── mcp/                    # MCP 2.0 client/host shims (events, elicitation, skills, resources/prompts, Pax plugin)
 ├── agents/
 │   └── ara.yaml                # Default agent spec (CodeMode, FileSystem, Shell, Compaction)
+├── mcp/
+│   └── workbench.py            # Pure FastMCP 4 (MCP 2.0) reference server (`ara-mcp-workbench`)
 ├── plugins/
+│   ├── pax.py                  # Layered Pax host-plugin resolution (`build_ara_pax_plugins`)
 │   └── providers.py            # Pax Plugin registering ModelProvider, PluginLogin, /sync-models
 └── providers/
     ├── __init__.py             # Lazy registry, genai-prices context windows, /model sync & defaults
     ├── _common.py              # Shared stdlib + core pydantic_ai message/tool helpers
+    ├── _http.py                # Shared httpx2 async client factory
     ├── _storage.py             # OS keyring + 0600 JSON credential store
     ├── _mcp_bridge.py          # Reusable localhost Streamable HTTP FastMCP tool bridge
     ├── chatgpt/                # OpenAICodexProvider/Model branded as `chatgpt:`
