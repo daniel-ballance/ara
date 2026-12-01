@@ -13,6 +13,7 @@ lazy import pydantic_ai_harness as harness
 from pydantic_ai.capabilities import AbstractCapability
 
 lazy from ara._shims.main.cdp_browser import build_cdp_browser_type
+lazy from ara._shims.main.code_mode import build_code_mode_type
 lazy from ara._shims.main.compact_on_request import build_compact_on_request_type
 lazy from ara._shims.main.conversation_search import build_conversation_search_type
 lazy from ara._shims.main.dynamic_workflow import build_dynamic_workflow_type
@@ -31,6 +32,7 @@ _SHIMMED_NAMES = frozenset(
     {
         "Advisor",
         "CDPBrowser",
+        "CodeMode",
         "CompactOnRequest",
         "ConversationSearch",
         "DynamicWorkflow",
@@ -56,6 +58,8 @@ def _build_shim(name: str) -> type[AbstractCapability[Any]] | None:
             return build_advisor_type()
         case "CDPBrowser":
             return build_cdp_browser_type()
+        case "CodeMode":
+            return build_code_mode_type()
         case "CompactOnRequest":
             return build_compact_on_request_type()
         case "ConversationSearch":

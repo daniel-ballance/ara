@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 import warnings
 from pathlib import Path
 
 import pytest
 from pydantic_ai.capabilities import LocalWorkspace
-from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 
 from ara._shims.cli import extract_agent_metadata
@@ -152,3 +154,141 @@ def test_ara_streaming_run_workflow_background_tools_and_lazy_cdp(
     assert len(sub_tools_seen) == 2
     assert "read_file" in sub_tools_seen[0]
     assert "write_file" not in sub_tools_seen[0]
+
+
+def test_py_yaml_loads_minimal_capabilities_and_inherits_default_pax_plugins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYDANTIC_AI_NO_BANNER", "1")
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        agent = load_agent(AGENTS_DIR / "py.yaml")
+
+    assert not caught, f"Unexpected warnings loading py.yaml: {[str(w.message) for w in caught]}"
+    assert agent.name == "py"
+    # Omitting metadata.pax_plugins lets `py` inherit DEFAULT_PAX_PLUGINS / TOML / env config.
+    assert extract_agent_metadata(agent) is None
+
+    by_type = {
+        (c.get_serialization_name() or type(c).__name__): c
+        for c in agent._root_capability.capabilities
+    }
+
+    assert tuple(by_type["FileSystem"].tools) == ("read_file", "write_file", "edit_file")
+    assert tuple(by_type["Shell"].tools) == ("shell",)
+    assert by_type["Skills"].read_files is False
+    assert not any(str(d).startswith("~") for d in by_type["Skills"].directories)
+
+    for expected in (
+        "CodeMode",
+        "IncludeToolReturnSchemas",
+        "ToolOutputLimits",
+        "ClampOversizedMessages",
+        "ClearToolResults",
+        "NativeCompaction",
+        "SummarizingCompaction",
+        "RepoContext",
+        "Caching",
+    ):
+        assert expected in by_type
+
+    for omitted in (
+        "SubAgents",
+        "DynamicWorkflow",
+        "Advisor",
+        "Planning",
+        "Memory",
+        "StepPersistence",
+        "ConversationSearch",
+        "CDPBrowser",
+        "WebSearch",
+        "WebFetch",
+        "BackgroundTools",
+    ):
+        assert omitted not in by_type
+
+
+def test_py_yaml_code_mode_drops_superseded_tools_and_spills_to_read_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify py.yaml exposes only the 4 core tools in CodeMode and spills oversized output to read_file."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYDANTIC_AI_NO_BANNER", "1")
+
+    skill_dir = tmp_path / ".agents" / "skills" / "demo"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: demo\ndescription: Demo skill\n---\nDemo instructions.\n",
+        encoding="utf-8",
+    )
+
+    state: dict[str, object] = {"turn": 0, "top_tools": [], "instructions": "", "spill_text": ""}
+
+    async def fake_stream(messages: list[object], info: AgentInfo):
+        state["turn"] = int(state["turn"]) + 1
+        if state["turn"] == 1:
+            state["top_tools"] = sorted(t.name for t in info.function_tools)
+            state["instructions"] = info.instructions or ""
+            code = "out = await shell(command=\"python3 -c 'print(chr(120)*20000)'\")\nout"
+            yield {
+                0: DeltaToolCall(
+                    name="run_code",
+                    json_args=json.dumps({"code": code}),
+                    tool_call_id="py_spill_1",
+                )
+            }
+        elif state["turn"] == 2:
+            for part in messages[-1].parts:  # type: ignore[attr-defined]
+                if isinstance(part, ToolReturnPart):
+                    state["spill_text"] = str(part.content)
+            match = re.search(r"read_file\(path='([^']+)'\)", str(state["spill_text"]))
+            assert match is not None, f"Expected read_file spill hint, got: {state['spill_text']}"
+            spill_path = match.group(1)
+            code = f"chunk = await read_file(path={spill_path!r}, offset=1, limit=5)\nchunk"
+            yield {
+                0: DeltaToolCall(
+                    name="run_code",
+                    json_args=json.dumps({"code": code}),
+                    tool_call_id="py_read_spill_2",
+                )
+            }
+        else:
+            last_return = ""
+            for part in messages[-1].parts:  # type: ignore[attr-defined]
+                if isinstance(part, ToolReturnPart):
+                    last_return = str(part.content)
+            assert "xxxxxx" in last_return
+            yield "Read spilled output cleanly!"
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        agent = load_agent(AGENTS_DIR / "py.yaml")
+        result = asyncio.run(
+            agent.run(
+                "Generate large output and read it back",
+                model=FunctionModel(stream_function=fake_stream),
+                capabilities=[LocalWorkspace(tmp_path)],
+            )
+        )
+
+    assert not caught, f"Unexpected warnings during py.yaml run: {[str(w.message) for w in caught]}"
+    assert result.output == "Read spilled output cleanly!"
+    assert state["top_tools"] == ["load_capability", "run_code"]
+
+    instructions = str(state["instructions"])
+    for present in ("def read_file(", "def write_file(", "def edit_file(", "def shell("):
+        assert present in instructions
+    for absent in (
+        "def read_tool_result(",
+        "def grep_tool_result(",
+        "def read_skill_file(",
+        "def list_directory(",
+        "def list_files(",
+        "def grep(",
+    ):
+        assert absent not in instructions
+
+    # No workspace-local SQLite state files created by py.yaml
+    assert not list(tmp_path.glob(".agent-*.db"))

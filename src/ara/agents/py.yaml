@@ -1,0 +1,95 @@
+# Minimal Pi-inspired agent expressed through Pydantic AI + Code Mode.
+#
+# Launch with: `uv run ara -a py` (or `ARA_AGENT=py uv run ara`).
+# `model` and `metadata.pax_plugins` are intentionally omitted so `py` inherits
+# your configured Pax model and `DEFAULT_PAX_PLUGINS` (`persistence`, `mcp`,
+# `hooks`, `notifications`, `ask_user`, or your `.ara.toml` / `ARA_PAX_PLUGINS`).
+name: py
+description: Minimal Pi-inspired coding agent (read, write, edit, shell via Code Mode).
+
+instructions: |
+  You are Py, a minimal coding agent working in the current workspace.
+
+  Your core tools (`read_file`, `write_file`, `edit_file`, `shell`) and any connected MCP tools are exposed as `async` Python functions inside `run_code`:
+  - `await read_file(path="...")` (also reads spilled tool outputs and skill files by path)
+  - `await write_file(path="...", content="...")`
+  - `await edit_file(path="...", ...)`
+  - `await shell(command=r'''...''')` (use for search with `rg`/`fd`/`ls`, git, tests, and CLIs; always use a raw triple-quoted string for multiline commands)
+
+  The `run_code` sandbox cannot access the host filesystem via Python's `os` or `pathlib`—always use the workspace functions above. Relative paths resolve against the current working directory, while absolute paths can reach elsewhere on disk when needed. Read files before editing, prefer surgical `edit_file` changes over full rewrites, and verify your changes before finishing.
+
+capabilities:
+  # --- Minimal Core Tools (Pi's 4 primitives) ---
+  - FileSystem:
+      root_dir: "/"           # Operate anywhere on disk while relative paths & context anchor to cwd
+      read_only_patterns: []  # Let Pax `/permissions` govern writes instead of hardcoded denylists
+      content_hashes: false   # Skip per-line content hashes on read_file output
+      max_read_chars: 50000
+      max_image_side: 1024    # Downscale large screenshots/images before sending to models
+      max_retries: 5
+      tools: [read_file, write_file, edit_file]
+  - Shell:
+      denied_commands: []     # Empty list disables the default denylist
+      allow_interactive: true
+      default_timeout: 270    # Hard maximum for the persistent `shell` tool is 270s
+      max_output_chars: 50000
+      tools: [shell]
+
+  # --- Code Mode (eager + speculative execution) ---
+  - SetToolMetadata:
+      tools: [shell]
+      fold_into_code_mode: true
+  - SetToolMetadata:
+      tools:
+        - read_file
+        - list_skills
+      read_only: true
+  - CodeMode:                 # Shimmed via `_shims/main/code_mode.py` so `unless_tool_kind` drops superseded tools
+      tools: all
+      max_retries: 5
+      max_tool_calls: 1000
+      allow_final_output: true
+      eager: true
+      speculate: declared
+      resource_limits:
+        max_duration_seconds: 300
+        max_memory: 1073741824  # 1 GiB
+        max_suspensions: 2000
+  - IncludeToolReturnSchemas  # Structured return schemas for CodeMode + MCP `outputSchema`
+  - ToolOutputLimits          # Spills oversized outputs to workspace files; `read_tool_result`/`grep_tool_result` step aside for `read_file`
+  - RepairToolArguments       # Repairs malformed JSON tool arguments before schema validation
+  - ReportToolErrors          # Surfaces tool failures cleanly back to the model
+
+  # --- Context & Skills ---
+  - CurrentTime               # Cache-friendly date awareness appended to history
+  - RepoContext:
+      filenames: [AGENTS.md, CLAUDE.md]
+      walk_up: repo_root
+  - Skills:                   # Progressive disclosure; `read_files: false` keeps `read_file` as the single file reader
+      directories:
+        - .ara/skills
+        - .pax/skills
+        - .agents/skills
+        - ~/.ara/skills
+        - ~/.pax/skills
+        - ~/.agents/skills
+      missing_directories: skip
+      duplicate_names: keep_first
+      read_files: false
+  - ReportStaleFiles          # Warns if a previously read file changed on disk
+  - LabelCrossModelHistory    # Annotates history when switching models mid-session
+
+  # --- Context Management & Resilience ---
+  - ClampOversizedMessages:   # Head/tail clamp on giant model responses or tool-call args
+      max_part_chars: 100000
+      keep_head_chars: 2000
+      keep_tail_chars: 2000
+  - ClearToolResults:         # Prune old tool outputs at 70% context
+      max_fraction: 0.7
+  - NativeCompaction          # Native provider compaction where supported; falls through otherwise
+  - SummarizingCompaction:    # Single transparent compaction step at 85% context
+      max_fraction: 0.85
+      keep_tokens: 50000
+  - Caching                   # Provider prompt caching breakpoints
+  - RaiseContentFilterError   # Surfaces content-filter stops explicitly
+  - RetryOnModelErrors        # Retries transient provider/API errors
