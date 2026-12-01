@@ -71,13 +71,14 @@ def build_cdp_browser_type() -> type[AbstractCapability[Any]]:
             return "CDPBrowser"
 
         def get_toolset(self) -> _LazyCDPBrowserToolset:
+            base = super().get_toolset()
             return _LazyCDPBrowserToolset(
-                headless=self.headless,
-                chrome_path=self.chrome_path,
-                chrome_sandbox=self.chrome_sandbox,
-                allowed_methods=tuple(self.allowed_methods),
-                policy=self._policy,
-                id=self.id,
+                headless=base.headless,
+                chrome_path=base.chrome_path,
+                chrome_sandbox=base.chrome_sandbox,
+                allowed_methods=tuple(base.allowed_methods),
+                policy=base.policy,
+                id=base.id,
             )
 
     return _SpecCDPBrowser

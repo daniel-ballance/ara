@@ -6,11 +6,6 @@ does not construct `TaskControl` from YAML `task_control:`, and leaves leading
 `~` unexpanded in `agent_folders`.
 Remove when: `pydantic_ai_harness.SubAgents` parses `ModelOption` and
 `TaskControl` natively in `from_spec()`.
-
-SHIM(pydantic-ai): Core `Agent` / `SubAgents` only resolves built-in provider
-prefixes, so `AraModelResolver` is injected into `shared_capabilities` to resolve
-Ara custom prefixes (`chatgpt:`, `x:`, `claude:`, `google-ai:`) in delegates.
-Remove when: `pydantic_ai` supports global/entrypoint custom provider registration.
 """
 
 from dataclasses import dataclass
@@ -18,31 +13,9 @@ from pathlib import Path
 from typing import Any
 
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.models import Model, ModelResolutionContext
 from pydantic_ai.settings import ModelSettings
 
-from ara.providers import is_ara_model, resolve_model
-
-
-@dataclass
-class AraModelResolver(AbstractCapability[Any]):
-    """Resolve Ara custom provider prefixes (`chatgpt:`, `x:`, `claude:`, `google-ai:`).
-
-    Attached to both the top-level `Agent` and `SubAgents.shared_capabilities` so
-    `ModelFallback` and delegated sub-agents can resolve Ara-prefixed models in
-    interactive Pax, remote web, headless `-p`, and standalone runs alike.
-    """
-
-    async def resolve_model_id(
-        self,
-        ctx: ModelResolutionContext[Any],
-        *,
-        model_id: str,
-    ) -> Model | None:
-        del ctx
-        if is_ara_model(model_id):
-            return resolve_model(model_id)
-        return None
+from ara._shims.main._models import AraModelResolver
 
 
 def build_sub_agents_type() -> type[AbstractCapability[Any]]:

@@ -22,9 +22,11 @@ It prioritizes small, readable, well-commented modules that serve as a reference
 - `src/ara/settings.py` — Typed `AraSettings` and per-provider settings (`ChatGPTProviderSettings`, `XProviderSettings`, `ClaudeProviderSettings`, `GoogleAIProviderSettings`) via `pydantic-settings` with layered TOML config (`~/.config/ara/config.toml` + `.ara.toml`), `.env`, and env vars.
 - `src/ara/cli.py` — Typer + Rich CLI (`ara`, `ara list`, `ara providers`, `ara login`, `ara --web-remote`) forwarding all Pax native flags and subcommands (`config`, `plugins`, `sessions`, `update`, `--version`, `--pax-help`, `-p`, `-c`, `--resume`, `-w`).
 - `src/ara/_shims/` — Quarantined compatibility shims isolated one module per upstream gap so they can be audited or deleted (`git rm`) when upstream catches up:
-  - `main/` — Harness/Core YAML-spec adapters (`_artifact_scanner.py`, `cdp_browser.py`, `compact_on_request.py`, `conversation_search.py`, `dynamic_workflow.py`, `fallback_compaction.py`, `memory.py`, `model_spec.py`, `repair_tool_arguments.py`, `skills.py`, `sub_agents.py`) behind `resolve_capability_type()`.
-  - `cli/` — Pax/Click integration shims (`passthrough.py` `PaxPassthroughGroup` + `PaxSessionOptions`, `interactive.py` direct `chat()`, `web_remote.py` `_serve_web` + host probe).
-- `src/ara/plugins/providers.py` — Pax `Plugin` (`AraProvidersPlugin`) registering `ModelProvider`, `PluginLogin`, and `/sync-models` for installed Ara providers.
+  - `main/` — Harness/Core YAML-spec adapters (`_artifact_scanner.py`, `_models.py`, `_spec.py`, `cdp_browser.py`, `compact_on_request.py`, `conversation_search.py`, `dynamic_workflow.py`, `fallback_compaction.py`, `memory.py`, `model_spec.py`, `repair_tool_arguments.py`, `skills.py`, `sub_agents.py`) behind `resolve_capability_type()` and `build_agent_from_spec()`.
+  - `cli/` — Pax/Click integration shims (`_session.py`, `passthrough.py` `PaxPassthroughGroup` + `PaxSessionOptions`, `interactive.py` direct `chat()`, `web_remote.py` `_serve_web` + host probe).
+- `src/ara/plugins/`
+  - `providers.py` — Pax `Plugin` (`AraProvidersPlugin`) registering `ModelProvider`, `PluginLogin`, and `/sync-models` for installed Ara providers.
+  - `pax.py` — Layered Pax host-plugin resolution (`build_ara_pax_plugins()`: YAML `metadata.pax_plugins` > `AraSettings.pax_plugins` > defaults).
 - `src/ara/providers/`
   - `__init__.py` — Lazy provider registry (`resolve_model`, `check_provider_status`, `signed_in_providers`, `login_provider`), `genai-prices` `lookup_context_window()`, `discover_provider_models()`, `default_settings_for_model()`, `sync_models_to_pax()`, `ensure_initial_models_synced()`, `replace_codex_models_in_pax()`.
   - `_common.py` — Shared stdlib + core `pydantic_ai` helpers (`ToolResultPayload`, `serialize_tool_return()`, message/history flattening for stateful agentic backends) with zero optional-extra imports.
@@ -91,8 +93,11 @@ It prioritizes small, readable, well-commented modules that serve as a reference
 ## Verification Commands
 
 ```bash
-# Install / sync all provider extras
+# Install / sync all provider extras + dev tools (pytest)
 uv sync --extra all
+
+# Run fast offline test suite (settings, CLI/plugins, providers, ara.yaml end-to-end)
+uv run pytest
 
 # CLI & provider smoke checks
 uv run ara --help

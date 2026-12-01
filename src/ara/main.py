@@ -13,16 +13,12 @@ Pax imports this module and grabs the module-level `agent` instance (never call
 """
 
 from pathlib import Path
-from typing import Any
 
 from pydantic_ai import Agent
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import CAPABILITY_TYPES, AbstractCapability
 from pydantic_ai.models import Model
 
-from ara._shims.main import has_capability_shim, resolve_capability_type
-from ara._shims.main.sub_agents import AraModelResolver
-from ara.providers import is_ara_model, resolve_model
+from ara._shims.main._spec import AGENTS_DIR, build_agent_from_spec
 from ara.settings import get_settings
 
 
@@ -31,53 +27,9 @@ def load_agent(
     *,
     model: str | Model | None = None,
 ) -> Agent[None, str]:
-    """Load an Agent from a YAML spec, dynamically resolving Harness capabilities.
+    """Load an Agent from a YAML spec, dynamically resolving Harness capabilities."""
+    return build_agent_from_spec(AgentSpec.from_file(path), model=model)
 
-    Pydantic AI's spec loader only auto-registers core capabilities
-    (`CAPABILITY_TYPES`). Inspecting `spec.capabilities` first lets us pass only
-    the Harness classes referenced in YAML—avoiding manual imports, unused
-    optional extras, and deprecation warnings.
-
-    Also resolves Ara's custom provider prefixes (`chatgpt:`, `x:`, `claude:`,
-    `google-ai:`) when set in `spec.model`, passed via `model=`, or set in
-    `ARA_MODEL`.
-    """
-    spec = AgentSpec.from_file(path)
-    custom: list[type[AbstractCapability[Any]]] = []
-    seen: set[str] = set()
-
-    for cap in spec.capabilities:
-        if cap.name in seen:
-            continue
-        # Core capabilities (e.g. Caching, SetToolMetadata, ToolSearch) are
-        # already registered by Pydantic AI unless Ara explicitly shims them
-        # (e.g. ModelFallback / FileUnderstanding for custom Ara prefixes).
-        if cap.name in CAPABILITY_TYPES and not has_capability_shim(cap.name):
-            continue
-        cls = resolve_capability_type(cap.name)
-        if cls is not None:
-            custom.append(cls)
-            seen.add(cap.name)
-
-    # SHIM(pydantic-ai): Pre-resolve Ara custom provider strings (`x:grok-4.7`, etc.)
-    # before `Agent.from_spec`, since core Pydantic AI only knows built-in prefixes.
-    # Remove when: `pydantic_ai` supports global/entrypoint custom provider registration.
-    requested_model: str | Model | None = model if model is not None else spec.model
-    resolved_model: str | Model | None = (
-        resolve_model(requested_model)
-        if isinstance(requested_model, str) and is_ara_model(requested_model)
-        else requested_model
-    )
-
-    return Agent.from_spec(
-        spec,
-        custom_capability_types=custom,
-        model=resolved_model,
-        capabilities=[AraModelResolver()],
-    )
-
-
-AGENTS_DIR = Path(__file__).parent / "agents"
 
 _settings = get_settings()
 

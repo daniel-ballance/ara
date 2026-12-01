@@ -1,0 +1,60 @@
+"""Shared YAML `AgentSpec` -> `Agent` builder used by `ara.main` and `dynamic_workflow`.
+
+Keeps capability shim resolution and `AraModelResolver` attachment in one place
+so `_shims/main/` modules never need circular back-imports into `ara.main`.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from pydantic_ai import Agent
+from pydantic_ai.agent.spec import AgentSpec
+from pydantic_ai.capabilities import CAPABILITY_TYPES, AbstractCapability
+from pydantic_ai.models import Model
+
+from ara._shims.main import has_capability_shim, resolve_capability_type
+from ara._shims.main._models import AraModelResolver
+from ara.providers import is_ara_model, resolve_model
+
+AGENTS_DIR = Path(__file__).parents[2] / "agents"
+
+
+def build_agent_from_spec(
+    spec: AgentSpec,
+    *,
+    model: str | Model | None = None,
+) -> Agent[None, str]:
+    """Construct an `Agent` from a validated `AgentSpec`, resolving Harness & Ara shims."""
+    custom: list[type[AbstractCapability[Any]]] = []
+    seen: set[str] = set()
+
+    for cap in spec.capabilities:
+        if cap.name in seen:
+            continue
+        # Core capabilities (e.g. Caching, SetToolMetadata, ToolSearch) are
+        # already registered by Pydantic AI unless Ara explicitly shims them.
+        if cap.name in CAPABILITY_TYPES and not has_capability_shim(cap.name):
+            continue
+        cls = resolve_capability_type(cap.name)
+        if cls is not None:
+            custom.append(cls)
+            seen.add(cap.name)
+
+    # SHIM(pydantic-ai): Pre-resolve Ara custom provider strings (`x:grok-4.7`, etc.)
+    # before `Agent.from_spec`, since core Pydantic AI only knows built-in prefixes.
+    # Remove when: `pydantic_ai` supports global/entrypoint custom provider registration.
+    requested_model: str | Model | None = model if model is not None else spec.model
+    resolved_model: str | Model | None = (
+        resolve_model(requested_model)
+        if isinstance(requested_model, str) and is_ara_model(requested_model)
+        else requested_model
+    )
+
+    return Agent.from_spec(
+        spec,
+        custom_capability_types=custom,
+        model=resolved_model,
+        capabilities=[AraModelResolver()],
+    )

@@ -15,40 +15,8 @@ from typing import Any
 import pydantic_ai.capabilities as core_caps
 lazy import pydantic_ai_harness as harness
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.models import Model, infer_model
-from pydantic_ai.settings import ModelSettings
 
-from ara.providers import is_ara_model, resolve_model
-
-
-def _resolve_model_spec(
-    entry: str | dict[str, Any],
-    *,
-    settings: dict[str, Any] | None = None,
-) -> str | Model:
-    """Resolve a YAML model string or `{model, settings?}` mapping into a `Model` or name."""
-    if isinstance(entry, dict):
-        model_id = str(entry["model"])
-        raw_settings = entry.get("settings")
-        if settings and isinstance(raw_settings, dict):
-            merged = {**settings, **raw_settings}
-        elif isinstance(raw_settings, dict):
-            merged = raw_settings
-        else:
-            merged = settings
-    else:
-        model_id = str(entry)
-        merged = settings
-
-    model_settings = ModelSettings(**merged) if isinstance(merged, dict) and merged else None
-
-    if is_ara_model(model_id):
-        return resolve_model(model_id, settings=model_settings)
-    if model_settings is not None:
-        inferred = infer_model(model_id)
-        inferred._settings = model_settings
-        return inferred
-    return model_id
+from ara._shims.main._models import resolve_model_spec
 
 
 def build_model_fallback_type() -> type[AbstractCapability[Any]]:
@@ -79,7 +47,7 @@ def build_model_fallback_type() -> type[AbstractCapability[Any]]:
             )
 
             items = [models] if isinstance(models, (str, dict)) else list(models)
-            resolved = [_resolve_model_spec(item, settings=settings) for item in items]
+            resolved = [resolve_model_spec(item, settings=settings) for item in items]
             error_types = spec_exception_types(
                 fallback_on, _SPEC_FALLBACK_ERRORS, owner="ModelFallback", param="fallback_on"
             )
@@ -105,7 +73,7 @@ def build_file_understanding_type() -> type[AbstractCapability[Any]]:
             settings: dict[str, Any] | None = None,
             **kwargs: Any,
         ) -> core_caps.FileUnderstanding:
-            resolved = _resolve_model_spec(fallback_subagent_model, settings=settings)
+            resolved = resolve_model_spec(fallback_subagent_model, settings=settings)
             return core_caps.FileUnderstanding(fallback_subagent_model=resolved, **kwargs)
 
     return _SpecFileUnderstanding
@@ -139,7 +107,7 @@ def build_advisor_type() -> type[AbstractCapability[Any]]:
             settings: dict[str, Any] | None = None,
             **kwargs: Any,
         ) -> harness.Advisor:
-            resolved = _resolve_model_spec(model, settings=settings)
+            resolved = resolve_model_spec(model, settings=settings)
             return cls(model=resolved, **kwargs)
 
     return _SpecAdvisor

@@ -13,41 +13,37 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
-from pydantic_ai import Agent
-from pydantic_ai.agent.spec import AgentSpec, CapabilitySpec
-from pydantic_ai.capabilities import CAPABILITY_TYPES, AbstractCapability
+from pydantic_ai.agent.spec import AgentSpec
+from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.models import Model
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import ReadOnlyWorkspace
 from pydantic_core import to_jsonable_python
 
-from ara._shims.main.model_spec import _resolve_model_spec
-from ara._shims.main.sub_agents import AraModelResolver
+from ara._shims.main._models import resolve_model_spec
+from ara._shims.main._spec import AGENTS_DIR, build_agent_from_spec
 
 
 def _build_workflow_agent(entry: dict[str, Any]) -> tuple[Any, bool]:
     """Build a `(WorkflowAgent, read_only)` pair from a YAML workflow-agent mapping."""
     from pydantic_ai_harness.dynamic_workflow import WorkflowAgent
 
-    from ara._shims.main import has_capability_shim, resolve_capability_type
-    from ara.main import AGENTS_DIR, load_agent
-
     read_only = bool(entry.get("read_only", False))
     name = entry.get("name")
     description = entry.get("description")
+    resolved_model = (
+        resolve_model_spec(entry["model"], settings=entry.get("settings"))
+        if "model" in entry
+        else None
+    )
 
     spec_ref = entry.get("spec")
     if spec_ref is not None:
         spec_path = Path(spec_ref)
         if not spec_path.is_file():
             spec_path = AGENTS_DIR / f"{spec_ref}.yaml"
-        model_override = (
-            _resolve_model_spec(entry["model"], settings=entry.get("settings"))
-            if "model" in entry
-            else None
-        )
-        sub_agent = load_agent(spec_path, model=model_override)
+        sub_agent = build_agent_from_spec(AgentSpec.from_file(spec_path), model=resolved_model)
         return WorkflowAgent(sub_agent, name=name, description=description), read_only
 
     if not name or not description:
@@ -56,40 +52,15 @@ def _build_workflow_agent(entry: dict[str, Any]) -> tuple[Any, bool]:
             "(or a sibling `spec:` YAML reference)."
         )
 
-    raw_caps = entry.get("capabilities") or []
     spec_dict: dict[str, Any] = {
         "name": name,
         "description": description,
-        "capabilities": raw_caps,
+        "capabilities": entry.get("capabilities") or [],
     }
     if "instructions" in entry:
         spec_dict["instructions"] = entry["instructions"]
 
-    agent_spec = AgentSpec.model_validate(spec_dict)
-    custom: list[type[AbstractCapability[Any]]] = []
-    seen: set[str] = set()
-    for cap in agent_spec.capabilities:
-        if cap.name in seen:
-            continue
-        if cap.name in CAPABILITY_TYPES and not has_capability_shim(cap.name):
-            continue
-        cls = resolve_capability_type(cap.name)
-        if cls is not None:
-            custom.append(cls)
-            seen.add(cap.name)
-
-    resolved_model = (
-        _resolve_model_spec(entry["model"], settings=entry.get("settings"))
-        if "model" in entry
-        else None
-    )
-
-    sub_agent = Agent.from_spec(
-        agent_spec,
-        custom_capability_types=custom,
-        model=resolved_model,
-        capabilities=[AraModelResolver()],
-    )
+    sub_agent = build_agent_from_spec(AgentSpec.model_validate(spec_dict), model=resolved_model)
     return WorkflowAgent(sub_agent, name=name, description=description), read_only
 
 
@@ -105,7 +76,12 @@ def build_dynamic_workflow_type() -> type[AbstractCapability[Any]]:
     )
 
     class _WorkspaceDynamicWorkflowToolset(DynamicWorkflowToolset[Any]):
-        def __init__(self, *args: Any, read_only_agents: frozenset[str] = frozenset(), **kwargs: Any) -> None:
+        def __init__(
+            self,
+            *args: Any,
+            read_only_agents: frozenset[str] = frozenset(),
+            **kwargs: Any,
+        ) -> None:
             self._read_only_agents = read_only_agents
             super().__init__(*args, **kwargs)
 

@@ -17,6 +17,7 @@ from typing import Any
 import typer
 from rich.console import Console
 
+from ara._shims.cli._session import prepare_pax_session
 from ara._shims.cli.passthrough import extract_pax_session_options
 from ara.settings import get_settings, load_dotenv_into_environ
 
@@ -64,19 +65,13 @@ def launch_web_remote(
     """Serve Pax's Web UI with Ara's agent & custom providers on a remotely reachable host."""
     from pydantic_ai.usage import UsageLimits
     from pydantic_ai_pax.__main__ import quiet_telemetry_logs
-    from pydantic_ai_pax.cli.agent_import import import_agent
     from pydantic_ai_pax.cli.web import _serve_web
-    from pydantic_ai_pax.config import resolve_settings
     from pydantic_ai_pax.config.project_settings import (
         load_project_settings,
         with_current_approvals,
     )
-    from pydantic_ai_pax.config.settings_store import SettingsStore
     from pydantic_ai_pax.runtime.session_runtime import create_shell
     from pydantic_ai_pax.runtime.session_workspace import SessionWorkspace
-
-    from ara._shims.cli import build_ara_pax_plugins, extract_agent_metadata
-    from ara.providers import ensure_initial_models_synced
 
     load_dotenv_into_environ()
     os.environ["PYDANTIC_AI_NO_BANNER"] = "1"
@@ -88,33 +83,12 @@ def launch_web_remote(
         raise typer.Exit(code=1) from None
 
     host, host_source = detect_remote_host(web_host)
-    loaded_agent = import_agent(agent_target)
-    store = SettingsStore(parsed.database)
-    store.path = store.path.resolve()
-    project = load_project_settings(Path.cwd(), store=store)
-    ensure_initial_models_synced(store)
-
-    use_agent_model = loaded_agent.model is not None and model_override is None
-
-    def _build_settings(proj: Any) -> Any:
-        overrides: dict[str, Any] = {
-            **store.overrides(),
-            **proj.overrides,
-            "run.code_mode": False,
-            "run.speculative_code_mode": False,
-        }
-        if model_override is not None:
-            overrides["model"] = model_override
-        if parsed.request_limit is not None:
-            overrides["run.request_limit"] = parsed.request_limit
-        resolved = resolve_settings(overrides, stored=True)
-        return resolved.model_copy(update={"model": None}) if use_agent_model else resolved
-
-    # Load Ara's providers + Pax's non-colliding host plugins + Web UI (no stock `coder` plugin).
     try:
-        web_plugins = build_ara_pax_plugins(
-            agent_metadata=extract_agent_metadata(loaded_agent),
-            configured_plugins=get_settings().pax_plugins,
+        ctx = prepare_pax_session(
+            agent_target=agent_target,
+            model_override=model_override,
+            database=parsed.database,
+            request_limit=parsed.request_limit,
             web_settings={"host": host, "port": port, "open_browser": False},
         )
     except ValueError as exc:
@@ -130,29 +104,29 @@ def launch_web_remote(
         shell_console: Console,
         process: Any = None,
     ) -> Any:
-        settings = _build_settings(proj)
+        settings = ctx.build_settings(proj)
         sh = create_shell(
-            loaded_agent,
+            ctx.agent,
             deps=None,
             plugins=(),
             usage_limits=UsageLimits(request_limit=settings.request_limit),
             console=shell_console,
             settings=settings,
-            store=store if process is None else None,
-            builtin_plugins=web_plugins if process is None else (),
+            store=ctx.store if process is None else None,
+            builtin_plugins=ctx.plugins if process is None else (),
             project=proj,
             headless=True,
             workspace=workspace,
             process=process,
             signals=process is None,
-            settings_for=_build_settings,
+            settings_for=ctx.build_settings,
         )
         SessionWorkspace(
             session=sh.session,
             context=sh.context,
             loader=sh.loader,
             status=sh.status,
-            settings=_build_settings,
+            settings=ctx.build_settings,
             busy=sh.background_running,
         ).attach(sessions=sh.sessions, commands=sh.commands)
         return sh
@@ -168,13 +142,13 @@ def launch_web_remote(
         )
 
     async def _run() -> None:
-        shell = _make_shell(proj=project, workspace=None, shell_console=console)
+        shell = _make_shell(proj=ctx.project, workspace=None, shell_console=console)
         with open(os.devnull, "w", encoding="utf-8") as sink:
             shell.process.live.build = lambda directory: _make_shell(
                 proj=(
-                    with_current_approvals(project, store=store)
+                    with_current_approvals(ctx.project, store=ctx.store)
                     if directory in (None, launched_in)
-                    else load_project_settings(directory, store=store)
+                    else load_project_settings(directory, store=ctx.store)
                 ),
                 workspace=directory or launched_in,
                 shell_console=Console(file=sink, force_terminal=False),
