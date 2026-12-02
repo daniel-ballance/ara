@@ -14,6 +14,7 @@
     InterruptDecision,
     InterruptPrompt,
     PermissionMode,
+    QueuedPrompt,
     ReasoningEffort,
     StatusChip,
     UsageTotals,
@@ -45,12 +46,17 @@
     contextWindow: number | null;
     interrupts: InterruptPrompt[];
     askUser: AskUserPrompt | null;
+    queue?: QueuedPrompt[];
     onDraftChange: (next: string) => void;
-    onSubmit: (text: string) => void;
+    onSubmit: (text: string, queueMode?: 'steer' | 'followUp') => void;
     onCancel: () => void;
     onOpenModelPicker: () => void;
     onSetReasoningEffort: (effort: ReasoningEffort | null) => Promise<boolean> | void;
+    onCycleReasoningEffort?: () => void;
     onSetPermissionMode: (mode: PermissionMode) => Promise<boolean> | void;
+    onEditQueueItem?: (entryId: string, text: string, kind?: 'steer' | 'followUp') => void;
+    onRemoveQueueItem?: (entryId: string) => void;
+    onWithdrawLastQueueItem?: () => void;
     onInterruptDecision: (decisions: InterruptDecision[]) => void;
     onAskUserSubmit: (
       requestId: string,
@@ -75,12 +81,17 @@
     contextWindow,
     interrupts,
     askUser,
+    queue = [],
     onDraftChange,
     onSubmit,
     onCancel,
     onOpenModelPicker,
     onSetReasoningEffort,
+    onCycleReasoningEffort,
     onSetPermissionMode,
+    onEditQueueItem,
+    onRemoveQueueItem,
+    onWithdrawLastQueueItem,
     onInterruptDecision,
     onAskUserSubmit,
   }: Props = $props();
@@ -504,7 +515,12 @@
     if (slashDismissed || !draft.startsWith('/') || draft.includes(' ')) return [];
     const query = draft.slice(1).toLowerCase();
     const builtins: CommandSpec[] = [
-      { name: '/new', description: 'Start a fresh session' },
+      { name: '/new', description: 'Start a fresh thread' },
+      { name: '/scratch', description: 'Start a quick one-off thread in Scratch' },
+      { name: '/compact', description: 'Compact thread history (/compact [focus])' },
+      { name: '/export', description: 'Export thread transcript (html or jsonl)' },
+      { name: '/worktree', description: 'Isolate this thread in a git worktree' },
+      { name: '/fork', description: 'Fork this thread into a new branch' },
       { name: '/clear', description: 'Clear the active transcript' },
       { name: '/reload', description: 'Hot-reload core plugins and commands' },
     ];
@@ -625,18 +641,29 @@
       }
     }
 
+    if (event.key === 'Tab' && event.shiftKey && !isRunning) {
+      event.preventDefault();
+      onCycleReasoningEffort?.();
+      return;
+    }
+
+    if (event.key === 'ArrowUp' && event.altKey && queue.length > 0) {
+      event.preventDefault();
+      onWithdrawLastQueueItem?.();
+      return;
+    }
+
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
-      if (!isRunning && (draft.trim() || attachedFiles.length > 0)) {
-        formEl?.requestSubmit();
+      if (draft.trim() || attachedFiles.length > 0) {
+        submitComposer(event.altKey ? 'followUp' : 'steer');
       }
     }
   }
 
-  function handleSubmit(event: SubmitEvent) {
-    event.preventDefault();
+  function submitComposer(queueMode: 'steer' | 'followUp' = 'steer') {
     const text = draft.trim();
-    if ((!text && attachedFiles.length === 0) || isRunning) return;
+    if (!text && attachedFiles.length === 0) return;
 
     const blocks: string[] = [];
     if (text) blocks.push(text);
@@ -652,7 +679,12 @@
     fileMentionDismissed = false;
     attachedFiles = [];
     onDraftChange('');
-    onSubmit(blocks.join('\n\n'));
+    onSubmit(blocks.join('\n\n'), queueMode);
+  }
+
+  function handleSubmit(event: SubmitEvent) {
+    event.preventDefault();
+    submitComposer('steer');
   }
 </script>
 
@@ -664,6 +696,47 @@
     {onInterruptDecision}
     {onAskUserSubmit}
   />
+
+  {#if queue.length > 0}
+    <div class="queue-tray" role="region" aria-label="Queued messages">
+      <div class="queue-tray-head">
+        <span class="queue-tray-title">Queued ({queue.length})</span>
+        <span class="queue-tray-hint">Alt+↑ recalls last · click badge to toggle Steer / Next</span>
+      </div>
+      <ul class="queue-list">
+        {#each queue as item (item.id)}
+          <li class="queue-row">
+            <button
+              type="button"
+              class="queue-kind-pill"
+              data-kind={item.kind}
+              title={item.kind === 'steer'
+                ? 'Steers mid-run at next step — click to switch to Follow-up'
+                : 'Runs after current turn — click to switch to Steer'}
+              onclick={() =>
+                onEditQueueItem?.(
+                  item.id,
+                  item.text,
+                  item.kind === 'steer' ? 'followUp' : 'steer',
+                )}
+            >
+              {item.kind === 'steer' ? 'Steer' : 'Next'}
+            </button>
+            <span class="queue-text">{item.text}</span>
+            <button
+              type="button"
+              class="icon-btn queue-rm"
+              aria-label="Remove queued prompt"
+              title="Remove"
+              onclick={() => onRemoveQueueItem?.(item.id)}
+            >
+              <Icon name="x" size={12} />
+            </button>
+          </li>
+        {/each}
+      </ul>
+    </div>
+  {/if}
 
   {#if fileSuggestions.length > 0}
     <div class="slash-popover" role="listbox" aria-label="Workspace files">
@@ -933,7 +1006,21 @@
         >
           <Icon name="paperclip" size={15} />
         </button>
-        <span class="enter-hint">Enter to send</span>
+        <span class="enter-hint">
+          {isRunning ? 'Enter steers · ⌥Enter queues' : 'Enter to send · ⇧Tab effort'}
+        </span>
+        {#if isRunning && draft.trim()}
+          <button
+            type="button"
+            class="send-btn"
+            data-mode="steer"
+            onclick={() => submitComposer('steer')}
+            aria-label="Steer running turn"
+            title="Steer mid-run (Enter)"
+          >
+            <Icon name="zap" size={14} />
+          </button>
+        {/if}
         {#if isRunning}
           <button
             type="button"
@@ -1362,5 +1449,91 @@
   .send-btn[data-mode='stop'] {
     background: var(--ink);
     color: var(--canvas);
+  }
+
+  .send-btn[data-mode='steer'] {
+    background: rgba(245, 158, 11, 0.2);
+    color: #f59e0b;
+  }
+
+  .queue-tray {
+    border: 1px solid var(--border-faint);
+    border-radius: var(--r-md);
+    background: var(--surface);
+    padding: var(--sp-1h) var(--sp-2h);
+    margin-bottom: var(--sp-1h);
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-1);
+  }
+
+  .queue-tray-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-2);
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
+  }
+
+  .queue-tray-title {
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .queue-tray-hint {
+    color: var(--text-faint);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .queue-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .queue-row {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-1h);
+    font-size: var(--text-xs);
+  }
+
+  .queue-kind-pill {
+    border: 1px solid var(--border-faint);
+    border-radius: var(--r-full);
+    padding: 0.05rem 0.45rem;
+    font-size: 0.65rem;
+    font-weight: 600;
+    background: var(--wash-hover);
+    color: var(--text-muted);
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .queue-kind-pill[data-kind='steer'] {
+    background: rgba(245, 158, 11, 0.16);
+    border-color: rgba(245, 158, 11, 0.35);
+    color: #f59e0b;
+  }
+
+  .queue-text {
+    flex: 1;
+    min-inline-size: 0;
+    color: var(--text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .queue-rm {
+    inline-size: 1.35rem;
+    block-size: 1.35rem;
+    flex-shrink: 0;
   }
 </style>

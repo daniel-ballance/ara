@@ -27,7 +27,7 @@ ARA_SERVE_FLAGS := \
 	--port "$(PORT)" \
 	$(if $(TOKEN),--token "$(TOKEN)")
 
-.PHONY: help setup sync web-install web-build web-check web serve dev tui providers list test check shims clean
+.PHONY: help setup sync web-install web-build web-check web-test web serve dev tui providers list test check shims clean
 
 ##@ General
 help: ## Show this help message
@@ -62,6 +62,9 @@ web-build: web/node_modules/.package-lock.json ## Force-build Svelte 5 ara-web b
 web-check: web/node_modules/.package-lock.json ## Type-check ara-web with svelte-check
 	(cd web && $(NPM) run check)
 
+web-test: web/node_modules/.package-lock.json ## Run ara-web vitest unit tests
+	(cd web && $(NPM) test)
+
 ##@ Run & Develop
 web: web/dist/index.html ## Auto-rebuild web UI if sources changed, then start ara serve
 	@echo "Serving Ara Web UI at http://$(HOST):$(PORT)/"
@@ -91,7 +94,7 @@ list: ## List available YAML agent specs
 test: ## Run pytest suite (override via PYTEST_ARGS="-k ...")
 	$(UV) run pytest $(PYTEST_ARGS)
 
-check: web-check web-build test ## Run full verification (svelte-check, web build, pytest, git diff)
+check: web-check web-test web-build test ## Run full verification (svelte-check, vitest, web build, pytest, git diff)
 	git diff --check
 
 shims: ## Audit quarantined and co-located upstream shims

@@ -1,9 +1,11 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import A2UISurface from './components/A2UISurface.svelte';
+  import AddProjectDialog from './components/AddProjectDialog.svelte';
   import ChatHeader from './components/ChatHeader.svelte';
   import CommandPalette from './components/CommandPalette.svelte';
   import ComposerHost from './components/ComposerHost.svelte';
+  import FilesDrawer from './components/FilesDrawer.svelte';
   import Icon from './components/Icon.svelte';
   import MessageRow from './components/MessageRow.svelte';
   import ModelDialog from './components/ModelDialog.svelte';
@@ -11,15 +13,18 @@
   import SidebarRail from './components/SidebarRail.svelte';
   import WorkGroup from './components/WorkGroup.svelte';
   import { formatPrettyModel } from './lib/format';
-  import { store } from './lib/state.svelte';
+  import { SCRATCH_PROJECT_ID, store } from './lib/state.svelte';
   import {
     attachBackdropLightDismiss,
     formatDuration,
     groupTimelineRows,
+    makeMonogram,
+    type EditIndexEntry,
   } from './lib/timeline';
 
   let modelDialogOpen = $state(false);
   let settingsDialogOpen = $state(false);
+  let addProjectDialogOpen = $state(false);
   let paletteOpen = $state(false);
   let mobileDrawerEl: HTMLDialogElement | undefined = $state();
   let timelineEl: HTMLElement | undefined = $state();
@@ -45,9 +50,20 @@
   ];
 
   const timelineRows = $derived.by(() => groupTimelineRows(store.items, store.isRunning));
+  const cumulativeEdits = $derived.by((): EditIndexEntry[] => {
+    const out: EditIndexEntry[] = [];
+    for (const row of timelineRows) {
+      if (row.rowKind === 'work' && row.edits.length > 0) {
+        out.push(...row.edits);
+      }
+    }
+    return out;
+  });
+  const changedFileCount = $derived.by(() => new Set(cumulativeEdits.map((e) => e.path)).size);
   const hasWorkGroups = $derived(timelineRows.some((r) => r.rowKind === 'work'));
   const hasMessages = $derived(store.items.length > 0);
-  const activeTitle = $derived(store.activeSessionTitle || 'New session');
+  const activeTitle = $derived(store.activeSessionTitle || 'New thread');
+  const isActiveScratch = $derived(Boolean(store.activeProject?.is_scratch));
 
   const connectionState = $derived(
     store.isRunning
@@ -209,9 +225,23 @@
     workOverrides = { ...workOverrides, [groupId]: open };
   }
 
-  function handleSubmitPrompt(text: string) {
+  function handleSubmitPrompt(text: string, queueMode: 'steer' | 'followUp' = 'steer') {
     isFollowingBottom = true;
-    void store.submitInput(text);
+    void store.submitInput(text, queueMode);
+  }
+
+  function jumpToEditStep(stepId: string) {
+    // Expand the work group containing `stepId` and scroll it into view.
+    for (const row of timelineRows) {
+      if (row.rowKind === 'work' && row.steps.some((s) => s.id === stepId)) {
+        workOverrides = { ...workOverrides, [row.id]: true };
+        break;
+      }
+    }
+    void tick().then(() => {
+      const target = document.querySelector(`[data-step-id="${CSS.escape(stepId)}"]`);
+      target?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
   }
 
   function handleReusePrompt(text: string) {
@@ -315,34 +345,98 @@
 <div
   class="app-shell"
   data-sidebar-collapsed={store.sidebarCollapsed}
+  data-has-rail={store.sidebarCollapsed && store.projects.length > 1}
   data-vv-pinned={vvPinned}
   style:--shell-height={shellHeight ?? undefined}
   style:--shell-top={shellTop ?? undefined}
 >
+  {#if store.sidebarCollapsed && store.projects.length > 1}
+    <nav class="collapsed-project-rail desktop-only" aria-label="Projects">
+      <button
+        type="button"
+        class="rail-pill"
+        onclick={() => {
+          void store.startQuickWork();
+          composerRef?.focusInput();
+        }}
+        title="Quick work (Scratch)"
+        aria-label="Quick work in Scratch"
+      >
+        <Icon name="sparkles" size={14} />
+      </button>
+      <span class="rail-divider" aria-hidden="true"></span>
+      {#each store.projects.filter((p) => !p.is_scratch && p.id !== SCRATCH_PROJECT_ID) as proj (proj.id)}
+        {@const active = proj.id === store.activeProjectId}
+        <button
+          type="button"
+          class="rail-pill"
+          data-active={active}
+          onclick={() => {
+            void store.startNewThreadInProject(proj.id);
+          }}
+          title={proj.name}
+          aria-label="Switch to {proj.name}"
+        >
+          <span>{makeMonogram(proj.name)}</span>
+        </button>
+      {/each}
+      {#if store.hubEnabled}
+        <button
+          type="button"
+          class="rail-pill muted"
+          onclick={() => {
+            addProjectDialogOpen = true;
+          }}
+          title="Add project"
+          aria-label="Add project workspace"
+        >
+          <Icon name="plus" size={14} />
+        </button>
+      {/if}
+    </nav>
+  {/if}
+
   <aside
     class="desktop-sidebar"
     data-slot="sidebar"
-    aria-label="Sessions"
+    aria-label="Projects and threads"
     aria-hidden={store.sidebarCollapsed}
   >
     <SidebarRail
       idPrefix="desktop"
-      sessions={store.sessions}
+      projects={store.projects}
+      hubEnabled={store.hubEnabled}
+      activeProjectId={store.activeProjectId}
       activeThreadId={store.threadId}
-      isRunning={store.isRunning}
+      projectSessions={store.projectSessions}
+      collapsedProjects={store.collapsedProjects}
+      showArchived={store.showArchived}
       loading={store.sessionsLoading}
-      disabled={store.isRunning}
-      workspaceName={store.workspaceName}
-      gitBranch={store.gitBranch}
-      agentName={store.agentName}
       authRequired={store.authRequired}
       {connectionState}
-      onNew={() => {
-        store.newSession();
+      getThreadStatus={(pid, tid) => store.getThreadStatus(pid, tid)}
+      isThreadUnread={(pid, tid) => store.isThreadUnread(pid, tid)}
+      onQuickWork={() => {
+        void store.startQuickWork();
         composerRef?.focusInput();
       }}
-      onSelect={(id) => void store.openSession(id)}
-      onDelete={(id) => void store.removeSession(id)}
+      onNewThreadInProject={(pid) => {
+        void store.startNewThreadInProject(pid);
+        composerRef?.focusInput();
+      }}
+      onSelectThread={(pid, sid) => void store.openSession(sid, pid)}
+      onRenameSession={(pid, sid, title) => void store.renameSession(sid, title, pid)}
+      onTogglePin={(pid, sid) => void store.togglePinSession(sid, pid)}
+      onToggleArchive={(pid, sid) => void store.toggleArchiveSession(sid, pid)}
+      onDeleteSession={(pid, sid) => void store.removeSession(sid, pid)}
+      onToggleProject={(pid) => store.toggleProjectExpanded(pid)}
+      onAddProject={() => {
+        addProjectDialogOpen = true;
+      }}
+      onRemoveProject={(pid) => void store.removeProjectWorkspace(pid)}
+      onToggleShowArchived={() => {
+        store.showArchived = !store.showArchived;
+      }}
       onSearch={(q) => void store.refreshSessions(q)}
       onOpenSettings={() => {
         settingsDialogOpen = true;
@@ -351,12 +445,19 @@
     />
   </aside>
 
+  <div class="workspace-body">
   <div class="workspace-column" data-workspace-area="conversation">
     <ChatHeader
       title={activeTitle}
       workspaceName={store.workspaceName}
+      isScratch={isActiveScratch}
       gitBranch={store.gitBranch}
+      worktreePath={store.activeWorktreePath}
       sidebarCollapsed={store.sidebarCollapsed}
+      attentionCount={store.totalAttentionCount}
+      runningCount={store.totalRunningCount}
+      {changedFileCount}
+      filesDrawerOpen={store.filesDrawerOpen}
       {hasMessages}
       {hasWorkGroups}
       {allWorkExpanded}
@@ -367,6 +468,10 @@
       onToggleDesktopSidebar={() => store.toggleSidebar()}
       onOpenPalette={openPalette}
       onFork={() => void store.createFork()}
+      onToggleFilesDrawer={() => {
+        store.filesDrawerOpen = !store.filesDrawerOpen;
+      }}
+      onIsolateWorktree={() => void store.isolateActiveThreadWorktree()}
       onToggleAllWork={toggleAllWork}
       onOpenSettings={() => {
         settingsDialogOpen = true;
@@ -547,19 +652,36 @@
         contextWindow={store.contextWindow}
         interrupts={store.pendingInterrupts}
         askUser={store.pendingAskUser}
+        queue={store.activeQueue}
         onDraftChange={(next) => {
           store.composerDraft = next;
         }}
         onSubmit={handleSubmitPrompt}
-        onCancel={() => store.cancelRun()}
+        onCancel={() => void store.cancelRun()}
         onOpenModelPicker={openModelPicker}
         onSetReasoningEffort={(effort) => store.setReasoningEffort(effort)}
+        onCycleReasoningEffort={() => void store.cycleReasoningEffort()}
         onSetPermissionMode={(mode) => store.setPermissionMode(mode)}
+        onEditQueueItem={(entryId, text, kind) => void store.editQueueItem(entryId, text, kind)}
+        onRemoveQueueItem={(entryId) => void store.removeQueueItem(entryId)}
+        onWithdrawLastQueueItem={() => void store.withdrawLastQueueItem()}
         onInterruptDecision={(decs) => void store.submitInterruptDecisions(decs)}
         onAskUserSubmit={(reqId, ans, cust, cancelled) =>
           void store.answerAskUser(reqId, ans, cust, cancelled)}
       />
     </footer>
+  </div>
+
+  <FilesDrawer
+    open={store.filesDrawerOpen}
+    edits={cumulativeEdits}
+    branch={store.gitBranch}
+    worktreePath={store.activeWorktreePath}
+    onClose={() => {
+      store.filesDrawerOpen = false;
+    }}
+    onSelectStep={jumpToEditStep}
+  />
   </div>
 </div>
 
@@ -567,34 +689,53 @@
 <dialog
   bind:this={mobileDrawerEl}
   class="drawer-dialog"
-  closedby="any"
-  aria-label="Sessions drawer"
+  {...{ closedby: 'any' } as Record<string, string>}
+  aria-label="Projects and threads drawer"
   onclose={() => {
     if (mobileDrawerEl) mobileDrawerEl.returnValue = '';
   }}
 >
   <SidebarRail
     idPrefix="mobile"
-    sessions={store.sessions}
+    projects={store.projects}
+    hubEnabled={store.hubEnabled}
+    activeProjectId={store.activeProjectId}
     activeThreadId={store.threadId}
-    isRunning={store.isRunning}
+    projectSessions={store.projectSessions}
+    collapsedProjects={store.collapsedProjects}
+    showArchived={store.showArchived}
     loading={store.sessionsLoading}
-    disabled={store.isRunning}
-    workspaceName={store.workspaceName}
-    gitBranch={store.gitBranch}
-    agentName={store.agentName}
     authRequired={store.authRequired}
     {connectionState}
-    onNew={() => {
-      store.newSession();
+    getThreadStatus={(pid, tid) => store.getThreadStatus(pid, tid)}
+    isThreadUnread={(pid, tid) => store.isThreadUnread(pid, tid)}
+    onQuickWork={() => {
+      void store.startQuickWork();
       closeMobileDrawer();
       composerRef?.focusInput();
     }}
-    onSelect={(id) => {
-      void store.openSession(id);
+    onNewThreadInProject={(pid) => {
+      void store.startNewThreadInProject(pid);
+      closeMobileDrawer();
+      composerRef?.focusInput();
+    }}
+    onSelectThread={(pid, sid) => {
+      void store.openSession(sid, pid);
       closeMobileDrawer();
     }}
-    onDelete={(id) => void store.removeSession(id)}
+    onRenameSession={(pid, sid, title) => void store.renameSession(sid, title, pid)}
+    onTogglePin={(pid, sid) => void store.togglePinSession(sid, pid)}
+    onToggleArchive={(pid, sid) => void store.toggleArchiveSession(sid, pid)}
+    onDeleteSession={(pid, sid) => void store.removeSession(sid, pid)}
+    onToggleProject={(pid) => store.toggleProjectExpanded(pid)}
+    onAddProject={() => {
+      closeMobileDrawer();
+      addProjectDialogOpen = true;
+    }}
+    onRemoveProject={(pid) => void store.removeProjectWorkspace(pid)}
+    onToggleShowArchived={() => {
+      store.showArchived = !store.showArchived;
+    }}
     onSearch={(q) => void store.refreshSessions(q)}
     onOpenSettings={() => {
       closeMobileDrawer();
@@ -606,7 +747,12 @@
 
 <CommandPalette
   open={paletteOpen}
-  sessions={store.sessions}
+  hubEnabled={store.hubEnabled}
+  projects={store.projects}
+  projectSessions={store.projectSessions}
+  activeProjectId={store.activeProjectId}
+  attentionThreads={store.attentionThreads}
+  runningThreads={store.runningThreads}
   models={store.models}
   activeModel={store.modelLabel}
   activeModelDisplayName={store.modelDisplayName}
@@ -614,18 +760,36 @@
   permissionMode={store.permissionMode}
   commands={store.commands}
   sidebarCollapsed={store.sidebarCollapsed}
+  filesDrawerOpen={store.filesDrawerOpen}
   {allWorkExpanded}
   {hasMessages}
   isRunning={store.isRunning}
   onClose={() => {
     paletteOpen = false;
   }}
+  onQuickWork={(prompt) => {
+    void store.startQuickWork(prompt);
+    composerRef?.focusInput();
+  }}
   onNewSession={() => {
     store.newSession();
     composerRef?.focusInput();
   }}
+  onNewThreadInProject={(pid) => {
+    void store.startNewThreadInProject(pid);
+    composerRef?.focusInput();
+  }}
+  onAddProject={() => {
+    addProjectDialogOpen = true;
+  }}
   onForkSession={() => void store.createFork()}
-  onSelectSession={(id) => void store.openSession(id)}
+  onCompactThread={() => void store.compactActiveThread()}
+  onExportThread={(fmt) => void store.exportActiveThread(fmt)}
+  onIsolateWorktree={() => void store.isolateActiveThreadWorktree()}
+  onToggleFilesDrawer={() => {
+    store.filesDrawerOpen = !store.filesDrawerOpen;
+  }}
+  onSelectSession={(pid, id) => void store.openSession(id, pid)}
   onSelectModel={(ref) => void store.selectModel(ref)}
   onSetReasoningEffort={(effort) => void store.setReasoningEffort(effort)}
   onSetPermissionMode={(mode) => void store.setPermissionMode(mode)}
@@ -638,6 +802,15 @@
     settingsDialogOpen = true;
   }}
   onOpenModelDialog={openModelPicker}
+/>
+
+<AddProjectDialog
+  open={addProjectDialogOpen}
+  onClose={() => {
+    addProjectDialogOpen = false;
+  }}
+  onBrowse={(path) => store.browseFsDirs(path)}
+  onAdd={(path, name, agent) => store.addProjectWorkspace(path, name, agent)}
 />
 
 <ModelDialog
@@ -942,5 +1115,54 @@
 
   .toast-close {
     flex-shrink: 0;
+  }
+
+  .collapsed-project-rail {
+    display: none;
+  }
+
+  @media (min-width: 60rem) {
+    .collapsed-project-rail {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: var(--sp-1h);
+      padding-block: var(--sp-2h);
+      background: var(--sidebar);
+      border-inline-end: 1px solid var(--border-faint);
+    }
+  }
+
+  .rail-pill {
+    inline-size: 2rem;
+    block-size: 2rem;
+    border-radius: var(--r-md);
+    border: 1px solid var(--border-faint);
+    background: var(--surface);
+    color: var(--text-muted);
+    font-size: 0.7rem;
+    font-weight: 600;
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+  }
+
+  .rail-pill:hover,
+  .rail-pill[data-active='true'] {
+    background: var(--accent-surface);
+    border-color: var(--accent-border);
+    color: var(--accent-text);
+  }
+
+  .rail-pill.muted {
+    background: transparent;
+    border-style: dashed;
+  }
+
+  .rail-divider {
+    inline-size: 1.25rem;
+    block-size: 1px;
+    background: var(--border-faint);
+    margin-block: 2px;
   }
 </style>

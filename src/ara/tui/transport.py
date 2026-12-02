@@ -179,8 +179,30 @@ class InProcessAGUITransport:
     def permission_mode(self) -> PermissionMode:
         return self.runtime.permission_mode
 
+    @property
+    def is_read_only_agent(self) -> bool:
+        return bool(getattr(self.runtime, "_is_read_only_agent", False))
+
     def set_permission_mode(self, mode: PermissionMode) -> None:
         self.runtime.set_permission_mode(mode)
+
+    async def enqueue_prompt(self, text: str, *, kind: str = "steer") -> Any:
+        k = "steer" if kind == "steer" else "followUp"
+        return self.runtime.enqueue_prompt(self.runtime.thread_id, text, kind=k)  # type: ignore[arg-type]
+
+    def pop_next_queued(self) -> str | None:
+        entry = self.runtime._pop_next_queued_prompt(self.runtime.thread_id)
+        return entry.text if entry is not None else None
+
+    async def list_turns(self) -> list[Any]:
+        return self.runtime.list_turns(self.runtime.thread_id)
+
+    async def compact(self, *, focus: str | None = None) -> tuple[Any, MessagesSnapshotEvent]:
+        return await self.runtime.compact_thread(self.runtime.thread_id, focus=focus)
+
+    async def export_transcript(self, *, fmt: str = "html") -> tuple[str, str, str]:
+        f = "jsonl" if fmt == "jsonl" else "html"
+        return self.runtime.export_thread(self.runtime.thread_id, fmt=f)  # type: ignore[arg-type]
 
     def set_reasoning_effort(self, effort: str | bool | None) -> str | None:
         return self.runtime.set_reasoning_effort(effort)
@@ -241,9 +263,9 @@ class InProcessAGUITransport:
         )
 
     async def fork_session(
-        self, *, title: str | None = None
+        self, *, title: str | None = None, turn_index: int | None = None
     ) -> tuple[SessionSummary, MessagesSnapshotEvent]:
-        return self.runtime.fork_session(title=title)
+        return self.runtime.fork_session(title=title, turn_index=turn_index)
 
     async def delete_session(self, session_id: str) -> bool:
         return self.runtime.delete_session(session_id)
@@ -553,11 +575,13 @@ class HttpAGUITransport:
         return sessions[:limit]
 
     async def fork_session(
-        self, *, title: str | None = None
+        self, *, title: str | None = None, turn_index: int | None = None
     ) -> tuple[SessionSummary, MessagesSnapshotEvent]:
         payload: dict[str, Any] = {"session_id": self._thread_id}
         if title:
             payload["title"] = title
+        if turn_index is not None:
+            payload["turn_index"] = turn_index
         body = TypeAdapter(dict[str, Any]).dump_json(payload).decode("utf-8")
         headers = {"Content-Type": "application/json", **self._headers}
         inject_trace_headers(headers)
@@ -627,6 +651,72 @@ class HttpAGUITransport:
         if not sessions:
             return None
         return await self.resume_session(sessions[0].session_id)
+
+    async def enqueue_prompt(self, text: str, *, kind: str = "steer") -> Any:
+        encoded = quote(self._thread_id, safe="")
+        payload = {"text": text, "kind": "steer" if kind == "steer" else "followUp"}
+        body = TypeAdapter(dict[str, Any]).dump_json(payload).decode("utf-8")
+        headers = {"Content-Type": "application/json", **self._headers}
+        inject_trace_headers(headers)
+        resp = await self._client.post(
+            urljoin(self._base_url, f"threads/{encoded}/queue"),
+            content=body,
+            headers=headers,
+        )
+        if resp.status_code not in (200, 201):
+            raise ValueError(f"Remote queue failed (HTTP {resp.status_code}): {resp.text}")
+        return resp.json().get("entry")
+
+    async def list_turns(self) -> list[Any]:
+        from ara.core.sessions import TurnNode
+
+        encoded = quote(self._thread_id, safe="")
+        resp = await self._client.get(
+            urljoin(self._base_url, f"threads/{encoded}/turns"),
+            headers=self._headers,
+        )
+        if resp.status_code != 200:
+            return []
+        data = resp.json()
+        raw_turns = data.get("turns") if isinstance(data, dict) else []
+        return [TurnNode.model_validate(t) for t in raw_turns or ()]
+
+    async def compact(self, *, focus: str | None = None) -> tuple[Any, MessagesSnapshotEvent]:
+        from ara.core.session import CompactResult
+
+        encoded = quote(self._thread_id, safe="")
+        payload = {"focus": focus} if focus else {}
+        body = TypeAdapter(dict[str, Any]).dump_json(payload).decode("utf-8")
+        headers = {"Content-Type": "application/json", **self._headers}
+        inject_trace_headers(headers)
+        resp = await self._client.post(
+            urljoin(self._base_url, f"threads/{encoded}/compact"),
+            content=body,
+            headers=headers,
+        )
+        if resp.status_code != 200:
+            raise ValueError(f"Remote compact failed (HTTP {resp.status_code}): {resp.text}")
+        data = resp.json()
+        res = CompactResult.model_validate(data["result"])
+        snap = MessagesSnapshotEvent.model_validate(data["snapshot"])
+        self._messages[:] = list(snap.messages)
+        return res, snap
+
+    async def export_transcript(self, *, fmt: str = "html") -> tuple[str, str, str]:
+        encoded = quote(self._thread_id, safe="")
+        chosen = "jsonl" if fmt == "jsonl" else "html"
+        resp = await self._client.get(
+            urljoin(self._base_url, f"threads/{encoded}/export?format={chosen}"),
+            headers=self._headers,
+        )
+        if resp.status_code != 200:
+            raise ValueError(f"Remote export failed (HTTP {resp.status_code}): {resp.text}")
+        ext = "jsonl" if chosen == "jsonl" else "html"
+        return (
+            resp.text,
+            resp.headers.get("content-type", "text/html; charset=utf-8"),
+            f"ara-{self._thread_id[:12]}.{ext}",
+        )
 
     def reset(self) -> None:
         self._messages.clear()

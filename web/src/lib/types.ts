@@ -4,6 +4,7 @@ export type ThemeChoice = 'system' | 'light' | 'dark';
 export type PresetChoice = 't3-slate' | 'omarchy' | 'paper';
 export type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export type PermissionMode = 'auto' | 'full' | 'read-only';
+export type ThreadStatus = 'idle' | 'running' | 'needs_approval' | 'needs_answer' | 'error';
 
 export interface StatusChip {
   id: string;
@@ -25,6 +26,21 @@ export interface PluginSummary {
   has_capability?: boolean;
 }
 
+export interface ProjectInfo {
+  id: string;
+  name: string;
+  path: string;
+  agent: string;
+  is_scratch: boolean;
+  is_primary: boolean;
+  color: string;
+  git_branch?: string | null;
+  baseUrl: string;
+  workerStatus: 'in-process' | 'running' | 'stopped';
+  added_at?: number;
+  last_opened_at?: number;
+}
+
 export interface HealthResponse {
   status: string;
   threadId: string;
@@ -34,6 +50,8 @@ export interface HealthResponse {
   contextWindow: number | null;
   permissionMode: PermissionMode;
   activeThreads?: string[];
+  threadStatuses?: Record<string, ThreadStatus>;
+  lastSeq?: number;
   workspaceName?: string | null;
   workspaceDir?: string | null;
   agentName?: string | null;
@@ -41,6 +59,9 @@ export interface HealthResponse {
   plugins: PluginSummary[];
   commands: CommandSpec[];
   statusChips: StatusChip[];
+  hubEnabled?: boolean;
+  primaryProjectId?: string;
+  projects?: ProjectInfo[];
 }
 
 export interface ModelChoice {
@@ -62,7 +83,54 @@ export interface SessionSummary {
   created_at: string;
   updated_at: string;
   message_count: number;
+  pinned?: boolean;
+  archived?: boolean;
   parent_session_id?: string | null;
+  parent_turn_index?: number | null;
+  project_id?: string | null;
+  worktree_path?: string | null;
+  branch?: string | null;
+}
+
+export interface QueuedPrompt {
+  id: string;
+  text: string;
+  kind: 'steer' | 'followUp';
+  attachments: string[];
+  created_at: number;
+}
+
+export interface ThreadSnapshotResponse {
+  threadId: string;
+  status: ThreadStatus;
+  activeRunId?: string | null;
+  lastSeq: number;
+  summary: SessionSummary | null;
+  snapshot: AGUIEvent;
+  liveEvents: AGUIEvent[];
+  pendingInterrupts: Array<Record<string, unknown>>;
+  pendingAskUser: AskUserPrompt | null;
+  queue: QueuedPrompt[];
+  model?: string | null;
+  modelDisplayName?: string | null;
+  reasoningEffort?: ReasoningEffort | null;
+  permissionMode?: PermissionMode;
+  contextWindow?: number | null;
+  worktreePath?: string | null;
+  branch?: string | null;
+}
+
+export interface DirectoryEntry {
+  name: string;
+  path: string;
+  isGit: boolean;
+}
+
+export interface DirectoryListing {
+  path: string;
+  parent: string | null;
+  isGit: boolean;
+  entries: DirectoryEntry[];
 }
 
 export interface UsageTotals {
@@ -181,5 +249,8 @@ export interface WireMessage {
 
 export interface AGUIEvent {
   type: string;
+  seq?: number;
+  threadId?: string;
+  runId?: string;
   [key: string]: unknown;
 }

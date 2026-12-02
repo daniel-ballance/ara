@@ -107,6 +107,7 @@ class MCPSkillsCapability(AbstractCapability[Any]):
                     files=file_uris,
                 )
             )
+        entries.sort(key=lambda item: (item.name, item.uri))
         self._catalog = entries
         return list(entries)
 

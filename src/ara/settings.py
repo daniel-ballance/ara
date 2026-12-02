@@ -431,6 +431,11 @@ def load_dotenv_into_environ() -> Path | None:
     return None
 
 
+def user_config_dir() -> Path:
+    """Return the per-user Ara config directory (`ARA_CONFIG_DIR` -> `$XDG_CONFIG_HOME/ara` -> `~/.config/ara`)."""
+    return _HostEnvSettings().resolved_config_dir
+
+
 def get_settings() -> AraSettings:
     """Load current `AraSettings` from env, `.env`, and layered TOML config."""
     return AraSettings()

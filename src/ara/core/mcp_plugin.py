@@ -517,7 +517,7 @@ class _MCPCapability(AbstractCapability[Any]):
     def get_instructions(self) -> Any:
         def _build(_ctx: Any) -> str | None:
             blocks: list[str] = []
-            for conn in self.plugin._connections.values():
+            for _server_name, conn in sorted(self.plugin._connections.items()):
                 if conn.skills_cap is not None:
                     inst_fn = conn.skills_cap.get_instructions()
                     text = inst_fn(_ctx) if callable(inst_fn) else inst_fn

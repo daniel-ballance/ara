@@ -42,6 +42,13 @@ class SessionSummary(BaseModel):
     reasoning_effort: str | None = None
     title: str = ""
     message_count: int = 0
+    pinned: bool = False
+    archived: bool = False
+    parent_session_id: str | None = None
+    parent_turn_index: int | None = None
+    project_id: str | None = None
+    worktree_path: str | None = None
+    branch: str | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
@@ -87,6 +94,13 @@ class SessionStore:
         messages: Sequence[ModelMessage],
         reasoning_effort: str | None = None,
         title: str | None = None,
+        pinned: bool | None = None,
+        archived: bool | None = None,
+        parent_session_id: str | None = None,
+        parent_turn_index: int | None = None,
+        project_id: str | None = None,
+        worktree_path: str | None = None,
+        branch: str | None = None,
     ) -> SessionSummary:
         """Atomically persist `messages` and return the updated `SessionSummary`."""
         from pydantic_ai.messages import ModelMessagesTypeAdapter
@@ -116,6 +130,31 @@ class SessionStore:
             reasoning_effort=reasoning_effort,
             title=resolved_title,
             message_count=len(messages),
+            pinned=pinned if pinned is not None else (existing.pinned if existing else False),
+            archived=(
+                archived if archived is not None else (existing.archived if existing else False)
+            ),
+            parent_session_id=(
+                parent_session_id
+                if parent_session_id is not None
+                else (existing.parent_session_id if existing else None)
+            ),
+            parent_turn_index=(
+                parent_turn_index
+                if parent_turn_index is not None
+                else (existing.parent_turn_index if existing else None)
+            ),
+            project_id=(
+                project_id
+                if project_id is not None
+                else (existing.project_id if existing else None)
+            ),
+            worktree_path=(
+                worktree_path
+                if worktree_path is not None
+                else (existing.worktree_path if existing else None)
+            ),
+            branch=branch if branch is not None else (existing.branch if existing else None),
             created_at=created_at,
             updated_at=now,
         )
@@ -141,8 +180,15 @@ class SessionStore:
             raise
         return summary
 
-    def load(self, session_id: str) -> tuple[SessionSummary, list[ModelMessage]]:
-        """Load one session by exact ID or unambiguous ID prefix (sanitizing dangling tool calls)."""
+    def load(
+        self, session_id: str, *, sanitize: bool = True
+    ) -> tuple[SessionSummary, list[ModelMessage]]:
+        """Load one session by exact ID or unambiguous ID prefix.
+
+        When `sanitize=True` (default), dangling open tool calls are closed with
+        cancelled `ToolReturnPart`s. Pass `sanitize=False` when hydrating a
+        paused run that is about to resume pending `DeferredToolRequests`.
+        """
         from pydantic_ai.messages import ModelMessagesTypeAdapter
 
         target = self._resolve_path(session_id)
@@ -155,13 +201,63 @@ class SessionStore:
             payload = from_json(lines[1])
             if isinstance(payload, dict) and isinstance(payload.get("messages"), list):
                 messages = list(ModelMessagesTypeAdapter.validate_python(payload["messages"]))
-        return meta, sanitize_resumed_messages(messages)
+        return meta, (sanitize_resumed_messages(messages) if sanitize else messages)
+
+    def update_meta(
+        self,
+        session_id: str,
+        *,
+        title: str | None = None,
+        pinned: bool | None = None,
+        archived: bool | None = None,
+        worktree_path: str | None = None,
+        branch: str | None = None,
+        exact: bool = True,
+    ) -> SessionSummary:
+        """Atomically update session metadata fields without touching messages."""
+        target = self._path_for(session_id) if exact else self._resolve_path(session_id)
+        if not target.is_file():
+            raise FileNotFoundError(f"Session not found: {session_id}")
+        lines = target.read_text(encoding="utf-8").splitlines()
+        if not lines:
+            raise ValueError(f"Session file is empty: {target}")
+        meta = _SessionMetaRecord.model_validate_json(lines[0]).summary
+        updates: dict[str, Any] = {}
+        if title is not None:
+            updates["title"] = title.strip()
+        if pinned is not None:
+            updates["pinned"] = pinned
+        if archived is not None:
+            updates["archived"] = archived
+        if worktree_path is not None:
+            updates["worktree_path"] = worktree_path
+        if branch is not None:
+            updates["branch"] = branch
+        if not updates:
+            return meta
+        updated = meta.model_copy(update=updates)
+        meta_line = _SessionMetaRecord(summary=updated).model_dump_json()
+        body = "\n".join([meta_line, *lines[1:]]) + "\n"
+        tmp_path = target.with_suffix(f".{uuid4().hex[:8]}.tmp")
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(body)
+            os.replace(tmp_path, target)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        return updated
 
     def list(
         self,
         *,
         workspace_dir: Path | None = None,
         query: str | None = None,
+        include_archived: bool = True,
         limit: int = 50,
     ) -> list[SessionSummary]:
         """List saved sessions newest-first, optionally filtered by workspace or text query."""
@@ -175,6 +271,8 @@ class SessionStore:
         for path in directory.glob("*.jsonl"):
             meta = self._read_meta(path)
             if meta is None:
+                continue
+            if not include_archived and meta.archived:
                 continue
             if want_workspace is not None and meta.workspace_dir != want_workspace:
                 continue
@@ -207,8 +305,11 @@ class SessionStore:
             workspace_dir=Path(source_meta.workspace_dir),
             agent_name=source_meta.agent_name,
             model=source_meta.model,
+            reasoning_effort=source_meta.reasoning_effort,
             messages=messages,
             title=fork_title,
+            parent_session_id=source_meta.session_id,
+            project_id=source_meta.project_id,
         )
         return summary, messages
 
@@ -407,3 +508,155 @@ def messages_to_agui_snapshot(messages: Sequence[ModelMessage]) -> MessagesSnaps
                 )
 
     return MessagesSnapshotEvent(messages=agui_messages)
+
+
+class TurnNode(BaseModel):
+    """Summary of one user turn inside a conversation (for `/tree` and turn-level fork)."""
+
+    turn_index: int
+    message_index: int
+    preview: str
+
+
+def list_user_turns(messages: Sequence[ModelMessage]) -> list[TurnNode]:
+    """Enumerate user prompt turns in `messages` for `/tree` navigation & branching."""
+    from pydantic_ai.messages import ModelRequest, UserPromptPart
+
+    turns: list[TurnNode] = []
+    for msg_idx, msg in enumerate(messages):
+        if not isinstance(msg, ModelRequest):
+            continue
+        texts: list[str] = []
+        for part in msg.parts:
+            if isinstance(part, UserPromptPart):
+                if isinstance(part.content, str):
+                    texts.append(part.content)
+                else:
+                    texts.append(" ".join(str(x) for x in part.content if isinstance(x, str)))
+        joined = " ".join(" ".join(texts).split()).strip()
+        if joined:
+            turns.append(
+                TurnNode(
+                    turn_index=len(turns),
+                    message_index=msg_idx,
+                    preview=joined[:120],
+                )
+            )
+    return turns
+
+
+def slice_messages_through_turn(
+    messages: Sequence[ModelMessage], turn_index: int
+) -> list[ModelMessage]:
+    """Return `messages` truncated cleanly through the end of `turn_index` (inclusive)."""
+    turns = list_user_turns(messages)
+    if not turns:
+        return list(messages)
+    if turn_index < 0 or turn_index >= len(turns):
+        raise ValueError(f"Turn index {turn_index} out of range (0..{len(turns) - 1}).")
+    if turn_index + 1 < len(turns):
+        end_idx = turns[turn_index + 1].message_index
+        sliced = list(messages[:end_idx])
+    else:
+        sliced = list(messages)
+    return sanitize_resumed_messages(sliced)
+
+
+def export_session_html(summary: SessionSummary, messages: Sequence[ModelMessage]) -> str:
+    """Render a self-contained HTML transcript (light/dark via `prefers-color-scheme`)."""
+    import html as _html
+
+    from pydantic_ai.messages import (
+        ModelRequest,
+        ModelResponse,
+        TextPart,
+        ThinkingPart,
+        ToolCallPart,
+        ToolReturnPart,
+        UserPromptPart,
+    )
+
+    blocks: list[str] = []
+    for msg in messages:
+        if isinstance(msg, ModelRequest):
+            for part in msg.parts:
+                if isinstance(part, UserPromptPart):
+                    body = (
+                        part.content
+                        if isinstance(part.content, str)
+                        else "\n".join(str(x) for x in part.content)
+                    )
+                    blocks.append(
+                        f'<article class="msg user"><header>User</header>'
+                        f"<pre>{_html.escape(body)}</pre></article>"
+                    )
+                elif isinstance(part, ToolReturnPart):
+                    content = (
+                        part.content
+                        if isinstance(part.content, str)
+                        else to_json(part.content).decode("utf-8")
+                    )
+                    blocks.append(
+                        f'<details class="tool-return"><summary>Tool result · '
+                        f"{_html.escape(part.tool_name)}</summary>"
+                        f"<pre>{_html.escape(content[:8000])}</pre></details>"
+                    )
+        elif isinstance(msg, ModelResponse):
+            for part in msg.parts:
+                if isinstance(part, ThinkingPart) and part.content:
+                    blocks.append(
+                        f'<details class="thinking"><summary>Reasoning</summary>'
+                        f"<pre>{_html.escape(part.content)}</pre></details>"
+                    )
+                elif isinstance(part, ToolCallPart):
+                    args_str = part.args_as_json_str()
+                    blocks.append(
+                        f'<details class="tool-call"><summary>Tool call · '
+                        f"{_html.escape(part.tool_name)}</summary>"
+                        f"<pre>{_html.escape(args_str[:4000])}</pre></details>"
+                    )
+                elif isinstance(part, TextPart) and part.content:
+                    blocks.append(
+                        f'<article class="msg assistant"><header>Assistant</header>'
+                        f"<pre>{_html.escape(part.content)}</pre></article>"
+                    )
+
+    title = _html.escape(summary.title or f"Ara Session {summary.session_id[:8]}")
+    meta_bits = " · ".join(
+        bit
+        for bit in (
+            summary.model,
+            summary.agent_name,
+            summary.branch,
+            f"{summary.message_count} messages",
+        )
+        if bit
+    )
+    body_html = "\n".join(blocks) or "<p>Empty session.</p>"
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>{title}</title>
+<style>
+  :root {{ color-scheme: light dark; --bg: #0f1115; --fg: #e7e9ee; --muted: #8b949e; --card: #171a21; --border: #2a2f3a; --user: #1e2636; }}
+  @media (prefers-color-scheme: light) {{ :root {{ --bg: #f8f9fb; --fg: #14171f; --muted: #5c6472; --card: #ffffff; --border: #d8dee9; --user: #eef3ff; }} }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin: 0 auto; max-width: 56rem; padding: 2rem 1.25rem; background: var(--bg); color: var(--fg); font: 14px/1.55 ui-sans-serif, system-ui, sans-serif; }}
+  header.doc {{ border-bottom: 1px solid var(--border); padding-bottom: 1rem; margin-bottom: 1.5rem; }}
+  header.doc h1 {{ margin: 0 0 .35rem; font-size: 1.25rem; }}
+  header.doc p {{ margin: 0; color: var(--muted); font-size: 0.85rem; }}
+  article.msg, details {{ background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: .85rem 1rem; margin: .75rem 0; }}
+  article.msg.user {{ background: var(--user); }}
+  article.msg header {{ font-size: 0.72rem; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin-bottom: .4rem; }}
+  summary {{ cursor: pointer; color: var(--muted); font-size: 0.82rem; font-weight: 600; }}
+  pre {{ margin: .35rem 0 0; white-space: pre-wrap; word-break: break-word; font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }}
+</style>
+</head>
+<body>
+<header class="doc"><h1>{title}</h1><p>{_html.escape(meta_bits)}</p></header>
+<main>{body_html}</main>
+</body>
+</html>
+"""

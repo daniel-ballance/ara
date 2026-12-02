@@ -383,6 +383,17 @@
     .app-shell[data-sidebar-collapsed='true'] {
       --sidebar-track: 0px;
     }
+
+    .app-shell[data-has-rail='true'] {
+      grid-template-columns: 3rem 0px minmax(0, 1fr);
+    }
+  }
+
+  .workspace-body {
+    display: flex;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow: hidden;
   }
 
   .desktop-sidebar {
@@ -407,6 +418,7 @@
   }
 
   .workspace-column {
+    flex: 1;
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr) auto;

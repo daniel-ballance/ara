@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Literal
 
@@ -13,16 +14,32 @@ from textual.reactive import reactive
 from textual.widgets import Static, TextArea
 
 _SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+_PASTE_FOLD_LINES = 10
+_PASTE_FOLD_CHARS = 1000
+_PASTE_MARKER_RE = re.compile(r"\[Pasted #\d+ \+\d+ lines\]")
 
 ComposerMode = Literal["idle", "running", "approval"]
 
 
 class PromptSubmitted(Message):
-    """Posted when the user presses Enter in the composer."""
+    """Posted when the user presses Enter (`steer`) or Alt+Enter (`followUp`) in the composer."""
 
-    def __init__(self, text: str) -> None:
+    def __init__(self, text: str, *, mode: Literal["steer", "followUp"] = "steer") -> None:
         super().__init__()
         self.text = text
+        self.mode = mode
+
+
+class WithdrawQueuedRequested(Message):
+    """Posted when the user presses Alt+Up to recall the latest queued prompt into the composer."""
+
+
+class CycleEffortRequested(Message):
+    """Posted when the user presses Shift+Tab to cycle reasoning effort."""
+
+
+class OpenExternalEditorRequested(Message):
+    """Posted when the user presses Ctrl+G to edit the current prompt in `$EDITOR`."""
 
 
 class ComposerKeyNavigation(Message):
@@ -76,7 +93,7 @@ class ActivityBar(Horizontal):
         elapsed = int(time.monotonic() - self._started_at)
         dur = f" {elapsed}s" if elapsed >= 1 else ""
         self._left.update(
-            f"[$accent]{_SPINNER_FRAMES[self._frame]}[/] [dim]working{dur} · esc to interrupt[/dim]"
+            f"[$accent]{_SPINNER_FRAMES[self._frame]}[/] [dim]working{dur} · enter steers · alt+enter queues · esc stops[/dim]"
         )
 
     def _sync_visibility(self) -> None:
@@ -85,7 +102,7 @@ class ActivityBar(Horizontal):
 
 
 class PromptTextArea(TextArea):
-    """Multi-line editor where Enter submits and Ctrl+J / Shift+Enter inserts a newline."""
+    """Multi-line editor supporting Enter/Alt+Enter, paste folding, Shift+Tab, Alt+Up, Ctrl+G."""
 
     def __init__(self, **kwargs: object) -> None:
         super().__init__(
@@ -99,7 +116,22 @@ class PromptTextArea(TextArea):
         self._history: list[str] = []
         self._history_index: int | None = None
         self._draft: str = ""
+        self._pasted_blocks: dict[str, str] = {}
+        self._paste_seq: int = 0
         self.suggestions_open: bool = False
+
+    def expand_text(self, raw: str | None = None) -> str:
+        """Expand any folded `[Pasted #N +M lines]` markers back into their original text."""
+        text = self.text if raw is None else raw
+        if not self._pasted_blocks:
+            return text
+        return _PASTE_MARKER_RE.sub(
+            lambda m: self._pasted_blocks.get(m.group(0), m.group(0)),
+            text,
+        )
+
+    def clear_pasted_blocks(self) -> None:
+        self._pasted_blocks.clear()
 
     def record_history(self, text: str) -> None:
         stripped = text.strip()
@@ -110,6 +142,17 @@ class PromptTextArea(TextArea):
         self._history_index = None
         self._draft = ""
 
+    def _on_paste(self, event: events.Paste) -> None:
+        pasted = event.text or ""
+        line_count = len(pasted.splitlines())
+        if line_count >= _PASTE_FOLD_LINES or len(pasted) >= _PASTE_FOLD_CHARS:
+            event.prevent_default()
+            event.stop()
+            self._paste_seq += 1
+            marker = f"[Pasted #{self._paste_seq} +{max(1, line_count)} lines]"
+            self._pasted_blocks[marker] = pasted
+            self.insert(marker)
+
     async def _on_key(self, event: events.Key) -> None:
         if self.suggestions_open and event.key in ("up", "down", "tab", "enter", "escape"):
             event.prevent_default()
@@ -117,14 +160,36 @@ class PromptTextArea(TextArea):
             self.post_message(ComposerKeyNavigation(event.key))  # type: ignore[arg-type]
             return
 
-        if event.key == "enter":
+        if event.key == "shift+tab":
             event.prevent_default()
             event.stop()
-            text = self.text.strip()
-            if text:
-                self.record_history(text)
+            self.post_message(CycleEffortRequested())
+            return
+
+        if event.key == "ctrl+g":
+            event.prevent_default()
+            event.stop()
+            self.post_message(OpenExternalEditorRequested())
+            return
+
+        if event.key == "alt+up":
+            event.prevent_default()
+            event.stop()
+            self.post_message(WithdrawQueuedRequested())
+            return
+
+        if event.key in ("enter", "alt+enter"):
+            event.prevent_default()
+            event.stop()
+            expanded = self.expand_text().strip()
+            if expanded:
+                self.record_history(expanded)
                 self.clear()
-                self.post_message(PromptSubmitted(text))
+                self.clear_pasted_blocks()
+                mode: Literal["steer", "followUp"] = (
+                    "followUp" if event.key == "alt+enter" else "steer"
+                )
+                self.post_message(PromptSubmitted(expanded, mode=mode))
             return
 
         if event.key in ("shift+enter", "ctrl+j"):
@@ -179,7 +244,7 @@ class Composer(Horizontal):
         yield self.editor
 
     def set_queue_count(self, count: int) -> None:
-        self.border_title = f" {count} queued " if count > 0 else ""
+        self.border_title = f" {count} queued (Alt+↑ recalls) " if count > 0 else ""
 
     def set_mode(self, mode: ComposerMode, *, permission_mode: str = "auto") -> None:
         self.set_class(mode == "running", "-running")
@@ -188,9 +253,9 @@ class Composer(Horizontal):
         if mode == "approval":
             self.editor.placeholder = "waiting for approval — y / n / r / esc"
         elif mode == "running":
-            self.editor.placeholder = "Queue a follow-up…"
+            self.editor.placeholder = "Enter steers mid-run · Alt+Enter queues follow-up · Alt+↑ recalls"
         else:
-            self.editor.placeholder = "Ask anything"
+            self.editor.placeholder = "Ask anything (!cmd runs shell · Shift+Tab effort · Ctrl+G editor)"
 
     def insert_text(self, text: str) -> None:
         self.editor.insert(text)

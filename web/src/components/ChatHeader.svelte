@@ -5,8 +5,14 @@
   interface Props {
     title: string;
     workspaceName: string;
+    isScratch?: boolean;
     gitBranch: string | null;
+    worktreePath?: string | null;
     sidebarCollapsed: boolean;
+    attentionCount?: number;
+    runningCount?: number;
+    changedFileCount?: number;
+    filesDrawerOpen?: boolean;
     hasMessages: boolean;
     hasWorkGroups: boolean;
     allWorkExpanded: boolean;
@@ -17,6 +23,8 @@
     onToggleDesktopSidebar: () => void;
     onOpenPalette: () => void;
     onFork: () => void;
+    onToggleFilesDrawer?: () => void;
+    onIsolateWorktree?: () => void;
     onToggleAllWork: () => void;
     onOpenSettings: () => void;
   }
@@ -24,8 +32,14 @@
   let {
     title,
     workspaceName,
+    isScratch = false,
     gitBranch,
+    worktreePath = null,
     sidebarCollapsed,
+    attentionCount = 0,
+    runningCount = 0,
+    changedFileCount = 0,
+    filesDrawerOpen = false,
     hasMessages,
     hasWorkGroups,
     allWorkExpanded,
@@ -36,51 +50,91 @@
     onToggleDesktopSidebar,
     onOpenPalette,
     onFork,
+    onToggleFilesDrawer,
+    onIsolateWorktree,
     onToggleAllWork,
     onOpenSettings,
   }: Props = $props();
 
-  const monogram = $derived(makeMonogram(workspaceName));
+  const monogram = $derived(isScratch ? '✦' : makeMonogram(workspaceName));
 </script>
 
 <header class="topbar" data-chat-header="">
   <div class="header-left">
     <button
       type="button"
-      class="icon-btn mobile-only"
+      class="icon-btn mobile-only badge-anchor"
       onclick={onOpenMobileDrawer}
-      aria-label="Open sessions"
-      title="Sessions"
+      aria-label="Open projects and threads"
+      title="Projects & threads"
     >
       <Icon name="panel-left" size={17} />
+      {#if attentionCount > 0}
+        <span class="btn-badge attention">{attentionCount}</span>
+      {:else if runningCount > 0}
+        <span class="btn-badge running">{runningCount}</span>
+      {/if}
     </button>
 
     {#if sidebarCollapsed}
       <button
         type="button"
-        class="expand-sidebar-btn desktop-only"
+        class="expand-sidebar-btn desktop-only badge-anchor"
         onclick={onToggleDesktopSidebar}
         aria-label="Expand sidebar"
         title="Expand sidebar (⌘B)"
       >
         <span class="mini-monogram" aria-hidden="true">{monogram}</span>
         <Icon name="panel-left" size={14} />
+        {#if attentionCount > 0}
+          <span class="btn-badge attention">{attentionCount}</span>
+        {/if}
       </button>
     {/if}
 
     <div class="title-cluster">
       <span class="status-dot mobile-dot" data-state={connectionState} aria-hidden="true"></span>
       <h1 class="thread-title">{title}</h1>
-      {#if gitBranch && sidebarCollapsed}
-        <span class="branch-chip desktop-only">
+      {#if isScratch}
+        <span class="scratch-chip desktop-only">Scratch</span>
+      {:else if gitBranch}
+        <button
+          type="button"
+          class="branch-chip desktop-only"
+          data-worktree={Boolean(worktreePath)}
+          disabled={isRunning || Boolean(worktreePath) || !onIsolateWorktree}
+          onclick={() => onIsolateWorktree?.()}
+          title={worktreePath
+            ? `Isolated git worktree: ${worktreePath}`
+            : `Branch ${gitBranch} — click to isolate this thread in its own git worktree`}
+        >
           <Icon name="git-branch" size={12} />
           <span>{gitBranch}</span>
-        </span>
+          {#if worktreePath}
+            <span class="wt-tag">wt</span>
+          {/if}
+        </button>
       {/if}
     </div>
   </div>
 
   <div class="header-right">
+    {#if onToggleFilesDrawer && (changedFileCount > 0 || filesDrawerOpen)}
+      <button
+        type="button"
+        class="files-trigger"
+        data-active={filesDrawerOpen}
+        onclick={onToggleFilesDrawer}
+        aria-label="Toggle changed files drawer"
+        title="Changed files ({changedFileCount})"
+      >
+        <Icon name="file-diff" size={14} />
+        {#if changedFileCount > 0}
+          <span class="files-count">{changedFileCount}</span>
+        {/if}
+      </button>
+    {/if}
+
     {#if hasWorkGroups}
       <button
         type="button"
@@ -139,6 +193,36 @@
     gap: var(--sp-2);
     min-inline-size: 0;
     flex: 1;
+  }
+
+  .badge-anchor {
+    position: relative;
+  }
+
+  .btn-badge {
+    position: absolute;
+    inset-block-start: -3px;
+    inset-inline-end: -4px;
+    min-inline-size: 1rem;
+    block-size: 1rem;
+    padding-inline: 0.25rem;
+    border-radius: var(--r-full);
+    font-family: var(--font-mono);
+    font-size: 0.62rem;
+    font-weight: 700;
+    display: grid;
+    place-items: center;
+    line-height: 1;
+  }
+
+  .btn-badge.attention {
+    background: #f59e0b;
+    color: #111;
+  }
+
+  .btn-badge.running {
+    background: var(--accent);
+    color: var(--accent-contrast, #fff);
   }
 
   .expand-sidebar-btn {
@@ -205,16 +289,45 @@
     text-overflow: ellipsis;
   }
 
+  .scratch-chip {
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    padding: 0.1rem 0.5rem;
+    border-radius: var(--r-full);
+    background: rgba(245, 158, 11, 0.16);
+    color: #f59e0b;
+    flex-shrink: 0;
+  }
+
   .branch-chip {
     align-items: center;
     gap: 4px;
     font-family: var(--font-mono);
     font-size: var(--text-2xs);
     color: var(--text-muted);
-    padding: 0.12rem 0.45rem;
+    padding: 0.12rem 0.5rem;
+    border: 1px solid transparent;
     border-radius: var(--r-full);
     background: var(--wash-hover);
     flex-shrink: 0;
+    cursor: pointer;
+  }
+
+  .branch-chip:not(:disabled):hover {
+    border-color: var(--border);
+    color: var(--text);
+  }
+
+  .branch-chip[data-worktree='true'] {
+    background: var(--accent-surface);
+    color: var(--accent-text);
+    border-color: var(--accent-border);
+  }
+
+  .wt-tag {
+    font-size: 0.6rem;
+    text-transform: uppercase;
+    opacity: 0.85;
   }
 
   .header-right {
@@ -222,6 +335,27 @@
     align-items: center;
     gap: 2px;
     flex-shrink: 0;
+  }
+
+  .files-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    block-size: var(--h-control-sm);
+    padding-inline: var(--sp-2);
+    border-radius: var(--r-sm);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: var(--text-2xs);
+    font-family: var(--font-mono);
+    cursor: pointer;
+  }
+
+  .files-trigger:hover,
+  .files-trigger[data-active='true'] {
+    background: var(--wash-hover);
+    color: var(--text);
   }
 
   .palette-trigger {

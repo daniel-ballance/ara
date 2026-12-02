@@ -1,0 +1,1637 @@
+import {
+  UnauthorizedError,
+  addProject,
+  browseDirectories,
+  cancelThreadRun,
+  compactThread,
+  createThreadWorktree,
+  deleteProject,
+  deleteSession,
+  deleteThreadQueueItem,
+  enqueueThreadPrompt,
+  exportThreadBlob,
+  fetchHealth,
+  fetchModels,
+  fetchProjects,
+  fetchSessions,
+  fetchThreadSnapshot,
+  fetchWorkspaceFiles,
+  forkSession,
+  patchSession,
+  patchThreadQueueItem,
+  reloadPlugins,
+  setPermissionMode,
+  setReasoningEffort,
+  startThreadRun,
+  streamAguiRun,
+  streamCommand,
+  streamMultiplexedThreadEvents,
+  submitAskUserAnswer,
+  switchModel,
+  type AGUIRequestOptions,
+} from '../agui';
+import { formatEffortLabel, formatPermissionMode, formatPrettyModel } from '../format';
+import type {
+  AGUIEvent,
+  AskUserPrompt,
+  CommandSpec,
+  DirectoryListing,
+  HealthResponse,
+  InterruptDecision,
+  InterruptPrompt,
+  ModelChoice,
+  PermissionMode,
+  PluginSummary,
+  PresetChoice,
+  ProjectInfo,
+  QueuedPrompt,
+  ReasoningEffort,
+  SessionSummary,
+  StatusChip,
+  ThemeChoice,
+  ThreadStatus,
+  TranscriptItem,
+  UsageTotals,
+} from '../types';
+import { defaultMakeId as makeId } from './reducer';
+import { ThreadStore } from './thread.svelte';
+
+export type { PresetChoice, ThemeChoice };
+
+export const SCRATCH_PROJECT_ID = 'scratch';
+const DEFAULT_PROJECT_ID = 'default';
+
+const TOKEN_STORAGE_KEY = 'ara.web.authToken';
+const THEME_STORAGE_KEY = 'ara.web.theme';
+const PRESET_STORAGE_KEY = 'ara.web.preset';
+const SIDEBAR_STORAGE_KEY = 'ara.web.sidebarCollapsed';
+const SCRATCH_EXPANDED_KEY = 'ara.web.scratchExpanded';
+
+const EFFORT_CYCLE: Array<ReasoningEffort | null> = [
+  null,
+  'none',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+];
+
+function readStoredToken(): string {
+  try {
+    return sessionStorage.getItem(TOKEN_STORAGE_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function readStoredTheme(): ThemeChoice {
+  try {
+    const val = localStorage.getItem(THEME_STORAGE_KEY);
+    if (val === 'light' || val === 'dark' || val === 'system') return val;
+  } catch {
+    // ignore
+  }
+  return 'system';
+}
+
+function readStoredPreset(): PresetChoice {
+  try {
+    const val = localStorage.getItem(PRESET_STORAGE_KEY);
+    if (val === 't3-slate' || val === 'omarchy' || val === 'paper') return val;
+  } catch {
+    // ignore
+  }
+  return 't3-slate';
+}
+
+function readStoredSidebarCollapsed(): boolean {
+  try {
+    return localStorage.getItem(SIDEBAR_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function readStoredScratchExpanded(): boolean {
+  try {
+    return localStorage.getItem(SCRATCH_EXPANDED_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+interface ProjectState {
+  health: HealthResponse | null;
+  sessions: SessionSummary[];
+  models: ModelChoice[];
+  files: string[];
+  lastSeq: number;
+  connected: boolean;
+  loading: boolean;
+  streamAbort: AbortController | null;
+}
+
+function threadKey(projectId: string, threadId: string): string {
+  return `${projectId}:${threadId}`;
+}
+
+export class WorkbenchStore {
+  // ── Connection & preferences ──────────────────────────────────────────
+  connected = $state(false);
+  authRequired = $state(false);
+  connectionError = $state<string | null>(null);
+  authToken = $state(readStoredToken());
+  theme = $state<ThemeChoice>(readStoredTheme());
+  preset = $state<PresetChoice>(readStoredPreset());
+  sidebarCollapsed = $state(readStoredSidebarCollapsed());
+  scratchExpanded = $state(readStoredScratchExpanded());
+  showArchived = $state(false);
+  sidebarSearch = $state('');
+  filesDrawerOpen = $state(false);
+  liveAnnouncement = $state('');
+  toast = $state<{ id: number; text: string; tone: 'info' | 'warning' | 'error' } | null>(null);
+
+  // ── Multi-project & multi-thread workbench state ──────────────────────
+  hubEnabled = $state(false);
+  primaryProjectId = $state<string>(DEFAULT_PROJECT_ID);
+  projects = $state<ProjectInfo[]>([]);
+  activeProjectId = $state<string>(DEFAULT_PROJECT_ID);
+  activeThreadId = $state<string>(makeId('thread'));
+  collapsedProjects = $state<Record<string, boolean>>({ [SCRATCH_PROJECT_ID]: !readStoredScratchExpanded() });
+
+  // Reactive maps (replaced/updated cleanly for Svelte 5 fine-grained reactivity)
+  projectSessions = $state<Record<string, SessionSummary[]>>({});
+  projectModels = $state<Record<string, ModelChoice[]>>({});
+  projectFiles = $state<Record<string, string[]>>({});
+  projectHealth = $state<Record<string, HealthResponse>>({});
+  threadStatusMap = $state<Record<string, ThreadStatus>>({});
+  threadUnreadMap = $state<Record<string, boolean>>({});
+  modelsLoading = $state(false);
+  sessionsLoading = $state(false);
+
+  // Per-thread store registry
+  private threadMap = new Map<string, ThreadStore>();
+  private projectInternal = new Map<string, ProjectState>();
+  private fallbackRunAborts = new Map<string, AbortController>();
+  private toastTimer: number | null = null;
+  private toastSeq = 0;
+  private hashListener: (() => void) | null = null;
+  private beforeUnloadListener: ((e: BeforeUnloadEvent) => void) | null = null;
+  private versionCounter = $state(0);
+
+  constructor() {
+    this.ensureThread(this.activeProjectId, this.activeThreadId);
+  }
+
+  // ── Active project & thread helpers ───────────────────────────────────
+
+  get activeProject(): ProjectInfo | null {
+    return this.projects.find((p) => p.id === this.activeProjectId) ?? null;
+  }
+
+  get activeThread(): ThreadStore {
+    void this.versionCounter;
+    return this.ensureThread(this.activeProjectId, this.activeThreadId);
+  }
+
+  ensureThread(projectId: string, threadId: string): ThreadStore {
+    const key = threadKey(projectId, threadId);
+    let ts = this.threadMap.get(key);
+    if (!ts) {
+      ts = new ThreadStore(projectId, threadId);
+      const health = this.projectHealth[projectId];
+      if (health) {
+        ts.modelLabel = health.model;
+        ts.modelDisplayName = health.modelDisplayName ?? null;
+        ts.reasoningEffort = health.reasoningEffort ?? null;
+        ts.contextWindow = health.contextWindow;
+        ts.permissionMode = health.permissionMode;
+        ts.statusChips = health.statusChips ?? [];
+      }
+      this.threadMap.set(key, ts);
+    }
+    return ts;
+  }
+
+  private reqOptsFor(projectId: string): AGUIRequestOptions {
+    const proj = this.projects.find((p) => p.id === projectId);
+    const baseUrl =
+      this.hubEnabled && proj && !proj.is_primary ? proj.baseUrl : '';
+    return { baseUrl, token: this.authToken || null };
+  }
+
+  private get reqOpts(): AGUIRequestOptions {
+    return this.reqOptsFor(this.activeProjectId);
+  }
+
+  private getProjectInternal(projectId: string): ProjectState {
+    let st = this.projectInternal.get(projectId);
+    if (!st) {
+      st = {
+        health: null,
+        sessions: [],
+        models: [],
+        files: [],
+        lastSeq: 0,
+        connected: false,
+        loading: false,
+        streamAbort: null,
+      };
+      this.projectInternal.set(projectId, st);
+    }
+    return st;
+  }
+
+  // ── Backward-compatible active-thread accessors for components ────────
+
+  get items(): TranscriptItem[] {
+    return this.activeThread.items;
+  }
+
+  get isRunning(): boolean {
+    return this.activeThread.isRunning;
+  }
+
+  get runStartedAtMs(): number | null {
+    return this.activeThread.runStartedAtMs;
+  }
+
+  get threadId(): string {
+    return this.activeThreadId;
+  }
+
+  get activeSessionTitle(): string | null {
+    return this.activeThread.title;
+  }
+
+  get workspaceName(): string {
+    if (this.activeProject) return this.activeProject.name;
+    return this.projectHealth[this.activeProjectId]?.workspaceName || 'Ara';
+  }
+
+  get workspaceDir(): string | null {
+    if (this.activeProject) return this.activeProject.path;
+    return this.projectHealth[this.activeProjectId]?.workspaceDir ?? null;
+  }
+
+  get agentName(): string | null {
+    return this.projectHealth[this.activeProjectId]?.agentName ?? this.activeProject?.agent ?? null;
+  }
+
+  get gitBranch(): string | null {
+    if (this.activeThread.branch) return this.activeThread.branch;
+    if (this.activeProject?.is_scratch) return null;
+    return (
+      this.activeProject?.git_branch ??
+      this.projectHealth[this.activeProjectId]?.gitBranch ??
+      null
+    );
+  }
+
+  get activeWorktreePath(): string | null {
+    return this.activeThread.worktreePath;
+  }
+
+  get modelLabel(): string {
+    return (
+      this.activeThread.modelLabel ??
+      this.projectHealth[this.activeProjectId]?.model ??
+      'connecting…'
+    );
+  }
+
+  get modelDisplayName(): string | null {
+    return (
+      this.activeThread.modelDisplayName ??
+      this.projectHealth[this.activeProjectId]?.modelDisplayName ??
+      null
+    );
+  }
+
+  get reasoningEffort(): ReasoningEffort | null {
+    return (
+      this.activeThread.reasoningEffort ??
+      this.projectHealth[this.activeProjectId]?.reasoningEffort ??
+      null
+    );
+  }
+
+  get contextWindow(): number | null {
+    return (
+      this.activeThread.contextWindow ??
+      this.projectHealth[this.activeProjectId]?.contextWindow ??
+      null
+    );
+  }
+
+  get permissionMode(): PermissionMode {
+    return (
+      this.activeThread.permissionMode ??
+      this.projectHealth[this.activeProjectId]?.permissionMode ??
+      'auto'
+    );
+  }
+
+  get commands(): CommandSpec[] {
+    return this.projectHealth[this.activeProjectId]?.commands ?? [];
+  }
+
+  get plugins(): PluginSummary[] {
+    return this.projectHealth[this.activeProjectId]?.plugins ?? [];
+  }
+
+  get statusChips(): StatusChip[] {
+    const tChips = this.activeThread.statusChips;
+    if (tChips.length > 0) return tChips;
+    return this.projectHealth[this.activeProjectId]?.statusChips ?? [];
+  }
+
+  get sessions(): SessionSummary[] {
+    return this.projectSessions[this.activeProjectId] ?? [];
+  }
+
+  get models(): ModelChoice[] {
+    return this.projectModels[this.activeProjectId] ?? [];
+  }
+
+  get workspaceFiles(): string[] {
+    return this.projectFiles[this.activeProjectId] ?? [];
+  }
+
+  get pendingInterrupts(): InterruptPrompt[] {
+    return this.activeThread.pendingInterrupts;
+  }
+
+  get pendingAskUser(): AskUserPrompt | null {
+    return this.activeThread.pendingAskUser;
+  }
+
+  get activeQueue(): QueuedPrompt[] {
+    return this.activeThread.queue;
+  }
+
+  get usage(): UsageTotals {
+    return this.activeThread.usage;
+  }
+
+  get composerDraft(): string {
+    return this.activeThread.composerDraft;
+  }
+
+  set composerDraft(val: string) {
+    this.activeThread.composerDraft = val;
+  }
+
+  // ── Aggregate attention & running counters across ALL projects ────────
+
+  get runningThreads(): Array<{ projectId: string; threadId: string; title: string; projectName: string }> {
+    const out: Array<{ projectId: string; threadId: string; title: string; projectName: string }> = [];
+    for (const [key, st] of Object.entries(this.threadStatusMap)) {
+      if (st !== 'running') continue;
+      const [projectId, ...rest] = key.split(':');
+      const tid = rest.join(':');
+      const proj = this.projects.find((p) => p.id === projectId);
+      const sess = (this.projectSessions[projectId] ?? []).find((s) => s.session_id === tid);
+      const ts = this.threadMap.get(key);
+      out.push({
+        projectId,
+        threadId: tid,
+        title: ts?.title || sess?.title || 'Running thread',
+        projectName: proj?.name || projectId,
+      });
+    }
+    return out;
+  }
+
+  get attentionThreads(): Array<{
+    projectId: string;
+    threadId: string;
+    title: string;
+    projectName: string;
+    status: ThreadStatus;
+  }> {
+    const out: Array<{
+      projectId: string;
+      threadId: string;
+      title: string;
+      projectName: string;
+      status: ThreadStatus;
+    }> = [];
+    for (const [key, st] of Object.entries(this.threadStatusMap)) {
+      if (st !== 'needs_approval' && st !== 'needs_answer') continue;
+      const [projectId, ...rest] = key.split(':');
+      const tid = rest.join(':');
+      const proj = this.projects.find((p) => p.id === projectId);
+      const sess = (this.projectSessions[projectId] ?? []).find((s) => s.session_id === tid);
+      const ts = this.threadMap.get(key);
+      out.push({
+        projectId,
+        threadId: tid,
+        title: ts?.title || sess?.title || 'Needs attention',
+        projectName: proj?.name || projectId,
+        status: st,
+      });
+    }
+    return out;
+  }
+
+  get totalAttentionCount(): number {
+    return this.attentionThreads.length;
+  }
+
+  get totalRunningCount(): number {
+    return this.runningThreads.length;
+  }
+
+  getThreadStatus(projectId: string, threadId: string): ThreadStatus {
+    return this.threadStatusMap[threadKey(projectId, threadId)] ?? 'idle';
+  }
+
+  isThreadUnread(projectId: string, threadId: string): boolean {
+    return Boolean(this.threadUnreadMap[threadKey(projectId, threadId)]);
+  }
+
+  private syncThreadStatus(projectId: string, threadId: string, status: ThreadStatus): void {
+    const key = threadKey(projectId, threadId);
+    if (this.threadStatusMap[key] !== status) {
+      this.threadStatusMap = { ...this.threadStatusMap, [key]: status };
+    }
+    this.syncDocumentTitle();
+  }
+
+  private syncThreadUnread(projectId: string, threadId: string, unread: boolean): void {
+    const key = threadKey(projectId, threadId);
+    if (Boolean(this.threadUnreadMap[key]) !== unread) {
+      this.threadUnreadMap = { ...this.threadUnreadMap, [key]: unread };
+    }
+  }
+
+  syncDocumentTitle(): void {
+    if (typeof document === 'undefined') return;
+    const attn = this.totalAttentionCount;
+    const running = this.totalRunningCount;
+    const baseTitle = this.activeSessionTitle || this.workspaceName || 'Ara';
+    if (attn > 0) {
+      document.title = `(${attn}) ${baseTitle} · Ara`;
+    } else if (running > 0) {
+      document.title = `… ${baseTitle} · Ara`;
+    } else {
+      document.title = `${baseTitle} · Ara`;
+    }
+  }
+
+  // ── UI announcements, toasts, theme & layout ──────────────────────────
+
+  announce(msg: string) {
+    this.liveAnnouncement = '';
+    queueMicrotask(() => {
+      this.liveAnnouncement = msg;
+    });
+  }
+
+  showToast(text: string, tone: 'info' | 'warning' | 'error' = 'info') {
+    const id = ++this.toastSeq;
+    this.toast = { id, text, tone };
+    this.announce(text);
+    if (typeof window !== 'undefined') {
+      if (this.toastTimer !== null) window.clearTimeout(this.toastTimer);
+      this.toastTimer = window.setTimeout(() => {
+        if (this.toast?.id === id) this.toast = null;
+        this.toastTimer = null;
+      }, 4200);
+    }
+  }
+
+  dismissToast() {
+    if (this.toastTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.toastTimer);
+      this.toastTimer = null;
+    }
+    this.toast = null;
+  }
+
+  setTheme(choice: ThemeChoice) {
+    this.theme = choice;
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, choice);
+    } catch {
+      // ignore
+    }
+    this.applyThemeAttribute();
+  }
+
+  setPreset(choice: PresetChoice) {
+    this.preset = choice;
+    try {
+      localStorage.setItem(PRESET_STORAGE_KEY, choice);
+    } catch {
+      // ignore
+    }
+    this.applyThemeAttribute();
+  }
+
+  toggleSidebar() {
+    this.sidebarCollapsed = !this.sidebarCollapsed;
+    try {
+      localStorage.setItem(SIDEBAR_STORAGE_KEY, String(this.sidebarCollapsed));
+    } catch {
+      // ignore
+    }
+  }
+
+  toggleProjectExpanded(projectId: string) {
+    const currentlyCollapsed = Boolean(this.collapsedProjects[projectId]);
+    const nextCollapsed = !currentlyCollapsed;
+    this.collapsedProjects = { ...this.collapsedProjects, [projectId]: nextCollapsed };
+    if (projectId === SCRATCH_PROJECT_ID) {
+      this.scratchExpanded = !nextCollapsed;
+      try {
+        localStorage.setItem(SCRATCH_EXPANDED_KEY, String(this.scratchExpanded));
+      } catch {
+        // ignore
+      }
+    }
+    // Lazily hydrate project's session list & event stream when expanded.
+    if (!nextCollapsed && !this.projectHealth[projectId]) {
+      void this.connectProject(projectId);
+    }
+  }
+
+  applyThemeAttribute() {
+    if (typeof document === 'undefined') return;
+    if (this.theme === 'system') {
+      document.documentElement.removeAttribute('data-theme');
+    } else {
+      document.documentElement.setAttribute('data-theme', this.theme);
+    }
+    if (this.preset === 't3-slate') {
+      document.documentElement.removeAttribute('data-preset');
+    } else {
+      document.documentElement.setAttribute('data-preset', this.preset);
+    }
+  }
+
+  setAuthToken(token: string) {
+    this.authToken = token.trim();
+    try {
+      if (this.authToken) sessionStorage.setItem(TOKEN_STORAGE_KEY, this.authToken);
+      else sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  }
+
+  // ── Hash URL routing (`#/p/<projectId>/t/<threadId>`) ─────────────────
+
+  private parseLocationHash(): { projectId?: string; threadId?: string } {
+    if (typeof window === 'undefined') return {};
+    const raw = window.location.hash.replace(/^#/, '');
+    const mProj = /^\/p\/([^/]+)\/t\/([^/]+)/.exec(raw);
+    if (mProj) {
+      return {
+        projectId: decodeURIComponent(mProj[1]),
+        threadId: decodeURIComponent(mProj[2]),
+      };
+    }
+    const mThread = /^\/t\/([^/]+)/.exec(raw);
+    if (mThread) {
+      return { threadId: decodeURIComponent(mThread[1]) };
+    }
+    return {};
+  }
+
+  private pushLocationHash(projectId: string, threadId: string) {
+    if (typeof window === 'undefined') return;
+    const target = this.hubEnabled
+      ? `#/p/${encodeURIComponent(projectId)}/t/${encodeURIComponent(threadId)}`
+      : `#/t/${encodeURIComponent(threadId)}`;
+    if (window.location.hash !== target) {
+      window.history.replaceState(null, '', target);
+    }
+  }
+
+  // ── Lifecycle: bootstrap, project connections, multiplexed SSE ────────
+
+  async connect(): Promise<boolean> {
+    this.applyThemeAttribute();
+    this.connectionError = null;
+    try {
+      const health = await fetchHealth({ baseUrl: '', token: this.authToken || null });
+      this.connected = true;
+      this.authRequired = false;
+
+      if (health.hubEnabled && Array.isArray(health.projects) && health.projects.length > 0) {
+        this.hubEnabled = true;
+        this.primaryProjectId = health.primaryProjectId || health.projects.find((p) => p.is_primary)?.id || DEFAULT_PROJECT_ID;
+        this.projects = health.projects;
+      } else {
+        this.hubEnabled = false;
+        this.primaryProjectId = DEFAULT_PROJECT_ID;
+        this.projects = [
+          {
+            id: DEFAULT_PROJECT_ID,
+            name: health.workspaceName || 'Ara',
+            path: health.workspaceDir || '',
+            agent: health.agentName || 'ara',
+            is_scratch: false,
+            is_primary: true,
+            color: 'blue',
+            git_branch: health.gitBranch ?? null,
+            baseUrl: '',
+            workerStatus: 'in-process',
+          },
+        ];
+      }
+
+      const route = this.parseLocationHash();
+      const targetProject =
+        route.projectId && this.projects.some((p) => p.id === route.projectId)
+          ? route.projectId
+          : this.primaryProjectId;
+
+      this.activeProjectId = targetProject;
+      this.applyProjectHealth(this.primaryProjectId, health);
+      await this.refreshSessionsForProject(this.primaryProjectId);
+      await this.refreshWorkspaceFiles(undefined, this.primaryProjectId);
+      this.startMultiplexedStream(this.primaryProjectId);
+
+      // If hash targeted a secondary project or Scratch, connect it too!
+      if (targetProject !== this.primaryProjectId) {
+        await this.connectProject(targetProject);
+      }
+
+      if (route.threadId) {
+        await this.selectThread(targetProject, route.threadId);
+      } else {
+        const freshId = health.threadId || makeId('thread');
+        this.activeThreadId = freshId;
+        this.ensureThread(targetProject, freshId);
+        this.versionCounter++;
+        this.pushLocationHash(targetProject, freshId);
+      }
+
+      // If Scratch is expanded, pre-connect it quietly in the background.
+      if (this.hubEnabled && this.scratchExpanded && targetProject !== SCRATCH_PROJECT_ID) {
+        void this.connectProject(SCRATCH_PROJECT_ID);
+      }
+
+      this.installWindowListeners();
+      this.syncDocumentTitle();
+      this.announce(`Connected to ${this.workspaceName}`);
+      return true;
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        this.connected = false;
+        return false;
+      }
+      this.connected = false;
+      this.connectionError = err instanceof Error ? err.message : String(err);
+      return false;
+    }
+  }
+
+  private installWindowListeners() {
+    if (typeof window === 'undefined') return;
+    if (!this.hashListener) {
+      this.hashListener = () => {
+        const route = this.parseLocationHash();
+        if (!route.threadId) return;
+        const pid = route.projectId || this.activeProjectId;
+        if (pid !== this.activeProjectId || route.threadId !== this.activeThreadId) {
+          void this.selectThread(pid, route.threadId);
+        }
+      };
+      window.addEventListener('hashchange', this.hashListener);
+    }
+    if (!this.beforeUnloadListener) {
+      this.beforeUnloadListener = (e: BeforeUnloadEvent) => {
+        // Only warn if a non-detached fallback stream is active
+        if (this.fallbackRunAborts.size > 0) {
+          e.preventDefault();
+        }
+      };
+      window.addEventListener('beforeunload', this.beforeUnloadListener);
+    }
+  }
+
+  private applyProjectHealth(projectId: string, health: HealthResponse) {
+    this.projectHealth = { ...this.projectHealth, [projectId]: health };
+    const st = this.getProjectInternal(projectId);
+    st.health = health;
+    st.connected = true;
+    if (typeof health.lastSeq === 'number' && health.lastSeq > st.lastSeq) {
+      st.lastSeq = health.lastSeq;
+    }
+    if (health.threadStatuses) {
+      const next = { ...this.threadStatusMap };
+      for (const [tid, status] of Object.entries(health.threadStatuses)) {
+        next[threadKey(projectId, tid)] = status;
+      }
+      this.threadStatusMap = next;
+    }
+  }
+
+  async connectProject(projectId: string): Promise<boolean> {
+    const st = this.getProjectInternal(projectId);
+    if (st.loading) return st.connected;
+    st.loading = true;
+    try {
+      const health = await fetchHealth(this.reqOptsFor(projectId));
+      this.applyProjectHealth(projectId, health);
+      await this.refreshSessionsForProject(projectId);
+      void this.refreshWorkspaceFiles(undefined, projectId);
+      this.startMultiplexedStream(projectId);
+      return true;
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+      } else {
+        this.showToast(
+          `Could not connect to project: ${err instanceof Error ? err.message : String(err)}`,
+          'error',
+        );
+      }
+      return false;
+    } finally {
+      st.loading = false;
+    }
+  }
+
+  private startMultiplexedStream(projectId: string) {
+    const st = this.getProjectInternal(projectId);
+    if (st.streamAbort) return;
+
+    const controller = new AbortController();
+    st.streamAbort = controller;
+
+    void (async () => {
+      let backoffMs = 800;
+      while (!controller.signal.aborted) {
+        try {
+          for await (const ev of streamMultiplexedThreadEvents(
+            this.reqOptsFor(projectId),
+            st.lastSeq,
+            controller.signal,
+          )) {
+            backoffMs = 800;
+            if (typeof ev.seq === 'number' && ev.seq > st.lastSeq) {
+              st.lastSeq = ev.seq;
+            }
+            this.handleProjectEvent(projectId, ev);
+          }
+        } catch (err) {
+          if (controller.signal.aborted) return;
+          if (err instanceof UnauthorizedError) {
+            this.authRequired = true;
+            st.streamAbort = null;
+            return;
+          }
+          await new Promise((r) => setTimeout(r, backoffMs));
+          backoffMs = Math.min(backoffMs * 2, 10_000);
+        }
+      }
+    })();
+  }
+
+  private handleProjectEvent(projectId: string, ev: AGUIEvent) {
+    const type = String(ev.type || '');
+    if (type === 'CUSTOM' && String(ev.name || '') === 'ara.journal.gap') {
+      // Rehydrate active thread if journal fell behind
+      if (projectId === this.activeProjectId) {
+        void this.hydrateThread(projectId, this.activeThreadId);
+      }
+      void this.refreshSessionsForProject(projectId);
+      return;
+    }
+
+    const tid =
+      typeof ev.threadId === 'string' && ev.threadId
+        ? ev.threadId
+        : typeof (ev.value as Record<string, unknown> | undefined)?.threadId === 'string'
+          ? String((ev.value as Record<string, unknown>).threadId)
+          : null;
+    if (!tid) return;
+
+    const isActive = projectId === this.activeProjectId && tid === this.activeThreadId;
+    const thread = this.ensureThread(projectId, tid);
+    thread.applyEvent(ev, {
+      isActive,
+      onNotice: (msg) => {
+        if (isActive) this.announce(msg);
+      },
+    });
+    this.syncThreadStatus(projectId, tid, thread.status);
+    if (!isActive && thread.unread) {
+      this.syncThreadUnread(projectId, tid, true);
+    }
+
+    if (type === 'RUN_FINISHED' || type === 'RUN_ERROR') {
+      void this.refreshSessionsForProject(projectId);
+      if (isActive) this.versionCounter++;
+    }
+  }
+
+  disconnect() {
+    for (const st of this.projectInternal.values()) {
+      st.streamAbort?.abort();
+      st.streamAbort = null;
+    }
+    for (const ac of this.fallbackRunAborts.values()) {
+      ac.abort();
+    }
+    this.fallbackRunAborts.clear();
+    if (typeof window !== 'undefined') {
+      if (this.hashListener) {
+        window.removeEventListener('hashchange', this.hashListener);
+        this.hashListener = null;
+      }
+      if (this.beforeUnloadListener) {
+        window.removeEventListener('beforeunload', this.beforeUnloadListener);
+        this.beforeUnloadListener = null;
+      }
+    }
+  }
+
+  // ── Project CRUD & directory browser ──────────────────────────────────
+
+  async refreshProjects() {
+    if (!this.hubEnabled) return;
+    try {
+      const data = await fetchProjects({ baseUrl: '', token: this.authToken || null });
+      this.primaryProjectId = data.primaryProjectId;
+      this.projects = data.projects;
+    } catch {
+      // ignore
+    }
+  }
+
+  async addProjectWorkspace(path: string, name?: string, agent?: string): Promise<ProjectInfo | null> {
+    try {
+      const data = await addProject(
+        { baseUrl: '', token: this.authToken || null },
+        { path, name, agent },
+      );
+      this.projects = data.projects;
+      this.collapsedProjects = { ...this.collapsedProjects, [data.project.id]: false };
+      this.showToast(`Added project ${data.project.name}`, 'info');
+      await this.connectProject(data.project.id);
+      await this.startNewThreadInProject(data.project.id);
+      return data.project;
+    } catch (err) {
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+      return null;
+    }
+  }
+
+  async removeProjectWorkspace(projectId: string): Promise<boolean> {
+    try {
+      const data = await deleteProject({ baseUrl: '', token: this.authToken || null }, projectId);
+      const st = this.projectInternal.get(projectId);
+      st?.streamAbort?.abort();
+      this.projectInternal.delete(projectId);
+      this.projects = data.projects;
+      if (this.activeProjectId === projectId) {
+        await this.startNewThreadInProject(this.primaryProjectId);
+      }
+      this.showToast('Project removed from sidebar (files on disk untouched)', 'info');
+      return true;
+    } catch (err) {
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+      return false;
+    }
+  }
+
+  async browseFsDirs(path?: string | null): Promise<DirectoryListing> {
+    return await browseDirectories({ baseUrl: '', token: this.authToken || null }, path);
+  }
+
+  // ── Session listing, switching, Quick Work / Scratch ──────────────────
+
+  async refreshSessions(query?: string) {
+    await this.refreshSessionsForProject(this.activeProjectId, query);
+  }
+
+  async refreshSessionsForProject(projectId: string, query?: string) {
+    if (projectId === this.activeProjectId) this.sessionsLoading = true;
+    try {
+      const list = await fetchSessions(this.reqOptsFor(projectId), {
+        query,
+        includeArchived: true,
+        limit: 80,
+      });
+      this.projectSessions = { ...this.projectSessions, [projectId]: list };
+    } catch (err) {
+      if (err instanceof UnauthorizedError) this.authRequired = true;
+    } finally {
+      if (projectId === this.activeProjectId) this.sessionsLoading = false;
+    }
+  }
+
+  async refreshModels(projectId = this.activeProjectId) {
+    this.modelsLoading = true;
+    try {
+      const data = await fetchModels(this.reqOptsFor(projectId));
+      this.projectModels = { ...this.projectModels, [projectId]: data.models };
+      const health = this.projectHealth[projectId];
+      if (health && data.active) {
+        this.projectHealth = {
+          ...this.projectHealth,
+          [projectId]: {
+            ...health,
+            model: data.active,
+            modelDisplayName: data.activeDisplayName ?? health.modelDisplayName,
+          },
+        };
+      }
+    } catch (err) {
+      if (err instanceof UnauthorizedError) this.authRequired = true;
+    } finally {
+      this.modelsLoading = false;
+    }
+  }
+
+  async refreshWorkspaceFiles(query?: string, projectId = this.activeProjectId) {
+    try {
+      const files = await fetchWorkspaceFiles(this.reqOptsFor(projectId), { query, limit: 250 });
+      this.projectFiles = { ...this.projectFiles, [projectId]: files };
+    } catch (err) {
+      if (err instanceof UnauthorizedError) this.authRequired = true;
+    }
+  }
+
+  async hydrateThread(projectId: string, threadId: string): Promise<void> {
+    const thread = this.ensureThread(projectId, threadId);
+    try {
+      const snap = await fetchThreadSnapshot(this.reqOptsFor(projectId), threadId);
+      thread.hydrateFromSnapshot(snap);
+      this.syncThreadStatus(projectId, threadId, thread.status);
+    } catch {
+      // Thread may be brand new and unpersisted yet — keep local state.
+    }
+  }
+
+  async selectThread(projectId: string, threadId: string): Promise<void> {
+    if (!this.projectHealth[projectId] && this.hubEnabled) {
+      await this.connectProject(projectId);
+    }
+    this.activeProjectId = projectId;
+    this.activeThreadId = threadId;
+    const thread = this.ensureThread(projectId, threadId);
+    thread.unread = false;
+    this.syncThreadUnread(projectId, threadId, false);
+    this.pushLocationHash(projectId, threadId);
+    this.versionCounter++;
+
+    if (!thread.hydrated) {
+      await this.hydrateThread(projectId, threadId);
+      this.versionCounter++;
+    }
+    this.syncDocumentTitle();
+  }
+
+  async startNewThreadInProject(projectId: string): Promise<string> {
+    if (!this.projectHealth[projectId] && this.hubEnabled) {
+      await this.connectProject(projectId);
+    }
+    const newId = makeId('thread');
+    this.activeProjectId = projectId;
+    this.activeThreadId = newId;
+    const ts = this.ensureThread(projectId, newId);
+    ts.hydrated = true;
+    this.pushLocationHash(projectId, newId);
+    this.versionCounter++;
+    this.syncDocumentTitle();
+    this.announce(`Started new thread in ${this.workspaceName}`);
+    return newId;
+  }
+
+  async startQuickWork(initialPrompt?: string): Promise<void> {
+    const targetProject = this.hubEnabled ? SCRATCH_PROJECT_ID : this.activeProjectId;
+    await this.startNewThreadInProject(targetProject);
+    if (initialPrompt && initialPrompt.trim()) {
+      await this.sendPrompt(initialPrompt.trim());
+    }
+  }
+
+  newSession() {
+    void this.startNewThreadInProject(this.activeProjectId);
+  }
+
+  async openSession(sessionId: string, projectId = this.activeProjectId) {
+    await this.selectThread(projectId, sessionId);
+    const title = this.activeThread.title || sessionId.slice(0, 8);
+    this.announce(`Opened thread ${title}`);
+  }
+
+  async renameSession(sessionId: string, title: string, projectId = this.activeProjectId) {
+    const cleaned = title.trim();
+    if (!cleaned) return;
+    try {
+      const updated = await patchSession(this.reqOptsFor(projectId), sessionId, { title: cleaned });
+      const ts = this.threadMap.get(threadKey(projectId, sessionId));
+      if (ts) ts.title = updated.title;
+      await this.refreshSessionsForProject(projectId);
+      this.syncDocumentTitle();
+      this.showToast(`Renamed to “${updated.title}”`, 'info');
+    } catch (err) {
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  async togglePinSession(sessionId: string, projectId = this.activeProjectId) {
+    const list = this.projectSessions[projectId] ?? [];
+    const current = list.find((s) => s.session_id === sessionId);
+    const nextPinned = !current?.pinned;
+    try {
+      const updated = await patchSession(this.reqOptsFor(projectId), sessionId, { pinned: nextPinned });
+      const ts = this.threadMap.get(threadKey(projectId, sessionId));
+      if (ts) ts.pinned = Boolean(updated.pinned);
+      await this.refreshSessionsForProject(projectId);
+      this.showToast(nextPinned ? 'Pinned thread' : 'Unpinned thread', 'info');
+    } catch (err) {
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  async toggleArchiveSession(sessionId: string, projectId = this.activeProjectId) {
+    const list = this.projectSessions[projectId] ?? [];
+    const current = list.find((s) => s.session_id === sessionId);
+    const nextArchived = !current?.archived;
+    try {
+      const updated = await patchSession(this.reqOptsFor(projectId), sessionId, {
+        archived: nextArchived,
+      });
+      const ts = this.threadMap.get(threadKey(projectId, sessionId));
+      if (ts) ts.archived = Boolean(updated.archived);
+      await this.refreshSessionsForProject(projectId);
+      this.showToast(nextArchived ? 'Archived thread' : 'Restored thread', 'info');
+    } catch (err) {
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  async removeSession(sessionId: string, projectId = this.activeProjectId) {
+    try {
+      const res = await deleteSession(this.reqOptsFor(projectId), sessionId);
+      if (!res.ok) {
+        this.showToast(res.detail || `Could not delete thread (HTTP ${res.status})`, 'error');
+        return;
+      }
+      const key = threadKey(projectId, sessionId);
+      this.threadMap.delete(key);
+      const nextStatus = { ...this.threadStatusMap };
+      delete nextStatus[key];
+      this.threadStatusMap = nextStatus;
+
+      if (projectId === this.activeProjectId && sessionId === this.activeThreadId) {
+        await this.startNewThreadInProject(projectId);
+      }
+      await this.refreshSessionsForProject(projectId);
+      this.showToast('Thread deleted', 'info');
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        return;
+      }
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  async forkActiveSession(turnIndex?: number | null) {
+    const projectId = this.activeProjectId;
+    const thread = this.activeThread;
+    if (thread.isRunning) {
+      this.showToast('Wait for the active run to finish before forking', 'warning');
+      return;
+    }
+    try {
+      const data = await forkSession(
+        this.reqOptsFor(projectId),
+        thread.id,
+        undefined,
+        turnIndex,
+      );
+      await this.refreshSessionsForProject(projectId);
+      await this.selectThread(projectId, data.summary.session_id);
+      this.showToast(`Forked thread “${data.summary.title}”`, 'info');
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        return;
+      }
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  async compactActiveThread(focus?: string | null) {
+    const projectId = this.activeProjectId;
+    const thread = this.activeThread;
+    if (thread.isRunning) {
+      this.showToast('Cannot compact while a turn is running', 'warning');
+      return;
+    }
+    try {
+      const data = await compactThread(this.reqOptsFor(projectId), thread.id, focus);
+      await this.hydrateThread(projectId, thread.id);
+      this.versionCounter++;
+      const r = data.result;
+      this.showToast(
+        r.compacted
+          ? `Compacted ${r.before_messages} → ${r.after_messages} msgs (~${r.before_tokens} → ~${r.after_tokens} tok)`
+          : 'History already compact',
+        'info',
+      );
+    } catch (err) {
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  async exportActiveThread(format: 'html' | 'jsonl' = 'html') {
+    const projectId = this.activeProjectId;
+    const thread = this.activeThread;
+    try {
+      const { blob, filename } = await exportThreadBlob(
+        this.reqOptsFor(projectId),
+        thread.id,
+        format,
+      );
+      if (typeof document !== 'undefined') {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+      }
+      this.showToast(`Exported ${filename}`, 'info');
+    } catch (err) {
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  async isolateActiveThreadWorktree(branch?: string | null) {
+    const projectId = this.activeProjectId;
+    const thread = this.activeThread;
+    if (this.activeProject?.is_scratch) {
+      this.showToast('Scratch threads do not use git worktrees', 'warning');
+      return;
+    }
+    try {
+      const info = await createThreadWorktree(this.reqOptsFor(projectId), thread.id, branch);
+      thread.worktreePath = info.worktree_path;
+      thread.branch = info.branch;
+      this.versionCounter++;
+      await this.refreshSessionsForProject(projectId);
+      this.showToast(`Isolated thread in worktree (${info.branch})`, 'info');
+    } catch (err) {
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  // ── Per-thread model, effort, permission mode ─────────────────────────
+
+  async selectModel(modelRef: string): Promise<boolean> {
+    const projectId = this.activeProjectId;
+    const thread = this.activeThread;
+    try {
+      const data = await switchModel(this.reqOptsFor(projectId), modelRef);
+      thread.modelLabel = data.model;
+      thread.modelDisplayName = data.modelDisplayName ?? null;
+      if (data.reasoningEffort !== undefined) thread.reasoningEffort = data.reasoningEffort ?? null;
+      thread.contextWindow = data.contextWindow;
+      const health = this.projectHealth[projectId];
+      if (health) {
+        this.projectHealth = {
+          ...this.projectHealth,
+          [projectId]: {
+            ...health,
+            model: data.model,
+            modelDisplayName: data.modelDisplayName ?? health.modelDisplayName,
+            contextWindow: data.contextWindow,
+          },
+        };
+      }
+      this.versionCounter++;
+      this.showToast(`Switched model to ${formatPrettyModel(data.model, data.modelDisplayName)}`, 'info');
+      return true;
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        return false;
+      }
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+      return false;
+    }
+  }
+
+  async selectReasoningEffort(effort: ReasoningEffort | null): Promise<boolean> {
+    const projectId = this.activeProjectId;
+    const thread = this.activeThread;
+    try {
+      const data = await setReasoningEffort(this.reqOptsFor(projectId), effort);
+      thread.reasoningEffort = data.reasoningEffort;
+      const health = this.projectHealth[projectId];
+      if (health) {
+        this.projectHealth = {
+          ...this.projectHealth,
+          [projectId]: { ...health, reasoningEffort: data.reasoningEffort },
+        };
+      }
+      this.versionCounter++;
+      this.showToast(`Reasoning effort: ${formatEffortLabel(data.reasoningEffort)}`, 'info');
+      return true;
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        return false;
+      }
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+      return false;
+    }
+  }
+
+  async cycleReasoningEffort() {
+    const current = this.reasoningEffort;
+    const idx = EFFORT_CYCLE.indexOf(current);
+    const next = EFFORT_CYCLE[(idx + 1) % EFFORT_CYCLE.length];
+    await this.selectReasoningEffort(next);
+  }
+
+  async selectPermissionMode(mode: PermissionMode): Promise<boolean> {
+    const projectId = this.activeProjectId;
+    const thread = this.activeThread;
+    try {
+      const data = await setPermissionMode(this.reqOptsFor(projectId), mode);
+      thread.permissionMode = data.permissionMode;
+      const health = this.projectHealth[projectId];
+      if (health) {
+        this.projectHealth = {
+          ...this.projectHealth,
+          [projectId]: { ...health, permissionMode: data.permissionMode },
+        };
+      }
+      this.versionCounter++;
+      this.showToast(`Permissions: ${formatPermissionMode(data.permissionMode)}`, 'info');
+      return true;
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        return false;
+      }
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+      return false;
+    }
+  }
+
+  // Compatibility aliases used across existing components
+  loadModels(projectId = this.activeProjectId) {
+    return this.refreshModels(projectId);
+  }
+
+  submitInput(text: string, queueMode: 'steer' | 'followUp' = 'steer') {
+    return this.sendPrompt(text, queueMode);
+  }
+
+  cancelRun() {
+    return this.cancelActiveRun();
+  }
+
+  createFork(turnIndex?: number | null) {
+    return this.forkActiveSession(turnIndex);
+  }
+
+  setReasoningEffort(effort: ReasoningEffort | null) {
+    return this.selectReasoningEffort(effort);
+  }
+
+  setPermissionMode(mode: PermissionMode) {
+    return this.selectPermissionMode(mode);
+  }
+
+  submitInterruptDecisions(decisions: InterruptDecision[]) {
+    return this.resolveInterrupts(decisions);
+  }
+
+  answerAskUser(
+    _requestId: string,
+    answers: Record<string, string[]>,
+    customAnswers: Record<string, string>,
+    cancelled = false,
+  ) {
+    return this.submitAskUser(answers, customAnswers, cancelled);
+  }
+
+  async reloadServerPlugins() {
+    const projectId = this.activeProjectId;
+    try {
+      const data = await reloadPlugins(this.reqOptsFor(projectId));
+      const health = this.projectHealth[projectId];
+      if (health) {
+        this.projectHealth = {
+          ...this.projectHealth,
+          [projectId]: {
+            ...health,
+            commands: Array.isArray(data.commands) ? (data.commands as CommandSpec[]) : health.commands,
+            statusChips: Array.isArray(data.statusChips) ? (data.statusChips as StatusChip[]) : health.statusChips,
+          },
+        };
+      }
+      this.showToast('Reloaded core plugins & prompt templates', 'info');
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        return;
+      }
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  // ── Sending prompts, mid-run steering, queue CRUD, cancelling ─────────
+
+  async sendPrompt(rawText: string, queueMode: 'steer' | 'followUp' = 'steer') {
+    const text = rawText.trim();
+    if (!text) return;
+
+    if (text.startsWith('/')) {
+      await this.handleSlashCommand(text);
+      return;
+    }
+
+    const projectId = this.activeProjectId;
+    const thread = this.activeThread;
+    const opts = this.reqOptsFor(projectId);
+
+    // If this thread is ALREADY running, enqueue as mid-run steer (Enter) or follow-up (Alt+Enter)!
+    if (thread.isRunning) {
+      try {
+        const entry = await enqueueThreadPrompt(opts, thread.id, text, queueMode);
+        if (!thread.queue.some((q) => q.id === entry.id)) {
+          thread.queue = [...thread.queue, entry];
+        }
+        this.showToast(
+          queueMode === 'steer' ? 'Queued steer for next step' : 'Queued follow-up after turn',
+          'info',
+        );
+      } catch (err) {
+        this.showToast(err instanceof Error ? err.message : String(err), 'error');
+      }
+      return;
+    }
+
+    const msgId = thread.appendUserPrompt(text);
+    thread.isRunning = true;
+    thread.status = 'running';
+    thread.runStartedAtMs = Date.now();
+    this.syncThreadStatus(projectId, thread.id, 'running');
+    this.versionCounter++;
+
+    // Ensure multiplexed journal stream is running for this project before firing detached run.
+    this.startMultiplexedStream(projectId);
+
+    try {
+      const started = await startThreadRun(opts, thread.id, {
+        prompt: text,
+        messageId: msgId,
+        model: thread.modelLabel ?? undefined,
+        reasoningEffort: thread.reasoningEffort,
+        permissionMode: thread.permissionMode ?? undefined,
+        queueMode,
+      });
+      if (started.runId) thread.activeRunId = started.runId;
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        thread.isRunning = false;
+        thread.status = 'idle';
+        this.syncThreadStatus(projectId, thread.id, 'idle');
+        return;
+      }
+      // Graceful fallback for older servers without `/threads/{id}/runs`
+      await this.runFallbackDirectStream(projectId, thread, { promptId: msgId });
+    }
+  }
+
+  private async runFallbackDirectStream(
+    projectId: string,
+    thread: ThreadStore,
+    opts?: { promptId?: string; resume?: InterruptDecision[] },
+  ) {
+    const key = threadKey(projectId, thread.id);
+    const controller = new AbortController();
+    this.fallbackRunAborts.set(key, controller);
+    try {
+      for await (const ev of streamAguiRun(this.reqOptsFor(projectId), {
+        threadId: thread.id,
+        runId: makeId('run'),
+        messages: thread.wireMessages,
+        resume: opts?.resume,
+        signal: controller.signal,
+      })) {
+        thread.applyEvent(ev, {
+          isActive: projectId === this.activeProjectId && thread.id === this.activeThreadId,
+        });
+        this.syncThreadStatus(projectId, thread.id, thread.status);
+      }
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        thread.items.push({
+          kind: 'notice',
+          id: makeId('notice'),
+          text: err instanceof Error ? err.message : String(err),
+          level: 'error',
+        });
+      }
+    } finally {
+      this.fallbackRunAborts.delete(key);
+      thread.settle();
+      this.syncThreadStatus(projectId, thread.id, thread.status);
+      void this.refreshSessionsForProject(projectId);
+    }
+  }
+
+  async editQueueItem(entryId: string, text: string, kind?: 'steer' | 'followUp') {
+    const thread = this.activeThread;
+    try {
+      const updated = await patchThreadQueueItem(this.reqOpts, thread.id, entryId, { text, kind });
+      thread.queue = thread.queue.map((q) => (q.id === entryId ? updated : q));
+    } catch (err) {
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  async removeQueueItem(entryId: string) {
+    const thread = this.activeThread;
+    try {
+      await deleteThreadQueueItem(this.reqOpts, thread.id, entryId);
+      thread.queue = thread.queue.filter((q) => q.id !== entryId);
+    } catch (err) {
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  async withdrawLastQueueItem(): Promise<string | null> {
+    const thread = this.activeThread;
+    if (thread.queue.length === 0) return null;
+    const last = thread.queue[thread.queue.length - 1];
+    await this.removeQueueItem(last.id);
+    thread.composerDraft = last.text;
+    return last.text;
+  }
+
+  async cancelActiveRun() {
+    const projectId = this.activeProjectId;
+    const thread = this.activeThread;
+    const key = threadKey(projectId, thread.id);
+    const fallback = this.fallbackRunAborts.get(key);
+    if (fallback) {
+      fallback.abort();
+      this.fallbackRunAborts.delete(key);
+    }
+    try {
+      await cancelThreadRun(this.reqOptsFor(projectId), thread.id);
+    } catch {
+      // ignore if already finished
+    }
+    thread.settle();
+    thread.status = 'idle';
+    this.syncThreadStatus(projectId, thread.id, 'idle');
+    this.announce('Run cancelled');
+  }
+
+  async resolveInterrupts(decisions: InterruptDecision[]) {
+    const projectId = this.activeProjectId;
+    const thread = this.activeThread;
+    if (thread.isRunning) return;
+    thread.pendingInterrupts = [];
+    thread.isRunning = true;
+    thread.status = 'running';
+    thread.runStartedAtMs = Date.now();
+    this.syncThreadStatus(projectId, thread.id, 'running');
+    this.versionCounter++;
+
+    try {
+      await startThreadRun(this.reqOptsFor(projectId), thread.id, {
+        resume: decisions,
+        model: thread.modelLabel ?? undefined,
+        reasoningEffort: thread.reasoningEffort,
+        permissionMode: thread.permissionMode ?? undefined,
+      });
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        return;
+      }
+      await this.runFallbackDirectStream(projectId, thread, { resume: decisions });
+    }
+  }
+
+  async submitAskUser(
+    answers: Record<string, string[]>,
+    customAnswers: Record<string, string>,
+    cancelled = false,
+  ) {
+    const thread = this.activeThread;
+    const pending = thread.pendingAskUser;
+    if (!pending) return;
+    thread.pendingAskUser = null;
+    if (thread.isRunning) {
+      thread.status = 'running';
+      this.syncThreadStatus(this.activeProjectId, thread.id, 'running');
+    }
+    try {
+      await submitAskUserAnswer(this.reqOpts, pending.request_id, {
+        answers,
+        custom_answers: customAnswers,
+        cancelled,
+      });
+      this.announce(cancelled ? 'Dismissed question' : 'Submitted answer');
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        return;
+      }
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  async triggerA2UIAction(surfaceId: string, actionId: string, label: string, payload?: unknown) {
+    const detail = payload !== undefined ? ` payload=${JSON.stringify(payload)}` : '';
+    const prompt = `[A2UI surface=${surfaceId} action=${actionId}] ${label}${detail}`;
+    await this.sendPrompt(prompt);
+  }
+
+  private async handleSlashCommand(raw: string) {
+    const trimmed = raw.trim();
+    const parts = trimmed.slice(1).split(/\s+/);
+    const cmd = (parts[0] || '').toLowerCase();
+    const rest = trimmed.slice(1 + cmd.length).trim();
+
+    if (cmd === 'new' || cmd === 'clear') {
+      this.newSession();
+      return;
+    }
+    if (cmd === 'fork') {
+      await this.forkActiveSession();
+      return;
+    }
+    if (cmd === 'reload') {
+      await this.reloadServerPlugins();
+      return;
+    }
+    if (cmd === 'compact') {
+      await this.compactActiveThread(rest || null);
+      return;
+    }
+    if (cmd === 'export') {
+      const fmt = rest.toLowerCase() === 'jsonl' ? 'jsonl' : 'html';
+      await this.exportActiveThread(fmt);
+      return;
+    }
+    if (cmd === 'worktree') {
+      await this.isolateActiveThreadWorktree(rest || null);
+      return;
+    }
+    if (cmd === 'scratch') {
+      await this.startQuickWork(rest || undefined);
+      return;
+    }
+    if (cmd === 'effort') {
+      const rawEffort = rest.toLowerCase();
+      if (!rawEffort || rawEffort === 'default' || rawEffort === 'auto') {
+        await this.selectReasoningEffort(null);
+      } else {
+        const mapped = rawEffort === 'extra' ? 'xhigh' : rawEffort;
+        await this.selectReasoningEffort(mapped as ReasoningEffort);
+      }
+      return;
+    }
+    if (cmd === 'mode') {
+      const m = rest.toLowerCase();
+      if (m === 'auto' || m === 'full' || m === 'read-only') {
+        await this.selectPermissionMode(m);
+      } else {
+        this.showToast('Usage: /mode auto | full | read-only', 'warning');
+      }
+      return;
+    }
+
+    // Core plugin command / prompt template
+    const thread = this.activeThread;
+    try {
+      for await (const ev of streamCommand(this.reqOpts, trimmed.slice(1), undefined, thread.id)) {
+        thread.applyEvent(ev, { isActive: true });
+      }
+      await this.refreshSessions();
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        return;
+      }
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+}

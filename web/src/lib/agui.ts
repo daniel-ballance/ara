@@ -1,11 +1,15 @@
 import type {
   AGUIEvent,
+  DirectoryListing,
   HealthResponse,
   InterruptDecision,
   ModelChoice,
   PermissionMode,
+  ProjectInfo,
+  QueuedPrompt,
   ReasoningEffort,
   SessionSummary,
+  ThreadSnapshotResponse,
   WireMessage,
 } from './types';
 
@@ -59,22 +63,20 @@ export async function fetchHealth(opts: AGUIRequestOptions): Promise<HealthRespo
   const resp = await fetch(buildUrl(opts.baseUrl ?? '', '/health'), {
     headers: buildHeaders(opts.token, { Accept: 'application/json' }),
   });
-  if (resp.status === 401 || resp.status === 403) {
-    throw new UnauthorizedError();
-  }
-  if (!resp.ok) {
-    throw new Error(await readErrorDetail(resp));
-  }
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new Error(await readErrorDetail(resp));
   return (await resp.json()) as HealthResponse;
 }
 
 export async function fetchSessions(
   opts: AGUIRequestOptions,
-  params?: { all?: boolean; query?: string },
+  params?: { all?: boolean; query?: string; includeArchived?: boolean; limit?: number },
 ): Promise<SessionSummary[]> {
   const qs = new URLSearchParams();
   if (params?.all) qs.set('all', 'true');
   if (params?.query?.trim()) qs.set('query', params.query.trim());
+  if (params?.includeArchived === false) qs.set('include_archived', 'false');
+  if (params?.limit) qs.set('limit', String(params.limit));
   const suffix = qs.toString() ? `/sessions?${qs.toString()}` : '/sessions';
   const resp = await fetch(buildUrl(opts.baseUrl ?? '', suffix), {
     headers: buildHeaders(opts.token, { Accept: 'application/json' }),
@@ -83,6 +85,59 @@ export async function fetchSessions(
   if (!resp.ok) throw new Error(await readErrorDetail(resp));
   const data = (await resp.json()) as { sessions?: SessionSummary[] };
   return data.sessions ?? [];
+}
+
+export async function fetchSession(
+  opts: AGUIRequestOptions,
+  sessionId: string,
+): Promise<{
+  summary: SessionSummary;
+  snapshot: AGUIEvent;
+  status?: string;
+  queue?: QueuedPrompt[];
+  model?: string | null;
+  modelDisplayName?: string | null;
+  reasoningEffort?: ReasoningEffort | null;
+  contextWindow?: number | null;
+}> {
+  const resp = await fetch(
+    buildUrl(opts.baseUrl ?? '', `/sessions/${encodeURIComponent(sessionId)}`),
+    { headers: buildHeaders(opts.token, { Accept: 'application/json' }) },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new Error(await readErrorDetail(resp));
+  return (await resp.json()) as {
+    summary: SessionSummary;
+    snapshot: AGUIEvent;
+    status?: string;
+    queue?: QueuedPrompt[];
+    model?: string | null;
+    modelDisplayName?: string | null;
+    reasoningEffort?: ReasoningEffort | null;
+    contextWindow?: number | null;
+  };
+}
+
+export async function patchSession(
+  opts: AGUIRequestOptions,
+  sessionId: string,
+  patch: { title?: string; pinned?: boolean; archived?: boolean },
+): Promise<SessionSummary> {
+  const resp = await fetch(
+    buildUrl(opts.baseUrl ?? '', `/sessions/${encodeURIComponent(sessionId)}`),
+    {
+      method: 'PATCH',
+      headers: buildHeaders(opts.token, {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      }),
+      body: JSON.stringify(patch),
+    },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new Error(await readErrorDetail(resp));
+  const data = (await resp.json()) as { summary: SessionSummary };
+  return data.summary;
 }
 
 export async function resumeSession(
@@ -119,10 +174,12 @@ export async function forkSession(
   opts: AGUIRequestOptions,
   sessionId?: string | null,
   title?: string | null,
+  turnIndex?: number | null,
 ): Promise<{ summary: SessionSummary; snapshot: AGUIEvent }> {
-  const body: Record<string, string> = {};
+  const body: Record<string, unknown> = {};
   if (sessionId) body.session_id = sessionId;
   if (title) body.title = title;
+  if (typeof turnIndex === 'number') body.turn_index = turnIndex;
   const resp = await fetch(buildUrl(opts.baseUrl ?? '', '/sessions/fork'), {
     method: 'POST',
     headers: buildHeaders(opts.token, {
@@ -151,6 +208,303 @@ export async function deleteSession(
   if (resp.ok) return { ok: true, status: resp.status };
   return { ok: false, status: resp.status, detail: await readErrorDetail(resp) };
 }
+
+// ── Server-owned threads, replay, queue, compact, export, worktree ────────
+
+export async function fetchThreadSnapshot(
+  opts: AGUIRequestOptions,
+  threadId: string,
+): Promise<ThreadSnapshotResponse> {
+  const resp = await fetch(
+    buildUrl(opts.baseUrl ?? '', `/threads/${encodeURIComponent(threadId)}/snapshot`),
+    { headers: buildHeaders(opts.token, { Accept: 'application/json' }) },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new Error(await readErrorDetail(resp));
+  return (await resp.json()) as ThreadSnapshotResponse;
+}
+
+export async function startThreadRun(
+  opts: AGUIRequestOptions,
+  threadId: string,
+  payload: {
+    prompt?: string;
+    messageId?: string;
+    model?: string;
+    reasoningEffort?: ReasoningEffort | null;
+    permissionMode?: PermissionMode;
+    queueMode?: 'steer' | 'followUp';
+    resume?: InterruptDecision[];
+  },
+): Promise<{
+  threadId: string;
+  runId?: string;
+  seq?: number;
+  status: string;
+  queued?: boolean;
+  entry?: QueuedPrompt;
+}> {
+  const body: Record<string, unknown> = {};
+  if (payload.prompt !== undefined) body.prompt = payload.prompt;
+  if (payload.messageId) body.messageId = payload.messageId;
+  if (payload.model) body.model = payload.model;
+  if (payload.reasoningEffort !== undefined) body.reasoningEffort = payload.reasoningEffort;
+  if (payload.permissionMode) body.permissionMode = payload.permissionMode;
+  if (payload.queueMode) body.queueMode = payload.queueMode;
+  if (payload.resume && payload.resume.length > 0) {
+    body.resume = payload.resume.map((dec) => ({
+      interruptId: dec.interrupt_id,
+      status: dec.cancelled ? 'cancelled' : 'resolved',
+      ...(dec.cancelled
+        ? {}
+        : {
+            payload: {
+              approved: dec.approved,
+              ...(dec.reason ? { reason: dec.reason } : {}),
+            },
+          }),
+    }));
+  }
+
+  const resp = await fetch(
+    buildUrl(opts.baseUrl ?? '', `/threads/${encodeURIComponent(threadId)}/runs`),
+    {
+      method: 'POST',
+      headers: buildHeaders(opts.token, {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      }),
+      body: JSON.stringify(body),
+    },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new Error(await readErrorDetail(resp));
+  return (await resp.json()) as {
+    threadId: string;
+    runId?: string;
+    seq?: number;
+    status: string;
+    queued?: boolean;
+    entry?: QueuedPrompt;
+  };
+}
+
+export async function cancelThreadRun(opts: AGUIRequestOptions, threadId: string): Promise<void> {
+  const resp = await fetch(
+    buildUrl(opts.baseUrl ?? '', `/threads/${encodeURIComponent(threadId)}/cancel`),
+    {
+      method: 'POST',
+      headers: buildHeaders(opts.token, { Accept: 'application/json' }),
+    },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new Error(await readErrorDetail(resp));
+}
+
+export async function enqueueThreadPrompt(
+  opts: AGUIRequestOptions,
+  threadId: string,
+  text: string,
+  kind: 'steer' | 'followUp' = 'followUp',
+): Promise<QueuedPrompt> {
+  const resp = await fetch(
+    buildUrl(opts.baseUrl ?? '', `/threads/${encodeURIComponent(threadId)}/queue`),
+    {
+      method: 'POST',
+      headers: buildHeaders(opts.token, {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      }),
+      body: JSON.stringify({ text, kind }),
+    },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new Error(await readErrorDetail(resp));
+  const data = (await resp.json()) as { entry: QueuedPrompt };
+  return data.entry;
+}
+
+export async function patchThreadQueueItem(
+  opts: AGUIRequestOptions,
+  threadId: string,
+  entryId: string,
+  patch: { text?: string; kind?: 'steer' | 'followUp' },
+): Promise<QueuedPrompt> {
+  const resp = await fetch(
+    buildUrl(
+      opts.baseUrl ?? '',
+      `/threads/${encodeURIComponent(threadId)}/queue/${encodeURIComponent(entryId)}`,
+    ),
+    {
+      method: 'PATCH',
+      headers: buildHeaders(opts.token, {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      }),
+      body: JSON.stringify(patch),
+    },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new Error(await readErrorDetail(resp));
+  const data = (await resp.json()) as { entry: QueuedPrompt };
+  return data.entry;
+}
+
+export async function deleteThreadQueueItem(
+  opts: AGUIRequestOptions,
+  threadId: string,
+  entryId: string,
+): Promise<void> {
+  const resp = await fetch(
+    buildUrl(
+      opts.baseUrl ?? '',
+      `/threads/${encodeURIComponent(threadId)}/queue/${encodeURIComponent(entryId)}`,
+    ),
+    {
+      method: 'DELETE',
+      headers: buildHeaders(opts.token, { Accept: 'application/json' }),
+    },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new Error(await readErrorDetail(resp));
+}
+
+export async function compactThread(
+  opts: AGUIRequestOptions,
+  threadId: string,
+  focus?: string | null,
+): Promise<{
+  result: {
+    before_messages: number;
+    after_messages: number;
+    before_tokens: number;
+    after_tokens: number;
+    compacted: boolean;
+  };
+  snapshot: AGUIEvent;
+}> {
+  const resp = await fetch(
+    buildUrl(opts.baseUrl ?? '', `/threads/${encodeURIComponent(threadId)}/compact`),
+    {
+      method: 'POST',
+      headers: buildHeaders(opts.token, {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      }),
+      body: JSON.stringify(focus ? { focus } : {}),
+    },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new Error(await readErrorDetail(resp));
+  return (await resp.json()) as {
+    result: {
+      before_messages: number;
+      after_messages: number;
+      before_tokens: number;
+      after_tokens: number;
+      compacted: boolean;
+    };
+    snapshot: AGUIEvent;
+  };
+}
+
+export async function createThreadWorktree(
+  opts: AGUIRequestOptions,
+  threadId: string,
+  branch?: string | null,
+): Promise<{ thread_id: string; worktree_path: string; branch: string }> {
+  const resp = await fetch(
+    buildUrl(opts.baseUrl ?? '', `/threads/${encodeURIComponent(threadId)}/worktree`),
+    {
+      method: 'POST',
+      headers: buildHeaders(opts.token, {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      }),
+      body: JSON.stringify(branch ? { branch } : {}),
+    },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new Error(await readErrorDetail(resp));
+  return (await resp.json()) as { thread_id: string; worktree_path: string; branch: string };
+}
+
+export async function exportThreadBlob(
+  opts: AGUIRequestOptions,
+  threadId: string,
+  format: 'html' | 'jsonl' = 'html',
+): Promise<{ blob: Blob; filename: string }> {
+  const resp = await fetch(
+    buildUrl(
+      opts.baseUrl ?? '',
+      `/threads/${encodeURIComponent(threadId)}/export?format=${format}`,
+    ),
+    { headers: buildHeaders(opts.token) },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new Error(await readErrorDetail(resp));
+  const blob = await resp.blob();
+  const ext = format === 'jsonl' ? 'jsonl' : 'html';
+  return { blob, filename: `ara-${threadId.slice(0, 12)}.${ext}` };
+}
+
+// ── Hub / Multi-Project APIs (always root-scoped) ─────────────────────────
+
+export async function fetchProjects(
+  opts: AGUIRequestOptions,
+): Promise<{ primaryProjectId: string; projects: ProjectInfo[] }> {
+  const resp = await fetch(buildUrl('', '/projects'), {
+    headers: buildHeaders(opts.token, { Accept: 'application/json' }),
+  });
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new Error(await readErrorDetail(resp));
+  return (await resp.json()) as { primaryProjectId: string; projects: ProjectInfo[] };
+}
+
+export async function addProject(
+  opts: AGUIRequestOptions,
+  payload: { path: string; name?: string; agent?: string },
+): Promise<{ project: ProjectInfo; projects: ProjectInfo[] }> {
+  const resp = await fetch(buildUrl('', '/projects'), {
+    method: 'POST',
+    headers: buildHeaders(opts.token, {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    }),
+    body: JSON.stringify(payload),
+  });
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new Error(await readErrorDetail(resp));
+  return (await resp.json()) as { project: ProjectInfo; projects: ProjectInfo[] };
+}
+
+export async function deleteProject(
+  opts: AGUIRequestOptions,
+  projectId: string,
+): Promise<{ projects: ProjectInfo[] }> {
+  const resp = await fetch(buildUrl('', `/projects/${encodeURIComponent(projectId)}`), {
+    method: 'DELETE',
+    headers: buildHeaders(opts.token, { Accept: 'application/json' }),
+  });
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new Error(await readErrorDetail(resp));
+  return (await resp.json()) as { projects: ProjectInfo[] };
+}
+
+export async function browseDirectories(
+  opts: AGUIRequestOptions,
+  path?: string | null,
+): Promise<DirectoryListing> {
+  const qs = path?.trim() ? `?path=${encodeURIComponent(path.trim())}` : '';
+  const resp = await fetch(buildUrl('', `/fs/dirs${qs}`), {
+    headers: buildHeaders(opts.token, { Accept: 'application/json' }),
+  });
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new Error(await readErrorDetail(resp));
+  return (await resp.json()) as DirectoryListing;
+}
+
+// ── Models, settings, workspace files, ask-user, plugins ──────────────────
 
 export async function fetchModels(
   opts: AGUIRequestOptions,
@@ -344,6 +698,26 @@ async function* parseSseStream(
   }
 }
 
+export async function* streamMultiplexedThreadEvents(
+  opts: AGUIRequestOptions,
+  afterSeq: number,
+  signal?: AbortSignal,
+): AsyncGenerator<AGUIEvent> {
+  const resp = await fetch(
+    buildUrl(opts.baseUrl ?? '', `/threads/events?after=${Math.max(0, afterSeq)}`),
+    {
+      headers: buildHeaders(opts.token, {
+        Accept: 'text/event-stream',
+        ...(afterSeq > 0 ? { 'Last-Event-ID': String(afterSeq) } : {}),
+      }),
+      signal,
+    },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new Error(await readErrorDetail(resp));
+  yield* parseSseStream(resp, signal);
+}
+
 export async function* streamAguiRun(
   opts: AGUIRequestOptions,
   params: {
@@ -352,6 +726,7 @@ export async function* streamAguiRun(
     messages: WireMessage[];
     resume?: InterruptDecision[];
     signal?: AbortSignal;
+    forwardedProps?: Record<string, unknown>;
   },
 ): AsyncGenerator<AGUIEvent> {
   const payload: Record<string, unknown> = {
@@ -362,7 +737,7 @@ export async function* streamAguiRun(
     messages: params.messages,
     tools: [],
     context: [],
-    forwardedProps: {},
+    forwardedProps: params.forwardedProps ?? {},
   };
   if (params.resume && params.resume.length > 0) {
     payload.resume = params.resume.map((dec) => ({
@@ -390,9 +765,7 @@ export async function* streamAguiRun(
   });
 
   if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
-  if (!resp.ok) {
-    throw new Error(await readErrorDetail(resp));
-  }
+  if (!resp.ok) throw new Error(await readErrorDetail(resp));
 
   yield* parseSseStream(resp, params.signal);
 }
@@ -401,6 +774,7 @@ export async function* streamCommand(
   opts: AGUIRequestOptions,
   command: string,
   signal?: AbortSignal,
+  threadId?: string | null,
 ): AsyncGenerator<AGUIEvent> {
   const resp = await fetch(buildUrl(opts.baseUrl ?? '', '/commands'), {
     method: 'POST',
@@ -408,15 +782,11 @@ export async function* streamCommand(
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
     }),
-    body: JSON.stringify({ command }),
+    body: JSON.stringify({ command, ...(threadId ? { threadId } : {}) }),
     signal,
   });
-
   if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
-  if (!resp.ok) {
-    throw new Error(await readErrorDetail(resp));
-  }
-
+  if (!resp.ok) throw new Error(await readErrorDetail(resp));
   yield* parseSseStream(resp, signal);
 }
 
@@ -425,17 +795,14 @@ export async function* streamBackgroundEvents(
   threadId: string,
   signal?: AbortSignal,
 ): AsyncGenerator<AGUIEvent> {
-  const qs = new URLSearchParams({ thread_id: threadId });
-  const resp = await fetch(buildUrl(opts.baseUrl ?? '', `/events?${qs.toString()}`), {
-    method: 'GET',
-    headers: buildHeaders(opts.token, { Accept: 'text/event-stream' }),
-    signal,
-  });
-
+  const resp = await fetch(
+    buildUrl(opts.baseUrl ?? '', `/events?thread_id=${encodeURIComponent(threadId)}`),
+    {
+      headers: buildHeaders(opts.token, { Accept: 'text/event-stream' }),
+      signal,
+    },
+  );
   if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
-  if (!resp.ok) {
-    throw new Error(await readErrorDetail(resp));
-  }
-
+  if (!resp.ok) throw new Error(await readErrorDetail(resp));
   yield* parseSseStream(resp, signal);
 }

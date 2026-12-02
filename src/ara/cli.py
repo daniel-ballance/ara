@@ -360,6 +360,20 @@ def serve_core(
             help="Allowed browser CORS origin (repeatable; defaults to ARA_SERVER_CORS_ORIGINS).",
         ),
     ] = None,
+    web: Annotated[
+        bool,
+        typer.Option(
+            "--web/--no-web",
+            help="Serve the built ara-web UI at `/` when present (default: enabled).",
+        ),
+    ] = True,
+    hub: Annotated[
+        bool,
+        typer.Option(
+            "--hub/--no-hub",
+            help="Enable multi-project Hub mode and Scratch workspace proxying (default: enabled).",
+        ),
+    ] = True,
 ) -> None:
     """Serve `ara-core` over AG-UI 1.0 HTTP SSE (for `ara --url` or any AG-UI frontend)."""
     from ara.core.server import serve_agui
@@ -384,6 +398,8 @@ def serve_core(
             permission_mode=permission_mode,
             token=token,
             cors_origins=cors_origin,
+            serve_web=web,
+            enable_hub=hub,
         )
     except (FileNotFoundError, ValueError) as exc:
         console.print(f"[bold red]{escape(str(exc))}[/bold red]")

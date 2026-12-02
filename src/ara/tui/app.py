@@ -17,7 +17,7 @@ import time
 from collections import deque
 from functools import partial
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
 from pydantic_ai_harness.permissions import PermissionMode
 from textual import on
@@ -83,9 +83,11 @@ from ara.tui.widgets import (
     AssistantMarkdownBlock,
     Composer,
     ComposerKeyNavigation,
+    CycleEffortRequested,
     InlinePickerPanel,
     McpAppBlock,
     NoticeBlock,
+    OpenExternalEditorRequested,
     PickerCancelled,
     PickerOption,
     PickerSelected,
@@ -98,6 +100,7 @@ from ara.tui.widgets import (
     ToolCallBlock,
     UserPromptBlock,
     WelcomeBlock,
+    WithdrawQueuedRequested,
 )
 from ara.tui.widgets.footer import detect_git_branch, short_project_name
 
@@ -124,6 +127,9 @@ Commands:
   /effort [level]              Set reasoning effort (default|none|minimal|low|medium|high|extra|max)
   /resume [id]                 Open session picker or resume a saved session by ID/prefix
   /fork [title]                Branch current conversation into a new persisted session
+  /tree                        Browse turns and fork from any earlier point
+  /compact [focus]             Manually compact conversation history on idle thread
+  /export [file]               Export transcript as self-contained HTML or JSONL
   /sessions [--all] [query]    List/search saved sessions for this workspace
   /clear                       Cancel active run, clear transcript, start fresh session
   /mode [full|auto|read-only]  Change permission mode (local or remote ara serve)
@@ -137,9 +143,17 @@ Commands:
   /copy                        Copy last assistant response to clipboard
   /quit                        Exit Ara TUI
 
+Shell Escape:
+  !cmd                         Run shell command and attach output to next turn context
+  !!cmd                        Run shell command display-only (not injected into context)
+
 Keys:
   / or @ in composer           Live autocomplete for slash commands & workspace files
-  Enter                        Submit prompt (queues follow-up while running)
+  Enter                        Submit prompt (or steer mid-run while running)
+  Alt+Enter                    Queue follow-up prompt after current turn finishes
+  Alt+Up                       Recall last queued prompt back into composer
+  Shift+Tab                    Cycle reasoning effort level
+  Ctrl+G                       Open current prompt in external $EDITOR
   Ctrl+J (or Shift+Enter)      Insert newline
   Escape                       Dismiss picker/popup, cancel run, or dismiss approval card
   Ctrl+O                       Expand / collapse tool output blocks
@@ -149,12 +163,16 @@ Keys:
   Ctrl+C                       Copy selection, cancel run, clear composer, or quit (2x)"""
 
 _VALID_PERMISSION_MODES: tuple[PermissionMode, ...] = ("full", "auto", "read-only")
+_EFFORT_CYCLE: tuple[str | None, ...] = (None, "none", "low", "medium", "high", "xhigh", "max")
 
 _BUILTIN_SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/model", "Open interactive model picker (or /model <provider:name>)"),
     ("/effort", "Open reasoning effort picker (or /effort <default|none|minimal|low|medium|high|extra|max>)"),
     ("/resume", "Open saved session picker (or /resume <id>)"),
     ("/fork", "Branch current conversation into a new session (/fork [title])"),
+    ("/tree", "Browse user turns and fork from any earlier turn"),
+    ("/compact", "Manually compact conversation history (/compact [focus])"),
+    ("/export", "Export transcript as self-contained HTML or JSONL (/export [file])"),
     ("/sessions", "List or search saved sessions (/sessions [--all] [query])"),
     ("/help", "Show keybindings and slash commands"),
     ("/clear", "Clear transcript and start a fresh session"),
@@ -278,6 +296,7 @@ class AraTuiApp(App[None]):
 
         self._widgets_by_id: dict[str, Widget] = {}
         self._queued_prompts: deque[str] = deque()
+        self._pending_shell_context: list[str] = []
         self._active_run_task: asyncio.Task[None] | None = None
         self._model_discovery_task: asyncio.Task[None] | None = None
         self._bg_events_task: asyncio.Task[None] | None = None
@@ -537,7 +556,12 @@ class AraTuiApp(App[None]):
         self._refresh_suggestions(event.text_area)
 
     def _refresh_suggestions(self, editor: TextArea) -> None:
-        popup = self.query_one(SuggestionPopup)
+        if not self.is_mounted:
+            return
+        popups = self.query(SuggestionPopup)
+        if not popups:
+            return
+        popup = popups.first()
         text = editor.text
 
         if not text:
@@ -656,21 +680,153 @@ class AraTuiApp(App[None]):
 
     async def on_prompt_submitted(self, message: PromptSubmitted) -> None:
         self._hide_suggestions()
-        await self._submit_user_input(message.text)
+        await self._submit_user_input(message.text, mode=message.mode)
+
+    @on(WithdrawQueuedRequested)
+    async def _on_withdraw_queued(self, _message: WithdrawQueuedRequested) -> None:
+        if not self._queued_prompts:
+            return
+        recalled = self._queued_prompts.pop()
+        composer = self.query_one(Composer)
+        composer.set_queue_count(len(self._queued_prompts))
+        existing = composer.editor.text
+        combined = f"{recalled}\n{existing}".strip() if existing.strip() else recalled
+        composer.editor.load_text(combined)
+        composer.editor.focus()
+
+    @on(CycleEffortRequested)
+    async def _on_cycle_effort(self, _message: CycleEffortRequested) -> None:
+        if self._is_busy:
+            return
+        current = getattr(self.transport, "reasoning_effort", None)
+        try:
+            idx = _EFFORT_CYCLE.index(current)
+        except ValueError:
+            idx = 0
+        nxt = _EFFORT_CYCLE[(idx + 1) % len(_EFFORT_CYCLE)]
+        await self._set_reasoning_effort(nxt)
+
+    @on(OpenExternalEditorRequested)
+    async def _on_external_editor(self, _message: OpenExternalEditorRequested) -> None:
+        import shlex
+        import subprocess
+        import tempfile
+
+        composer = self.query_one(Composer)
+        initial = composer.editor.expand_text()
+        editor_cmd = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
+        argv = shlex.split(editor_cmd)
+        if not argv:
+            return
+        with tempfile.NamedTemporaryFile(
+            mode="w+", suffix=".md", prefix="ara-prompt-", delete=False, encoding="utf-8"
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(initial)
+        try:
+            with self.suspend():
+                subprocess.run([*argv, str(tmp_path)], check=False)
+            edited = tmp_path.read_text(encoding="utf-8")
+            composer.editor.clear_pasted_blocks()
+            composer.editor.load_text(edited.rstrip("\n"))
+            composer.editor.focus()
+        except Exception as exc:
+            await self._apply_actions(
+                self.state.add_notice(f"External editor failed: {exc}", level="error")
+            )
+        finally:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    async def _run_inline_shell(self, raw_cmd: str, *, inject_context: bool) -> None:
+        await self._dismiss_welcome()
+        cmd = raw_cmd.strip()
+        if not cmd:
+            return
+        is_ro_agent = bool(getattr(self.transport, "is_read_only_agent", False))
+        if is_ro_agent or self._permission_mode == "read-only":
+            await self._apply_actions(
+                self.state.add_notice(
+                    "Shell escape (!cmd) is disabled in read-only mode / read-only agents.",
+                    level="warning",
+                )
+            )
+            return
+        prefix = "! " if inject_context else "!! "
+        await self._apply_actions(self.state.add_notice(f"Running {prefix}{cmd}…"))
+        try:
+            proc = await asyncio.create_subprocess_shell(
+                cmd,
+                cwd=str(self.workspace_dir),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            try:
+                out_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=60.0)
+            except TimeoutError:
+                proc.kill()
+                await proc.communicate()
+                await self._apply_actions(
+                    self.state.add_notice(f"Command timed out after 60s: {cmd}", level="error")
+                )
+                return
+            output = out_bytes.decode("utf-8", errors="replace").strip()
+            rc = proc.returncode or 0
+            preview = output[:3000] + ("\n… (truncated)" if len(output) > 3000 else "")
+            header = f"$ {cmd} (exit {rc})"
+            body = f"{header}\n{preview}" if preview else header
+            await self._apply_actions(
+                self.state.add_notice(body, level="error" if rc != 0 else "info")
+            )
+            if inject_context:
+                ctx_snippet = f"[Shell output for `{cmd}` (exit {rc})]:\n```\n{output[:6000]}\n```"
+                self._pending_shell_context.append(ctx_snippet)
+        except Exception as exc:
+            await self._apply_actions(
+                self.state.add_notice(f"Shell command failed: {exc}", level="error")
+            )
 
     async def _dismiss_welcome(self) -> None:
         if self._welcome is not None:
             await self._welcome.remove()
             self._welcome = None
 
-    async def _submit_user_input(self, text: str) -> None:
+    async def _submit_user_input(
+        self, text: str, *, mode: Literal["steer", "followUp"] = "followUp"
+    ) -> None:
         if text.startswith("/"):
             await self.execute_slash_command(text)
             return
 
+        if text.startswith("!!") and len(text) > 2:
+            await self._run_inline_shell(text[2:], inject_context=False)
+            return
+
+        if text.startswith("!") and len(text) > 1:
+            await self._run_inline_shell(text[1:], inject_context=True)
+            return
+
         await self._dismiss_welcome()
 
+        if self._pending_shell_context:
+            shell_prefix = "\n\n".join(self._pending_shell_context)
+            self._pending_shell_context.clear()
+            text = f"{shell_prefix}\n\n{text}"
+
         if self._is_busy:
+            if mode == "steer":
+                enqueue_fn = getattr(self.transport, "enqueue_prompt", None)
+                if callable(enqueue_fn):
+                    try:
+                        await enqueue_fn(text, kind="steer")
+                        await self._apply_actions(
+                            self.state.add_notice(f"⚡ Steering mid-run: {text[:120]}")
+                        )
+                        return
+                    except Exception:
+                        pass
             self._queued_prompts.append(text)
             self.query_one(Composer).set_queue_count(len(self._queued_prompts))
             return
@@ -822,10 +978,18 @@ class AraTuiApp(App[None]):
                 await widget.finish()
 
     async def _drain_queue_if_ready(self) -> None:
-        if not self._is_busy and not self.state.pending_interrupts and self._queued_prompts:
+        if self._is_busy or self.state.pending_interrupts:
+            return
+        if self._queued_prompts:
             next_prompt = self._queued_prompts.popleft()
             self.query_one(Composer).set_queue_count(len(self._queued_prompts))
             await self._start_run(prompt=next_prompt)
+            return
+        pop_fn = getattr(self.transport, "pop_next_queued", None)
+        if callable(pop_fn):
+            leftover = pop_fn()
+            if isinstance(leftover, str) and leftover.strip():
+                await self._start_run(prompt=leftover)
 
     async def _apply_actions(self, actions: list[UIAction]) -> None:
         if not self.is_mounted:
@@ -1327,6 +1491,71 @@ class AraTuiApp(App[None]):
             )
             return
 
+        if cmd == "/tree":
+            await self._open_tree_picker()
+            return
+
+        if cmd == "/compact":
+            await self._dismiss_welcome()
+            if self._is_busy:
+                await self._apply_actions(
+                    self.state.add_notice("Cannot compact while a turn is running", level="warning")
+                )
+                return
+            compact_fn = getattr(self.transport, "compact", None)
+            if not callable(compact_fn):
+                await self._apply_actions(
+                    self.state.add_notice("Compaction is not supported on this transport", level="warning")
+                )
+                return
+            await self._apply_actions(self.state.add_notice("Compacting conversation history…"))
+            try:
+                result, snapshot = await compact_fn(focus=arg or None)
+            except Exception as exc:
+                await self._apply_actions(
+                    self.state.add_notice(f"Compaction failed: {exc}", level="error")
+                )
+                return
+            actions = self.state.apply(snapshot)
+            await self._apply_actions(actions)
+            msg = (
+                f"Compacted {result.before_messages} → {result.after_messages} msgs "
+                f"(~{result.before_tokens:,} → ~{result.after_tokens:,} tokens)"
+                if result.compacted
+                else "History is already compact"
+            )
+            await self._apply_actions(self.state.add_notice(msg))
+            return
+
+        if cmd == "/export":
+            await self._dismiss_welcome()
+            export_fn = getattr(self.transport, "export_transcript", None)
+            if not callable(export_fn):
+                await self._apply_actions(
+                    self.state.add_notice("Export is not supported on this transport", level="warning")
+                )
+                return
+            fmt = "jsonl" if arg.lower().endswith(".jsonl") or arg.lower() == "jsonl" else "html"
+            try:
+                content, _mime, default_name = await export_fn(fmt=fmt)
+            except Exception as exc:
+                await self._apply_actions(
+                    self.state.add_notice(f"Export failed: {exc}", level="error")
+                )
+                return
+            target = (
+                Path(arg).expanduser()
+                if arg and arg.lower() not in ("html", "jsonl")
+                else (self.workspace_dir / default_name)
+            )
+            if not target.is_absolute():
+                target = (self.workspace_dir / target).resolve()
+            target.write_text(content, encoding="utf-8")
+            await self._apply_actions(
+                self.state.add_notice(f"Exported transcript ({fmt.upper()}) to {target}")
+            )
+            return
+
         if cmd == "/sessions":
             await self._dismiss_welcome()
             list_fn = getattr(self.transport, "list_sessions", None)
@@ -1650,6 +1879,35 @@ class AraTuiApp(App[None]):
         transcript = self.query_one("#transcript", VerticalScroll)
         transcript.scroll_end(animate=False)
 
+    async def _open_tree_picker(self) -> None:
+        list_turns_fn = getattr(self.transport, "list_turns", None)
+        if not callable(list_turns_fn):
+            await self._apply_actions(
+                self.state.add_notice("Turn tree is not supported on this transport", level="warning")
+            )
+            return
+        turns = await list_turns_fn()
+        if not turns:
+            await self._apply_actions(
+                self.state.add_notice("No user turns in this session yet", level="warning")
+            )
+            return
+        options = [
+            PickerOption(
+                value=str(t.turn_index),
+                label=f"Turn {t.turn_index + 1}: {t.preview}",
+                detail="branch from here",
+            )
+            for t in turns
+        ]
+        picker = self.query_one(InlinePickerPanel)
+        picker.open_picker(
+            kind="tree",
+            title="Fork from turn",
+            options=options,
+            placeholder="Filter turns… (Enter forks at selected turn)",
+        )
+
     @on(PickerSelected)
     async def _on_picker_selected(self, message: PickerSelected) -> None:
         self.query_one(Composer).editor.focus()
@@ -1659,6 +1917,22 @@ class AraTuiApp(App[None]):
             await self._set_reasoning_effort(message.value)
         elif message.kind == "resume":
             await self._perform_resume(message.value)
+        elif message.kind == "tree":
+            fork_fn = getattr(self.transport, "fork_session", None)
+            if callable(fork_fn):
+                try:
+                    turn_idx = int(message.value)
+                    summary, snapshot = await fork_fn(turn_index=turn_idx)
+                    await self._apply_resumed_snapshot(summary, snapshot)
+                    await self._apply_actions(
+                        self.state.add_notice(
+                            f"Branched from Turn {turn_idx + 1} into session {summary.session_id[:8]}"
+                        )
+                    )
+                except Exception as exc:
+                    await self._apply_actions(
+                        self.state.add_notice(f"Could not fork at turn: {exc}", level="error")
+                    )
 
     @on(PickerCancelled)
     def _on_picker_cancelled(self, _message: PickerCancelled) -> None:

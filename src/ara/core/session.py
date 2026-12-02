@@ -15,10 +15,11 @@ import inspect
 import logging
 import os
 import time
+from collections import deque
 from collections.abc import AsyncIterator, Callable, Sequence
 from functools import partial
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 from uuid import uuid4
 
 from ag_ui.core import (
@@ -32,12 +33,14 @@ from ag_ui.core import (
     RunErrorEvent,
     RunFinishedCancelledOutcome,
     RunFinishedEvent,
+    RunFinishedInterruptOutcome,
     TextMessageChunkEvent,
     TextMessageContentEvent,
     UserMessage,
 )
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent, CancellationToken, DeferredToolRequests
+from pydantic_ai.capabilities import Hooks
 from pydantic_ai.exceptions import RunCancelled
 from pydantic_ai.messages import CapabilityEvent, ModelMessage
 from pydantic_ai.models import Model, infer_model, infer_model_profile
@@ -69,7 +72,15 @@ from ara.core.a2ui import (
     StatusChip,
 )
 from ara.core.plugins import CommandSpec, PluginRegistry, PluginSummary, ReloadResult
-from ara.core.sessions import SessionStore, SessionSummary, messages_to_agui_snapshot
+from ara.core.sessions import (
+    SessionStore,
+    SessionSummary,
+    TurnNode,
+    export_session_html,
+    list_user_turns,
+    messages_to_agui_snapshot,
+    slice_messages_through_turn,
+)
 from ara.telemetry import (
     log_event,
     record_span_cancelled,
@@ -98,6 +109,51 @@ logger = logging.getLogger("ara.core.session")
 ASK_USER_EVENT_NAME = "ara.ask_user"
 NOTICE_EVENT_NAME = "ara.notice"
 WAKEUP_EVENT_NAME = "ara.wakeup"
+QUEUE_UPDATED_EVENT_NAME = "ara.queue.updated"
+STEER_DELIVERED_EVENT_NAME = "ara.steer.delivered"
+THREAD_STATUS_EVENT_NAME = "ara.thread.status"
+JOURNAL_GAP_EVENT_NAME = "ara.journal.gap"
+
+ThreadStatus = Literal["idle", "running", "needs_approval", "needs_answer", "error"]
+
+
+class QueuedPrompt(BaseModel):
+    """One user prompt queued on a busy thread (either mid-run steer or post-turn follow-up)."""
+
+    id: str = Field(default_factory=lambda: f"q-{uuid4().hex[:10]}")
+    text: str
+    kind: Literal["steer", "followUp"] = "followUp"
+    attachments: list[str] = Field(default_factory=list)
+    created_at: float = Field(default_factory=time.time)
+
+
+class JournalRecord(BaseModel):
+    """One monotonically sequenced event recorded in `AraRuntime`'s replay journal."""
+
+    seq: int
+    thread_id: str
+    run_id: str | None = None
+    ts: float = Field(default_factory=time.time)
+    event: dict[str, Any]
+
+
+class CompactResult(BaseModel):
+    """Summary returned by `AraRuntime.compact_thread` (`/compact`)."""
+
+    thread_id: str
+    before_messages: int
+    after_messages: int
+    before_tokens: int
+    after_tokens: int
+    compacted: bool
+
+
+class WorktreeInfo(BaseModel):
+    """Git worktree metadata attached to an isolated thread."""
+
+    thread_id: str
+    worktree_path: str
+    branch: str
 
 REASONING_EFFORT_LEVELS: tuple[str, ...] = (
     "none",
@@ -456,6 +512,315 @@ class AraRuntime:
         self._permissions_cap = Permissions(mode=permission_mode) if enable_permissions else None
         self._a2ui_cap = A2UICapability() if enable_a2ui else None
 
+        # Per-thread canonical server-held history (prevents HTTP prompt-cache busting
+        # by preserving provider-native items like encrypted reasoning, tool item IDs,
+        # and capability-framed memory snapshots across turns).
+        self._thread_histories: dict[str, list[ModelMessage]] = {}
+        self._thread_queues: dict[str, list[QueuedPrompt]] = {}
+        self._thread_status: dict[str, ThreadStatus] = {}
+        self._thread_active_runs: dict[str, str] = {}
+        self._thread_live_events: dict[str, list[dict[str, Any]]] = {}
+        self._thread_pending_interrupts: dict[str, list[dict[str, Any]]] = {}
+        self._thread_pending_ask: dict[str, dict[str, Any]] = {}
+        self._thread_worktrees: dict[str, tuple[Path, str]] = {}
+        self._detached_run_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._model_cache: dict[str, Model] = {}
+
+        # Monotonically sequenced event journal for replay & multiplexed SSE.
+        self._journal: deque[JournalRecord] = deque(maxlen=4000)
+        self._next_seq: int = 0
+        self._journal_subscribers: set[tuple[str | None, asyncio.Queue[JournalRecord]]] = set()
+
+    @property
+    def last_seq(self) -> int:
+        return self._next_seq
+
+    def _serialize_agui_event(self, event: BaseEvent) -> dict[str, Any]:
+        return cast(dict[str, Any], event.model_dump(mode="json", by_alias=True, exclude_none=True))
+
+    def _record_journal_event(
+        self,
+        thread_id: str,
+        event: BaseEvent,
+        *,
+        run_id: str | None = None,
+    ) -> JournalRecord:
+        self._next_seq += 1
+        payload = self._serialize_agui_event(event)
+        payload.setdefault("threadId", thread_id)
+        if run_id and "runId" not in payload:
+            payload["runId"] = run_id
+        payload["seq"] = self._next_seq
+        rec = JournalRecord(
+            seq=self._next_seq,
+            thread_id=thread_id,
+            run_id=run_id,
+            event=payload,
+        )
+        self._journal.append(rec)
+        if thread_id in self._thread_live_events:
+            live = self._thread_live_events[thread_id]
+            live.append(payload)
+            if len(live) > 1200:
+                del live[:200]
+        for filter_tid, sub_q in list(self._journal_subscribers):
+            if filter_tid is not None and filter_tid != thread_id:
+                continue
+            if sub_q.full():
+                try:
+                    sub_q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                sub_q.put_nowait(rec)
+            except asyncio.QueueFull:
+                pass
+        return rec
+
+    def _set_thread_status(
+        self,
+        thread_id: str,
+        status: ThreadStatus,
+        *,
+        run_id: str | None = None,
+    ) -> None:
+        prev = self._thread_status.get(thread_id)
+        self._thread_status[thread_id] = status
+        if prev != status:
+            self._record_journal_event(
+                thread_id,
+                CustomEvent(
+                    name=THREAD_STATUS_EVENT_NAME,
+                    value={"threadId": thread_id, "status": status, "runId": run_id},
+                ),
+                run_id=run_id,
+            )
+
+    def thread_status(self, thread_id: str) -> ThreadStatus:
+        if thread_id in self._thread_pending_ask:
+            return "needs_answer"
+        if self._thread_pending_interrupts.get(thread_id):
+            return "needs_approval"
+        if self._is_thread_running(thread_id):
+            return "running"
+        return self._thread_status.get(thread_id, "idle")
+
+    def thread_statuses(self) -> dict[str, ThreadStatus]:
+        ids = (
+            set(self._thread_status.keys())
+            | set(self._active_queues.keys())
+            | set(self._thread_pending_interrupts.keys())
+            | set(self._thread_pending_ask.keys())
+        )
+        return {tid: self.thread_status(tid) for tid in ids}
+
+    def journal_since(
+        self, *, after_seq: int = 0, thread_id: str | None = None
+    ) -> tuple[list[JournalRecord], bool]:
+        """Return `(records, has_gap)` for events with `seq > after_seq`."""
+        has_gap = False
+        if after_seq > 0 and self._journal and after_seq < self._journal[0].seq - 1:
+            has_gap = True
+        records = [
+            rec
+            for rec in self._journal
+            if rec.seq > after_seq and (thread_id is None or rec.thread_id == thread_id)
+        ]
+        return records, has_gap
+
+    def add_journal_subscriber(
+        self, thread_id: str | None = None, *, maxsize: int = 512
+    ) -> tuple[str | None, asyncio.Queue[JournalRecord]]:
+        entry: tuple[str | None, asyncio.Queue[JournalRecord]] = (
+            thread_id,
+            asyncio.Queue(maxsize=maxsize),
+        )
+        self._journal_subscribers.add(entry)
+        return entry
+
+    def remove_journal_subscriber(
+        self, entry: tuple[str | None, asyncio.Queue[JournalRecord]]
+    ) -> None:
+        self._journal_subscribers.discard(entry)
+
+    # ── Per-thread prompt queue (steer + followUp) ────────────────────────
+
+    def list_queue(self, thread_id: str) -> list[QueuedPrompt]:
+        return list(self._thread_queues.get(thread_id, ()))
+
+    def _emit_queue_updated(self, thread_id: str) -> None:
+        ev = CustomEvent(
+            name=QUEUE_UPDATED_EVENT_NAME,
+            value={
+                "threadId": thread_id,
+                "queue": [q.model_dump(mode="json") for q in self.list_queue(thread_id)],
+            },
+        )
+        self._record_journal_event(thread_id, ev)
+        self.publish_event(ev, thread_id=thread_id)
+
+    def enqueue_prompt(
+        self,
+        thread_id: str,
+        text: str,
+        *,
+        kind: Literal["steer", "followUp"] = "followUp",
+        attachments: Sequence[str] | None = None,
+    ) -> QueuedPrompt:
+        cleaned = text.strip()
+        if not cleaned:
+            raise ValueError("Queued prompt text cannot be empty.")
+        entry = QueuedPrompt(
+            text=cleaned,
+            kind=kind,
+            attachments=list(attachments or ()),
+        )
+        self._thread_queues.setdefault(thread_id, []).append(entry)
+        self._emit_queue_updated(thread_id)
+        return entry
+
+    def update_queued_prompt(
+        self,
+        thread_id: str,
+        entry_id: str,
+        *,
+        text: str | None = None,
+        kind: Literal["steer", "followUp"] | None = None,
+    ) -> QueuedPrompt | None:
+        items = self._thread_queues.get(thread_id)
+        if not items:
+            return None
+        for idx, item in enumerate(items):
+            if item.id == entry_id:
+                updates: dict[str, Any] = {}
+                if text is not None:
+                    cleaned = text.strip()
+                    if not cleaned:
+                        raise ValueError("Queued prompt text cannot be empty.")
+                    updates["text"] = cleaned
+                if kind is not None:
+                    updates["kind"] = kind
+                updated = item.model_copy(update=updates)
+                items[idx] = updated
+                self._emit_queue_updated(thread_id)
+                return updated
+        return None
+
+    def delete_queued_prompt(self, thread_id: str, entry_id: str) -> bool:
+        items = self._thread_queues.get(thread_id)
+        if not items:
+            return False
+        before = len(items)
+        items[:] = [item for item in items if item.id != entry_id]
+        if len(items) != before:
+            if not items:
+                self._thread_queues.pop(thread_id, None)
+            self._emit_queue_updated(thread_id)
+            return True
+        return False
+
+    def pop_last_queued_prompt(self, thread_id: str) -> QueuedPrompt | None:
+        items = self._thread_queues.get(thread_id)
+        if not items:
+            return None
+        entry = items.pop()
+        if not items:
+            self._thread_queues.pop(thread_id, None)
+        self._emit_queue_updated(thread_id)
+        return entry
+
+    def _pop_steer_prompts(self, thread_id: str) -> list[QueuedPrompt]:
+        items = self._thread_queues.get(thread_id)
+        if not items:
+            return []
+        steers = [item for item in items if item.kind == "steer"]
+        if not steers:
+            return []
+        remaining = [item for item in items if item.kind != "steer"]
+        if remaining:
+            self._thread_queues[thread_id] = remaining
+        else:
+            self._thread_queues.pop(thread_id, None)
+        self._emit_queue_updated(thread_id)
+        return steers
+
+    def _pop_next_queued_prompt(self, thread_id: str) -> QueuedPrompt | None:
+        items = self._thread_queues.get(thread_id)
+        if not items:
+            return None
+        entry = items.pop(0)
+        if not items:
+            self._thread_queues.pop(thread_id, None)
+        self._emit_queue_updated(thread_id)
+        return entry
+
+    def _build_steering_hook(self, thread_id: str) -> Hooks[Any]:
+        """Drain `kind='steer'` queued prompts mid-run via `RunContext.enqueue(priority='asap')`."""
+
+        def _drain(ctx: Any) -> None:
+            steers = self._pop_steer_prompts(thread_id)
+            for item in steers:
+                ctx.enqueue(item.text, priority="asap")
+                ev = CustomEvent(
+                    name=STEER_DELIVERED_EVENT_NAME,
+                    value={"threadId": thread_id, "id": item.id, "text": item.text},
+                )
+                self._record_journal_event(thread_id, ev)
+                self.publish_event(ev, thread_id=thread_id)
+
+        async def _before_model(ctx: Any, request_context: Any) -> Any:
+            _drain(ctx)
+            return request_context
+
+        async def _after_tool(
+            ctx: Any, *, call: Any, tool_def: Any, args: Any, result: Any
+        ) -> Any:
+            del call, tool_def, args
+            _drain(ctx)
+            return result
+
+        return Hooks(
+            before_model_request=_before_model,
+            after_tool_execute=_after_tool,
+            id=f"ara_steering_{thread_id[:8]}",
+        )
+
+    def _get_canonical_history(
+        self, thread_id: str, *, include_pending_calls: bool = False
+    ) -> list[ModelMessage] | None:
+        """Load the server-owned canonical `ModelMessage` history for an exact `thread_id`."""
+        cached = self._thread_histories.get(thread_id)
+        if cached is not None:
+            return list(cached)
+        store = self._session_store
+        if store is None:
+            return None
+        try:
+            path = store._path_for(thread_id)
+        except Exception:
+            return None
+        if not path.is_file():
+            return None
+        try:
+            meta, messages = store.load(thread_id, sanitize=not include_pending_calls)
+            if meta.worktree_path and meta.branch and Path(meta.worktree_path).is_dir():
+                self._thread_worktrees.setdefault(
+                    thread_id, (Path(meta.worktree_path), meta.branch)
+                )
+            self._thread_histories[thread_id] = list(messages)
+            return list(messages)
+        except Exception:
+            return None
+
+    def _resolve_run_model(self, model_ref: str | None) -> tuple[Model | None, str]:
+        if not model_ref or model_ref == self._model_label:
+            return self._model_override, self._model_label
+        cached = self._model_cache.get(model_ref)
+        if cached is None:
+            cached = resolve_model(model_ref) if is_ara_model(model_ref) else infer_model(model_ref)
+            self._model_cache[model_ref] = cached
+        return cached, model_ref
+
     def _spawn_bg_task(self, coro: Any) -> None:
         task = asyncio.get_running_loop().create_task(coro)
         self._bg_tasks.add(task)
@@ -586,13 +951,16 @@ class AraRuntime:
         self._reasoning_effort = normalize_reasoning_effort(effort)
         return self._reasoning_effort
 
-    def _build_run_model_settings(self) -> ModelSettings | None:
-        if self._reasoning_effort is None:
+    def _build_run_model_settings(
+        self, reasoning_effort: str | None = None, *, use_default: bool = True
+    ) -> ModelSettings | None:
+        eff = self._reasoning_effort if (reasoning_effort is None and use_default) else reasoning_effort
+        if eff is None:
             return None
         thinking: ThinkingLevel = (
             False
-            if self._reasoning_effort == "none"
-            else cast(ThinkingLevel, self._reasoning_effort)
+            if eff == "none"
+            else cast(ThinkingLevel, eff)
         )
         return ModelSettings(thinking=thinking)
 
@@ -641,20 +1009,36 @@ class AraRuntime:
     def session_store(self) -> SessionStore | None:
         return self._session_store
 
-    def save_session(self, *, messages: Sequence[ModelMessage] | None = None, thread_id: str | None = None) -> SessionSummary | None:
+    def save_session(
+        self,
+        *,
+        messages: Sequence[ModelMessage] | None = None,
+        thread_id: str | None = None,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+        use_default_effort: bool = True,
+    ) -> SessionSummary | None:
         """Persist current conversation history when persistence is enabled."""
         if self._session_store is None:
             return None
         hist = list(self.message_history if messages is None else messages)
         if not hist:
             return None
+        tid = thread_id or self._thread_id
+        wt = self._thread_worktrees.get(tid)
         summary = self._session_store.save(
-            session_id=thread_id or self._thread_id,
+            session_id=tid,
             workspace_dir=self.workspace_dir,
             agent_name=self._agent.name or "ara",
-            model=self._model_label,
-            reasoning_effort=self._reasoning_effort,
+            model=model or self._model_label,
+            reasoning_effort=(
+                self._reasoning_effort
+                if (reasoning_effort is None and use_default_effort)
+                else reasoning_effort
+            ),
             messages=hist,
+            worktree_path=str(wt[0]) if wt else None,
+            branch=wt[1] if wt else None,
         )
         log_event(
             logger,
@@ -672,6 +1056,7 @@ class AraRuntime:
         *,
         all_workspaces: bool = False,
         query: str | None = None,
+        include_archived: bool = True,
         limit: int = 50,
     ) -> list[SessionSummary]:
         """List persisted sessions newest-first."""
@@ -679,7 +1064,39 @@ class AraRuntime:
         return store.list(
             workspace_dir=None if all_workspaces else self.workspace_dir,
             query=query,
+            include_archived=include_archived,
             limit=limit,
+        )
+
+    def get_session(self, session_id: str) -> tuple[SessionSummary, MessagesSnapshotEvent]:
+        """Read a persisted session WITHOUT mutating runtime-global thread/model state."""
+        store = self._session_store or SessionStore()
+        summary, messages = store.load(session_id)
+        if summary.session_id not in self._thread_histories:
+            self._thread_histories[summary.session_id] = list(messages)
+        if summary.worktree_path and summary.branch and Path(summary.worktree_path).is_dir():
+            self._thread_worktrees.setdefault(
+                summary.session_id, (Path(summary.worktree_path), summary.branch)
+            )
+        return summary, messages_to_agui_snapshot(messages)
+
+    def update_session(
+        self,
+        session_id: str,
+        *,
+        title: str | None = None,
+        pinned: bool | None = None,
+        archived: bool | None = None,
+        exact: bool = True,
+    ) -> SessionSummary:
+        """Atomically update persisted session metadata (`title`, `pinned`, `archived`)."""
+        store = self._session_store or SessionStore()
+        return store.update_meta(
+            session_id,
+            title=title,
+            pinned=pinned,
+            archived=archived,
+            exact=exact,
         )
 
     def delete_session(self, session_id: str, *, exact: bool = False) -> bool:
@@ -694,15 +1111,31 @@ class AraRuntime:
             raise ValueError("Cannot delete a session while a turn is actively running.")
         store = self._session_store or SessionStore()
         deleted = store.delete(cleaned, exact=exact)
+        self._thread_histories.pop(cleaned, None)
+        self._thread_queues.pop(cleaned, None)
+        self._thread_status.pop(cleaned, None)
+        self._thread_live_events.pop(cleaned, None)
+        self._thread_pending_interrupts.pop(cleaned, None)
+        self._thread_pending_ask.pop(cleaned, None)
+        self._thread_worktrees.pop(cleaned, None)
         if deleted and cleaned == self._thread_id:
             self.reset()
         return deleted
+
+    def list_turns(self, thread_id: str | None = None) -> list[TurnNode]:
+        """List user prompt turns for `/tree` navigation and turn-level forking."""
+        tid = thread_id or self._thread_id
+        msgs = self._get_canonical_history(tid)
+        if msgs is None and tid == self._thread_id:
+            msgs = list(self.message_history)
+        return list_user_turns(msgs or ())
 
     def fork_session(
         self,
         *,
         source_session_id: str | None = None,
         title: str | None = None,
+        turn_index: int | None = None,
         mutate_runtime: bool = True,
     ) -> tuple[SessionSummary, MessagesSnapshotEvent]:
         """Branch the active (or specified persisted) conversation into a brand-new session ID."""
@@ -711,12 +1144,15 @@ class AraRuntime:
 
         store = self._session_store or SessionStore()
         existing_title = ""
+        parent_id: str | None = None
         if source_session_id is not None:
             # Explicit source IDs MUST load strictly; never fall back to shared runtime history.
             meta, messages = store.load(source_session_id)
             existing_title = meta.title
+            parent_id = meta.session_id
         else:
-            messages = list(self.message_history)
+            parent_id = self._thread_id
+            messages = list(self._thread_histories.get(self._thread_id) or self.message_history)
             if not messages:
                 try:
                     meta, loaded = store.load(self._thread_id)
@@ -734,6 +1170,9 @@ class AraRuntime:
         if not messages:
             raise ValueError("Cannot fork an empty session.")
 
+        if turn_index is not None:
+            messages = slice_messages_through_turn(messages, turn_index)
+
         new_id = str(uuid4())
         fork_title = title.strip() if title and title.strip() else None
         if fork_title is None and existing_title:
@@ -750,10 +1189,13 @@ class AraRuntime:
             reasoning_effort=self._reasoning_effort,
             messages=messages,
             title=fork_title,
+            parent_session_id=parent_id,
+            parent_turn_index=turn_index,
         )
+        self._thread_histories[summary.session_id] = list(messages)
         if mutate_runtime:
             self._thread_id = summary.session_id
-            self.message_history = messages
+            self.message_history = list(messages)
         return summary, messages_to_agui_snapshot(messages)
 
     def snapshot_event(self) -> MessagesSnapshotEvent:
@@ -767,7 +1209,13 @@ class AraRuntime:
         store = self._session_store or SessionStore()
         summary, messages = store.load(session_id)
         self._thread_id = summary.session_id
-        self.message_history = messages
+        self.message_history = list(messages)
+        self._thread_histories[summary.session_id] = list(messages)
+        if summary.worktree_path and summary.branch and Path(summary.worktree_path).is_dir():
+            self._thread_worktrees[summary.session_id] = (
+                Path(summary.worktree_path),
+                summary.branch,
+            )
         if (
             restore_model
             and summary.model
@@ -785,6 +1233,364 @@ class AraRuntime:
             except ValueError:
                 pass
         return summary, messages_to_agui_snapshot(messages)
+
+    def _find_compaction_strategy(self) -> Any:
+        """Find the agent's configured compaction strategy, or fall back to `SummarizingCompaction`."""
+        from pydantic_ai_harness.compaction import (
+            CompactOnRequest,
+            CompactionStrategy,
+            FallbackCompaction,
+            SummarizingCompaction,
+        )
+
+        root_cap = getattr(self._agent, "_root_capability", None)
+        caps = getattr(root_cap, "capabilities", None) or ()
+        for cap in caps:
+            if isinstance(cap, CompactOnRequest):
+                return cap.strategy
+        for cap in caps:
+            if isinstance(cap, FallbackCompaction):
+                return cap
+        for cap in caps:
+            if isinstance(cap, CompactionStrategy):
+                return cap
+        return SummarizingCompaction(keep_messages=8)
+
+    async def compact_thread(
+        self,
+        thread_id: str | None = None,
+        *,
+        focus: str | None = None,
+    ) -> tuple[CompactResult, MessagesSnapshotEvent]:
+        """Manually compact an idle thread's conversation history (`/compact [focus]`)."""
+        from pydantic_ai_harness.compaction import compact_now, estimate_context_tokens
+
+        tid = thread_id or self._thread_id
+        if self._is_thread_running(tid):
+            raise RuntimeError("Cannot compact a thread while a turn is actively running.")
+
+        msgs = self._get_canonical_history(tid)
+        if msgs is None and tid == self._thread_id:
+            msgs = list(self.message_history)
+        if not msgs:
+            raise ValueError("Cannot compact an empty session.")
+
+        before_count = len(msgs)
+        before_tokens = estimate_context_tokens(msgs)
+        strategy = self._find_compaction_strategy()
+        effective_model: Model | str = (
+            self._model_override
+            if self._model_override is not None
+            else (self._agent.model if self._agent.model is not None else self._model_label)
+        )
+        compacted = await compact_now(
+            strategy,
+            list(msgs),
+            model=effective_model,
+            focus=focus.strip() if focus and focus.strip() else None,
+            conversation_id=tid,
+        )
+        after_count = len(compacted)
+        after_tokens = estimate_context_tokens(compacted)
+        changed = compacted != msgs
+        self._thread_histories[tid] = list(compacted)
+        if tid == self._thread_id:
+            self.message_history = list(compacted)
+        self.save_session(messages=compacted, thread_id=tid)
+        result = CompactResult(
+            thread_id=tid,
+            before_messages=before_count,
+            after_messages=after_count,
+            before_tokens=before_tokens,
+            after_tokens=after_tokens,
+            compacted=changed,
+        )
+        return result, messages_to_agui_snapshot(compacted)
+
+    def export_thread(
+        self,
+        thread_id: str | None = None,
+        *,
+        fmt: Literal["html", "jsonl"] = "html",
+    ) -> tuple[str, str, str]:
+        """Export a session as self-contained HTML or raw JSONL `(content, media_type, filename)`."""
+        tid = thread_id or self._thread_id
+        store = self._session_store or SessionStore()
+        try:
+            summary, messages = store.load(tid)
+        except FileNotFoundError:
+            msgs = self._thread_histories.get(tid) or (
+                self.message_history if tid == self._thread_id else []
+            )
+            if not msgs:
+                raise
+            summary = SessionSummary(
+                session_id=tid,
+                title=f"Session {tid[:8]}",
+                workspace_dir=str(self.workspace_dir),
+                agent_name=self.agent_name,
+                model=self._model_label,
+                reasoning_effort=self._reasoning_effort,
+                message_count=len(msgs),
+            )
+            messages = list(msgs)
+
+        safe_id = summary.session_id[:12]
+        if fmt == "jsonl":
+            path = store._path_for(summary.session_id)
+            if path.is_file():
+                raw = path.read_text(encoding="utf-8")
+            else:
+                from pydantic_ai.messages import ModelMessagesTypeAdapter
+                from pydantic_core import to_json
+
+                meta_line = to_json({"type": "meta", "summary": summary.model_dump(mode="json")}).decode("utf-8")
+                msgs_line = to_json(
+                    {"type": "messages", "messages": ModelMessagesTypeAdapter.dump_python(messages, mode="json")}
+                ).decode("utf-8")
+                raw = f"{meta_line}\n{msgs_line}\n"
+            return raw, "application/x-ndjson; charset=utf-8", f"ara-{safe_id}.jsonl"
+
+        html_doc = export_session_html(summary, messages)
+        return html_doc, "text/html; charset=utf-8", f"ara-{safe_id}.html"
+
+    async def create_thread_worktree(
+        self,
+        thread_id: str,
+        *,
+        branch: str | None = None,
+    ) -> WorktreeInfo:
+        """Create an isolated git worktree for `thread_id` under `~/.config/ara/worktrees/`."""
+        if self._is_thread_running(thread_id):
+            raise RuntimeError("Cannot switch worktree while a turn is actively running.")
+        existing = self._thread_worktrees.get(thread_id)
+        if existing and existing[0].is_dir():
+            return WorktreeInfo(
+                thread_id=thread_id,
+                worktree_path=str(existing[0]),
+                branch=existing[1],
+            )
+        from ara.settings import user_config_dir
+
+        short_id = thread_id[:8]
+        target_branch = (branch or f"ara/{short_id}").strip()
+        repo_slug = self.workspace_dir.name or "repo"
+        wt_root = user_config_dir() / "worktrees"
+        wt_root.mkdir(parents=True, exist_ok=True)
+        wt_path = (wt_root / f"{repo_slug}-{short_id}").resolve()
+
+        proc = await asyncio.create_subprocess_exec(
+            "git",
+            "-C",
+            str(self.workspace_dir),
+            "worktree",
+            "add",
+            "-b",
+            target_branch,
+            str(wt_path),
+            "HEAD",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _out, err = await proc.communicate()
+        if proc.returncode != 0:
+            # Retry attaching an existing branch if `-b` collided.
+            proc2 = await asyncio.create_subprocess_exec(
+                "git",
+                "-C",
+                str(self.workspace_dir),
+                "worktree",
+                "add",
+                str(wt_path),
+                target_branch,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _out2, err2 = await proc2.communicate()
+            if proc2.returncode != 0:
+                detail = (err2 or err).decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"Failed to create git worktree: {detail}")
+
+        self._thread_worktrees[thread_id] = (wt_path, target_branch)
+        if self._session_store is not None:
+            try:
+                self._session_store.update_meta(
+                    thread_id,
+                    worktree_path=str(wt_path),
+                    branch=target_branch,
+                    exact=True,
+                )
+            except FileNotFoundError:
+                pass
+        return WorktreeInfo(
+            thread_id=thread_id,
+            worktree_path=str(wt_path),
+            branch=target_branch,
+        )
+
+    def get_thread_snapshot(self, thread_id: str) -> dict[str, Any]:
+        """Return full non-mutating state for rehydrating `thread_id` (committed + live stream)."""
+        summary: SessionSummary | None = None
+        messages: list[ModelMessage] = []
+        cached = self._thread_histories.get(thread_id)
+        store = self._session_store or SessionStore()
+        try:
+            loaded_meta, loaded_msgs = store.load(thread_id)
+            summary = loaded_meta
+            messages = list(cached) if cached is not None else loaded_msgs
+            if thread_id not in self._thread_histories:
+                self._thread_histories[thread_id] = list(messages)
+            if loaded_meta.worktree_path and loaded_meta.branch and Path(loaded_meta.worktree_path).is_dir():
+                self._thread_worktrees.setdefault(
+                    thread_id, (Path(loaded_meta.worktree_path), loaded_meta.branch)
+                )
+        except FileNotFoundError:
+            if cached is not None:
+                messages = list(cached)
+            elif thread_id == self._thread_id and self.message_history:
+                messages = list(self.message_history)
+
+        wt = self._thread_worktrees.get(thread_id)
+        return {
+            "threadId": thread_id,
+            "status": self.thread_status(thread_id),
+            "activeRunId": self._thread_active_runs.get(thread_id),
+            "lastSeq": self._next_seq,
+            "summary": summary.model_dump(mode="json") if summary is not None else None,
+            "snapshot": messages_to_agui_snapshot(messages).model_dump(mode="json", by_alias=True),
+            "liveEvents": list(self._thread_live_events.get(thread_id, ())),
+            "pendingInterrupts": list(self._thread_pending_interrupts.get(thread_id, ())),
+            "pendingAskUser": self._thread_pending_ask.get(thread_id),
+            "queue": [q.model_dump(mode="json") for q in self.list_queue(thread_id)],
+            "model": (summary.model if summary and summary.model else self._model_label),
+            "modelDisplayName": format_model_display_name(
+                summary.model if summary and summary.model else self._model_label
+            ),
+            "reasoningEffort": (
+                summary.reasoning_effort
+                if summary and summary.reasoning_effort is not None
+                else self._reasoning_effort
+            ),
+            "permissionMode": self._permission_mode,
+            "contextWindow": self._context_window,
+            "worktreePath": str(wt[0]) if wt else (summary.worktree_path if summary else None),
+            "branch": wt[1] if wt else (summary.branch if summary else None),
+        }
+
+    def start_thread_run(
+        self,
+        thread_id: str,
+        *,
+        prompt: str | None = None,
+        message_id: str | None = None,
+        resume: Sequence[ResumeEntry] | None = None,
+        run_input: RunAgentInput | None = None,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+        permission_mode: PermissionMode | None = None,
+        queue_mode: Literal["steer", "followUp"] | None = None,
+    ) -> dict[str, Any]:
+        """Launch a server-owned detached run for `thread_id` (survives client disconnect)."""
+        if self._is_thread_running(thread_id) or (
+            thread_id in self._detached_run_tasks
+            and not self._detached_run_tasks[thread_id].done()
+        ):
+            if prompt and prompt.strip() and queue_mode in ("steer", "followUp"):
+                entry = self.enqueue_prompt(thread_id, prompt, kind=queue_mode)
+                return {
+                    "threadId": thread_id,
+                    "queued": True,
+                    "entry": entry.model_dump(mode="json"),
+                    "status": self.thread_status(thread_id),
+                }
+            raise RuntimeError(f"Thread {thread_id} already has an active run.")
+
+        run_id = run_input.run_id if run_input is not None else str(uuid4())
+        ara_props: dict[str, Any] = {}
+        if model:
+            ara_props["model"] = model
+        if reasoning_effort is not None:
+            ara_props["reasoningEffort"] = reasoning_effort
+        if permission_mode is not None:
+            ara_props["permissionMode"] = permission_mode
+
+        if run_input is not None:
+            initial_input = run_input
+        else:
+            msgs = (
+                [
+                    UserMessage(
+                        id=message_id or f"user-{uuid4().hex[:10]}",
+                        role="user",
+                        content=prompt,
+                    )
+                ]
+                if prompt is not None
+                else []
+            )
+            initial_input = RunAgentInput(
+                thread_id=thread_id,
+                run_id=run_id,
+                protocol_version="1.0",
+                state={},
+                messages=msgs,
+                tools=[],
+                context=[],
+                forwarded_props={"ara": ara_props} if ara_props else {},
+                resume=list(resume) if resume else None,
+            )
+
+        async def _driver() -> None:
+            current_input: RunAgentInput | None = initial_input
+            try:
+                while current_input is not None:
+                    saw_error = False
+                    saw_cancelled = False
+                    saw_interrupt = False
+                    async for ev in self.stream_run(run_input=current_input):
+                        if isinstance(ev, RunErrorEvent):
+                            saw_error = True
+                        elif isinstance(ev, RunFinishedEvent):
+                            if isinstance(ev.outcome, RunFinishedCancelledOutcome):
+                                saw_cancelled = True
+                            elif isinstance(ev.outcome, RunFinishedInterruptOutcome):
+                                saw_interrupt = True
+                    if saw_error or saw_cancelled or saw_interrupt:
+                        break
+                    next_item = self._pop_next_queued_prompt(thread_id)
+                    if next_item is None:
+                        break
+                    next_run_id = str(uuid4())
+                    current_input = RunAgentInput(
+                        thread_id=thread_id,
+                        run_id=next_run_id,
+                        protocol_version="1.0",
+                        state={},
+                        messages=[
+                            UserMessage(
+                                id=f"user-{next_item.id}",
+                                role="user",
+                                content=next_item.text,
+                            )
+                        ],
+                        tools=[],
+                        context=[],
+                        forwarded_props={"ara": ara_props} if ara_props else {},
+                        resume=None,
+                    )
+            finally:
+                if self._detached_run_tasks.get(thread_id) is asyncio.current_task():
+                    self._detached_run_tasks.pop(thread_id, None)
+
+        task = asyncio.create_task(_driver(), name=f"ara-detached-{thread_id[:8]}")
+        self._detached_run_tasks[thread_id] = task
+        return {
+            "threadId": thread_id,
+            "runId": run_id,
+            "seq": self._next_seq,
+            "status": "running",
+            "queued": False,
+        }
 
     def resume_latest(
         self, *, all_workspaces: bool = False, restore_model: bool = True
@@ -894,21 +1700,31 @@ class AraRuntime:
                 for q in request.questions
             ],
         )
-        self.publish_event(
-            CustomEvent(
-                name=ASK_USER_EVENT_NAME,
-                value=prompt.model_dump(mode="json"),
-            ),
-            thread_id=thread_id,
+        prompt_payload = prompt.model_dump(mode="json")
+        if thread_id is not None:
+            self._thread_pending_ask[thread_id] = prompt_payload
+            self._set_thread_status(thread_id, "needs_answer")
+        ask_event = CustomEvent(
+            name=ASK_USER_EVENT_NAME,
+            value=prompt_payload,
         )
+        if thread_id is not None:
+            self._record_journal_event(thread_id, ask_event)
+        self.publish_event(ask_event, thread_id=thread_id)
         try:
             return await asyncio.wait_for(fut, timeout=300.0)
         except TimeoutError:
             return AskUserResponse(cancelled=True)
         finally:
             self._pending_ask_futures.pop(request.id, None)
+            if thread_id is not None:
+                self._thread_pending_ask.pop(thread_id, None)
+                if self._is_thread_running(thread_id):
+                    self._set_thread_status(thread_id, "running")
 
-    async def execute_command(self, raw: str) -> AsyncIterator[BaseEvent]:
+    async def execute_command(
+        self, raw: str, *, thread_id: str | None = None
+    ) -> AsyncIterator[BaseEvent]:
         """Execute a core plugin command or prompt template, yielding pure AG-UI events."""
         parts = raw.strip().split(maxsplit=1)
         cmd_name = parts[0].lower()
@@ -930,8 +1746,29 @@ class AraRuntime:
         yield self.status_snapshot_event()
 
         for prompt_text in ctx.queued_prompts:
-            async for ev in self.stream_run(prompt_text):
-                yield ev
+            if thread_id is not None:
+                req = RunAgentInput(
+                    thread_id=thread_id,
+                    run_id=str(uuid4()),
+                    protocol_version="1.0",
+                    state={},
+                    messages=[
+                        UserMessage(
+                            id=f"user-{uuid4().hex[:10]}",
+                            role="user",
+                            content=prompt_text,
+                        )
+                    ],
+                    tools=[],
+                    context=[],
+                    forwarded_props={},
+                    resume=None,
+                )
+                async for ev in self.stream_run(run_input=req):
+                    yield ev
+            else:
+                async for ev in self.stream_run(prompt_text):
+                    yield ev
 
     def list_workspace_files(self, *, query: str | None = None, limit: int = 200) -> list[str]:
         """List workspace-relative file paths for `@file` autocomplete (strictly inside `workspace_dir`)."""
@@ -964,16 +1801,26 @@ class AraRuntime:
                     return results
         return results
 
-    def runtime_capabilities(self, *, thread_id: str | None = None) -> list[Any]:
+    def runtime_capabilities(
+        self,
+        *,
+        thread_id: str | None = None,
+        permission_mode: PermissionMode | None = None,
+    ) -> list[Any]:
         capabilities: list[Any] = []
-        if self._permissions_cap is not None:
-            capabilities.append(self._permissions_cap)
+        if self._enable_permissions:
+            if permission_mode is not None and permission_mode != self._permission_mode:
+                capabilities.append(Permissions(mode=permission_mode))
+            elif self._permissions_cap is not None:
+                capabilities.append(self._permissions_cap)
         if self._enable_ask_user:
             capabilities.append(
                 AskUser(answerer=partial(self._answer_ask_user, thread_id=thread_id))
             )
         if self._a2ui_cap is not None:
             capabilities.append(self._a2ui_cap)
+        if thread_id is not None:
+            capabilities.append(self._build_steering_hook(thread_id))
         capabilities.extend(self.plugins.capabilities())
         return capabilities
 
@@ -988,6 +1835,13 @@ class AraRuntime:
 
         Runs on distinct `thread_id`s execute concurrently; runs targeting the
         same `thread_id` are serialized via a per-thread lock.
+
+        For HTTP / AG-UI callers (`run_input is not None`), Ara manages canonical
+        Pydantic AI `ModelMessage` history on the server (`manage_message_history='server'`)
+        unless `forwardedProps.ara.stateless` is True (or a brand-new thread receives
+        a multi-turn stateless transcript). This preserves provider-native items
+        (encrypted reasoning, tool call item IDs, capability-framed memory snapshots)
+        across turns so prompt caching stays intact.
         """
         run_id = run_input.run_id if run_input is not None else str(uuid4())
         thread_id = run_input.thread_id if run_input is not None else self._thread_id
@@ -998,6 +1852,36 @@ class AraRuntime:
             queue: asyncio.Queue[BaseEvent | None] = asyncio.Queue()
             self._active_tokens[thread_id] = token
             self._active_queues[thread_id] = queue
+            self._thread_active_runs[thread_id] = run_id
+            self._thread_live_events[thread_id] = []
+            self._thread_pending_interrupts.pop(thread_id, None)
+            self._set_thread_status(thread_id, "running", run_id=run_id)
+
+            # Parse optional per-run overrides (`forwardedProps.ara`).
+            ara_props: dict[str, Any] = {}
+            if run_input is not None and isinstance(run_input.forwarded_props, dict):
+                maybe_ara = run_input.forwarded_props.get("ara")
+                if isinstance(maybe_ara, dict):
+                    ara_props = maybe_ara
+
+            raw_model_override = ara_props.get("model")
+            run_model, run_model_label = self._resolve_run_model(
+                str(raw_model_override).strip()
+                if isinstance(raw_model_override, str) and raw_model_override.strip()
+                else None
+            )
+            has_effort_override = "reasoningEffort" in ara_props
+            if has_effort_override:
+                run_effort = normalize_reasoning_effort(ara_props.get("reasoningEffort"))
+            else:
+                run_effort = self._reasoning_effort
+            raw_perm = ara_props.get("permissionMode")
+            run_permission_mode: PermissionMode = (
+                cast(PermissionMode, raw_perm)
+                if raw_perm in ("auto", "full", "read-only")
+                else self._permission_mode
+            )
+            explicit_stateless = bool(ara_props.get("stateless"))
 
             if run_input is None:
                 input_messages = (
@@ -1017,48 +1901,101 @@ class AraRuntime:
                     resume=build_resume_entries(resume) if resume else None,
                 )
                 history_arg: Sequence[ModelMessage] | None = self.message_history
+                manage_history: Literal["client", "server"] = "client"
             else:
                 effective_input = run_input
-                # Stateless HTTP callers supply full `run_input.messages` directly.
-                history_arg = None
+                if explicit_stateless:
+                    history_arg = None
+                    manage_history = "client"
+                else:
+                    canonical = self._get_canonical_history(
+                        thread_id,
+                        include_pending_calls=bool(effective_input.resume),
+                    )
+                    if canonical:
+                        history_arg = canonical
+                        manage_history = "server"
+                    elif len(effective_input.messages) <= 1:
+                        history_arg = []
+                        manage_history = "server"
+                    else:
+                        # Brand-new thread carrying a pre-built multi-turn transcript
+                        # from a stateless external AG-UI caller.
+                        history_arg = None
+                        manage_history = "client"
 
             adapter = AraAGUIAdapter(
                 agent=self._agent,
                 run_input=effective_input,
                 include_usage=True,
                 ag_ui_version="1.0",
+                manage_message_history=manage_history,
             )
-            capabilities = self.runtime_capabilities(thread_id=thread_id)
-            workspace = LocalWorkspaceBackend(self.workspace_dir) if self._enable_workspace else None
+            capabilities = self.runtime_capabilities(
+                thread_id=thread_id,
+                permission_mode=run_permission_mode,
+            )
+            wt_entry = self._thread_worktrees.get(thread_id)
+            run_workspace_dir = (
+                wt_entry[0] if (wt_entry is not None and wt_entry[0].is_dir()) else self.workspace_dir
+            )
+            workspace = LocalWorkspaceBackend(run_workspace_dir) if self._enable_workspace else None
 
             def _on_complete(result: Any) -> None:
                 msgs = list(result.all_messages())
+                self._thread_histories[thread_id] = msgs
                 if run_input is None and self._thread_id == thread_id:
                     self.message_history = msgs
-                    self.save_session(messages=msgs, thread_id=thread_id)
-                elif run_input is not None:
-                    self.save_session(messages=msgs, thread_id=thread_id)
+                self.save_session(
+                    messages=msgs,
+                    thread_id=thread_id,
+                    model=run_model_label,
+                    reasoning_effort=run_effort,
+                    use_default_effort=not has_effort_override,
+                )
 
             def _on_cancel(cancelled: RunCancelled) -> None:
                 msgs = list(cancelled.all_messages())
+                self._thread_histories[thread_id] = msgs
                 if run_input is None and self._thread_id == thread_id:
                     self.message_history = msgs
-                    self.save_session(messages=msgs, thread_id=thread_id)
-                elif run_input is not None:
-                    self.save_session(messages=msgs, thread_id=thread_id)
+                self.save_session(
+                    messages=msgs,
+                    thread_id=thread_id,
+                    model=run_model_label,
+                    reasoning_effort=run_effort,
+                    use_default_effort=not has_effort_override,
+                )
 
             async def _producer() -> None:
                 thread_ctx_token = set_thread_id_context(thread_id)
                 started_at = time.monotonic()
                 output_chunks: list[str] = []
                 input_prompt = prompt
-                if input_prompt is None and effective_input.messages:
+                input_msg_id: str | None = None
+                if effective_input.messages:
                     for msg in reversed(effective_input.messages):
                         if getattr(msg, "role", None) == "user":
                             content = getattr(msg, "content", None)
                             if isinstance(content, str) and content.strip():
-                                input_prompt = content
+                                if input_prompt is None:
+                                    input_prompt = content
+                                input_msg_id = str(getattr(msg, "id", "") or "") or None
                                 break
+                if input_prompt and not effective_input.resume:
+                    self._record_journal_event(
+                        thread_id,
+                        CustomEvent(
+                            name="ara.user.submitted",
+                            value={
+                                "threadId": thread_id,
+                                "runId": run_id,
+                                "messageId": input_msg_id,
+                                "content": input_prompt,
+                            },
+                        ),
+                        run_id=run_id,
+                    )
 
                 with start_active_span(
                     "ara.core.turn",
@@ -1069,8 +2006,8 @@ class AraRuntime:
                         "ara.thread_id": thread_id,
                         "ara.run_id": run_id,
                         "ara.agent": self._agent.name or "ara",
-                        "ara.model": self._model_label,
-                        "ara.permission_mode": self._permission_mode,
+                        "ara.model": run_model_label,
+                        "ara.permission_mode": run_permission_mode,
                         "session.id": thread_id,
                         "gen_ai.conversation.id": thread_id,
                     },
@@ -1082,17 +2019,20 @@ class AraRuntime:
                         "Core turn started",
                         event="turn.start",
                         agent=self._agent.name or "ara",
-                        model=self._model_label,
-                        permission_mode=self._permission_mode,
+                        model=run_model_label,
+                        permission_mode=run_permission_mode,
                     )
                     outcome = "ok"
+                    final_status: ThreadStatus = "idle"
                     try:
                         async for agui_event in adapter.run_stream(
                             output_type=[str, DeferredToolRequests],
                             message_history=history_arg,
                             conversation_id=thread_id,
-                            model=self._model_override,
-                            model_settings=self._build_run_model_settings(),
+                            model=run_model,
+                            model_settings=self._build_run_model_settings(
+                                run_effort, use_default=not has_effort_override
+                            ),
                             cancellation_token=token,
                             capabilities=capabilities or None,
                             workspace=workspace,
@@ -1105,6 +2045,7 @@ class AraRuntime:
                                 output_chunks.append(agui_event.delta)
                             if isinstance(agui_event, RunErrorEvent):
                                 outcome = "error"
+                                final_status = "error"
                                 record_span_error(span, agui_event.message, error_type="RunError")
                                 log_event(
                                     logger,
@@ -1113,29 +2054,42 @@ class AraRuntime:
                                     if not _is_content_enabled()
                                     else f"Core turn error: {agui_event.message}",
                                     event="turn.error",
-                                    model=self._model_label,
+                                    model=run_model_label,
                                     outcome="error",
                                 )
-                            elif isinstance(agui_event, RunFinishedEvent) and isinstance(
-                                agui_event.outcome, RunFinishedCancelledOutcome
-                            ):
-                                outcome = "cancelled"
-                                record_span_cancelled(span)
-                                log_event(
-                                    logger,
-                                    logging.INFO,
-                                    "Core turn cancelled",
-                                    event="turn.cancelled",
-                                    model=self._model_label,
-                                    outcome="cancelled",
-                                )
+                            elif isinstance(agui_event, RunFinishedEvent):
+                                if isinstance(agui_event.outcome, RunFinishedCancelledOutcome):
+                                    outcome = "cancelled"
+                                    final_status = "idle"
+                                    record_span_cancelled(span)
+                                    log_event(
+                                        logger,
+                                        logging.INFO,
+                                        "Core turn cancelled",
+                                        event="turn.cancelled",
+                                        model=run_model_label,
+                                        outcome="cancelled",
+                                    )
+                                elif isinstance(agui_event.outcome, RunFinishedInterruptOutcome):
+                                    outcome = "interrupt"
+                                    final_status = "needs_approval"
+                                    interrupts = getattr(agui_event.outcome, "interrupts", None) or []
+                                    self._thread_pending_interrupts[thread_id] = [
+                                        i.model_dump(mode="json", by_alias=True)
+                                        if hasattr(i, "model_dump")
+                                        else dict(i)
+                                        for i in interrupts
+                                    ]
+                            self._record_journal_event(thread_id, agui_event, run_id=run_id)
                             await queue.put(agui_event)
                         if output_chunks:
                             record_span_output(span, "".join(output_chunks))
                         if outcome == "ok":
                             record_span_ok(span)
                         if self.status_chips():
-                            await queue.put(self.status_snapshot_event())
+                            chip_ev = self.status_snapshot_event()
+                            self._record_journal_event(thread_id, chip_ev, run_id=run_id)
+                            await queue.put(chip_ev)
                         duration_ms = int((time.monotonic() - started_at) * 1000)
                         elapsed_label = (
                             f"{duration_ms / 1000:.1f}s"
@@ -1145,13 +2099,14 @@ class AraRuntime:
                         log_event(
                             logger,
                             logging.INFO,
-                            f"Core turn finished ({outcome}, {self._model_label}, {elapsed_label})",
+                            f"Core turn finished ({outcome}, {run_model_label}, {elapsed_label})",
                             event="turn.finish",
-                            model=self._model_label,
+                            model=run_model_label,
                             duration_ms=duration_ms,
                             outcome=outcome,
                         )
                     except asyncio.CancelledError:
+                        final_status = "idle"
                         record_span_cancelled(span)
                         duration_ms = int((time.monotonic() - started_at) * 1000)
                         log_event(
@@ -1159,18 +2114,19 @@ class AraRuntime:
                             logging.INFO,
                             "Core turn cancelled",
                             event="turn.cancelled",
-                            model=self._model_label,
+                            model=run_model_label,
                             duration_ms=duration_ms,
                             outcome="cancelled",
                         )
-                        await queue.put(
-                            RunFinishedEvent(
-                                thread_id=thread_id,
-                                run_id=run_id,
-                                outcome=RunFinishedCancelledOutcome(),
-                            )
+                        cancel_ev = RunFinishedEvent(
+                            thread_id=thread_id,
+                            run_id=run_id,
+                            outcome=RunFinishedCancelledOutcome(),
                         )
+                        self._record_journal_event(thread_id, cancel_ev, run_id=run_id)
+                        await queue.put(cancel_ev)
                     except Exception as exc:
+                        final_status = "error"
                         record_span_error(span, str(exc), error_type=type(exc).__name__)
                         duration_ms = int((time.monotonic() - started_at) * 1000)
                         err_detail = (
@@ -1183,19 +2139,22 @@ class AraRuntime:
                             logging.ERROR,
                             err_detail,
                             event="turn.exception",
-                            model=self._model_label,
+                            model=run_model_label,
                             duration_ms=duration_ms,
                             error_type=type(exc).__name__,
                             outcome="error",
                         )
-                        await queue.put(RunErrorEvent(message=str(exc)))
+                        err_ev = RunErrorEvent(message=str(exc))
+                        self._record_journal_event(thread_id, err_ev, run_id=run_id)
+                        await queue.put(err_ev)
                     finally:
                         reset_thread_id_context(thread_ctx_token)
-                        # Detach active queue BEFORE sending sentinel so concurrent
-                        # background `publish_event()` calls route to background listeners
-                        # instead of landing behind the `None` sentinel.
                         if self._active_queues.get(thread_id) is queue:
                             self._active_queues.pop(thread_id, None)
+                        if self._thread_active_runs.get(thread_id) == run_id:
+                            self._thread_active_runs.pop(thread_id, None)
+                        self._thread_live_events.pop(thread_id, None)
+                        self._set_thread_status(thread_id, final_status, run_id=run_id)
                         await queue.put(None)
 
             producer_task = asyncio.create_task(_producer(), name=f"ara-core-run-{run_id[:8]}")
@@ -1223,6 +2182,12 @@ class AraRuntime:
 
     async def aclose(self) -> None:
         self.cancel()
+        for task in list(self._detached_run_tasks.values()):
+            if not task.done():
+                task.cancel()
+        if self._detached_run_tasks:
+            await asyncio.gather(*self._detached_run_tasks.values(), return_exceptions=True)
+            self._detached_run_tasks.clear()
         for plugin in self.plugins.plugins:
             close_fn = getattr(plugin, "aclose", None)
             if callable(close_fn):
@@ -1234,7 +2199,16 @@ class AraRuntime:
                     pass
         # Cleanly close stateful subprocess-backed models (e.g. `claude:`, `google-ai:`)
         # before event-loop shutdown so async generators never tear down cross-task.
-        for candidate in (self._model_override, getattr(self._agent, "model", None)):
+        candidates: list[Any] = [
+            self._model_override,
+            getattr(self._agent, "model", None),
+            *self._model_cache.values(),
+        ]
+        seen_ids: set[int] = set()
+        for candidate in candidates:
+            if candidate is None or id(candidate) in seen_ids:
+                continue
+            seen_ids.add(id(candidate))
             aexit = getattr(candidate, "__aexit__", None)
             if callable(aexit):
                 try:

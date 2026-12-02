@@ -33,11 +33,12 @@ jobs:
           cache: "npm"
           cache-dependency-path: web/package-lock.json
 
-      - name: Install & verify ara-web (svelte-check + vite build)
+      - name: Install & verify ara-web (svelte-check + vitest + vite build)
         run: |
           cd web
           npm ci
           npm run check
+          npm test
           npm run build
 
       - name: Run Python test suite (core, TUI, MCP, HTTP, concurrency)

@@ -11,15 +11,37 @@
     ModelChoice,
     PermissionMode,
     PresetChoice,
+    ProjectInfo,
     ReasoningEffort,
     SessionSummary,
     ThemeChoice,
+    ThreadStatus,
   } from '../lib/types';
   import Icon from './Icon.svelte';
 
+  interface AttentionThreadItem {
+    projectId: string;
+    threadId: string;
+    title: string;
+    projectName: string;
+    status: ThreadStatus;
+  }
+
+  interface RunningThreadItem {
+    projectId: string;
+    threadId: string;
+    title: string;
+    projectName: string;
+  }
+
   interface Props {
     open: boolean;
-    sessions: SessionSummary[];
+    hubEnabled: boolean;
+    projects: ProjectInfo[];
+    projectSessions: Record<string, SessionSummary[]>;
+    activeProjectId: string;
+    attentionThreads: AttentionThreadItem[];
+    runningThreads: RunningThreadItem[];
     models: ModelChoice[];
     activeModel: string;
     activeModelDisplayName: string | null;
@@ -27,13 +49,21 @@
     permissionMode: PermissionMode;
     commands: CommandSpec[];
     sidebarCollapsed: boolean;
+    filesDrawerOpen: boolean;
     allWorkExpanded: boolean;
     hasMessages: boolean;
     isRunning: boolean;
     onClose: () => void;
+    onQuickWork: (initialPrompt?: string) => void;
     onNewSession: () => void;
+    onNewThreadInProject: (projectId: string) => void;
+    onAddProject: () => void;
     onForkSession: () => void;
-    onSelectSession: (id: string) => void;
+    onCompactThread: () => void;
+    onExportThread: (format: 'html' | 'jsonl') => void;
+    onIsolateWorktree: () => void;
+    onToggleFilesDrawer: () => void;
+    onSelectSession: (projectId: string, id: string) => void;
     onSelectModel: (ref: string) => void;
     onSetReasoningEffort: (effort: ReasoningEffort | null) => void;
     onSetPermissionMode: (mode: PermissionMode) => void;
@@ -48,7 +78,12 @@
 
   let {
     open,
-    sessions,
+    hubEnabled,
+    projects,
+    projectSessions,
+    activeProjectId,
+    attentionThreads,
+    runningThreads,
     models,
     activeModel,
     activeModelDisplayName,
@@ -56,12 +91,20 @@
     permissionMode,
     commands,
     sidebarCollapsed,
+    filesDrawerOpen,
     allWorkExpanded,
     hasMessages,
     isRunning,
     onClose,
+    onQuickWork,
     onNewSession,
+    onNewThreadInProject,
+    onAddProject,
     onForkSession,
+    onCompactThread,
+    onExportThread,
+    onIsolateWorktree,
+    onToggleFilesDrawer,
     onSelectSession,
     onSelectModel,
     onSetReasoningEffort,
@@ -92,8 +135,7 @@
 
   $effect(() => {
     if (!dialogEl) return;
-    const cleanup = attachBackdropLightDismiss(dialogEl);
-    return cleanup;
+    return attachBackdropLightDismiss(dialogEl);
   });
 
   $effect(() => {
@@ -109,23 +151,106 @@
   });
 
   const allEntries = $derived.by((): PaletteEntry[] => {
-    const entries: PaletteEntry[] = [
+    const entries: PaletteEntry[] = [];
+
+    for (const a of attentionThreads) {
+      entries.push({
+        id: `attn-${a.projectId}-${a.threadId}`,
+        group: 'Needs Attention',
+        label: a.title,
+        subtitle: `${a.projectName} · ${a.status === 'needs_approval' ? 'Approval required' : 'Waiting for answer'}`,
+        icon: a.status === 'needs_approval' ? 'shield-alert' : 'message-circle-question',
+        run: () => onSelectSession(a.projectId, a.threadId),
+      });
+    }
+
+    for (const r of runningThreads) {
+      entries.push({
+        id: `run-${r.projectId}-${r.threadId}`,
+        group: 'Running',
+        label: r.title,
+        subtitle: `${r.projectName} · Running`,
+        icon: 'loader-circle',
+        run: () => onSelectSession(r.projectId, r.threadId),
+      });
+    }
+
+    if (hubEnabled) {
+      entries.push({
+        id: 'act-quick-work',
+        group: 'Actions',
+        label: 'Quick work (Scratch)',
+        subtitle: 'One-off thread not tied to a repo',
+        icon: 'sparkles',
+        shortcut: '⌘↵',
+        run: () => onQuickWork(),
+      });
+    }
+
+    entries.push(
       {
         id: 'act-new',
         group: 'Actions',
-        label: 'New session',
+        label: 'New thread in active project',
         icon: 'square-pen',
         shortcut: '⌘⇧O',
         run: onNewSession,
       },
+      ...(hubEnabled
+        ? [
+            {
+              id: 'act-add-proj',
+              group: 'Actions',
+              label: 'Add project workspace…',
+              icon: 'folder-plus' as IconName,
+              run: onAddProject,
+            },
+          ]
+        : []),
       ...(hasMessages && !isRunning
         ? [
             {
               id: 'act-fork',
               group: 'Actions',
-              label: 'Fork current session',
+              label: 'Fork current thread',
               icon: 'git-fork' as IconName,
               run: onForkSession,
+            },
+            {
+              id: 'act-compact',
+              group: 'Actions',
+              label: 'Compact thread history',
+              subtitle: '/compact',
+              icon: 'layers' as IconName,
+              run: onCompactThread,
+            },
+            {
+              id: 'act-export-html',
+              group: 'Actions',
+              label: 'Export transcript (HTML)',
+              subtitle: '/export html',
+              icon: 'download' as IconName,
+              run: () => onExportThread('html'),
+            },
+            {
+              id: 'act-export-jsonl',
+              group: 'Actions',
+              label: 'Export transcript (JSONL)',
+              subtitle: '/export jsonl',
+              icon: 'download' as IconName,
+              run: () => onExportThread('jsonl'),
+            },
+          ]
+        : []),
+      ...(!isRunning
+        ? [
+            {
+              id: 'act-worktree',
+              group: 'Actions',
+              label: 'Isolate thread in git worktree',
+              subtitle: '/worktree',
+              icon: 'git-branch' as IconName,
+              run: onIsolateWorktree,
             },
           ]
         : []),
@@ -137,6 +262,13 @@
         icon: 'chevrons-up-down',
         shortcut: '⌘⇧M',
         run: onOpenModelDialog,
+      },
+      {
+        id: 'act-files-drawer',
+        group: 'View',
+        label: filesDrawerOpen ? 'Hide changed files drawer' : 'Show changed files drawer',
+        icon: 'file-diff',
+        run: onToggleFilesDrawer,
       },
       {
         id: 'act-sidebar',
@@ -169,17 +301,38 @@
         icon: 'refresh-cw',
         run: () => onRunCommand('/reload'),
       },
-    ];
+    );
 
-    for (const s of sessions.slice(0, 12)) {
-      entries.push({
-        id: `sess-${s.session_id}`,
-        group: 'Sessions',
-        label: s.title || s.session_id.slice(0, 8),
-        subtitle: formatRelativeTime(s.updated_at),
-        icon: 'terminal',
-        run: () => onSelectSession(s.session_id),
-      });
+    if (hubEnabled && projects.length > 1) {
+      for (const proj of projects) {
+        entries.push({
+          id: `proj-${proj.id}`,
+          group: 'Projects',
+          label: `New thread in ${proj.name}`,
+          subtitle: proj.is_scratch ? 'Scratch (py)' : proj.git_branch || proj.path,
+          icon: proj.is_scratch ? 'sparkles' : 'folder',
+          run: () => onNewThreadInProject(proj.id),
+        });
+      }
+    }
+
+    // Threads across ALL projects (active project first)
+    const orderedProjects = [
+      ...projects.filter((p) => p.id === activeProjectId),
+      ...projects.filter((p) => p.id !== activeProjectId),
+    ];
+    for (const proj of orderedProjects) {
+      const list = projectSessions[proj.id] ?? [];
+      for (const s of list.slice(0, 12)) {
+        entries.push({
+          id: `sess-${proj.id}-${s.session_id}`,
+          group: 'Threads',
+          label: s.title || s.session_id.slice(0, 8),
+          subtitle: `${proj.name} · ${formatRelativeTime(s.updated_at)}`,
+          icon: s.pinned ? 'pin' : 'terminal',
+          run: () => onSelectSession(proj.id, s.session_id),
+        });
+      }
     }
 
     for (const m of models.slice(0, 20)) {
@@ -263,21 +416,27 @@
 
   const filtered = $derived.by(() => {
     const raw = query.trim();
-    if (!raw) return allEntries.slice(0, 14);
+    if (!raw) return allEntries.slice(0, 16);
     let targetGroup: string | null = null;
     let needle = raw.toLowerCase();
+    if (needle.startsWith('!')) {
+      needle = needle.slice(1).trim();
+      const attn = allEntries.filter((e) => e.group === 'Needs Attention' || e.group === 'Running');
+      if (!needle) return attn;
+      return attn.filter((e) => `${e.label} ${e.subtitle ?? ''}`.toLowerCase().includes(needle));
+    }
     if (needle.startsWith('@')) {
       targetGroup = 'Models';
       needle = needle.slice(1).trim();
     } else if (needle.startsWith('#')) {
-      targetGroup = 'Sessions';
+      targetGroup = 'Threads';
       needle = needle.slice(1).trim();
     } else if (needle.startsWith('>')) {
       targetGroup = 'Commands';
       needle = needle.slice(1).trim();
     }
 
-    return allEntries
+    const matches = allEntries
       .filter((e) => {
         if (targetGroup && e.group !== targetGroup) return false;
         if (!needle) return true;
@@ -285,6 +444,20 @@
         return hay.includes(needle);
       })
       .slice(0, 16);
+
+    if (hubEnabled && raw && !raw.startsWith('@') && !raw.startsWith('#') && !raw.startsWith('>')) {
+      matches.push({
+        id: 'act-ask-scratch-query',
+        group: 'Quick Work',
+        label: `Ask in Scratch: “${raw}”`,
+        subtitle: 'Starts a fresh Scratch thread immediately',
+        icon: 'sparkles',
+        shortcut: '⌘↵',
+        run: () => onQuickWork(raw),
+      });
+    }
+
+    return matches;
   });
 
   $effect(() => {
@@ -303,6 +476,13 @@
 
   function handleKeydown(event: KeyboardEvent) {
     if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && hubEnabled && query.trim()) {
+      event.preventDefault();
+      const prompt = query.trim();
+      dialogEl?.close();
+      onQuickWork(prompt);
+      return;
+    }
     if (event.key === 'ArrowDown') {
       event.preventDefault();
       if (filtered.length > 0) activeIndex = (activeIndex + 1) % filtered.length;
@@ -320,7 +500,7 @@
 <dialog
   bind:this={dialogEl}
   class="modal-dialog palette-dialog"
-  closedby="any"
+  {...{ closedby: 'any' } as Record<string, string>}
   aria-label="Command palette"
   onclose={handleClose}
 >
@@ -328,7 +508,7 @@
     <span class="palette-search-icon" aria-hidden="true">
       <Icon name="search" size={16} />
     </span>
-    <label for="ara-palette-input" class="visually-hidden">Search commands, sessions, and models</label>
+    <label for="ara-palette-input" class="visually-hidden">Search commands, threads, projects, and models</label>
     <input
       bind:this={inputEl}
       id="ara-palette-input"
@@ -340,7 +520,7 @@
       class="palette-input"
       bind:value={query}
       onkeydown={handleKeydown}
-      placeholder="Type a command, @model, or #session…"
+      placeholder="Search actions, !attention, #threads, @models… (⌘↵ asks in Scratch)"
     />
     <button type="button" class="icon-btn" onclick={() => dialogEl?.close()} aria-label="Close">
       <Icon name="x" size={15} />
@@ -367,15 +547,17 @@
           }}
           onclick={() => executeEntry(entry)}
         >
-          <span class="palette-row-icon">
-            <Icon name={entry.icon} size={14} />
+          <span class="palette-row-icon" aria-hidden="true">
+            <Icon name={entry.icon} size={15} />
           </span>
-          <span class="palette-row-label">{entry.label}</span>
-          {#if entry.subtitle}
-            <span class="palette-row-sub">{entry.subtitle}</span>
-          {/if}
+          <span class="palette-row-main">
+            <span class="palette-row-label">{entry.label}</span>
+            {#if entry.subtitle}
+              <span class="palette-row-sub">{entry.subtitle}</span>
+            {/if}
+          </span>
           {#if entry.shortcut}
-            <span class="kbd-hint">{entry.shortcut}</span>
+            <kbd class="kbd-hint">{entry.shortcut}</kbd>
           {/if}
         </button>
       {/each}
@@ -384,35 +566,49 @@
 </dialog>
 
 <style>
+  .palette-dialog {
+    inline-size: min(36rem, calc(100vw - 2rem));
+    max-block-size: min(76dvh, 36rem);
+    margin-block-start: min(12dvh, 5.5rem);
+    padding: 0;
+    overflow: hidden;
+  }
+
+  .palette-dialog[open] {
+    display: flex;
+    flex-direction: column;
+  }
+
   .palette-search-bar {
     display: flex;
     align-items: center;
     gap: var(--sp-2);
-    padding: var(--sp-2) var(--sp-3);
-    border-block-end: 1px solid var(--border-faint);
+    padding: var(--sp-2h) var(--sp-3);
+    border-bottom: 1px solid var(--border-faint);
   }
 
   .palette-search-icon {
+    color: var(--icon-muted);
     display: grid;
     place-items: center;
-    color: var(--icon-muted);
+    flex-shrink: 0;
   }
 
   .palette-input {
     flex: 1;
+    min-inline-size: 0;
     border: 0;
     background: transparent;
     color: var(--text);
-    font-size: var(--text-md);
+    font-size: var(--text-sm);
     outline: none;
-    min-inline-size: 0;
   }
 
   .palette-list {
-    padding: var(--sp-2);
+    flex: 1;
+    min-block-size: 0;
     overflow-y: auto;
-    overscroll-behavior-y: contain;
-    max-block-size: min(56dvh, 24rem);
+    padding: var(--sp-1h) var(--sp-2) var(--sp-2);
     display: flex;
     flex-direction: column;
     gap: 1px;
@@ -420,62 +616,61 @@
 
   .palette-group {
     font-size: var(--text-2xs);
-    font-weight: 500;
+    font-weight: 600;
     color: var(--text-muted);
     padding: var(--sp-2) var(--sp-2) var(--sp-0h);
   }
 
-  .palette-group:first-child {
-    padding-block-start: var(--sp-0h);
-  }
-
   .palette-row {
+    all: unset;
     display: flex;
     align-items: center;
-    gap: var(--sp-2);
-    min-block-size: var(--h-row);
-    padding-inline: var(--sp-2);
-    border: 0;
+    gap: var(--sp-2h);
+    padding: 0.45rem var(--sp-2);
     border-radius: var(--r-md);
-    background: transparent;
-    color: var(--text);
-    font-size: var(--text-sm);
-    text-align: start;
     cursor: pointer;
+    color: var(--text);
   }
 
-  .palette-row[data-active='true'] {
+  .palette-row[data-active='true'],
+  .palette-row:hover {
     background: var(--wash-hover);
   }
 
   .palette-row-icon {
+    color: var(--icon-muted);
     display: grid;
     place-items: center;
-    color: var(--icon-muted);
     flex-shrink: 0;
   }
 
-  .palette-row-label {
+  .palette-row-main {
     flex: 1;
     min-inline-size: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .palette-row-label {
+    font-size: var(--text-sm);
     overflow: hidden;
-    white-space: nowrap;
     text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .palette-row-sub {
-    font-size: var(--text-xs);
+    font-size: var(--text-2xs);
     color: var(--text-muted);
-    max-inline-size: 12rem;
     overflow: hidden;
-    white-space: nowrap;
     text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .palette-empty {
-    margin: var(--sp-4) var(--sp-2);
+    margin: 0;
+    padding: var(--sp-4);
+    text-align: center;
     font-size: var(--text-sm);
     color: var(--text-muted);
-    text-align: center;
   }
 </style>

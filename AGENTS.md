@@ -35,7 +35,9 @@ It prioritizes small, readable, well-commented modules serving as a reference fo
   - `headless.py` — UI-free streaming runner for `ara run` (plain text or `--json` AG-UI NDJSON).
   - `mcp_plugin.py` — Portable Core Plugin (`AraMCPPlugin`) for `.mcp.json` / MCP 2.0 servers (`/mcp`).
   - `evals.py` — Isolated coding-agent evaluation harness (`ara eval`) + Arize Phoenix datasets/experiments/annotations publisher.
-  - `server.py` — Starlette AG-UI 1.0 HTTP SSE server (`POST /ag-ui`, `GET /health`, `GET /events`, `POST /ask-user/{id}`, `POST /commands`, `POST /reload`, `/sessions*`, `/models`, `/model`, optional Bearer auth & CORS, `serve_agui`).
+  - `server.py` — Starlette AG-UI 1.0 HTTP SSE server (`POST /ag-ui`, `GET /health`, `GET /events`, `POST /ask-user/{id}`, `POST /commands`, `POST /reload`, `/sessions*`, `/threads*`, `/projects*`, `/p/{project_id}/*`, `/fs/dirs`, `/models`, `/model`, optional Bearer auth & CORS, `serve_agui`).
+  - `projects.py` — Persistent multi-project registry (`~/.config/ara/projects.json`, atomic `0600`) + built-in Scratch ("not a project") workspace (`~/.config/ara/scratch/`, `py.yaml`) + directory browser.
+  - `hub.py` — Option B Multi-Project Hub (`ProjectHub`) serving the primary workspace in-process and lazily spawning isolated child `ara serve --no-web --no-hub` workers per registered project & Scratch, reverse-proxied SSE-safely at `/p/{project_id}/*` via `httpx2`.
   - `a2ui.py` — `StatusChip`, `A2UISnapshotEvent`, `A2UIDeltaEvent`, `StatusChipsEvent`, `A2UICapability`, and emit/patch helpers.
   - `plugins.py` — Portable Core Plugin contract (`AraPlugin`, `SlashCommand`, `PluginContext`, `PromptTemplate`, `PluginRegistry` with hot-reload).
 - `src/ara/tui/` — Pi-inspired Textual AG-UI 1.0 TUI client:

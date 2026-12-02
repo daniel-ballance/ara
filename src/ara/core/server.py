@@ -14,11 +14,12 @@ import sys
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
-from ag_ui.core import BaseEvent, CustomEvent, RunAgentInput
+from ag_ui.core import BaseEvent, CustomEvent, ResumeEntry, RunAgentInput
 from ag_ui.encoder import EventEncoder
 from pydantic import BaseModel, Field, ValidationError
+from pydantic_core import to_json
 from starlette.applications import Starlette
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
@@ -26,7 +27,12 @@ from starlette.responses import FileResponse, JSONResponse, Response, StreamingR
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from ara.core.session import WAKEUP_EVENT_NAME, AraRuntime
+from ara.core.session import (
+    JOURNAL_GAP_EVENT_NAME,
+    WAKEUP_EVENT_NAME,
+    AraRuntime,
+    JournalRecord,
+)
 from ara.telemetry import (
     OTelASGIMiddleware,
     configure_telemetry,
@@ -37,6 +43,9 @@ from ara.telemetry import (
 
 class CommandRequest(BaseModel):
     command: str
+    thread_id: str | None = Field(default=None, alias="threadId")
+
+    model_config = {"populate_by_name": True}
 
 
 class ModelSwitchRequest(BaseModel):
@@ -60,6 +69,58 @@ class AskUserAnswerRequest(BaseModel):
 class ForkSessionRequest(BaseModel):
     session_id: str | None = None
     title: str | None = None
+    turn_index: int | None = None
+
+
+class SessionMetaPatchRequest(BaseModel):
+    title: str | None = None
+    pinned: bool | None = None
+    archived: bool | None = None
+
+
+class StartThreadRunRequest(BaseModel):
+    prompt: str | None = None
+    message_id: str | None = Field(default=None, alias="messageId")
+    model: str | None = None
+    reasoning_effort: str | None = Field(default=None, alias="reasoningEffort")
+    permission_mode: Literal["auto", "full", "read-only"] | None = Field(
+        default=None, alias="permissionMode"
+    )
+    queue_mode: Literal["steer", "followUp"] | None = Field(default=None, alias="queueMode")
+    resume: list[ResumeEntry] | None = None
+
+    model_config = {"populate_by_name": True}
+
+
+class QueueCreateRequest(BaseModel):
+    text: str
+    kind: Literal["steer", "followUp"] = "followUp"
+    attachments: list[str] = Field(default_factory=list)
+
+
+class QueuePatchRequest(BaseModel):
+    text: str | None = None
+    kind: Literal["steer", "followUp"] | None = None
+
+
+class CompactThreadRequest(BaseModel):
+    focus: str | None = None
+
+
+class CreateWorktreeRequest(BaseModel):
+    branch: str | None = None
+
+
+class AddProjectRequest(BaseModel):
+    path: str
+    name: str | None = None
+    agent: str = "ara"
+
+
+class PatchProjectRequest(BaseModel):
+    name: str | None = None
+    agent: str | None = None
+    color: str | None = None
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -200,49 +261,115 @@ def create_agui_app(
     events_keepalive_seconds: float = 15.0,
     web_dir: Path | None = None,
     serve_web: bool = True,
+    hub: Any | None = None,
 ) -> Any:
-    """Create a Starlette ASGI app serving `runtime` with optional Bearer auth, CORS, and OTel."""
+    """Create a Starlette ASGI app serving `runtime` with optional Bearer auth, CORS, Hub, and OTel."""
     shutdown_event = asyncio.Event()
 
     async def health(_request: Request) -> JSONResponse:
         workspace_name, git_branch = _resolve_git_metadata(runtime.workspace_dir)
-        return JSONResponse(
-            {
-                "status": "ok",
-                "threadId": runtime.thread_id,
-                "model": runtime.model_label,
-                "modelDisplayName": runtime.model_display_name,
-                "reasoningEffort": runtime.reasoning_effort,
-                "contextWindow": runtime.context_window,
-                "permissionMode": runtime.permission_mode,
-                "activeThreads": runtime.active_thread_ids,
-                "workspaceName": workspace_name,
-                "workspaceDir": str(runtime.workspace_dir),
-                "agentName": runtime.agent_name,
-                "gitBranch": git_branch,
-                "plugins": [p.model_dump(mode="json") for p in runtime.describe_plugins()],
-                "commands": [c.model_dump(mode="json") for c in runtime.list_commands()],
-                "statusChips": [c.model_dump(mode="json") for c in runtime.status_chips()],
-            }
-        )
+        payload: dict[str, Any] = {
+            "status": "ok",
+            "threadId": runtime.thread_id,
+            "model": runtime.model_label,
+            "modelDisplayName": runtime.model_display_name,
+            "reasoningEffort": runtime.reasoning_effort,
+            "contextWindow": runtime.context_window,
+            "permissionMode": runtime.permission_mode,
+            "activeThreads": runtime.active_thread_ids,
+            "threadStatuses": runtime.thread_statuses(),
+            "lastSeq": runtime.last_seq,
+            "workspaceName": workspace_name,
+            "workspaceDir": str(runtime.workspace_dir),
+            "agentName": runtime.agent_name,
+            "gitBranch": git_branch,
+            "plugins": [p.model_dump(mode="json") for p in runtime.describe_plugins()],
+            "commands": [c.model_dump(mode="json") for c in runtime.list_commands()],
+            "statusChips": [c.model_dump(mode="json") for c in runtime.status_chips()],
+            "hubEnabled": hub is not None,
+        }
+        if hub is not None:
+            payload["primaryProjectId"] = hub.primary_id
+            payload["projects"] = hub.list_projects()
+        return JSONResponse(payload)
 
     async def list_sessions_endpoint(request: Request) -> JSONResponse:
         all_ws = request.query_params.get("all", "").lower() in ("1", "true", "yes")
         query = request.query_params.get("query") or None
-        sessions = runtime.list_sessions(all_workspaces=all_ws, query=query)
+        raw_arch = request.query_params.get("include_archived", "true").lower()
+        include_archived = raw_arch not in ("0", "false", "no")
+        raw_limit = request.query_params.get("limit")
+        try:
+            limit = max(1, min(int(raw_limit), 200)) if raw_limit else 50
+        except ValueError:
+            limit = 50
+        sessions = runtime.list_sessions(
+            all_workspaces=all_ws,
+            query=query,
+            include_archived=include_archived,
+            limit=limit,
+        )
         return JSONResponse(
             {"sessions": [s.model_dump(mode="json") for s in sessions]}
         )
+
+    async def get_session_endpoint(request: Request) -> JSONResponse:
+        session_id = request.path_params["session_id"]
+        try:
+            summary, snapshot = runtime.get_session(session_id)
+        except FileNotFoundError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=404)
+        except ValueError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
+        return JSONResponse(
+            {
+                "summary": summary.model_dump(mode="json"),
+                "snapshot": snapshot.model_dump(mode="json", by_alias=True),
+                "status": runtime.thread_status(summary.session_id),
+                "queue": [q.model_dump(mode="json") for q in runtime.list_queue(summary.session_id)],
+                "model": summary.model or runtime.model_label,
+                "modelDisplayName": runtime.model_display_name,
+                "reasoningEffort": (
+                    summary.reasoning_effort
+                    if summary.reasoning_effort is not None
+                    else runtime.reasoning_effort
+                ),
+                "contextWindow": runtime.context_window,
+            }
+        )
+
+    async def patch_session_endpoint(request: Request) -> JSONResponse:
+        session_id = request.path_params["session_id"]
+        raw = await request.body()
+        try:
+            req = SessionMetaPatchRequest.model_validate_json(raw)
+        except ValidationError as exc:
+            return JSONResponse({"detail": exc.errors()}, status_code=422)
+        try:
+            summary = runtime.update_session(
+                session_id,
+                title=req.title,
+                pinned=req.pinned,
+                archived=req.archived,
+                exact=True,
+            )
+        except FileNotFoundError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=404)
+        except ValueError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
+        return JSONResponse({"summary": summary.model_dump(mode="json")})
 
     async def fork_session_endpoint(request: Request) -> JSONResponse:
         raw = await request.body()
         source_session_id: str | None = None
         title: str | None = None
+        turn_index: int | None = None
         if raw.strip():
             try:
                 req = ForkSessionRequest.model_validate_json(raw)
                 source_session_id = req.session_id
                 title = req.title
+                turn_index = req.turn_index
             except ValidationError as exc:
                 return JSONResponse({"detail": exc.errors()}, status_code=422)
         try:
@@ -250,6 +377,7 @@ def create_agui_app(
             summary, snapshot = runtime.fork_session(
                 source_session_id=source_session_id,
                 title=title,
+                turn_index=turn_index,
                 mutate_runtime=False,
             )
         except FileNotFoundError as exc:
@@ -485,7 +613,7 @@ def create_agui_app(
         encoder = EventEncoder(accept=accept)
 
         async def _sse() -> AsyncIterator[str]:
-            stream = runtime.execute_command(cmd_req.command)
+            stream = runtime.execute_command(cmd_req.command, thread_id=cmd_req.thread_id)
             try:
                 async for ev in stream:
                     yield encoder.encode(ev)
@@ -514,12 +642,243 @@ def create_agui_app(
             }
         )
 
+    # ── Server-owned thread runs, ordered journal replay, queue, compact & export ──
+
+    def _encode_journal_sse(rec: JournalRecord) -> str:
+        raw_json = to_json(rec.event).decode("utf-8")
+        return f"id: {rec.seq}\ndata: {raw_json}\n\n"
+
+    async def _stream_journal(request: Request, *, thread_id: str | None) -> Response:
+        raw_after = request.query_params.get("after") or request.headers.get("last-event-id") or "0"
+        try:
+            after_seq = max(0, int(raw_after))
+        except ValueError:
+            after_seq = 0
+
+        async def _sse() -> AsyncIterator[str]:
+            sub = runtime.add_journal_subscriber(thread_id)
+            _, sub_q = sub
+            try:
+                yield ": connected\n\n"
+                missed, has_gap = runtime.journal_since(after_seq=after_seq, thread_id=thread_id)
+                if has_gap:
+                    gap_payload = to_json(
+                        {
+                            "type": "CUSTOM",
+                            "name": JOURNAL_GAP_EVENT_NAME,
+                            "value": {
+                                "requestedAfter": after_seq,
+                                "lastSeq": runtime.last_seq,
+                                "threadId": thread_id,
+                            },
+                        }
+                    ).decode("utf-8")
+                    yield f"data: {gap_payload}\n\n"
+                last_sent = after_seq
+                for rec in missed:
+                    if rec.seq > last_sent:
+                        yield _encode_journal_sse(rec)
+                        last_sent = rec.seq
+
+                while not shutdown_event.is_set():
+                    if await request.is_disconnected():
+                        break
+                    get_task = asyncio.create_task(sub_q.get())
+                    stop_task = asyncio.create_task(shutdown_event.wait())
+                    try:
+                        done, pending = await asyncio.wait(
+                            {get_task, stop_task},
+                            timeout=events_keepalive_seconds,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for p in pending:
+                            p.cancel()
+                        if pending:
+                            await asyncio.gather(*pending, return_exceptions=True)
+                    except asyncio.CancelledError:
+                        get_task.cancel()
+                        stop_task.cancel()
+                        await asyncio.gather(get_task, stop_task, return_exceptions=True)
+                        raise
+
+                    if stop_task in done or shutdown_event.is_set():
+                        break
+                    if get_task in done:
+                        rec = get_task.result()
+                        if rec.seq > last_sent:
+                            yield _encode_journal_sse(rec)
+                            last_sent = rec.seq
+                    else:
+                        yield ": keepalive\n\n"
+            finally:
+                runtime.remove_journal_subscriber(sub)
+
+        return StreamingResponse(
+            _sse(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    async def all_thread_events_endpoint(request: Request) -> Response:
+        return await _stream_journal(request, thread_id=None)
+
+    async def single_thread_events_endpoint(request: Request) -> Response:
+        return await _stream_journal(request, thread_id=request.path_params["thread_id"])
+
+    async def thread_snapshot_endpoint(request: Request) -> JSONResponse:
+        thread_id = request.path_params["thread_id"]
+        return JSONResponse(runtime.get_thread_snapshot(thread_id))
+
+    async def start_thread_run_endpoint(request: Request) -> JSONResponse:
+        thread_id = request.path_params["thread_id"]
+        raw = await request.body()
+        try:
+            req = StartThreadRunRequest.model_validate_json(raw)
+        except ValidationError as exc:
+            return JSONResponse({"detail": exc.errors()}, status_code=422)
+        if req.prompt is None and not req.resume:
+            return JSONResponse({"detail": "Either `prompt` or `resume` is required."}, status_code=400)
+        try:
+            info = runtime.start_thread_run(
+                thread_id,
+                prompt=req.prompt,
+                message_id=req.message_id,
+                resume=req.resume,
+                model=req.model,
+                reasoning_effort=req.reasoning_effort,
+                permission_mode=req.permission_mode,
+                queue_mode=req.queue_mode,
+            )
+        except RuntimeError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=409)
+        except ValueError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
+        return JSONResponse(info, status_code=202)
+
+    async def cancel_thread_run_endpoint(request: Request) -> JSONResponse:
+        thread_id = request.path_params["thread_id"]
+        runtime.cancel(thread_id=thread_id)
+        return JSONResponse({"cancelled": True, "threadId": thread_id})
+
+    async def list_thread_queue_endpoint(request: Request) -> JSONResponse:
+        thread_id = request.path_params["thread_id"]
+        return JSONResponse(
+            {"threadId": thread_id, "queue": [q.model_dump(mode="json") for q in runtime.list_queue(thread_id)]}
+        )
+
+    async def enqueue_thread_prompt_endpoint(request: Request) -> JSONResponse:
+        thread_id = request.path_params["thread_id"]
+        raw = await request.body()
+        try:
+            req = QueueCreateRequest.model_validate_json(raw)
+        except ValidationError as exc:
+            return JSONResponse({"detail": exc.errors()}, status_code=422)
+        try:
+            entry = runtime.enqueue_prompt(
+                thread_id,
+                req.text,
+                kind=req.kind,
+                attachments=req.attachments,
+            )
+        except ValueError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
+        return JSONResponse({"entry": entry.model_dump(mode="json")}, status_code=201)
+
+    async def patch_thread_queue_endpoint(request: Request) -> JSONResponse:
+        thread_id = request.path_params["thread_id"]
+        entry_id = request.path_params["entry_id"]
+        raw = await request.body()
+        try:
+            req = QueuePatchRequest.model_validate_json(raw)
+        except ValidationError as exc:
+            return JSONResponse({"detail": exc.errors()}, status_code=422)
+        try:
+            updated = runtime.update_queued_prompt(
+                thread_id, entry_id, text=req.text, kind=req.kind
+            )
+        except ValueError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
+        if updated is None:
+            return JSONResponse({"detail": f"Queue item not found: {entry_id}"}, status_code=404)
+        return JSONResponse({"entry": updated.model_dump(mode="json")})
+
+    async def delete_thread_queue_endpoint(request: Request) -> JSONResponse:
+        thread_id = request.path_params["thread_id"]
+        entry_id = request.path_params["entry_id"]
+        deleted = runtime.delete_queued_prompt(thread_id, entry_id)
+        if not deleted:
+            return JSONResponse({"detail": f"Queue item not found: {entry_id}"}, status_code=404)
+        return JSONResponse({"deleted": True, "entryId": entry_id})
+
+    async def list_thread_turns_endpoint(request: Request) -> JSONResponse:
+        thread_id = request.path_params["thread_id"]
+        turns = runtime.list_turns(thread_id)
+        return JSONResponse({"threadId": thread_id, "turns": [t.model_dump(mode="json") for t in turns]})
+
+    async def compact_thread_endpoint(request: Request) -> JSONResponse:
+        thread_id = request.path_params["thread_id"]
+        raw = await request.body()
+        focus: str | None = None
+        if raw.strip():
+            try:
+                req = CompactThreadRequest.model_validate_json(raw)
+                focus = req.focus
+            except ValidationError as exc:
+                return JSONResponse({"detail": exc.errors()}, status_code=422)
+        try:
+            result, snapshot = await runtime.compact_thread(thread_id, focus=focus)
+        except RuntimeError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=409)
+        except ValueError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
+        return JSONResponse(
+            {
+                "result": result.model_dump(mode="json"),
+                "snapshot": snapshot.model_dump(mode="json", by_alias=True),
+            }
+        )
+
+    async def export_thread_endpoint(request: Request) -> Response:
+        thread_id = request.path_params["thread_id"]
+        raw_fmt = (request.query_params.get("format") or "html").strip().lower()
+        if raw_fmt not in ("html", "jsonl"):
+            return JSONResponse({"detail": f"Unsupported export format: {raw_fmt}"}, status_code=400)
+        try:
+            content, media_type, filename = runtime.export_thread(
+                thread_id, fmt=cast(Literal["html", "jsonl"], raw_fmt)
+            )
+        except FileNotFoundError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=404)
+        return Response(
+            content=content,
+            media_type=media_type,
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    async def create_thread_worktree_endpoint(request: Request) -> JSONResponse:
+        thread_id = request.path_params["thread_id"]
+        raw = await request.body()
+        branch: str | None = None
+        if raw.strip():
+            try:
+                req = CreateWorktreeRequest.model_validate_json(raw)
+                branch = req.branch
+            except ValidationError as exc:
+                return JSONResponse({"detail": exc.errors()}, status_code=422)
+        try:
+            info = await runtime.create_thread_worktree(thread_id, branch=branch)
+        except RuntimeError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=409)
+        return JSONResponse(info.model_dump(mode="json"), status_code=201)
+
     @asynccontextmanager
     async def _lifespan(_app: Starlette) -> AsyncIterator[None]:
         try:
             yield
         finally:
             shutdown_event.set()
+            if hub is not None:
+                await hub.aclose()
             await runtime.aclose()
             flush_telemetry()
 
@@ -532,14 +891,137 @@ def create_agui_app(
         Route("/reload", reload_plugins, methods=["POST"]),
         Route("/sessions", list_sessions_endpoint, methods=["GET"]),
         Route("/sessions/fork", fork_session_endpoint, methods=["POST"]),
+        Route("/sessions/{session_id}", get_session_endpoint, methods=["GET"]),
+        Route("/sessions/{session_id}", patch_session_endpoint, methods=["PATCH"]),
         Route("/sessions/{session_id}", delete_session_endpoint, methods=["DELETE"]),
         Route("/sessions/{session_id}/resume", resume_session_endpoint, methods=["POST"]),
+        Route("/threads/events", all_thread_events_endpoint, methods=["GET"]),
+        Route("/threads/{thread_id}/events", single_thread_events_endpoint, methods=["GET"]),
+        Route("/threads/{thread_id}/snapshot", thread_snapshot_endpoint, methods=["GET"]),
+        Route("/threads/{thread_id}/runs", start_thread_run_endpoint, methods=["POST"]),
+        Route("/threads/{thread_id}/cancel", cancel_thread_run_endpoint, methods=["POST"]),
+        Route("/threads/{thread_id}/queue", list_thread_queue_endpoint, methods=["GET"]),
+        Route("/threads/{thread_id}/queue", enqueue_thread_prompt_endpoint, methods=["POST"]),
+        Route("/threads/{thread_id}/queue/{entry_id}", patch_thread_queue_endpoint, methods=["PATCH"]),
+        Route("/threads/{thread_id}/queue/{entry_id}", delete_thread_queue_endpoint, methods=["DELETE"]),
+        Route("/threads/{thread_id}/turns", list_thread_turns_endpoint, methods=["GET"]),
+        Route("/threads/{thread_id}/compact", compact_thread_endpoint, methods=["POST"]),
+        Route("/threads/{thread_id}/export", export_thread_endpoint, methods=["GET"]),
+        Route("/threads/{thread_id}/worktree", create_thread_worktree_endpoint, methods=["POST"]),
         Route("/models", list_models_endpoint, methods=["GET"]),
         Route("/model", switch_model_endpoint, methods=["POST"]),
         Route("/reasoning", set_reasoning_endpoint, methods=["POST"]),
         Route("/permission-mode", set_permission_mode_endpoint, methods=["POST"]),
         Route("/files", list_files_endpoint, methods=["GET"]),
     ]
+
+    if hub is not None:
+        from ara.core.projects import browse_directories
+
+        async def list_projects_endpoint(_request: Request) -> JSONResponse:
+            return JSONResponse(
+                {
+                    "primaryProjectId": hub.primary_id,
+                    "projects": hub.list_projects(),
+                }
+            )
+
+        async def add_project_endpoint(request: Request) -> JSONResponse:
+            raw = await request.body()
+            try:
+                req = AddProjectRequest.model_validate_json(raw)
+            except ValidationError as exc:
+                return JSONResponse({"detail": exc.errors()}, status_code=422)
+            try:
+                proj = hub.registry.add(req.path, name=req.name, agent=req.agent)
+            except ValueError as exc:
+                return JSONResponse({"detail": str(exc)}, status_code=400)
+            return JSONResponse(
+                {
+                    "project": {
+                        **proj.model_dump(mode="json"),
+                        "baseUrl": f"/p/{proj.id}",
+                        "workerStatus": "in-process" if proj.id == hub.primary_id else "stopped",
+                    },
+                    "projects": hub.list_projects(),
+                },
+                status_code=201,
+            )
+
+        async def patch_project_endpoint(request: Request) -> JSONResponse:
+            project_id = request.path_params["project_id"]
+            raw = await request.body()
+            try:
+                req = PatchProjectRequest.model_validate_json(raw)
+            except ValidationError as exc:
+                return JSONResponse({"detail": exc.errors()}, status_code=422)
+            try:
+                proj = hub.registry.update(
+                    project_id, name=req.name, agent=req.agent, color=req.color
+                )
+            except FileNotFoundError as exc:
+                return JSONResponse({"detail": str(exc)}, status_code=404)
+            except ValueError as exc:
+                return JSONResponse({"detail": str(exc)}, status_code=400)
+            return JSONResponse(
+                {"project": proj.model_dump(mode="json"), "projects": hub.list_projects()}
+            )
+
+        async def delete_project_endpoint(request: Request) -> JSONResponse:
+            project_id = request.path_params["project_id"]
+            try:
+                removed = hub.registry.remove(project_id, primary_id=hub.primary_id)
+            except ValueError as exc:
+                return JSONResponse({"detail": str(exc)}, status_code=409)
+            if not removed:
+                return JSONResponse({"detail": f"Project not found: {project_id}"}, status_code=404)
+            await hub.stop_worker(project_id)
+            return JSONResponse(
+                {"deleted": True, "projectId": project_id, "projects": hub.list_projects()}
+            )
+
+        async def wake_project_endpoint(request: Request) -> JSONResponse:
+            project_id = request.path_params["project_id"]
+            if project_id == hub.primary_id:
+                return JSONResponse({"projectId": project_id, "workerStatus": "in-process"})
+            try:
+                await hub.ensure_worker(project_id)
+            except FileNotFoundError as exc:
+                return JSONResponse({"detail": str(exc)}, status_code=404)
+            except Exception as exc:
+                return JSONResponse({"detail": str(exc)}, status_code=502)
+            return JSONResponse({"projectId": project_id, "workerStatus": "running"})
+
+        async def browse_dirs_endpoint(request: Request) -> JSONResponse:
+            raw_path = request.query_params.get("path") or None
+            try:
+                listing = browse_directories(raw_path)
+            except FileNotFoundError as exc:
+                return JSONResponse({"detail": str(exc)}, status_code=404)
+            except PermissionError as exc:
+                return JSONResponse({"detail": str(exc)}, status_code=403)
+            return JSONResponse(listing)
+
+        async def hub_proxy_endpoint(request: Request) -> Response:
+            project_id = request.path_params["project_id"]
+            subpath = request.path_params.get("subpath") or ""
+            return await hub.proxy_request(request, project_id=project_id, subpath=subpath)
+
+        routes.extend(
+            [
+                Route("/projects", list_projects_endpoint, methods=["GET"]),
+                Route("/projects", add_project_endpoint, methods=["POST"]),
+                Route("/projects/{project_id}", patch_project_endpoint, methods=["PATCH"]),
+                Route("/projects/{project_id}", delete_project_endpoint, methods=["DELETE"]),
+                Route("/projects/{project_id}/wake", wake_project_endpoint, methods=["POST"]),
+                Route("/fs/dirs", browse_dirs_endpoint, methods=["GET"]),
+                Route(
+                    "/p/{project_id}/{subpath:path}",
+                    hub_proxy_endpoint,
+                    methods=["GET", "POST", "PATCH", "DELETE", "HEAD"],
+                ),
+            ]
+        )
 
     resolved_web_dir = _resolve_web_dir(web_dir) if serve_web else None
     if resolved_web_dir is not None:
@@ -561,6 +1043,24 @@ def create_agui_app(
         routes=routes,
     )
     app: Any = starlette_app
+    if hub is not None:
+        primary_prefix = f"/p/{hub.primary_id}"
+
+        class _PrimaryProjectPrefixStripper:
+            """Route `/p/{primary_id}/*` directly into the in-process primary runtime."""
+
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+                if scope.get("type") == "http":
+                    path = str(scope.get("path") or "")
+                    if path == primary_prefix or path.startswith(primary_prefix + "/"):
+                        new_path = path[len(primary_prefix) :] or "/"
+                        scope = {**scope, "path": new_path}
+                await self._inner(scope, receive, send)
+
+        app = _PrimaryProjectPrefixStripper(app)
     resolved_origins = [o.strip() for o in (cors_origins or ()) if o.strip()]
     if auth_token:
         app = _BearerAuthMiddleware(
@@ -574,8 +1074,8 @@ def create_agui_app(
             app,
             allow_origins=resolved_origins,
             allow_credentials=False,
-            allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-            allow_headers=["Authorization", "Content-Type", "Accept", "traceparent", "tracestate"],
+            allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+            allow_headers=["Authorization", "Content-Type", "Accept", "Last-Event-ID", "traceparent", "tracestate"],
         )
     wrapped: Any = OTelASGIMiddleware(app)
     wrapped.shutdown_event = shutdown_event
@@ -591,6 +1091,8 @@ def serve_agui(
     permission_mode: str | None = None,
     token: str | None = None,
     cors_origins: Sequence[str] | None = None,
+    serve_web: bool = True,
+    enable_hub: bool = True,
 ) -> None:
     """Load an Ara agent into `AraRuntime` and serve it via Uvicorn on `http://host:port/ag-ui`."""
     import os
@@ -599,6 +1101,7 @@ def serve_agui(
     from pydantic_ai_harness.permissions import PermissionMode
 
     from ara._shims.main._spec import AGENTS_DIR
+    from ara.core.hub import ProjectHub
     from ara.main import load_agent
     from ara.settings import get_settings, load_dotenv_into_environ
 
@@ -636,19 +1139,32 @@ def serve_agui(
     configure_telemetry(service_name="ara-core", settings=settings.telemetry)
     try:
         selected_model = model_override or settings.model
+        workspace_root = Path.cwd().resolve()
         agent = load_agent(spec_path, model=selected_model)
         runtime = AraRuntime(
             agent,
             model=selected_model,
-            workspace_dir=Path.cwd().resolve(),
+            workspace_dir=workspace_root,
             permission_mode=cast(PermissionMode, raw_mode),
             enable_persistence=True,
+        )
+        hub = (
+            ProjectHub(
+                primary_workspace=workspace_root,
+                primary_agent=resolved_agent,
+                primary_model=selected_model,
+                primary_permission_mode=raw_mode,
+            )
+            if enable_hub
+            else None
         )
         app = create_agui_app(
             runtime,
             auth_token=resolved_token,
             cors_origins=resolved_cors,
             web_dir=settings.server.web_dir,
+            serve_web=serve_web,
+            hub=hub,
         )
 
         class _GracefulSSEServer(uvicorn.Server):
