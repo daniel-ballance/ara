@@ -52,11 +52,20 @@ async def test_paste_folding_and_expand(tmp_path: Path) -> None:
     app, _ = _make_app(tmp_path)
     async with app.run_test() as pilot:
         editor = app.query_one(Composer).editor
+        editor.insert("Check: ")
         big = "\n".join(f"line {i}" for i in range(15))
+        # First paste folds into a compact marker
         editor._on_paste(events.Paste(big))
         await pilot.pause()
-        assert "[Pasted #1 +15 lines]" in editor.text
-        assert editor.expand_text() == big
+        assert editor.text == "Check: [Pasted #1 +15 lines]"
+        assert editor.expand_text() == f"Check: {big}"
+
+        # Pasting the same payload a second time unfolds it in place in the text field
+        editor._on_paste(events.Paste(big))
+        await pilot.pause()
+        assert editor.text == f"Check: {big}"
+        assert "[Pasted #" not in editor.text
+        assert editor.expand_text() == f"Check: {big}"
 
 
 @pytest.mark.anyio

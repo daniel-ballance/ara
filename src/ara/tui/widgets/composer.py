@@ -118,6 +118,7 @@ class PromptTextArea(TextArea):
         self._draft: str = ""
         self._pasted_blocks: dict[str, str] = {}
         self._paste_seq: int = 0
+        self._last_folded: tuple[str, str, tuple[int, int], tuple[int, int]] | None = None
         self.suggestions_open: bool = False
 
     def expand_text(self, raw: str | None = None) -> str:
@@ -132,6 +133,7 @@ class PromptTextArea(TextArea):
 
     def clear_pasted_blocks(self) -> None:
         self._pasted_blocks.clear()
+        self._last_folded = None
 
     def record_history(self, text: str) -> None:
         stripped = text.strip()
@@ -148,10 +150,29 @@ class PromptTextArea(TextArea):
         if line_count >= _PASTE_FOLD_LINES or len(pasted) >= _PASTE_FOLD_CHARS:
             event.prevent_default()
             event.stop()
+            # Hitting paste twice in a row with the same large payload unfolds it in place.
+            if self._last_folded is not None:
+                marker, last_text, start_loc, end_loc = self._last_folded
+                if (
+                    pasted == last_text
+                    and self.cursor_location == end_loc
+                    and self.get_text_range(start_loc, end_loc) == marker
+                ):
+                    self._pasted_blocks.pop(marker, None)
+                    self._last_folded = None
+                    self.replace(pasted, start_loc, end_loc)
+                    return
+
             self._paste_seq += 1
             marker = f"[Pasted #{self._paste_seq} +{max(1, line_count)} lines]"
             self._pasted_blocks[marker] = pasted
+            start_loc = min(self.selection.start, self.selection.end)
             self.insert(marker)
+            end_loc = self.cursor_location
+            self._last_folded = (marker, pasted, start_loc, end_loc)
+            return
+
+        self._last_folded = None
 
     async def _on_key(self, event: events.Key) -> None:
         if self.suggestions_open and event.key in ("up", "down", "tab", "enter", "escape"):
