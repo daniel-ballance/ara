@@ -3,6 +3,7 @@ export type StatusTone = 'muted' | 'info' | 'accent' | 'success' | 'warning' | '
 export type ThemeChoice = 'system' | 'light' | 'dark';
 export type PresetChoice = 't3-slate' | 'omarchy' | 'paper';
 export type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export type PermissionMode = 'auto' | 'full' | 'read-only';
 
 export interface StatusChip {
   id: string;
@@ -31,7 +32,8 @@ export interface HealthResponse {
   modelDisplayName?: string | null;
   reasoningEffort?: ReasoningEffort | null;
   contextWindow: number | null;
-  permissionMode: string;
+  permissionMode: PermissionMode;
+  activeThreads?: string[];
   workspaceName?: string | null;
   workspaceDir?: string | null;
   agentName?: string | null;
@@ -56,6 +58,7 @@ export interface SessionSummary {
   workspace?: string;
   agent_name?: string | null;
   model: string | null;
+  reasoning_effort?: ReasoningEffort | null;
   created_at: string;
   updated_at: string;
   message_count: number;

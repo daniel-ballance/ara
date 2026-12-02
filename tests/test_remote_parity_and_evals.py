@@ -732,3 +732,113 @@ def test_reasoning_effort_runtime_and_http_endpoint(tmp_path: Path) -> None:
             assert reset.json() == {"reasoningEffort": None}
 
     asyncio.run(_run())
+
+
+def test_permission_mode_files_session_effort_persistence_and_concurrent_threads(
+    tmp_path: Path,
+) -> None:
+    """Verify `POST /permission-mode`, `GET /files`, effort persistence on resume, and concurrent thread runs."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "hello.py").write_text("print('hi')\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text("# Demo\n", encoding="utf-8")
+    (tmp_path / ".secret").write_text("hidden\n", encoding="utf-8")
+
+    barrier_reached = 0
+    both_entered = asyncio.Event()
+
+    async def _concurrent_stream(messages: list[ModelMessage], _info: AgentInfo):
+        nonlocal barrier_reached
+        prompt_text = str(messages[-1].parts[0].content)
+        if prompt_text.startswith("parallel:"):
+            barrier_reached += 1
+            if barrier_reached >= 2:
+                both_entered.set()
+            await asyncio.wait_for(both_entered.wait(), timeout=2.0)
+        yield f"echo:{prompt_text}"
+
+    store = SessionStore(tmp_path / "sessions")
+    rt = AraRuntime(
+        Agent(FunctionModel(stream_function=_concurrent_stream), name="py"),
+        workspace_dir=tmp_path,
+        session_store=store,
+        enable_persistence=True,
+        enable_workspace=False,
+        enable_permissions=True,
+        enable_ask_user=False,
+    )
+    app = create_agui_app(rt, auth_token="tok-123")
+
+    async def _run() -> None:
+        headers = {"Authorization": "Bearer tok-123"}
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app),
+            base_url="http://ara.local",
+        ) as client:
+            # 1. Permission mode endpoint (auth + validation + live update)
+            assert (await client.post("/permission-mode", json={"mode": "full"})).status_code == 401
+            bad_mode = await client.post(
+                "/permission-mode", json={"mode": "yolo"}, headers=headers
+            )
+            assert bad_mode.status_code == 422
+
+            ok_mode = await client.post(
+                "/permission-mode", json={"mode": "read-only"}, headers=headers
+            )
+            assert ok_mode.status_code == 200
+            assert ok_mode.json() == {"permissionMode": "read-only"}
+            assert rt.permission_mode == "read-only"
+
+            # 2. Workspace files endpoint (excludes dotfiles & supports query filter)
+            files_resp = await client.get("/files", headers=headers)
+            assert files_resp.status_code == 200
+            files = files_resp.json()["files"]
+            assert "src/hello.py" in files
+            assert "README.md" in files
+            assert ".secret" not in files
+
+            filtered = await client.get("/files?q=hello", headers=headers)
+            assert filtered.status_code == 200
+            assert filtered.json()["files"] == ["src/hello.py"]
+
+            # 3. Concurrent multi-thread runs on two distinct thread IDs (proves per-thread locking)
+            rt.set_reasoning_effort("xhigh")
+
+            async def _run_thread(tid: str, text: str) -> str:
+                payload = {
+                    "threadId": tid,
+                    "runId": f"run-{tid}",
+                    "protocolVersion": "1.0",
+                    "state": {},
+                    "messages": [{"id": f"m-{tid}", "role": "user", "content": text}],
+                    "tools": [],
+                    "context": [],
+                    "forwardedProps": {},
+                }
+                resp = await client.post(
+                    "/ag-ui",
+                    json=payload,
+                    headers={**headers, "Accept": "text/event-stream"},
+                )
+                assert resp.status_code == 200
+                return resp.text
+
+            sse_a, sse_b = await asyncio.gather(
+                _run_thread("thread-alpha", "parallel:alpha"),
+                _run_thread("thread-beta", "parallel:beta"),
+            )
+            assert "echo:parallel:alpha" in sse_a
+            assert "echo:parallel:beta" in sse_b
+
+            # 4. Persisted reasoning effort restores on POST /sessions/{id}/resume
+            rt.set_reasoning_effort(None)
+            assert rt.reasoning_effort is None
+            resumed = await client.post("/sessions/thread-alpha/resume", headers=headers)
+            assert resumed.status_code == 200
+            resumed_data = resumed.json()
+            assert resumed_data["summary"]["reasoning_effort"] == "xhigh"
+            assert resumed_data["reasoningEffort"] == "xhigh"
+            assert rt.reasoning_effort == "xhigh"
+
+        await rt.aclose()
+
+    asyncio.run(_run())

@@ -18,6 +18,8 @@ export default defineConfig({
       '/models': backend,
       '/model': backend,
       '/reasoning': backend,
+      '/permission-mode': backend,
+      '/files': backend,
     },
   },
   build: {

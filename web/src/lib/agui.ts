@@ -3,6 +3,7 @@ import type {
   HealthResponse,
   InterruptDecision,
   ModelChoice,
+  PermissionMode,
   ReasoningEffort,
   SessionSummary,
   WireMessage,
@@ -87,7 +88,14 @@ export async function fetchSessions(
 export async function resumeSession(
   opts: AGUIRequestOptions,
   sessionId: string,
-): Promise<{ summary: SessionSummary; snapshot: AGUIEvent }> {
+): Promise<{
+  summary: SessionSummary;
+  snapshot: AGUIEvent;
+  model?: string | null;
+  modelDisplayName?: string | null;
+  reasoningEffort?: ReasoningEffort | null;
+  contextWindow?: number | null;
+}> {
   const resp = await fetch(
     buildUrl(opts.baseUrl ?? '', `/sessions/${encodeURIComponent(sessionId)}/resume`),
     {
@@ -97,7 +105,14 @@ export async function resumeSession(
   );
   if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
   if (!resp.ok) throw new Error(await readErrorDetail(resp));
-  return (await resp.json()) as { summary: SessionSummary; snapshot: AGUIEvent };
+  return (await resp.json()) as {
+    summary: SessionSummary;
+    snapshot: AGUIEvent;
+    model?: string | null;
+    modelDisplayName?: string | null;
+    reasoningEffort?: ReasoningEffort | null;
+    contextWindow?: number | null;
+  };
 }
 
 export async function forkSession(
@@ -194,6 +209,40 @@ export async function setReasoningEffort(
   if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
   if (!resp.ok) throw new Error(await readErrorDetail(resp));
   return (await resp.json()) as { reasoningEffort: ReasoningEffort | null };
+}
+
+export async function setPermissionMode(
+  opts: AGUIRequestOptions,
+  mode: PermissionMode,
+): Promise<{ permissionMode: PermissionMode }> {
+  const resp = await fetch(buildUrl(opts.baseUrl ?? '', '/permission-mode'), {
+    method: 'POST',
+    headers: buildHeaders(opts.token, {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    }),
+    body: JSON.stringify({ mode }),
+  });
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new Error(await readErrorDetail(resp));
+  return (await resp.json()) as { permissionMode: PermissionMode };
+}
+
+export async function fetchWorkspaceFiles(
+  opts: AGUIRequestOptions,
+  params?: { query?: string; limit?: number },
+): Promise<string[]> {
+  const qs = new URLSearchParams();
+  if (params?.query?.trim()) qs.set('q', params.query.trim());
+  if (params?.limit) qs.set('limit', String(params.limit));
+  const suffix = qs.toString() ? `/files?${qs.toString()}` : '/files';
+  const resp = await fetch(buildUrl(opts.baseUrl ?? '', suffix), {
+    headers: buildHeaders(opts.token, { Accept: 'application/json' }),
+  });
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new Error(await readErrorDetail(resp));
+  const data = (await resp.json()) as { files?: string[] };
+  return data.files ?? [];
 }
 
 export async function submitAskUserAnswer(

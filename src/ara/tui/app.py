@@ -47,6 +47,8 @@ from ara.telemetry import (
     start_active_span,
     telemetry_status,
 )
+from ara.core import format_reasoning_effort, normalize_reasoning_effort
+from ara.providers import format_model_display_name
 from ara.tui.customizations import TuiCustomizations
 from ara.tui.models import (
     A2UISurfaceItem,
@@ -119,11 +121,12 @@ _SLASH_HELP = """\
 Commands:
   /help                        Show this help
   /model [provider:name]       Open interactive model picker or switch model directly
+  /effort [level]              Set reasoning effort (default|none|minimal|low|medium|high|extra|max)
   /resume [id]                 Open session picker or resume a saved session by ID/prefix
   /fork [title]                Branch current conversation into a new persisted session
   /sessions [--all] [query]    List/search saved sessions for this workspace
   /clear                       Cancel active run, clear transcript, start fresh session
-  /mode [full|auto|read-only]  Change local permission mode
+  /mode [full|auto|read-only]  Change permission mode (local or remote ara serve)
   /theme [name]                List available themes or switch active TUI theme
   /tools                       Toggle expanded/collapsed tool blocks (Ctrl+O)
   /thinking                    Toggle expanded/collapsed thinking blocks (Ctrl+T)
@@ -149,6 +152,7 @@ _VALID_PERMISSION_MODES: tuple[PermissionMode, ...] = ("full", "auto", "read-onl
 
 _BUILTIN_SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/model", "Open interactive model picker (or /model <provider:name>)"),
+    ("/effort", "Open reasoning effort picker (or /effort <default|none|minimal|low|medium|high|extra|max>)"),
     ("/resume", "Open saved session picker (or /resume <id>)"),
     ("/fork", "Branch current conversation into a new session (/fork [title])"),
     ("/sessions", "List or search saved sessions (/sessions [--all] [query])"),
@@ -305,6 +309,7 @@ class AraTuiApp(App[None]):
         yield StatusFooter(
             workspace_dir=self.workspace_dir,
             model_label=self.transport.model_label,
+            reasoning_effort=getattr(self.transport, "reasoning_effort", None),
             context_window=self.transport.context_window,
             permission_mode=self._permission_mode,
         )
@@ -320,7 +325,11 @@ class AraTuiApp(App[None]):
             await self.transport.sync_metadata()
             footer = self.query_one(StatusFooter)
             footer.model_label = self.transport.model_label
+            footer.reasoning_effort = self.transport.reasoning_effort
             footer.context_window = self.transport.context_window
+            footer.permission_mode = self.transport.permission_mode
+            self._permission_mode = self.transport.permission_mode
+            self._sync_composer_mode()
             self._bg_events_task = asyncio.create_task(
                 self._listen_remote_background_events(self.transport),
                 name="ara-tui-remote-events",
@@ -1278,6 +1287,13 @@ class AraTuiApp(App[None]):
             await self._switch_model(arg)
             return
 
+        if cmd == "/effort":
+            if not arg:
+                await self._open_effort_picker()
+                return
+            await self._set_reasoning_effort(arg)
+            return
+
         if cmd == "/resume":
             if not arg:
                 await self._open_resume_picker(all_workspaces=False)
@@ -1336,16 +1352,10 @@ class AraTuiApp(App[None]):
             return
 
         if cmd == "/mode":
-            if not isinstance(self.transport, InProcessAGUITransport):
-                await self._apply_actions(
-                    self.state.add_notice(
-                        "Permission mode applies only to local in-process runs", level="warning"
-                    )
-                )
-                return
             if not arg:
+                current = getattr(self.transport, "permission_mode", self._permission_mode)
                 await self._apply_actions(
-                    self.state.add_notice(f"Permission mode: {self.transport.permission_mode}")
+                    self.state.add_notice(f"Permission mode: {current}")
                 )
                 return
             if arg not in _VALID_PERMISSION_MODES:
@@ -1354,7 +1364,23 @@ class AraTuiApp(App[None]):
                 )
                 return
             mode = cast(PermissionMode, arg)
-            self.transport.set_permission_mode(mode)
+            try:
+                if isinstance(self.transport, HttpAGUITransport):
+                    mode = await self.transport.switch_permission_mode(mode)
+                elif isinstance(self.transport, InProcessAGUITransport):
+                    self.transport.set_permission_mode(mode)
+                else:
+                    await self._apply_actions(
+                        self.state.add_notice(
+                            "Permission mode is not supported by this transport", level="warning"
+                        )
+                    )
+                    return
+            except Exception as exc:
+                await self._apply_actions(
+                    self.state.add_notice(f"Could not update permission mode: {exc}", level="error")
+                )
+                return
             self._permission_mode = mode
             self.query_one(StatusFooter).permission_mode = mode
             self._sync_composer_mode()
@@ -1395,23 +1421,84 @@ class AraTuiApp(App[None]):
             return
         footer = self.query_one(StatusFooter)
         footer.model_label = new_label
+        footer.reasoning_effort = getattr(self.transport, "reasoning_effort", footer.reasoning_effort)
         footer.context_window = self.transport.context_window
-        await self._apply_actions(self.state.add_notice(f"Switched model to {new_label}"))
+        pretty = format_model_display_name(new_label)
+        await self._apply_actions(self.state.add_notice(f"Switched model to {pretty}"))
+
+    async def _set_reasoning_effort(self, raw: str | None) -> None:
+        try:
+            normalized = normalize_reasoning_effort(raw)
+            if isinstance(self.transport, HttpAGUITransport):
+                applied = await self.transport.switch_reasoning_effort(normalized)
+            elif isinstance(self.transport, InProcessAGUITransport):
+                applied = self.transport.set_reasoning_effort(normalized)
+            else:
+                await self._apply_actions(
+                    self.state.add_notice(
+                        "Reasoning effort is not supported by this transport", level="warning"
+                    )
+                )
+                return
+        except Exception as exc:
+            await self._apply_actions(
+                self.state.add_notice(f"Could not set reasoning effort: {exc}", level="error")
+            )
+            return
+        self.query_one(StatusFooter).reasoning_effort = applied
+        await self._apply_actions(
+            self.state.add_notice(f"Reasoning effort set to {format_reasoning_effort(applied)}")
+        )
+
+    async def _open_effort_picker(self) -> None:
+        current = getattr(self.transport, "reasoning_effort", None)
+        choices: tuple[tuple[str, str, str], ...] = (
+            ("default", "Default", "Model or agent default"),
+            ("none", "None", "Disable extended reasoning"),
+            ("minimal", "Minimal", "Lightest reasoning pass"),
+            ("low", "Low", "Fast, brief thinking"),
+            ("medium", "Medium", "Balanced speed and depth"),
+            ("high", "High", "Deep multi-step reasoning"),
+            ("xhigh", "Extra", "Extended deep reasoning"),
+            ("max", "Max", "Maximum reasoning budget"),
+        )
+        options: list[PickerOption] = []
+        for wire, label, desc in choices:
+            is_active = (wire == "default" and current is None) or (wire == current)
+            detail = f"active · {desc}" if is_active else desc
+            options.append(
+                PickerOption(
+                    value=wire,
+                    label=label,
+                    detail=detail,
+                    search_text=f"{wire} {label} {desc}",
+                )
+            )
+        picker = self.query_one(InlinePickerPanel)
+        picker.open_picker(
+            kind="effort",
+            title="Reasoning Effort",
+            subtitle=f"current: {format_reasoning_effort(current)}",
+            options=options,
+            placeholder="Filter levels (default, none, minimal, low, medium, high, extra, max)…",
+            hint="↑↓ move · enter apply · esc cancel",
+        )
 
     def _model_choices_to_options(self, choices: list[Any]) -> list[PickerOption]:
         active = self.transport.model_label
         options: list[PickerOption] = []
         for ch in choices:
             ref = ch.model_ref
+            pretty = getattr(ch, "display_name", None) or format_model_display_name(ref)
             ctx = f"{ch.context_window // 1000}k" if ch.context_window else ""
             marker = "active" if ref == active else ch.source
-            detail = " · ".join(bit for bit in (marker, ctx) if bit)
+            detail = " · ".join(bit for bit in (marker, ctx, ref) if bit)
             options.append(
                 PickerOption(
                     value=ref,
-                    label=ref,
+                    label=pretty,
                     detail=detail,
-                    search_text=f"{ref} {ch.provider} {ch.source}",
+                    search_text=f"{pretty} {ref} {ch.provider} {ch.source}",
                 )
             )
         return options
@@ -1552,10 +1639,12 @@ class AraTuiApp(App[None]):
         footers = self.query(StatusFooter)
         if footers:
             footers.first().model_label = self.transport.model_label
+            footers.first().reasoning_effort = getattr(self.transport, "reasoning_effort", None)
             footers.first().context_window = self.transport.context_window
+        pretty_model = format_model_display_name(summary.model)
         await self._apply_actions(
             self.state.add_notice(
-                f"Resumed session {summary.session_id[:8]} ({summary.message_count} msgs · {summary.model})"
+                f"Resumed session {summary.session_id[:8]} ({summary.message_count} msgs · {pretty_model})"
             )
         )
         transcript = self.query_one("#transcript", VerticalScroll)
@@ -1566,6 +1655,8 @@ class AraTuiApp(App[None]):
         self.query_one(Composer).editor.focus()
         if message.kind == "model":
             await self._switch_model(message.value)
+        elif message.kind == "effort":
+            await self._set_reasoning_effort(message.value)
         elif message.kind == "resume":
             await self._perform_resume(message.value)
 

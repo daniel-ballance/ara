@@ -541,6 +541,7 @@
         reasoningEffort={store.reasoningEffort}
         permissionMode={store.permissionMode}
         commands={store.commands}
+        workspaceFiles={store.workspaceFiles}
         statusChips={store.statusChips}
         usage={store.usage}
         contextWindow={store.contextWindow}
@@ -553,6 +554,7 @@
         onCancel={() => store.cancelRun()}
         onOpenModelPicker={openModelPicker}
         onSetReasoningEffort={(effort) => store.setReasoningEffort(effort)}
+        onSetPermissionMode={(mode) => store.setPermissionMode(mode)}
         onInterruptDecision={(decs) => void store.submitInterruptDecisions(decs)}
         onAskUserSubmit={(reqId, ans, cust, cancelled) =>
           void store.answerAskUser(reqId, ans, cust, cancelled)}
@@ -609,6 +611,7 @@
   activeModel={store.modelLabel}
   activeModelDisplayName={store.modelDisplayName}
   reasoningEffort={store.reasoningEffort}
+  permissionMode={store.permissionMode}
   commands={store.commands}
   sidebarCollapsed={store.sidebarCollapsed}
   {allWorkExpanded}
@@ -625,6 +628,7 @@
   onSelectSession={(id) => void store.openSession(id)}
   onSelectModel={(ref) => void store.selectModel(ref)}
   onSetReasoningEffort={(effort) => void store.setReasoningEffort(effort)}
+  onSetPermissionMode={(mode) => void store.setPermissionMode(mode)}
   onRunCommand={(cmd) => handleSubmitPrompt(cmd)}
   onToggleSidebar={() => store.toggleSidebar()}
   onToggleAllWork={toggleAllWork}

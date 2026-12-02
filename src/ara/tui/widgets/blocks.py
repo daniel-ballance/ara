@@ -27,6 +27,7 @@ from textual.events import Click
 from textual.widgets import Markdown, Static
 from textual.widgets._markdown import MarkdownStream
 
+from ara.providers import format_model_display_name
 from ara.tui.models import (
     AssistantMessageItem,
     McpAppItem,
@@ -53,18 +54,19 @@ class WelcomeBlock(Vertical):
 
     def compose(self) -> ComposeResult:
         loc = f"{self._branch}  ·  {self._cwd_label}" if self._branch else self._cwd_label
+        pretty_model = format_model_display_name(self._model_label)
         yield Static(
-            f"[bold]ara[/bold]  [dim]·  {escape(self._model_label)}  ·  {escape(loc)}[/dim]",
+            f"[bold]ara[/bold]  [dim]·  {escape(pretty_model)}  ·  {escape(loc)}[/dim]",
             classes="welcome-title",
         )
         yield Static(
-            "[dim]enter send  ·  ctrl+j newline  ·  ctrl+o tools  ·  ctrl+t thinking  ·  ctrl+p palette  ·  /help[/dim]",
+            "[dim]enter send  ·  ctrl+j newline  ·  ctrl+o tools  ·  ctrl+t thinking  ·  ctrl+p palette  ·  /effort  ·  /help[/dim]",
             classes="welcome-hints",
         )
 
 
 class UserPromptBlock(Vertical):
-    """Full-width subtly tinted user turn (regular weight, single calm visual cue)."""
+    """Full-width subtly tinted user turn rendered as Markdown after submission."""
 
     DEFAULT_CLASSES = "block user-block"
 
@@ -73,7 +75,7 @@ class UserPromptBlock(Vertical):
         self._item = item
 
     def compose(self) -> ComposeResult:
-        yield Static(Text(self._item.text), classes="user-text")
+        yield Markdown(self._item.text, classes="user-markdown")
 
 
 class AssistantMarkdownBlock(Vertical):

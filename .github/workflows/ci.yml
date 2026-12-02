@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.15
+        run: uv python install 3.15
+
+      - name: Sync Python dependencies
+        run: uv sync --extra all
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install & verify ara-web (svelte-check + vite build)
+        run: |
+          cd web
+          npm ci
+          npm run check
+          npm run build
+
+      - name: Run Python test suite (core, TUI, MCP, HTTP, concurrency)
+        run: uv run pytest
+
+      - name: CLI smoke checks
+        run: |
+          uv run ara --help >/dev/null
+          uv run ara list
+          uv run ara providers
+          uv run ara serve --help >/dev/null
+          uv run ara-mcp-workbench --help >/dev/null

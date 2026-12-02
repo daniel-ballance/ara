@@ -30,6 +30,7 @@ from ara.core.plugins import (
 lazy from ara.core.session import (
     ASK_USER_EVENT_NAME,
     NOTICE_EVENT_NAME,
+    REASONING_EFFORT_LEVELS,
     WAKEUP_EVENT_NAME,
     AraAGUIAdapter,
     AraAGUIEventStream,
@@ -41,6 +42,8 @@ lazy from ara.core.session import (
     ModelChoice,
     build_resume_entries,
     discover_available_models,
+    format_reasoning_effort,
+    normalize_reasoning_effort,
 )
 lazy from ara.core.sessions import (
     SessionStore,
@@ -56,6 +59,7 @@ lazy from ara.core.mcp_plugin import (
 __all__ = [
     "ASK_USER_EVENT_NAME",
     "NOTICE_EVENT_NAME",
+    "REASONING_EFFORT_LEVELS",
     "WAKEUP_EVENT_NAME",
     "STATUS_ACTIVITY_TYPE",
     "A2UICapability",
@@ -88,7 +92,9 @@ __all__ = [
     "discover_available_models",
     "emit_status_chips",
     "emit_surface",
+    "format_reasoning_effort",
     "load_mcp_server_configs",
     "messages_to_agui_snapshot",
+    "normalize_reasoning_effort",
     "patch_surface",
 ]

@@ -13,8 +13,10 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import os
 import time
 from collections.abc import AsyncIterator, Callable, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
@@ -106,6 +108,23 @@ REASONING_EFFORT_LEVELS: tuple[str, ...] = (
     "xhigh",
     "max",
 )
+
+REASONING_EFFORT_LABELS: dict[str, str] = {
+    "none": "None",
+    "minimal": "Minimal",
+    "low": "Low",
+    "medium": "Medium",
+    "high": "High",
+    "xhigh": "Extra",
+    "max": "Max",
+}
+
+
+def format_reasoning_effort(effort: str | None) -> str:
+    """Format a canonical wire reasoning effort level for display (`None` -> `Default`)."""
+    if not effort:
+        return "Default"
+    return REASONING_EFFORT_LABELS.get(effort, effort.capitalize())
 
 
 def normalize_reasoning_effort(raw: str | bool | None) -> str | None:
@@ -398,7 +417,7 @@ class AraRuntime:
         self._event_listeners: list[Callable[[BaseEvent], Any]] = []
         self._wakeup_listeners: list[Callable[..., Any]] = []
         self._bg_tasks: set[asyncio.Task[Any]] = set()
-        self._run_lock = asyncio.Lock()
+        self._thread_locks: dict[str, asyncio.Lock] = {}
         self._is_read_only_agent = _is_hard_read_only_agent(agent)
 
         if plugins is not None:
@@ -431,9 +450,9 @@ class AraRuntime:
         self._init_model(model)
         self._reasoning_effort: str | None = self._detect_default_reasoning_effort()
 
-        self._active_token: CancellationToken | None = None
-        self._active_queue: asyncio.Queue[BaseEvent | None] | None = None
-        self._pending_ask_futures: dict[str, asyncio.Future[AskUserResponse]] = {}
+        self._active_tokens: dict[str, CancellationToken] = {}
+        self._active_queues: dict[str, asyncio.Queue[BaseEvent | None]] = {}
+        self._pending_ask_futures: dict[str, tuple[str | None, asyncio.Future[AskUserResponse]]] = {}
         self._permissions_cap = Permissions(mode=permission_mode) if enable_permissions else None
         self._a2ui_cap = A2UICapability() if enable_a2ui else None
 
@@ -472,9 +491,29 @@ class AraRuntime:
         except ValueError:
             pass
 
-    def publish_event(self, event: BaseEvent) -> None:
-        """Emit an AG-UI event either into the active turn queue or to background listeners."""
-        active_q = self._active_queue
+    def _lock_for_thread(self, thread_id: str) -> asyncio.Lock:
+        lock = self._thread_locks.get(thread_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._thread_locks[thread_id] = lock
+        return lock
+
+    def _is_thread_running(self, thread_id: str) -> bool:
+        lock = self._thread_locks.get(thread_id)
+        return bool(lock is not None and lock.locked())
+
+    @property
+    def active_thread_ids(self) -> list[str]:
+        """Thread IDs currently executing a turn inside this runtime."""
+        return list(self._active_queues.keys())
+
+    def publish_event(self, event: BaseEvent, *, thread_id: str | None = None) -> None:
+        """Emit an AG-UI event into the matching active turn queue or to background listeners."""
+        active_q: asyncio.Queue[BaseEvent | None] | None = None
+        if thread_id is not None:
+            active_q = self._active_queues.get(thread_id)
+        elif len(self._active_queues) == 1:
+            active_q = next(iter(self._active_queues.values()))
         if active_q is not None:
             active_q.put_nowait(event)
             return
@@ -614,6 +653,7 @@ class AraRuntime:
             workspace_dir=self.workspace_dir,
             agent_name=self._agent.name or "ara",
             model=self._model_label,
+            reasoning_effort=self._reasoning_effort,
             messages=hist,
         )
         log_event(
@@ -657,7 +697,7 @@ class AraRuntime:
         mutate_runtime: bool = True,
     ) -> tuple[SessionSummary, MessagesSnapshotEvent]:
         """Branch the active (or specified persisted) conversation into a brand-new session ID."""
-        if mutate_runtime and self._run_lock.locked():
+        if mutate_runtime and self._is_thread_running(self._thread_id):
             raise RuntimeError("Cannot fork while a turn is active.")
 
         store = self._session_store or SessionStore()
@@ -698,6 +738,7 @@ class AraRuntime:
             workspace_dir=self.workspace_dir,
             agent_name=self._agent.name or "ara",
             model=self._model_label,
+            reasoning_effort=self._reasoning_effort,
             messages=messages,
             title=fork_title,
         )
@@ -728,6 +769,11 @@ class AraRuntime:
                 self.set_model(summary.model)
             except Exception:
                 # Keep current model if saved model's provider/extra isn't available now.
+                pass
+        if restore_model and summary.reasoning_effort is not None:
+            try:
+                self.set_reasoning_effort(summary.reasoning_effort)
+            except ValueError:
                 pass
         return summary, messages_to_agui_snapshot(messages)
 
@@ -766,10 +812,21 @@ class AraRuntime:
         self.message_history.clear()
         self._thread_id = str(uuid4())
 
-    def cancel(self) -> None:
-        if self._active_token is not None:
-            self._active_token.cancel()
-        for req_id, fut in list(self._pending_ask_futures.items()):
+    def cancel(self, *, thread_id: str | None = None) -> None:
+        if thread_id is not None:
+            tok = self._active_tokens.get(thread_id)
+            if tok is not None:
+                tok.cancel()
+            for req_id, (owner_tid, fut) in list(self._pending_ask_futures.items()):
+                if owner_tid == thread_id:
+                    if not fut.done():
+                        fut.set_result(AskUserResponse(cancelled=True))
+                    self._pending_ask_futures.pop(req_id, None)
+            return
+
+        for tok in list(self._active_tokens.values()):
+            tok.cancel()
+        for req_id, (_owner_tid, fut) in list(self._pending_ask_futures.items()):
             if not fut.done():
                 fut.set_result(AskUserResponse(cancelled=True))
             self._pending_ask_futures.pop(req_id, None)
@@ -782,8 +839,11 @@ class AraRuntime:
         *,
         cancelled: bool = False,
     ) -> bool:
-        fut = self._pending_ask_futures.pop(request_id, None)
-        if fut is None or fut.done():
+        entry = self._pending_ask_futures.pop(request_id, None)
+        if entry is None:
+            return False
+        _owner_tid, fut = entry
+        if fut.done():
             return False
         if cancelled:
             fut.set_result(AskUserResponse(cancelled=True))
@@ -801,12 +861,14 @@ class AraRuntime:
         fut.set_result(AskUserResponse(answers=response_answers))
         return True
 
-    async def _answer_ask_user(self, request: AskUserRequest) -> AskUserResponse:
+    async def _answer_ask_user(
+        self, request: AskUserRequest, *, thread_id: str | None = None
+    ) -> AskUserResponse:
         if not self._enable_ask_user:
             return AskUserResponse(cancelled=True)
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[AskUserResponse] = loop.create_future()
-        self._pending_ask_futures[request.id] = fut
+        self._pending_ask_futures[request.id] = (thread_id, fut)
 
         prompt = AskUserPrompt(
             request_id=request.id,
@@ -827,7 +889,8 @@ class AraRuntime:
             CustomEvent(
                 name=ASK_USER_EVENT_NAME,
                 value=prompt.model_dump(mode="json"),
-            )
+            ),
+            thread_id=thread_id,
         )
         try:
             return await asyncio.wait_for(fut, timeout=300.0)
@@ -861,12 +924,45 @@ class AraRuntime:
             async for ev in self.stream_run(prompt_text):
                 yield ev
 
-    def runtime_capabilities(self) -> list[Any]:
+    def list_workspace_files(self, *, query: str | None = None, limit: int = 200) -> list[str]:
+        """List workspace-relative file paths for `@file` autocomplete (strictly inside `workspace_dir`)."""
+        ignored = {
+            ".git",
+            ".venv",
+            "node_modules",
+            "__pycache__",
+            ".pytest_cache",
+            ".mypy_cache",
+            "dist",
+            "build",
+        }
+        needle = (query or "").strip().lower()
+        capped = max(1, min(limit, 500))
+        results: list[str] = []
+        root = self.workspace_dir
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(
+                d for d in dirnames if d not in ignored and not d.startswith(".")
+            )
+            for fname in sorted(filenames):
+                if fname.startswith("."):
+                    continue
+                rel = Path(dirpath, fname).relative_to(root).as_posix()
+                if needle and needle not in rel.lower():
+                    continue
+                results.append(rel)
+                if len(results) >= capped:
+                    return results
+        return results
+
+    def runtime_capabilities(self, *, thread_id: str | None = None) -> list[Any]:
         capabilities: list[Any] = []
         if self._permissions_cap is not None:
             capabilities.append(self._permissions_cap)
         if self._enable_ask_user:
-            capabilities.append(AskUser(answerer=self._answer_ask_user))
+            capabilities.append(
+                AskUser(answerer=partial(self._answer_ask_user, thread_id=thread_id))
+            )
         if self._a2ui_cap is not None:
             capabilities.append(self._a2ui_cap)
         capabilities.extend(self.plugins.capabilities())
@@ -879,14 +975,20 @@ class AraRuntime:
         resume: list[InterruptDecision] | None = None,
         run_input: RunAgentInput | None = None,
     ) -> AsyncIterator[BaseEvent]:
-        """Run one turn through `AraAGUIAdapter` and yield AG-UI 1.0 `BaseEvent`s."""
-        async with self._run_lock:
-            run_id = run_input.run_id if run_input is not None else str(uuid4())
-            thread_id = run_input.thread_id if run_input is not None else self._thread_id
+        """Run one turn through `AraAGUIAdapter` and yield AG-UI 1.0 `BaseEvent`s.
+
+        Runs on distinct `thread_id`s execute concurrently; runs targeting the
+        same `thread_id` are serialized via a per-thread lock.
+        """
+        run_id = run_input.run_id if run_input is not None else str(uuid4())
+        thread_id = run_input.thread_id if run_input is not None else self._thread_id
+        thread_lock = self._lock_for_thread(thread_id)
+        try:
+          async with thread_lock:
             token = CancellationToken()
             queue: asyncio.Queue[BaseEvent | None] = asyncio.Queue()
-            self._active_token = token
-            self._active_queue = queue
+            self._active_tokens[thread_id] = token
+            self._active_queues[thread_id] = queue
 
             if run_input is None:
                 input_messages = (
@@ -917,7 +1019,7 @@ class AraRuntime:
                 include_usage=True,
                 ag_ui_version="1.0",
             )
-            capabilities = self.runtime_capabilities()
+            capabilities = self.runtime_capabilities(thread_id=thread_id)
             workspace = LocalWorkspaceBackend(self.workspace_dir) if self._enable_workspace else None
 
             def _on_complete(result: Any) -> None:
@@ -1083,8 +1185,8 @@ class AraRuntime:
                         # Detach active queue BEFORE sending sentinel so concurrent
                         # background `publish_event()` calls route to background listeners
                         # instead of landing behind the `None` sentinel.
-                        if self._active_queue is queue:
-                            self._active_queue = None
+                        if self._active_queues.get(thread_id) is queue:
+                            self._active_queues.pop(thread_id, None)
                         await queue.put(None)
 
             producer_task = asyncio.create_task(_producer(), name=f"ara-core-run-{run_id[:8]}")
@@ -1102,10 +1204,13 @@ class AraRuntime:
                     await producer_task
                 except asyncio.CancelledError:
                     pass
-                if self._active_token is token:
-                    self._active_token = None
-                if self._active_queue is queue:
-                    self._active_queue = None
+                if self._active_tokens.get(thread_id) is token:
+                    self._active_tokens.pop(thread_id, None)
+                if self._active_queues.get(thread_id) is queue:
+                    self._active_queues.pop(thread_id, None)
+        finally:
+            if not thread_lock.locked() and self._thread_locks.get(thread_id) is thread_lock:
+                self._thread_locks.pop(thread_id, None)
 
     async def aclose(self) -> None:
         self.cancel()

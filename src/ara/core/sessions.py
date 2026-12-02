@@ -39,6 +39,7 @@ class SessionSummary(BaseModel):
     workspace_dir: str
     agent_name: str = "ara"
     model: str = "default"
+    reasoning_effort: str | None = None
     title: str = ""
     message_count: int = 0
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
@@ -84,6 +85,7 @@ class SessionStore:
         agent_name: str,
         model: str,
         messages: Sequence[ModelMessage],
+        reasoning_effort: str | None = None,
         title: str | None = None,
     ) -> SessionSummary:
         """Atomically persist `messages` and return the updated `SessionSummary`."""
@@ -111,6 +113,7 @@ class SessionStore:
             workspace_dir=resolved_workspace,
             agent_name=agent_name,
             model=model,
+            reasoning_effort=reasoning_effort,
             title=resolved_title,
             message_count=len(messages),
             created_at=created_at,

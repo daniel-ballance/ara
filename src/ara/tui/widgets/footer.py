@@ -11,7 +11,8 @@ from textual.containers import Horizontal
 from textual.reactive import reactive
 from textual.widgets import Static
 
-from ara.core import StatusChip
+from ara.core import StatusChip, format_reasoning_effort
+from ara.providers import format_model_display_name
 from ara.tui.models import UsageTotals
 
 _TONE_COLOR: dict[str, str] = {
@@ -31,6 +32,7 @@ class StatusFooter(Horizontal):
 
     running: reactive[bool] = reactive(False)
     model_label: reactive[str] = reactive("default")
+    reasoning_effort: reactive[str | None] = reactive(None)
     context_window: reactive[int | None] = reactive(None)
     permission_mode: reactive[str] = reactive("auto")
     usage: reactive[UsageTotals] = reactive(UsageTotals)
@@ -41,6 +43,7 @@ class StatusFooter(Horizontal):
         *,
         workspace_dir: Path,
         model_label: str,
+        reasoning_effort: str | None = None,
         context_window: int | None = None,
         permission_mode: str = "auto",
     ) -> None:
@@ -51,6 +54,7 @@ class StatusFooter(Horizontal):
         self._left = Static("", id="footer-left", classes="footer-left")
         self._right = Static("", id="footer-right", classes="footer-right")
         self.model_label = model_label
+        self.reasoning_effort = reasoning_effort
         self.context_window = context_window
         self.permission_mode = permission_mode
 
@@ -65,6 +69,9 @@ class StatusFooter(Horizontal):
         self.call_after_refresh(self._sync)
 
     def watch_model_label(self, _value: str) -> None:
+        self._sync()
+
+    def watch_reasoning_effort(self, _value: str | None) -> None:
         self._sync()
 
     def watch_context_window(self, _value: int | None) -> None:
@@ -90,6 +97,10 @@ class StatusFooter(Horizontal):
             for chip in self.status_chips
         ]
         right_parts.append(f"[dim]{escape(_short_model_name(self.model_label))}[/dim]")
+        if self.reasoning_effort is not None:
+            right_parts.append(
+                f"[$accent]{escape(format_reasoning_effort(self.reasoning_effort))}[/]"
+            )
         if self.permission_mode != "auto":
             color = "$warning" if self.permission_mode == "read-only" else "$accent"
             right_parts.append(f"[{color}]{escape(self.permission_mode)}[/]")
@@ -148,11 +159,7 @@ def _short_model_name(model_label: str) -> str:
         return _middle_truncate(model_label, 30)
     if ":" not in model_label:
         return model_label
-    prefix, _, name = model_label.partition(":")
-    # Drop redundant provider prefix when model name already encodes the vendor (e.g. claude:claude-sonnet-4-6).
-    if prefix in ("claude", "anthropic") and name.startswith("claude-"):
-        return name.removeprefix("claude-")
-    return model_label
+    return _middle_truncate(format_model_display_name(model_label), 34)
 
 
 def _context_meter(pct: int) -> str:

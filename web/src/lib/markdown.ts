@@ -1,4 +1,5 @@
 import { marked } from 'marked';
+import { highlightCodeElement } from './highlight';
 import { ICONS } from './icons';
 
 const ALLOWED_ELEMENTS = [
@@ -117,6 +118,10 @@ function enhanceSettledBlocks(root: HTMLElement, onCopied?: (msg: string) => voi
     const codeEl = pre.querySelector('code');
     const langMatch = codeEl?.className.match(/language-([a-z0-9_+-]+)/i);
     const langLabel = langMatch ? langMatch[1].toLowerCase() : 'text';
+
+    if (codeEl instanceof HTMLElement && langLabel !== 'text') {
+      highlightCodeElement(codeEl, langLabel);
+    }
 
     const wrapper = document.createElement('div');
     wrapper.className = 'code-block';

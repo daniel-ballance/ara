@@ -164,6 +164,14 @@ class InProcessAGUITransport:
         return self.runtime.model_label
 
     @property
+    def model_display_name(self) -> str:
+        return self.runtime.model_display_name
+
+    @property
+    def reasoning_effort(self) -> str | None:
+        return self.runtime.reasoning_effort
+
+    @property
     def context_window(self) -> int | None:
         return self.runtime.context_window
 
@@ -173,6 +181,9 @@ class InProcessAGUITransport:
 
     def set_permission_mode(self, mode: PermissionMode) -> None:
         self.runtime.set_permission_mode(mode)
+
+    def set_reasoning_effort(self, effort: str | bool | None) -> str | None:
+        return self.runtime.set_reasoning_effort(effort)
 
     def set_model(self, model_ref: str) -> str:
         return self.runtime.set_model(model_ref)
@@ -359,6 +370,9 @@ class HttpAGUITransport:
         self._active_task: asyncio.Task[None] | None = None
         self._aux_tasks: set[asyncio.Task[Any]] = set()
         self._remote_model: str | None = None
+        self._remote_model_display_name: str | None = None
+        self._remote_reasoning_effort: str | None = None
+        self._remote_permission_mode: PermissionMode = "auto"
         self._remote_context_window: int | None = None
         self._remote_commands: list[CommandSpec] = []
         self._remote_plugins: list[PluginSummary] = []
@@ -371,6 +385,18 @@ class HttpAGUITransport:
     @property
     def model_label(self) -> str:
         return self._remote_model or f"remote:{self._url}"
+
+    @property
+    def model_display_name(self) -> str | None:
+        return self._remote_model_display_name
+
+    @property
+    def reasoning_effort(self) -> str | None:
+        return self._remote_reasoning_effort
+
+    @property
+    def permission_mode(self) -> PermissionMode:
+        return self._remote_permission_mode
 
     @property
     def context_window(self) -> int | None:
@@ -391,6 +417,13 @@ class HttpAGUITransport:
         if isinstance(data, dict):
             if isinstance(data.get("model"), str):
                 self._remote_model = data["model"]
+            if isinstance(data.get("modelDisplayName"), str):
+                self._remote_model_display_name = data["modelDisplayName"]
+            if "reasoningEffort" in data:
+                eff = data.get("reasoningEffort")
+                self._remote_reasoning_effort = eff if isinstance(eff, str) else None
+            if data.get("permissionMode") in ("auto", "full", "read-only"):
+                self._remote_permission_mode = data["permissionMode"]
             if isinstance(data.get("contextWindow"), int):
                 self._remote_context_window = data["contextWindow"]
             self._remote_commands = [
@@ -435,9 +468,51 @@ class HttpAGUITransport:
         data = resp.json()
         if isinstance(data.get("model"), str):
             self._remote_model = data["model"]
+        if isinstance(data.get("modelDisplayName"), str):
+            self._remote_model_display_name = data["modelDisplayName"]
+        if "reasoningEffort" in data:
+            eff = data.get("reasoningEffort")
+            self._remote_reasoning_effort = eff if isinstance(eff, str) else None
         ctx_win = data.get("contextWindow")
         self._remote_context_window = ctx_win if isinstance(ctx_win, int) else None
         return self.model_label
+
+    async def switch_reasoning_effort(self, effort: str | None) -> str | None:
+        body = TypeAdapter(dict[str, str | None]).dump_json({"effort": effort}).decode("utf-8")
+        headers = {"Content-Type": "application/json", **self._headers}
+        inject_trace_headers(headers)
+        resp = await self._client.post(
+            urljoin(self._base_url, "reasoning"),
+            content=body,
+            headers=headers,
+        )
+        if resp.status_code != 200:
+            raise ValueError(
+                f"Remote reasoning effort update failed (HTTP {resp.status_code}): {resp.text}"
+            )
+        data = resp.json()
+        eff = data.get("reasoningEffort")
+        self._remote_reasoning_effort = eff if isinstance(eff, str) else None
+        return self._remote_reasoning_effort
+
+    async def switch_permission_mode(self, mode: PermissionMode) -> PermissionMode:
+        body = TypeAdapter(dict[str, str]).dump_json({"mode": mode}).decode("utf-8")
+        headers = {"Content-Type": "application/json", **self._headers}
+        inject_trace_headers(headers)
+        resp = await self._client.post(
+            urljoin(self._base_url, "permission-mode"),
+            content=body,
+            headers=headers,
+        )
+        if resp.status_code != 200:
+            raise ValueError(
+                f"Remote permission mode update failed (HTTP {resp.status_code}): {resp.text}"
+            )
+        data = resp.json()
+        updated = data.get("permissionMode")
+        if updated in ("auto", "full", "read-only"):
+            self._remote_permission_mode = updated
+        return self._remote_permission_mode
 
     async def discover_models(self) -> list[ModelChoice]:
         try:
@@ -496,6 +571,15 @@ class HttpAGUITransport:
         data = resp.json()
         summary = SessionSummary.model_validate(data["summary"])
         snapshot = MessagesSnapshotEvent.model_validate(data["snapshot"])
+        if isinstance(data.get("model"), str):
+            self._remote_model = data["model"]
+        if isinstance(data.get("modelDisplayName"), str):
+            self._remote_model_display_name = data["modelDisplayName"]
+        if "reasoningEffort" in data:
+            eff = data.get("reasoningEffort")
+            self._remote_reasoning_effort = eff if isinstance(eff, str) else None
+        if isinstance(data.get("contextWindow"), int):
+            self._remote_context_window = data["contextWindow"]
         self._thread_id = summary.session_id
         self._messages[:] = list(snapshot.messages)
         return summary, snapshot
@@ -523,6 +607,15 @@ class HttpAGUITransport:
         data = resp.json()
         summary = SessionSummary.model_validate(data["summary"])
         snapshot = MessagesSnapshotEvent.model_validate(data["snapshot"])
+        if isinstance(data.get("model"), str):
+            self._remote_model = data["model"]
+        if isinstance(data.get("modelDisplayName"), str):
+            self._remote_model_display_name = data["modelDisplayName"]
+        if "reasoningEffort" in data:
+            eff = data.get("reasoningEffort")
+            self._remote_reasoning_effort = eff if isinstance(eff, str) else None
+        if isinstance(data.get("contextWindow"), int):
+            self._remote_context_window = data["contextWindow"]
         self._thread_id = summary.session_id
         self._messages[:] = list(snapshot.messages)
         return summary, snapshot

@@ -408,6 +408,7 @@
 
   .workspace-column {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr) auto;
     min-block-size: 0;
     min-inline-size: 0;
@@ -420,6 +421,9 @@
     align-items: center;
     justify-content: space-between;
     gap: var(--sp-2);
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    overflow: hidden;
     min-block-size: calc(var(--h-topbar) + env(safe-area-inset-top, 0px));
     padding-block: env(safe-area-inset-top, 0px) 0;
     padding-inline: max(var(--sp-3), env(safe-area-inset-left, 0px))
@@ -826,6 +830,72 @@
     line-height: var(--leading-code);
     tab-size: 2;
     overflow-x: auto;
+  }
+
+  /* Theme-harmonized syntax highlighting tokens (light & dark via color-mix) */
+  .hljs {
+    color: var(--text);
+  }
+
+  .hljs-comment,
+  .hljs-quote {
+    color: var(--text-muted);
+    font-style: italic;
+  }
+
+  .hljs-keyword,
+  .hljs-selector-tag,
+  .hljs-meta .hljs-keyword,
+  .hljs-template-tag {
+    color: color-mix(in oklab, var(--accent-text) 82%, #c084fc);
+  }
+
+  .hljs-string,
+  .hljs-doctag,
+  .hljs-regexp,
+  .hljs-addition {
+    color: var(--ok-text);
+  }
+
+  .hljs-number,
+  .hljs-literal,
+  .hljs-variable,
+  .hljs-template-variable,
+  .hljs-attr {
+    color: var(--warn-text);
+  }
+
+  .hljs-title,
+  .hljs-title.function_,
+  .hljs-section,
+  .hljs-selector-id {
+    color: var(--accent-text);
+  }
+
+  .hljs-type,
+  .hljs-title.class_,
+  .hljs-built_in,
+  .hljs-selector-class {
+    color: color-mix(in oklab, var(--accent-text) 55%, var(--ok-text));
+  }
+
+  .hljs-deletion,
+  .hljs-symbol,
+  .hljs-bullet {
+    color: var(--err-text);
+  }
+
+  .hljs-punctuation,
+  .hljs-operator {
+    color: var(--text-muted);
+  }
+
+  .hljs-emphasis {
+    font-style: italic;
+  }
+
+  .hljs-strong {
+    font-weight: 600;
   }
 
   .md-table-wrap {

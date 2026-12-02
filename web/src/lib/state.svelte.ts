@@ -4,9 +4,11 @@ import {
   fetchHealth,
   fetchModels,
   fetchSessions,
+  fetchWorkspaceFiles,
   forkSession,
   reloadPlugins,
   resumeSession,
+  setPermissionMode,
   setReasoningEffort,
   streamAguiRun,
   streamBackgroundEvents,
@@ -14,7 +16,7 @@ import {
   submitAskUserAnswer,
   switchModel,
 } from './agui';
-import { formatEffortLabel, formatPrettyModel } from './format';
+import { formatEffortLabel, formatPermissionMode, formatPrettyModel } from './format';
 import type {
   A2UIComponent,
   AGUIEvent,
@@ -24,6 +26,7 @@ import type {
   InterruptPrompt,
   ModelChoice,
   NoticeCategory,
+  PermissionMode,
   PluginSummary,
   PresetChoice,
   ReasoningEffort,
@@ -171,12 +174,13 @@ export class AraStore {
   modelDisplayName = $state<string | null>(null);
   reasoningEffort = $state<ReasoningEffort | null>(null);
   contextWindow = $state<number | null>(null);
-  permissionMode = $state('auto');
+  permissionMode = $state<PermissionMode>('auto');
   commands = $state<CommandSpec[]>([]);
   plugins = $state<PluginSummary[]>([]);
   statusChips = $state<StatusChip[]>([]);
   sessions = $state<SessionSummary[]>([]);
   models = $state<ModelChoice[]>([]);
+  workspaceFiles = $state<string[]>([]);
   modelsLoading = $state(false);
   sessionsLoading = $state(false);
   pendingInterrupts = $state<InterruptPrompt[]>([]);
@@ -293,6 +297,7 @@ export class AraStore {
         `Connected to ${this.workspaceName} (${formatPrettyModel(this.modelLabel, this.modelDisplayName)})`,
       );
       void this.refreshSessions();
+      void this.loadWorkspaceFiles();
       this.startBackgroundEventLoop();
     } catch (err) {
       this.connected = false;
@@ -389,16 +394,51 @@ export class AraStore {
     }
   }
 
+  async setPermissionMode(mode: PermissionMode): Promise<boolean> {
+    try {
+      const res = await setPermissionMode(this.reqOpts, mode);
+      this.permissionMode = res.permissionMode;
+      this.announce(`Permission mode set to ${formatPermissionMode(this.permissionMode)}`);
+      return true;
+    } catch (err) {
+      this.addNotice(
+        `Permission mode update failed: ${err instanceof Error ? err.message : String(err)}`,
+        'error',
+      );
+      return false;
+    }
+  }
+
+  async loadWorkspaceFiles(query?: string) {
+    try {
+      this.workspaceFiles = await fetchWorkspaceFiles(this.reqOpts, { query, limit: 350 });
+    } catch {
+      // Best-effort autocomplete list
+    }
+  }
+
   async openSession(sessionId: string) {
     if (this.isRunning) return;
     try {
-      const { summary, snapshot } = await resumeSession(this.reqOpts, sessionId);
+      const res = await resumeSession(this.reqOpts, sessionId);
+      const { summary, snapshot } = res;
       this.threadId = summary.session_id;
       this.activeSessionTitle = summary.title || summary.session_id.slice(0, 8);
-      if (summary.model && summary.model !== this.modelLabel) {
+      if (res.model) {
+        this.modelLabel = res.model;
+        this.modelDisplayName = res.modelDisplayName ?? null;
+      } else if (summary.model && summary.model !== this.modelLabel) {
         this.modelLabel = summary.model;
         this.modelDisplayName =
           this.models.find((m) => m.model_ref === summary.model)?.display_name ?? null;
+      }
+      if (res.reasoningEffort !== undefined) {
+        this.reasoningEffort = res.reasoningEffort ?? null;
+      } else if (summary.reasoning_effort !== undefined) {
+        this.reasoningEffort = summary.reasoning_effort ?? null;
+      }
+      if (res.contextWindow !== undefined) {
+        this.contextWindow = res.contextWindow ?? null;
       }
       this.resetUsage();
       this.applyEvent(snapshot);

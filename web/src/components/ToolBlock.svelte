@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { highlightToHtml, inferLanguageFromPath } from '../lib/highlight';
   import { extractStructuredDiff } from '../lib/markdown';
   import { describeToolIntent, formatDuration } from '../lib/timeline';
   import Icon from './Icon.svelte';
@@ -55,6 +56,24 @@
       return raw;
     }
   });
+
+  const highlightedArgsHtml = $derived.by(() => {
+    if (!formattedArgs || !argsComplete) return null;
+    return highlightToHtml(formattedArgs, name === 'run_code' ? 'python' : 'json');
+  });
+
+  const diffLang = $derived(diff ? inferLanguageFromPath(diff.path) : null);
+
+  function highlightDiffLine(kind: string, text: string): string | null {
+    if (!diffLang || kind === 'header' || kind === 'hunk') return null;
+    if (text.length < 2) return null;
+    const prefix = text[0];
+    if (prefix !== '+' && prefix !== '-' && prefix !== ' ') return null;
+    const bodyHtml = highlightToHtml(text.slice(1), diffLang);
+    if (!bodyHtml) return null;
+    const escapedPrefix = prefix === '+' ? '+' : prefix === '-' ? '-' : ' ';
+    return `${escapedPrefix}${bodyHtml}`;
+  }
 
   function handleToggle(event: Event) {
     const el = event.currentTarget as HTMLDetailsElement;
@@ -133,7 +152,7 @@
           </button>
         </div>
         <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-        <pre class="diff-view" role="region" aria-label="Diff for {diff.path}" tabindex="0"><code>{#each diff.lines as line}<span class="diff-line" data-kind={line.kind}>{#if diff.hasLineNumbers && line.kind !== 'hunk' && line.kind !== 'header'}<span class="diff-gutter">{line.oldLine ?? ''}</span><span class="diff-gutter">{line.newLine ?? ''}</span>{/if}<span>{line.text}</span></span>{/each}</code></pre>
+        <pre class="diff-view" role="region" aria-label="Diff for {diff.path}" tabindex="0"><code class="hljs">{#each diff.lines as line}{@const hlLine = highlightDiffLine(line.kind, line.text)}<span class="diff-line" data-kind={line.kind}>{#if diff.hasLineNumbers && line.kind !== 'hunk' && line.kind !== 'header'}<span class="diff-gutter">{line.oldLine ?? ''}</span><span class="diff-gutter">{line.newLine ?? ''}</span>{/if}{#if hlLine}<span>{@html hlLine}</span>{:else}<span>{line.text}</span>{/if}</span>{/each}</code></pre>
       </div>
     {/if}
 
@@ -162,7 +181,7 @@
           role="region"
           aria-label="{name} arguments"
           tabindex="0"
-        ><code>{formattedArgs}</code></pre>
+        >{#if highlightedArgsHtml}<code class="hljs">{@html highlightedArgsHtml}</code>{:else}<code>{formattedArgs}</code>{/if}</pre>
       </div>
     {/if}
 

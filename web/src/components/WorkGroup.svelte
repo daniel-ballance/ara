@@ -183,6 +183,29 @@
       </div>
     {/if}
   {/if}
+
+  {#if !group.isActive && group.edits.length > 0 && !showEditMenu}
+    <div class="changed-files-strip" role="region" aria-label="Files edited in this turn">
+      <span class="changed-files-label">
+        <Icon name="file-diff" size={12} />
+        <span>{group.edits.length === 1 ? '1 file edited' : `${group.edits.length} files edited`}</span>
+      </span>
+      <div class="changed-files-chips">
+        {#each group.edits as ed (ed.stepId)}
+          <button
+            type="button"
+            class="changed-file-chip"
+            title="Inspect diff for {ed.path}"
+            onclick={() => void jumpToEdit(ed.stepId)}
+          >
+            <span class="changed-file-name">{ed.path.split('/').pop() || ed.path}</span>
+            {#if ed.added > 0}<span class="diff-stat-add">+{ed.added}</span>{/if}
+            {#if ed.removed > 0}<span class="diff-stat-del">−{ed.removed}</span>{/if}
+          </button>
+        {/each}
+      </div>
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -403,6 +426,60 @@
   .edit-index-path {
     flex: 1;
     min-inline-size: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .changed-files-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-1h);
+    padding-block: 2px;
+  }
+
+  .changed-files-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
+    margin-inline-end: 2px;
+  }
+
+  .changed-files-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-1);
+    min-inline-size: 0;
+  }
+
+  .changed-file-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-inline-size: 16rem;
+    min-block-size: 1.55rem;
+    padding: 0 var(--sp-2);
+    border: 1px solid var(--border-faint);
+    border-radius: var(--r-full);
+    background: var(--surface);
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-size: var(--text-2xs);
+    cursor: pointer;
+    transition:
+      background-color var(--dur-1) var(--ease-out),
+      border-color var(--dur-1) var(--ease-out);
+  }
+
+  .changed-file-chip:hover {
+    background: var(--wash-hover);
+    border-color: var(--border);
+  }
+
+  .changed-file-name {
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;

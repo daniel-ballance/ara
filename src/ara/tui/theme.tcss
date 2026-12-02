@@ -55,16 +55,32 @@ Screen {
     margin: 1 0;
 }
 
-/* User turn: quiet full-width surface band, regular weight, aligned at col 2 */
+/* User turn: quiet full-width surface band, rendered Markdown aligned at col 2 */
 .user-block {
     border: none;
     background: $surface;
     padding: 0 2;
 }
 
-.user-text {
+.user-text,
+.user-markdown {
     color: $text;
     text-style: none;
+    margin: 0;
+    padding: 0;
+    background: transparent;
+}
+
+.user-markdown MarkdownParagraph {
+    margin: 0 0 1 0;
+}
+
+.user-markdown > MarkdownBlock:last-child {
+    margin-bottom: 0;
+}
+
+.user-markdown MarkdownFence {
+    background: $background;
 }
 
 /* Assistant prose aligned at col 2 */

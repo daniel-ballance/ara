@@ -1,4 +1,22 @@
-import type { ReasoningEffort } from './types';
+import type { PermissionMode, ReasoningEffort } from './types';
+
+export interface PermissionModeOption {
+  value: PermissionMode;
+  label: string;
+  description: string;
+}
+
+export const PERMISSION_MODE_OPTIONS: readonly PermissionModeOption[] = [
+  { value: 'auto', label: 'Auto', description: 'Ask on risky commands' },
+  { value: 'full', label: 'Full', description: 'Run tools without asking' },
+  { value: 'read-only', label: 'Read-only', description: 'Ask before any edit/shell' },
+] as const;
+
+export function formatPermissionMode(mode: string | null | undefined): string {
+  if (mode === 'full') return 'Full';
+  if (mode === 'read-only') return 'Read-only';
+  return 'Auto';
+}
 
 export interface ReasoningEffortOption {
   value: ReasoningEffort | null;

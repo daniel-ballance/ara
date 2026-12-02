@@ -14,7 +14,7 @@ import sys
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from ag_ui.core import BaseEvent, CustomEvent, RunAgentInput
 from ag_ui.encoder import EventEncoder
@@ -45,6 +45,10 @@ class ModelSwitchRequest(BaseModel):
 
 class ReasoningEffortRequest(BaseModel):
     effort: str | None = None
+
+
+class PermissionModeRequest(BaseModel):
+    mode: Literal["auto", "full", "read-only"]
 
 
 class AskUserAnswerRequest(BaseModel):
@@ -211,6 +215,7 @@ def create_agui_app(
                 "reasoningEffort": runtime.reasoning_effort,
                 "contextWindow": runtime.context_window,
                 "permissionMode": runtime.permission_mode,
+                "activeThreads": runtime.active_thread_ids,
                 "workspaceName": workspace_name,
                 "workspaceDir": str(runtime.workspace_dir),
                 "agentName": runtime.agent_name,
@@ -258,6 +263,10 @@ def create_agui_app(
             {
                 "summary": summary.model_dump(mode="json"),
                 "snapshot": snapshot.model_dump(mode="json", by_alias=True),
+                "model": runtime.model_label,
+                "modelDisplayName": runtime.model_display_name,
+                "reasoningEffort": runtime.reasoning_effort,
+                "contextWindow": runtime.context_window,
             }
         )
 
@@ -283,6 +292,10 @@ def create_agui_app(
             {
                 "summary": summary.model_dump(mode="json"),
                 "snapshot": snapshot.model_dump(mode="json", by_alias=True),
+                "model": runtime.model_label,
+                "modelDisplayName": runtime.model_display_name,
+                "reasoningEffort": runtime.reasoning_effort,
+                "contextWindow": runtime.context_window,
             }
         )
 
@@ -420,6 +433,25 @@ def create_agui_app(
             return JSONResponse({"detail": str(exc)}, status_code=400)
         return JSONResponse({"reasoningEffort": effort})
 
+    async def set_permission_mode_endpoint(request: Request) -> JSONResponse:
+        raw = await request.body()
+        try:
+            req = PermissionModeRequest.model_validate_json(raw)
+        except ValidationError as exc:
+            return JSONResponse({"detail": exc.errors()}, status_code=422)
+        runtime.set_permission_mode(req.mode)
+        return JSONResponse({"permissionMode": runtime.permission_mode})
+
+    async def list_files_endpoint(request: Request) -> JSONResponse:
+        query = request.query_params.get("q") or request.query_params.get("query") or None
+        raw_limit = request.query_params.get("limit")
+        try:
+            limit = int(raw_limit) if raw_limit else 200
+        except ValueError:
+            limit = 200
+        files = runtime.list_workspace_files(query=query, limit=limit)
+        return JSONResponse({"files": files})
+
     async def agui_run(request: Request) -> Response:
         raw = await request.body()
         try:
@@ -505,6 +537,8 @@ def create_agui_app(
         Route("/models", list_models_endpoint, methods=["GET"]),
         Route("/model", switch_model_endpoint, methods=["POST"]),
         Route("/reasoning", set_reasoning_endpoint, methods=["POST"]),
+        Route("/permission-mode", set_permission_mode_endpoint, methods=["POST"]),
+        Route("/files", list_files_endpoint, methods=["GET"]),
     ]
 
     resolved_web_dir = _resolve_web_dir(web_dir) if serve_web else None

@@ -178,11 +178,14 @@
     display: flex;
     align-items: center;
     gap: var(--sp-2);
+    flex: 1;
     min-inline-size: 0;
+    overflow: hidden;
   }
 
   .mobile-dot {
     display: inline-block;
+    flex-shrink: 0;
   }
 
   @media (min-width: 60rem) {
@@ -192,6 +195,8 @@
   }
 
   .thread-title {
+    flex: 1;
+    min-inline-size: 0;
     font-size: var(--text-sm);
     font-weight: 500;
     color: var(--text);

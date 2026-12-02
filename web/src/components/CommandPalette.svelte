@@ -1,5 +1,6 @@
 <script lang="ts">
   import {
+    PERMISSION_MODE_OPTIONS,
     REASONING_EFFORT_OPTIONS,
     formatPrettyModel,
   } from '../lib/format';
@@ -8,6 +9,7 @@
   import type {
     CommandSpec,
     ModelChoice,
+    PermissionMode,
     PresetChoice,
     ReasoningEffort,
     SessionSummary,
@@ -22,6 +24,7 @@
     activeModel: string;
     activeModelDisplayName: string | null;
     reasoningEffort: ReasoningEffort | null;
+    permissionMode: PermissionMode;
     commands: CommandSpec[];
     sidebarCollapsed: boolean;
     allWorkExpanded: boolean;
@@ -33,6 +36,7 @@
     onSelectSession: (id: string) => void;
     onSelectModel: (ref: string) => void;
     onSetReasoningEffort: (effort: ReasoningEffort | null) => void;
+    onSetPermissionMode: (mode: PermissionMode) => void;
     onRunCommand: (cmd: string) => void;
     onToggleSidebar: () => void;
     onToggleAllWork: () => void;
@@ -49,6 +53,7 @@
     activeModel,
     activeModelDisplayName,
     reasoningEffort,
+    permissionMode,
     commands,
     sidebarCollapsed,
     allWorkExpanded,
@@ -60,6 +65,7 @@
     onSelectSession,
     onSelectModel,
     onSetReasoningEffort,
+    onSetPermissionMode,
     onRunCommand,
     onToggleSidebar,
     onToggleAllWork,
@@ -196,6 +202,18 @@
         subtitle: active ? 'Active' : opt.description,
         icon: active ? 'check' : 'brain',
         run: () => onSetReasoningEffort(opt.value),
+      });
+    }
+
+    for (const opt of PERMISSION_MODE_OPTIONS) {
+      const active = permissionMode === opt.value;
+      entries.push({
+        id: `mode-${opt.value}`,
+        group: 'Permission Mode',
+        label: `Permissions: ${opt.label}`,
+        subtitle: active ? 'Active' : opt.description,
+        icon: active ? 'check' : 'shield',
+        run: () => onSetPermissionMode(opt.value),
       });
     }
 

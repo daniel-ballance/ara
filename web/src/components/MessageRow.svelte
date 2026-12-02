@@ -35,7 +35,10 @@
   >
     <span class="visually-hidden">You</span>
     <div class="user-bubble" data-user-message-bubble="">
-      <div class="user-text">{text}</div>
+      <div
+        class="markdown-body user-markdown"
+        use:safeMarkdown={{ text, done: true, onCopied }}
+      ></div>
     </div>
     <div class="msg-actions msg-actions-user">
       <button
@@ -100,7 +103,9 @@
   }
 
   .user-bubble {
-    max-inline-size: min(85%, 38rem);
+    max-inline-size: min(92%, 38rem);
+    min-inline-size: 0;
+    overflow-x: hidden;
     padding: var(--sp-2) var(--sp-3h);
     background: var(--message-surface);
     border: 0;
@@ -111,9 +116,28 @@
     color: var(--text);
   }
 
-  .user-text {
-    white-space: pre-wrap;
+  .user-markdown {
+    min-inline-size: 0;
+    font-size: var(--text-md);
+    line-height: 1.5;
     overflow-wrap: break-word;
+  }
+
+  .user-markdown :global(> :first-child) {
+    margin-block-start: 0;
+  }
+
+  .user-markdown :global(> :last-child) {
+    margin-block-end: 0;
+  }
+
+  .user-markdown :global(p) {
+    margin-block: 0.45em;
+  }
+
+  .user-markdown :global(pre),
+  .user-markdown :global(.code-block) {
+    margin-block: var(--sp-2);
   }
 
   .msg-assistant-row {

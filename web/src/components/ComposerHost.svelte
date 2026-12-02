@@ -1,21 +1,34 @@
 <script lang="ts">
   import {
+    PERMISSION_MODE_OPTIONS,
     REASONING_EFFORT_OPTIONS,
     formatEffortLabel,
+    formatPermissionMode,
     formatPrettyModel,
   } from '../lib/format';
+  import { inferLanguageFromPath } from '../lib/highlight';
   import { formatTokens } from '../lib/timeline';
   import type {
     AskUserPrompt,
     CommandSpec,
     InterruptDecision,
     InterruptPrompt,
+    PermissionMode,
     ReasoningEffort,
     StatusChip,
     UsageTotals,
   } from '../lib/types';
   import Icon from './Icon.svelte';
   import InterruptCards from './InterruptCards.svelte';
+
+  interface AttachedFile {
+    id: string;
+    name: string;
+    size: number;
+    content: string;
+    lang: string | null;
+    truncated?: boolean;
+  }
 
   interface Props {
     draft: string;
@@ -24,8 +37,9 @@
     modelLabel: string;
     modelDisplayName: string | null;
     reasoningEffort: ReasoningEffort | null;
-    permissionMode: string;
+    permissionMode: PermissionMode;
     commands: CommandSpec[];
+    workspaceFiles: string[];
     statusChips: StatusChip[];
     usage: UsageTotals;
     contextWindow: number | null;
@@ -36,6 +50,7 @@
     onCancel: () => void;
     onOpenModelPicker: () => void;
     onSetReasoningEffort: (effort: ReasoningEffort | null) => Promise<boolean> | void;
+    onSetPermissionMode: (mode: PermissionMode) => Promise<boolean> | void;
     onInterruptDecision: (decisions: InterruptDecision[]) => void;
     onAskUserSubmit: (
       requestId: string,
@@ -54,6 +69,7 @@
     reasoningEffort,
     permissionMode,
     commands,
+    workspaceFiles,
     statusChips,
     usage,
     contextWindow,
@@ -64,39 +80,61 @@
     onCancel,
     onOpenModelPicker,
     onSetReasoningEffort,
+    onSetPermissionMode,
     onInterruptDecision,
     onAskUserSubmit,
   }: Props = $props();
 
   const effortTriggerId = 'ara-reasoning-effort-trigger';
   const effortMenuId = 'ara-reasoning-effort-menu';
+  const permTriggerId = 'ara-permission-mode-trigger';
+  const permMenuId = 'ara-permission-mode-menu';
+  const MAX_ATTACHMENT_BYTES = 128 * 1024;
 
   let formEl: HTMLFormElement | undefined = $state();
   let textareaEl: HTMLTextAreaElement | undefined = $state();
+  let fileInputEl: HTMLInputElement | undefined = $state();
   let effortTriggerEl: HTMLButtonElement | undefined = $state();
   let effortMenuEl: HTMLDivElement | undefined = $state();
   let effortGroupEl: HTMLDivElement | undefined = $state();
+  let permTriggerEl: HTMLButtonElement | undefined = $state();
+  let permMenuEl: HTMLDivElement | undefined = $state();
+  let permGroupEl: HTMLDivElement | undefined = $state();
   let activeSlashIdx = $state(0);
   let slashDismissed = $state(false);
+  let activeFileIdx = $state(0);
+  let fileMentionDismissed = $state(false);
+  let cursorPos = $state(0);
+  let attachedFiles = $state<AttachedFile[]>([]);
+  let isDragOver = $state(false);
   let effortOpen = $state(false);
   let effortBusy = $state(false);
+  let permOpen = $state(false);
+  let permBusy = $state(false);
   let openEffortViaKeyboard = false;
   let keyboardOpenTarget: 'checked' | 'first' | 'last' = 'checked';
+  let openPermViaKeyboard = false;
+  let permKeyboardTarget: 'checked' | 'first' | 'last' = 'checked';
 
   const prettyModel = $derived(formatPrettyModel(modelLabel, modelDisplayName));
   const effortLabel = $derived(formatEffortLabel(reasoningEffort));
+  const permLabel = $derived(formatPermissionMode(permissionMode));
 
   const supportsNativeFocusgroup =
     typeof HTMLElement !== 'undefined' && 'focusGroup' in HTMLElement.prototype;
 
   $effect(() => {
-    if (!effortGroupEl || supportsNativeFocusgroup) return;
-    effortGroupEl.setAttribute('role', 'menu');
+    if (supportsNativeFocusgroup) return;
+    if (effortGroupEl) effortGroupEl.setAttribute('role', 'menu');
+    if (permGroupEl) permGroupEl.setAttribute('role', 'menu');
   });
 
   $effect(() => {
     if ((isRunning || !connected) && effortOpen && effortMenuEl?.matches(':popover-open')) {
       effortMenuEl.hidePopover();
+    }
+    if ((isRunning || !connected) && permOpen && permMenuEl?.matches(':popover-open')) {
+      permMenuEl.hidePopover();
     }
   });
 
@@ -222,6 +260,246 @@
     }
   }
 
+  function permOptionButtons(): HTMLButtonElement[] {
+    if (!permGroupEl) return [];
+    return Array.from(
+      permGroupEl.querySelectorAll<HTMLButtonElement>('button[role="menuitemradio"]'),
+    ).filter((btn) => !btn.disabled);
+  }
+
+  function positionPermFallback() {
+    if (!permTriggerEl || !permMenuEl) return;
+    if (typeof CSS !== 'undefined' && CSS.supports('position-area: block-start')) return;
+    const triggerRect = permTriggerEl.getBoundingClientRect();
+    const menuRect = permMenuEl.getBoundingClientRect();
+    const gap = 8;
+    const margin = 8;
+    let top = triggerRect.top - menuRect.height - gap;
+    if (top < margin) {
+      top = Math.min(window.innerHeight - menuRect.height - margin, triggerRect.bottom + gap);
+    }
+    const maxLeft = Math.max(margin, window.innerWidth - menuRect.width - margin);
+    const left = Math.min(maxLeft, Math.max(margin, triggerRect.left));
+    permMenuEl.style.top = `${Math.round(top)}px`;
+    permMenuEl.style.left = `${Math.round(left)}px`;
+  }
+
+  function focusPermItem(target: 'checked' | 'first' | 'last') {
+    const items = permOptionButtons();
+    if (items.length === 0) return;
+    if (target === 'last') {
+      items[items.length - 1].focus({ preventScroll: true });
+      return;
+    }
+    if (target === 'checked') {
+      const checked = items.find((btn) => btn.getAttribute('aria-checked') === 'true');
+      if (checked) {
+        checked.focus({ preventScroll: true });
+        return;
+      }
+    }
+    items[0].focus({ preventScroll: true });
+  }
+
+  function handlePermToggle(event: ToggleEvent) {
+    const isNowOpen = event.newState === 'open';
+    permOpen = isNowOpen;
+    if (isNowOpen) {
+      positionPermFallback();
+      if (openPermViaKeyboard) {
+        openPermViaKeyboard = false;
+        const target = permKeyboardTarget;
+        permKeyboardTarget = 'checked';
+        queueMicrotask(() => focusPermItem(target));
+      }
+    } else {
+      openPermViaKeyboard = false;
+    }
+  }
+
+  function handlePermTriggerPointerDown() {
+    openPermViaKeyboard = false;
+  }
+
+  function handlePermTriggerKeydown(event: KeyboardEvent) {
+    if (event.key === 'Enter' || event.key === ' ') {
+      openPermViaKeyboard = true;
+      permKeyboardTarget = 'checked';
+      return;
+    }
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      const target = event.key === 'ArrowUp' ? 'last' : 'first';
+      if (permMenuEl?.matches(':popover-open')) {
+        focusPermItem(target);
+      } else {
+        openPermViaKeyboard = true;
+        permKeyboardTarget = target;
+        permTriggerEl?.click();
+      }
+    }
+  }
+
+  function handlePermMenuKeydown(event: KeyboardEvent) {
+    if (event.key === 'Tab') {
+      if (permMenuEl?.matches(':popover-open')) permMenuEl.hidePopover();
+      return;
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      if (permMenuEl?.matches(':popover-open')) permMenuEl.hidePopover();
+      permTriggerEl?.focus({ preventScroll: true });
+      return;
+    }
+    if (supportsNativeFocusgroup) return;
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+    const items = permOptionButtons();
+    if (items.length === 0) return;
+    const current = items.indexOf(document.activeElement as HTMLButtonElement);
+    const next =
+      event.key === 'Home'
+        ? 0
+        : event.key === 'End'
+          ? items.length - 1
+          : current < 0
+            ? 0
+            : (current + (event.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length;
+    event.preventDefault();
+    items[next].focus({ preventScroll: true });
+  }
+
+  async function selectPermissionMode(nextMode: PermissionMode) {
+    if (permBusy) return;
+    permBusy = true;
+    try {
+      await onSetPermissionMode(nextMode);
+    } finally {
+      permBusy = false;
+      if (permMenuEl?.matches(':popover-open')) {
+        permMenuEl.hidePopover();
+      }
+    }
+  }
+
+  // Active `@file` mention span at the current caret position
+  const activeFileMention = $derived.by(() => {
+    if (fileMentionDismissed || !connected || workspaceFiles.length === 0) return null;
+    const pos = Math.min(cursorPos, draft.length);
+    const before = draft.slice(0, pos);
+    const match = before.match(/(?:^|\s)@([^\s]*)$/);
+    if (!match) return null;
+    const query = match[1];
+    const start = pos - query.length - 1;
+    return { start, end: pos, query };
+  });
+
+  const fileSuggestions = $derived.by(() => {
+    if (!activeFileMention) return [];
+    const q = activeFileMention.query.toLowerCase();
+    if (!q) return workspaceFiles.slice(0, 8);
+    const exactBase: string[] = [];
+    const partial: string[] = [];
+    for (const rel of workspaceFiles) {
+      const low = rel.toLowerCase();
+      if (!low.includes(q)) continue;
+      const base = low.split('/').pop() ?? low;
+      if (base.startsWith(q)) exactBase.push(rel);
+      else partial.push(rel);
+      if (exactBase.length + partial.length >= 24) break;
+    }
+    return [...exactBase, ...partial].slice(0, 8);
+  });
+
+  $effect(() => {
+    if (activeFileIdx >= fileSuggestions.length) {
+      activeFileIdx = 0;
+    }
+  });
+
+  function syncCursor() {
+    if (!textareaEl) return;
+    cursorPos = textareaEl.selectionStart ?? draft.length;
+  }
+
+  function applyFileMention(path: string) {
+    if (!activeFileMention) return;
+    const { start, end } = activeFileMention;
+    const inserted = `@${path} `;
+    const nextDraft = `${draft.slice(0, start)}${inserted}${draft.slice(end)}`;
+    const nextCaret = start + inserted.length;
+    fileMentionDismissed = false;
+    onDraftChange(nextDraft);
+    cursorPos = nextCaret;
+    queueMicrotask(() => {
+      if (textareaEl) {
+        textareaEl.focus();
+        textareaEl.setSelectionRange(nextCaret, nextCaret);
+      }
+    });
+  }
+
+  async function ingestFiles(files: FileList | File[]) {
+    for (const file of Array.from(files)) {
+      if (attachedFiles.length >= 6) break;
+      try {
+        const sliced = file.size > MAX_ATTACHMENT_BYTES ? file.slice(0, MAX_ATTACHMENT_BYTES) : file;
+        const text = await sliced.text();
+        if (text.includes('\u0000')) {
+          continue; // Skip binary files cleanly
+        }
+        attachedFiles = [
+          ...attachedFiles,
+          {
+            id: `${file.name}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            name: file.name,
+            size: file.size,
+            content: text,
+            lang: inferLanguageFromPath(file.name),
+            truncated: file.size > MAX_ATTACHMENT_BYTES,
+          },
+        ];
+      } catch {
+        // Ignore unreadable files
+      }
+    }
+  }
+
+  function handleFileInputChange(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    if (input.files && input.files.length > 0) {
+      void ingestFiles(input.files);
+      input.value = '';
+    }
+  }
+
+  function removeAttachment(id: string) {
+    attachedFiles = attachedFiles.filter((f) => f.id !== id);
+  }
+
+  function handleDragOver(event: DragEvent) {
+    if (!connected || isRunning) return;
+    if (event.dataTransfer?.types.includes('Files')) {
+      event.preventDefault();
+      isDragOver = true;
+    }
+  }
+
+  function handleDragLeave(event: DragEvent) {
+    if (event.currentTarget === event.target) {
+      isDragOver = false;
+    }
+  }
+
+  function handleDrop(event: DragEvent) {
+    isDragOver = false;
+    if (!connected || isRunning) return;
+    if (event.dataTransfer?.files && event.dataTransfer.files.length > 0) {
+      event.preventDefault();
+      void ingestFiles(event.dataTransfer.files);
+    }
+  }
+
   const slashSuggestions = $derived.by(() => {
     if (slashDismissed || !draft.startsWith('/') || draft.includes(' ')) return [];
     const query = draft.slice(1).toLowerCase();
@@ -271,6 +549,10 @@
       slashDismissed = true;
       return true;
     }
+    if (fileSuggestions.length > 0 && !fileMentionDismissed) {
+      fileMentionDismissed = true;
+      return true;
+    }
     return false;
   }
 
@@ -288,6 +570,30 @@
   function handleKeydown(event: KeyboardEvent) {
     // IME-safe check before acting on navigation or Enter.
     if (event.isComposing || event.keyCode === 229) return;
+
+    if (fileSuggestions.length > 0) {
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        activeFileIdx = (activeFileIdx + 1) % fileSuggestions.length;
+        return;
+      }
+      if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        activeFileIdx = (activeFileIdx - 1 + fileSuggestions.length) % fileSuggestions.length;
+        return;
+      }
+      if (event.key === 'Tab' || (event.key === 'Enter' && !event.shiftKey)) {
+        event.preventDefault();
+        const picked = fileSuggestions[activeFileIdx];
+        if (picked) applyFileMention(picked);
+        return;
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        fileMentionDismissed = true;
+        return;
+      }
+    }
 
     if (slashSuggestions.length > 0) {
       if (event.key === 'ArrowDown') {
@@ -321,7 +627,7 @@
 
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
-      if (!isRunning && draft.trim()) {
+      if (!isRunning && (draft.trim() || attachedFiles.length > 0)) {
         formEl?.requestSubmit();
       }
     }
@@ -330,10 +636,23 @@
   function handleSubmit(event: SubmitEvent) {
     event.preventDefault();
     const text = draft.trim();
-    if (!text || isRunning) return;
+    if ((!text && attachedFiles.length === 0) || isRunning) return;
+
+    const blocks: string[] = [];
+    if (text) blocks.push(text);
+    for (const file of attachedFiles) {
+      const fenceLang = file.lang ?? '';
+      const truncNote = file.truncated ? ' *(truncated to 128 KB)*' : '';
+      blocks.push(
+        `Attached \`${file.name}\`${truncNote}:\n\`\`\`${fenceLang}\n${file.content}\n\`\`\``,
+      );
+    }
+
     slashDismissed = false;
+    fileMentionDismissed = false;
+    attachedFiles = [];
     onDraftChange('');
-    onSubmit(text);
+    onSubmit(blocks.join('\n\n'));
   }
 </script>
 
@@ -346,7 +665,26 @@
     {onAskUserSubmit}
   />
 
-  {#if slashSuggestions.length > 0}
+  {#if fileSuggestions.length > 0}
+    <div class="slash-popover" role="listbox" aria-label="Workspace files">
+      {#each fileSuggestions as relPath, idx (relPath)}
+        <button
+          type="button"
+          role="option"
+          aria-selected={idx === activeFileIdx}
+          class="slash-row"
+          data-active={idx === activeFileIdx}
+          onmouseenter={() => {
+            activeFileIdx = idx;
+          }}
+          onclick={() => applyFileMention(relPath)}
+        >
+          <Icon name="file-text" size={13} />
+          <span class="slash-name">@{relPath}</span>
+        </button>
+      {/each}
+    </div>
+  {:else if slashSuggestions.length > 0}
     <div class="slash-popover" role="listbox" aria-label="Slash commands">
       {#each slashSuggestions as cmd, idx (cmd.name)}
         <button
@@ -373,8 +711,41 @@
     bind:this={formEl}
     class="composer-box"
     data-chat-composer-form=""
+    data-drag-over={isDragOver}
     onsubmit={handleSubmit}
+    ondragover={handleDragOver}
+    ondragleave={handleDragLeave}
+    ondrop={handleDrop}
   >
+    {#if attachedFiles.length > 0}
+      <div class="attachment-strip" role="region" aria-label="Attached files">
+        {#each attachedFiles as file (file.id)}
+          <span class="attachment-pill">
+            <Icon name="file-text" size={12} />
+            <span class="attachment-name">{file.name}</span>
+            <button
+              type="button"
+              class="attachment-remove"
+              aria-label="Remove {file.name}"
+              onclick={() => removeAttachment(file.id)}
+            >
+              <Icon name="x" size={11} />
+            </button>
+          </span>
+        {/each}
+      </div>
+    {/if}
+
+    <input
+      bind:this={fileInputEl}
+      type="file"
+      multiple
+      class="visually-hidden"
+      tabindex="-1"
+      aria-label="Attach text or code files"
+      onchange={handleFileInputChange}
+    />
+
     <label for="ara-prompt-input" class="visually-hidden">
       Message Ara or enter a slash command
     </label>
@@ -383,10 +754,19 @@
       id="ara-prompt-input"
       class="composer-textarea"
       value={draft}
-      oninput={(e) => onDraftChange((e.currentTarget as HTMLTextAreaElement).value)}
+      oninput={(e) => {
+        const el = e.currentTarget as HTMLTextAreaElement;
+        fileMentionDismissed = false;
+        cursorPos = el.selectionStart ?? el.value.length;
+        onDraftChange(el.value);
+      }}
+      onclick={syncCursor}
+      onkeyup={syncCursor}
       onkeydown={handleKeydown}
       disabled={!connected}
-      placeholder={connected ? 'Ask Ara anything…' : 'Connect to an Ara server…'}
+      placeholder={connected
+        ? 'Ask Ara anything… (use / for commands, @ for files)'
+        : 'Connect to an Ara server…'}
     ></textarea>
 
     <div class="composer-footer">
@@ -457,13 +837,57 @@
           </div>
         </div>
 
-        <span
-          class="perm-pill"
-          title="Server permission policy: {permissionMode} (configured by ara serve)"
+        <button
+          id={permTriggerId}
+          bind:this={permTriggerEl}
+          type="button"
+          class="btn btn-ghost btn-sm perm-pill-btn"
+          data-mode={permissionMode}
+          aria-haspopup="menu"
+          aria-expanded={permOpen}
+          aria-label="Permission mode: {permLabel}"
+          title="Permission mode: {permLabel}"
+          popovertarget={permMenuId}
+          disabled={!connected || isRunning}
+          onpointerdown={handlePermTriggerPointerDown}
+          onkeydown={handlePermTriggerKeydown}
         >
           <Icon name="shield" size={12} />
-          <span>{permissionMode}</span>
-        </span>
+          <span>{permLabel}</span>
+          <Icon name="chevron-down" size={11} />
+        </button>
+        <div
+          id={permMenuId}
+          bind:this={permMenuEl}
+          popover="auto"
+          class="effort-popover perm-popover"
+          ontoggle={handlePermToggle}
+        >
+          <div
+            bind:this={permGroupEl}
+            {...({ focusgroup: 'menu nomemory' } as Record<string, string>)}
+            aria-labelledby={permTriggerId}
+            class="effort-menu"
+            onkeydown={handlePermMenuKeydown}
+          >
+            <div class="effort-menu-heading" aria-hidden="true">Permission mode</div>
+            <div role="group" aria-label="Permission mode">
+              {#each PERMISSION_MODE_OPTIONS as opt (opt.value)}
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={permissionMode === opt.value}
+                  class="effort-option"
+                  disabled={permBusy}
+                  onclick={() => void selectPermissionMode(opt.value)}
+                >
+                  <span class="effort-option-label">{opt.label}</span>
+                  <span class="effort-option-desc">{opt.description}</span>
+                </button>
+              {/each}
+            </div>
+          </div>
+        </div>
 
         {#if contextMetrics}
           <span
@@ -499,6 +923,16 @@
       </div>
 
       <div class="composer-controls-right">
+        <button
+          type="button"
+          class="icon-btn attach-btn"
+          onclick={() => fileInputEl?.click()}
+          disabled={!connected || isRunning}
+          aria-label="Attach file"
+          title="Attach text or code file"
+        >
+          <Icon name="paperclip" size={15} />
+        </button>
         <span class="enter-hint">Enter to send</span>
         {#if isRunning}
           <button
@@ -515,7 +949,7 @@
           <button
             type="submit"
             class="send-btn"
-            disabled={!connected || !draft.trim()}
+            disabled={!connected || (!draft.trim() && attachedFiles.length === 0)}
             aria-label="Send message"
             title="Send (Enter)"
           >
@@ -587,9 +1021,55 @@
       box-shadow var(--dur-1) var(--ease-out);
   }
 
-  .composer-box:focus-within {
+  .composer-box:focus-within,
+  .composer-box[data-drag-over='true'] {
     border-color: var(--ring);
     box-shadow: var(--shadow-float), 0 0 0 3px var(--accent-surface);
+  }
+
+  .attachment-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-1h);
+    padding-inline-end: var(--sp-2);
+  }
+
+  .attachment-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-inline-size: 14rem;
+    padding: 2px var(--sp-1h) 2px var(--sp-2);
+    border-radius: var(--r-full);
+    background: var(--wash-hover);
+    border: 1px solid var(--border-faint);
+    font-family: var(--font-mono);
+    font-size: var(--text-2xs);
+    color: var(--text);
+  }
+
+  .attachment-name {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .attachment-remove {
+    display: inline-grid;
+    place-items: center;
+    inline-size: 1rem;
+    block-size: 1rem;
+    padding: 0;
+    border: 0;
+    border-radius: var(--r-full);
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+
+  .attachment-remove:hover {
+    background: var(--wash-press);
+    color: var(--text);
   }
 
   .composer-footer {
@@ -769,15 +1249,36 @@
     text-overflow: ellipsis;
   }
 
-  .perm-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: var(--text-2xs);
+  .perm-pill-btn {
+    anchor-name: --ara-perm-trigger;
+    font-family: var(--font-sans);
+    font-size: var(--text-xs);
+    font-weight: 500;
     color: var(--text-muted);
-    padding: 0.12rem 0.45rem;
-    border-radius: var(--r-full);
+    padding-inline: var(--sp-2);
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .perm-pill-btn[data-mode='read-only'] {
+    color: var(--warn-text);
+    background: color-mix(in oklab, var(--warn) 12%, transparent);
+  }
+
+  .perm-pill-btn[data-mode='full'] {
+    color: var(--accent-text);
+    background: var(--accent-surface);
+  }
+
+  .perm-pill-btn[aria-expanded='true'] {
     background: var(--wash-hover);
+    color: var(--text);
+  }
+
+  @supports (position-area: block-start) {
+    .perm-popover {
+      position-anchor: --ara-perm-trigger;
+    }
   }
 
   .ctx-meter {

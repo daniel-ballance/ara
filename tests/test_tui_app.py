@@ -505,3 +505,60 @@ def test_tui_replace_activity_snapshot_repaints_widget(tmp_path: Path) -> None:
 
     asyncio.run(_run())
 
+
+def test_tui_user_markdown_rendering_effort_picker_and_pretty_footer(tmp_path: Path) -> None:
+    """User prompts render as Markdown in TUI, `/effort` updates effort + footer, and model names are prettified."""
+    from pydantic_ai import Agent
+    from pydantic_ai.messages import ModelResponse, TextPart
+    from pydantic_ai.models.function import FunctionModel
+    from textual.widgets import Markdown
+
+    from ara.tui.transport import InProcessAGUITransport
+    from ara.tui.widgets import InlinePickerPanel, StatusFooter, UserPromptBlock
+
+    agent = Agent(FunctionModel(lambda _msgs, _info: ModelResponse(parts=[TextPart("Noted.")])))
+    transport = InProcessAGUITransport(
+        agent,
+        workspace_dir=tmp_path,
+        enable_workspace=False,
+        enable_permissions=False,
+        enable_ask_user=False,
+    )
+    transport.runtime._model_label = "chatgpt:gpt-6.1-terra"
+
+    async def _run() -> None:
+        app = AraTuiApp(transport, workspace_dir=tmp_path)
+        async with app.run_test(size=(120, 32)) as pilot:
+            await pilot.pause(0.05)
+
+            # Footer shows pretty model name
+            footer = app.query_one(StatusFooter)
+            _left, right = footer._build_markup()
+            assert "GPT-6.1 Terra (ChatGPT)" in right
+
+            # User prompt renders as a Textual Markdown widget
+            await app._submit_user_input("Check **bold** and `inline_code`:\n- item 1")
+            await pilot.pause(0.1)
+            user_blocks = list(app.query(UserPromptBlock))
+            assert len(user_blocks) == 1
+            md_widgets = list(user_blocks[0].query(Markdown))
+            assert len(md_widgets) == 1
+
+            # `/effort extra` sets wire `xhigh` and renders `Extra` in footer
+            await app.execute_slash_command("/effort extra")
+            await pilot.pause(0.05)
+            assert transport.reasoning_effort == "xhigh"
+            assert footer.reasoning_effort == "xhigh"
+            _left, right_after = footer._build_markup()
+            assert "Extra" in right_after
+
+            # `/effort` with no args opens interactive picker with canonical levels
+            await app.execute_slash_command("/effort")
+            await pilot.pause(0.05)
+            picker = app.query_one(InlinePickerPanel)
+            assert picker.is_open and picker.kind == "effort"
+            labels = [opt.label for opt in picker._all_options]
+            assert labels == ["Default", "None", "Minimal", "Low", "Medium", "High", "Extra", "Max"]
+
+    asyncio.run(_run())
+
