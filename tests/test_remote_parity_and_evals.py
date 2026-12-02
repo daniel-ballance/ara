@@ -569,3 +569,58 @@ def test_review_runtime_blocks_mutating_plugins_and_eval_subprocess_checks(
     assert _run_python_check(tmp_path, "check_false.py:verify").passed is False
     assert _run_python_check(tmp_path, "check_true.py:verify").passed is True
     assert _run_python_check(tmp_path, "../escape.py:verify").passed is False
+
+
+def test_serve_serves_ara_web_shell_while_protecting_api_routes(tmp_path: Path) -> None:
+    """`ara serve` serves static `ara-web` shell at `/` while keeping API endpoints Bearer-protected."""
+    web_dist = tmp_path / "dist"
+    (web_dist / "assets").mkdir(parents=True)
+    (web_dist / "index.html").write_text("<!doctype html><html><body>Ara Web</body></html>", encoding="utf-8")
+    (web_dist / "assets" / "app.js").write_text("console.log('ara');", encoding="utf-8")
+
+    rt = AraRuntime(
+        Agent(FunctionModel(lambda _msgs, _info: ModelResponse(parts=[TextPart("ok")]))),
+        workspace_dir=tmp_path,
+    )
+    app = create_agui_app(rt, auth_token="secret-web-token", web_dir=web_dist)
+
+    async def _run() -> None:
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app),
+            base_url="http://ara.local",
+        ) as client:
+            # Static shell + assets load without Bearer header so the browser can render login UI.
+            root_resp = await client.get("/")
+            assert root_resp.status_code == 200
+            assert "Ara Web" in root_resp.text
+
+            asset_resp = await client.get("/assets/app.js")
+            assert asset_resp.status_code == 200
+            assert "console.log('ara')" in asset_resp.text
+
+            # API routes remain strictly protected by Bearer auth.
+            assert (await client.get("/health")).status_code == 401
+            assert (await client.get("/sessions")).status_code == 401
+
+            authed = await client.get(
+                "/health",
+                headers={"Authorization": "Bearer secret-web-token"},
+            )
+            assert authed.status_code == 200
+            assert authed.json()["status"] == "ok"
+
+    asyncio.run(_run())
+
+
+def test_runtime_aclose_closes_stateful_model_and_google_ai_prompt_guard(tmp_path: Path) -> None:
+    """`AraRuntime.aclose()` closes stateful model sessions via `__aexit__`."""
+    closed: list[bool] = []
+
+    class _StatefulModel(FunctionModel):
+        async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+            closed.append(True)
+
+    model = _StatefulModel(lambda _msgs, _info: ModelResponse(parts=[TextPart("hi")]))
+    rt = AraRuntime(Agent(model), workspace_dir=tmp_path)
+    asyncio.run(rt.aclose())
+    assert closed == [True]

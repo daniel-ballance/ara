@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import tempfile
 from collections.abc import AsyncIterator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
@@ -346,11 +347,13 @@ class _AntigravityACPSession:
         self.allow_native_web_search: bool = False
 
         self._stack: AsyncExitStack | None = None
+        self._sandbox_dir: tempfile.TemporaryDirectory[str] | None = None
         self._conn: Any = None
         self._acp_session_id: str | None = None
         self._thinking_config_id: str | None = None
         self._client: _AraACPClient | None = None
         self._instructions: str | None = None
+        self._effective_instructions: str = ""
         self._conversation_id: str | None = None
         self._seen_message_count: int = 0
 
@@ -400,12 +403,19 @@ class _AntigravityACPSession:
             except Exception:
                 pass
             self._stack = None
+        if self._sandbox_dir is not None:
+            try:
+                self._sandbox_dir.cleanup()
+            except Exception:
+                pass
+            self._sandbox_dir = None
         self._conn = None
         self._acp_session_id = None
         self._client = None
 
         await self.bridge.stop()
         self._instructions = None
+        self._effective_instructions = ""
         self._conversation_id = None
         self._seen_message_count = 0
 
@@ -460,6 +470,14 @@ class _AntigravityACPSession:
         binary = self._provider.binary
         stack = AsyncExitStack()
         client = _AraACPClient(session=self)
+        # Keep `agy acp` in an empty scratch cwd whenever Ara bridges workspace tools
+        # so Antigravity's built-in file reader cannot silently bypass `FastMCPToolBridge`.
+        sandbox_dir: tempfile.TemporaryDirectory[str] | None = None
+        if self.registered_tool_names:
+            sandbox_dir = tempfile.TemporaryDirectory(prefix="ara-acp-cwd-")
+            acp_cwd = sandbox_dir.name
+        else:
+            acp_cwd = str(Path.cwd())
         try:
             conn, _proc = await stack.enter_async_context(
                 acp.spawn_agent_process(
@@ -467,7 +485,7 @@ class _AntigravityACPSession:
                     str(binary.path),
                     *_acp_command_args(self._provider),
                     env=subprocess_env(),
-                    cwd=str(Path.cwd()),
+                    cwd=acp_cwd,
                 )
             )
             await conn.initialize(
@@ -484,16 +502,40 @@ class _AntigravityACPSession:
                     for k, v in self.bridge.headers.items()
                 ],
             )
+            effective_instructions = instructions
+            if self.registered_tool_names:
+                server = self.bridge.server_name
+                mcp_names = ", ".join(
+                    f"mcp_{server}_{name}" for name in sorted(self.registered_tool_names)
+                )
+                code_mode_hint = (
+                    f" Inside `mcp_{server}_run_code`, call the async helper functions "
+                    "documented in its description (such as `await read_file(...)`, "
+                    "`await write_file(...)`, `await edit_file(...)`, `await shell(...)`) "
+                    "instead of Python `open()` or `pathlib`."
+                    if "run_code" in self.registered_tool_names
+                    else ""
+                )
+                directive = (
+                    f"\n\nIMPORTANT: Exclusively use Ara's bridged MCP tools ({mcp_names}) "
+                    "for ALL file, search, and shell operations. NEVER call built-in "
+                    "host/IDE tools (`read_file`, `write_file`, `edit_file`, `run_command`, "
+                    "etc.) — they run in an empty blocked sandbox and cannot access the "
+                    f"project workspace.{code_mode_hint}"
+                )
+                effective_instructions = (
+                    f"{instructions}{directive}" if instructions else directive.strip()
+                )
             sys_prompt = (
                 schema.SystemPrompt(
                     mode="override",
-                    content=[schema.TextContentBlock(type="text", text=instructions)],
+                    content=[schema.TextContentBlock(type="text", text=effective_instructions)],
                 )
-                if instructions
+                if effective_instructions
                 else None
             )
             session_resp = await conn.new_session(
-                cwd=str(Path.cwd()),
+                cwd=acp_cwd,
                 mcp_servers=[mcp_server],
                 system_prompt=sys_prompt,
             )
@@ -521,6 +563,8 @@ class _AntigravityACPSession:
                     pass
         except Exception as exc:
             await stack.aclose()
+            if sandbox_dir is not None:
+                sandbox_dir.cleanup()
             await self.bridge.stop()
             raise UserError(
                 f"Failed to start Google Antigravity ACP ({binary.path}): {exc}\n"
@@ -528,10 +572,12 @@ class _AntigravityACPSession:
             ) from exc
 
         self._stack = stack
+        self._sandbox_dir = sandbox_dir
         self._conn = conn
         self._acp_session_id = session_resp.session_id
         self._client = client
         self._instructions = instructions
+        self._effective_instructions = effective_instructions
         self._conversation_id = next(
             (m.conversation_id for m in reversed(messages) if m.conversation_id), None
         )
@@ -573,6 +619,21 @@ class _AntigravityACPSession:
             if newly_started
             else extract_latest_user_prompt(messages)
         )
+        # Never send an empty prompt (e.g. when a tool return arrives after ACP
+        # already closed the prior prompt turn without triggering a full reset).
+        if not prompt_text.strip():
+            prompt_text = serialize_history_seed(messages) or "Continue."
+        # SHIM(agy-acp): `agy acp` currently ignores `new_session(system_prompt=...)`,
+        # dropping Ara's agent/capability instructions (including Code Mode helper
+        # signatures). Inject them once at session start inside the initial prompt.
+        # Remove when: `agy acp` honors `NewSessionRequest.system_prompt`.
+        if newly_started and self._effective_instructions.strip():
+            prompt_text = (
+                "<ara_instructions>\n"
+                f"{self._effective_instructions.strip()}\n"
+                "</ara_instructions>\n\n"
+                f"{prompt_text}"
+            )
         self._drain_queue()
         if self._client is not None:
             self._client.reset_turn()

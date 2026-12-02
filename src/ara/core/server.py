@@ -22,8 +22,9 @@ from pydantic import BaseModel, Field, ValidationError
 from starlette.applications import Starlette
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response, StreamingResponse
-from starlette.routing import Route
+from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
 
 from ara.core.session import WAKEUP_EVENT_NAME, AraRuntime
 from ara.telemetry import (
@@ -63,13 +64,42 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
+def _resolve_web_dir(explicit: Path | None = None) -> Path | None:
+    """Locate a built `ara-web` static bundle (`index.html`), if present."""
+    candidates: list[Path] = []
+    if explicit is not None:
+        candidates.append(explicit.expanduser().resolve())
+    else:
+        candidates.append(Path(__file__).resolve().parents[3] / "web" / "dist")
+    for candidate in candidates:
+        if (candidate / "index.html").is_file():
+            return candidate
+    return None
+
+
+def _is_public_web_shell_path(path: str) -> bool:
+    """Static UI shell paths served before the browser submits a Bearer token."""
+    return (
+        path in ("/", "/index.html", "/favicon.ico", "/favicon.svg")
+        or path.startswith("/assets/")
+    )
+
+
 class _BearerAuthMiddleware:
     """Pure ASGI Bearer token guard (SSE-safe, byte-level constant-time comparison, RFC 7235)."""
 
-    def __init__(self, app: Any, *, token: str, allow_cors_preflight: bool = False) -> None:
+    def __init__(
+        self,
+        app: Any,
+        *,
+        token: str,
+        allow_cors_preflight: bool = False,
+        allow_public_web_shell: bool = False,
+    ) -> None:
         self._app = app
         self._expected_bytes = token.encode("utf-8")
         self._allow_preflight = allow_cors_preflight
+        self._allow_public_web_shell = allow_public_web_shell
 
     def _is_authorized(self, raw_header: bytes) -> bool:
         parts = raw_header.strip().split(None, 1)
@@ -80,7 +110,13 @@ class _BearerAuthMiddleware:
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") == "http":
             method = str(scope.get("method") or "").upper()
-            if not (self._allow_preflight and method == "OPTIONS"):
+            path = str(scope.get("path") or "")
+            is_public_static = (
+                self._allow_public_web_shell
+                and method in ("GET", "HEAD")
+                and _is_public_web_shell_path(path)
+            )
+            if not is_public_static and not (self._allow_preflight and method == "OPTIONS"):
                 raw_auth = b""
                 for key, value in scope.get("headers") or ():
                     if isinstance(key, bytes) and key.lower() == b"authorization":
@@ -103,6 +139,8 @@ def create_agui_app(
     auth_token: str | None = None,
     cors_origins: Sequence[str] | None = None,
     events_keepalive_seconds: float = 15.0,
+    web_dir: Path | None = None,
+    serve_web: bool = True,
 ) -> Any:
     """Create a Starlette ASGI app serving `runtime` with optional Bearer auth, CORS, and OTel."""
     shutdown_event = asyncio.Event()
@@ -376,22 +414,39 @@ def create_agui_app(
             await runtime.aclose()
             flush_telemetry()
 
+    routes: list[Any] = [
+        Route("/health", health, methods=["GET"]),
+        Route("/events", background_events_endpoint, methods=["GET"]),
+        Route("/ag-ui", agui_run, methods=["POST"]),
+        Route("/ask-user/{request_id}", answer_ask_user_endpoint, methods=["POST"]),
+        Route("/commands", run_command, methods=["POST"]),
+        Route("/reload", reload_plugins, methods=["POST"]),
+        Route("/sessions", list_sessions_endpoint, methods=["GET"]),
+        Route("/sessions/fork", fork_session_endpoint, methods=["POST"]),
+        Route("/sessions/{session_id}", delete_session_endpoint, methods=["DELETE"]),
+        Route("/sessions/{session_id}/resume", resume_session_endpoint, methods=["POST"]),
+        Route("/models", list_models_endpoint, methods=["GET"]),
+        Route("/model", switch_model_endpoint, methods=["POST"]),
+    ]
+
+    resolved_web_dir = _resolve_web_dir(web_dir) if serve_web else None
+    if resolved_web_dir is not None:
+        index_html = resolved_web_dir / "index.html"
+
+        async def web_index(_request: Request) -> FileResponse:
+            return FileResponse(index_html, media_type="text/html; charset=utf-8")
+
+        routes.append(Route("/", web_index, methods=["GET", "HEAD"]))
+        routes.append(Route("/index.html", web_index, methods=["GET", "HEAD"]))
+        assets_dir = resolved_web_dir / "assets"
+        if assets_dir.is_dir():
+            routes.append(
+                Mount("/assets", app=StaticFiles(directory=str(assets_dir)), name="web-assets")
+            )
+
     starlette_app = Starlette(
         lifespan=_lifespan,
-        routes=[
-            Route("/health", health, methods=["GET"]),
-            Route("/events", background_events_endpoint, methods=["GET"]),
-            Route("/ag-ui", agui_run, methods=["POST"]),
-            Route("/ask-user/{request_id}", answer_ask_user_endpoint, methods=["POST"]),
-            Route("/commands", run_command, methods=["POST"]),
-            Route("/reload", reload_plugins, methods=["POST"]),
-            Route("/sessions", list_sessions_endpoint, methods=["GET"]),
-            Route("/sessions/fork", fork_session_endpoint, methods=["POST"]),
-            Route("/sessions/{session_id}", delete_session_endpoint, methods=["DELETE"]),
-            Route("/sessions/{session_id}/resume", resume_session_endpoint, methods=["POST"]),
-            Route("/models", list_models_endpoint, methods=["GET"]),
-            Route("/model", switch_model_endpoint, methods=["POST"]),
-        ],
+        routes=routes,
     )
     app: Any = starlette_app
     resolved_origins = [o.strip() for o in (cors_origins or ()) if o.strip()]
@@ -400,6 +455,7 @@ def create_agui_app(
             app,
             token=auth_token,
             allow_cors_preflight=bool(resolved_origins),
+            allow_public_web_shell=resolved_web_dir is not None,
         )
     if resolved_origins:
         app = CORSMiddleware(
@@ -480,6 +536,7 @@ def serve_agui(
             runtime,
             auth_token=resolved_token,
             cors_origins=resolved_cors,
+            web_dir=settings.server.web_dir,
         )
 
         class _GracefulSSEServer(uvicorn.Server):

@@ -1033,6 +1033,15 @@ class AraRuntime:
                         await res
                 except Exception:
                     pass
+        # Cleanly close stateful subprocess-backed models (e.g. `claude:`, `google-ai:`)
+        # before event-loop shutdown so async generators never tear down cross-task.
+        for candidate in (self._model_override, getattr(self._agent, "model", None)):
+            aexit = getattr(candidate, "__aexit__", None)
+            if callable(aexit):
+                try:
+                    await aexit(None, None, None)
+                except Exception:
+                    pass
 
 
 def _resolve_context_window(model: Model | None, model_ref: str) -> int | None:

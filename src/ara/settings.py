@@ -213,6 +213,7 @@ class ServerSettings(_AraBaseSettings):
     port: int = 8000
     token: SecretStr | None = None
     cors_origins: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    web_dir: Path | None = None
 
     @field_validator("cors_origins", mode="before")
     @classmethod

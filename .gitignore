@@ -15,3 +15,7 @@ wheels/
 .agent-plan.db*
 .agent-steps.db*
 .ara-workbench.db*
+
+# Svelte 5 / Vite web frontend (`web/`)
+web/node_modules/
+web/dist/

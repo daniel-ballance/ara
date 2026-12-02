@@ -7,6 +7,7 @@ Guidance for coding agents working in this repository (`ara`).
 Ara is a minimal, YAML-driven Pydantic AI agent project built around a clean two-layer architecture:
 - **`ara-core` (`src/ara/core/`)** — UI-framework-free Pydantic AI + Harness runtime speaking **AG-UI 1.0** + **A2UI** custom events (`ara serve`), with portable Core Plugins (`.ara/plugins/`, `.ara/prompts/`, `ara.plugins` entry points).
 - **`ara-tui` (`src/ara/tui/`)** — Pi-inspired **Textual** TUI client speaking AG-UI 1.0 (in-process or via `--url`), with separate interface-only TUI Customizations (`.ara/tui/` renderers + `.ara/tui/themes/*.toml`).
+- **`ara-web` (`web/`)** — Svelte 5 + Vite + TypeScript AG-UI 1.0 + A2UI web client built to `web/dist/` and served automatically at `/` by `ara serve` (with desktop sidebar, mobile native `<dialog>` drawer, live streaming markdown, collapsible tool diffs, A2UI surfaces, Approvals/`AskUser`, and Bearer token auth).
 
 It prioritizes small, readable, well-commented modules serving as a reference for the Pydantic toolchain (`pydantic`, `pydantic-settings`, `pydantic-ai`, `pydantic-ai-harness`, `fastmcp`, `ag-ui-protocol`).
 

@@ -915,6 +915,7 @@ async def run_eval_suite(
     from ara.main import load_agent
 
     load_dotenv_into_environ()
+    os.environ["PYDANTIC_AI_NO_BANNER"] = "1"
     settings = get_settings()
     resolved_phoenix = phoenix_url or settings.telemetry.resolved_viewer_url or "http://127.0.0.1:6006"
 

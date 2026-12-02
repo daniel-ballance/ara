@@ -95,8 +95,10 @@ uv run ara --url http://127.0.0.1:8000/ag-ui --token "$ARA_SERVER_TOKEN"
 uv run ara run "Explain pyproject.toml"
 echo "Find TODOs" | uv run ara run -a review --json  # stream raw AG-UI 1.0 NDJSON events
 
-# Remote AG-UI 1.0 server (with optional Bearer auth & CORS)
+# Remote AG-UI 1.0 server + Web UI (`ara-web`)
+cd web && npm install && npm run build && cd ..      # build Svelte 5 static bundle into web/dist/
 uv run ara serve --host 127.0.0.1 --port 8000 --token "$ARA_SERVER_TOKEN"
+# Open http://127.0.0.1:8000/ in your browser (or run `cd web && npm run dev` for Vite HMR)
 
 # Sessions, logs, evals, agents, and providers
 uv run ara sessions [--all] [-q <query>]             # list or search saved sessions
@@ -158,6 +160,7 @@ Managed via `pydantic-settings` with precedence `env > .env > ./.ara.toml > ~/.c
 | `ARA_SERVER_HOST` / `ARA_SERVER_PORT` | `127.0.0.1` / `8000` | Default bind host and port for `ara serve` |
 | `ARA_SERVER_TOKEN` | `None` | Optional Bearer token protecting all `ara serve` routes *(prefer env var over `--token` CLI flag)* |
 | `ARA_SERVER_CORS_ORIGINS` | `[]` | Comma-separated (or JSON array) allowed CORS origins for `ara serve` |
+| `ARA_SERVER_WEB_DIR` | `web/dist` | Optional directory containing a built `ara-web` bundle (`index.html`) served at `/` |
 | `ARA_OTEL_ENABLED` | `None` | Tri-state OTel switch (`true`, `false`, or auto-enabled when `ARA_OTEL_ENDPOINT` is set) |
 | `ARA_OTEL_ENDPOINT` | `None` *(fallback: `http://127.0.0.1:6006`)* | OTLP HTTP base or `/v1/traces` endpoint (`OTEL_EXPORTER_OTLP_ENDPOINT`) |
 | `ARA_OTEL_PROJECT_NAME` | `ara` | Phoenix `openinference.project.name` (`PHOENIX_PROJECT_NAME`) |
