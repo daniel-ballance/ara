@@ -31,11 +31,11 @@ jobs:
         with:
           node-version: "22"
           cache: "npm"
-          cache-dependency-path: web/package-lock.json
+          cache-dependency-path: ara-web/package-lock.json
 
       - name: Install & verify ara-web (svelte-check + vitest + vite build)
         run: |
-          cd web
+          cd ara-web
           npm ci
           npm run check
           npm test

@@ -2,6 +2,16 @@ version = 1
 revision = 3
 requires-python = ">=3.15"
 
+[manifest]
+members = [
+    "ara-core",
+    "ara-mcp",
+    "ara-tui",
+]
+
+[manifest.dependency-groups]
+dev = [{ name = "pytest", specifier = ">=9.2.0" }]
+
 [[package]]
 name = "ag-ui-protocol"
 version = "1.0.0"
@@ -89,9 +99,9 @@ wheels = [
 ]
 
 [[package]]
-name = "ara"
+name = "ara-core"
 version = "0.1.0"
-source = { editable = "." }
+source = { editable = "ara-core" }
 dependencies = [
     { name = "ag-ui-protocol" },
     { name = "httpx2" },
@@ -103,7 +113,6 @@ dependencies = [
     { name = "pyyaml" },
     { name = "rich" },
     { name = "starlette" },
-    { name = "textual" },
     { name = "typer" },
     { name = "uvicorn" },
 ]
@@ -142,16 +151,11 @@ x = [
     { name = "openai" },
 ]
 
-[package.dev-dependencies]
-dev = [
-    { name = "pytest" },
-]
-
 [package.metadata]
 requires-dist = [
     { name = "ag-ui-protocol", specifier = ">=1.0.0" },
     { name = "agent-client-protocol", marker = "extra == 'google-ai'", specifier = ">=0.1.0" },
-    { name = "ara", extras = ["chatgpt", "x", "claude", "google-ai", "mcp", "telemetry"], marker = "extra == 'all'" },
+    { name = "ara-core", extras = ["chatgpt", "x", "claude", "google-ai", "mcp", "telemetry"], marker = "extra == 'all'", editable = "ara-core" },
     { name = "claude-agent-sdk", marker = "extra == 'claude'", specifier = ">=0.1.0" },
     { name = "fastmcp", marker = "extra == 'claude'", specifier = ">=2.0.0" },
     { name = "fastmcp", marker = "extra == 'google-ai'", specifier = ">=2.0.0" },
@@ -171,14 +175,44 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6.0.2" },
     { name = "rich", specifier = ">=15.0.0" },
     { name = "starlette", specifier = ">=1.0.0" },
-    { name = "textual", specifier = ">=8.2.0" },
     { name = "typer", specifier = ">=0.29.3" },
     { name = "uvicorn", specifier = ">=0.38.0" },
 ]
 provides-extras = ["chatgpt", "x", "claude", "google-ai", "mcp", "telemetry", "all"]
 
-[package.metadata.requires-dev]
-dev = [{ name = "pytest", specifier = ">=9.2.0" }]
+[[package]]
+name = "ara-mcp"
+version = "0.1.0"
+source = { editable = "ara-mcp" }
+dependencies = [
+    { name = "fastmcp", extra = ["events", "tasks"] },
+    { name = "pydantic" },
+    { name = "pydantic-settings" },
+    { name = "typer" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "fastmcp", extras = ["tasks", "events"], specifier = ">=4.0.0" },
+    { name = "pydantic", specifier = ">=2.14.4" },
+    { name = "pydantic-settings", specifier = ">=2.16.3" },
+    { name = "typer", specifier = ">=0.29.3" },
+]
+
+[[package]]
+name = "ara-tui"
+version = "0.1.0"
+source = { editable = "ara-tui" }
+dependencies = [
+    { name = "ara-core" },
+    { name = "textual" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "ara-core", editable = "ara-core" },
+    { name = "textual", specifier = ">=8.2.0" },
+]
 
 [[package]]
 name = "attrs"

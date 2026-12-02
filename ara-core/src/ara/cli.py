@@ -51,7 +51,14 @@ def _start_tui(
     continue_session: bool,
     resume: str | None,
 ) -> None:
-    from ara.tui.app import launch_tui
+    try:
+        from ara.tui.app import launch_tui
+    except ImportError:
+        console.print(
+            "[bold red]The `ara-tui` package is not installed.[/bold red]\n"
+            "Install it in this workspace with: [cyan]uv sync --all-packages[/cyan]"
+        )
+        raise typer.Exit(code=1) from None
 
     try:
         launch_tui(
@@ -77,7 +84,7 @@ def launch(
         typer.Option(
             "-a",
             "--agent",
-            help="Agent YAML name in src/ara/agents/ (defaults to ARA_AGENT / 'ara').",
+            help="Agent YAML name in ara-core/src/ara/agents/ (defaults to ARA_AGENT / 'ara').",
         ),
     ] = None,
     model: Annotated[
@@ -156,7 +163,7 @@ def run_tui(
         typer.Option(
             "-a",
             "--agent",
-            help="Agent YAML name in src/ara/agents/ (defaults to ARA_AGENT / 'ara').",
+            help="Agent YAML name in ara-core/src/ara/agents/ (defaults to ARA_AGENT / 'ara').",
         ),
     ] = None,
     model: Annotated[
@@ -238,7 +245,7 @@ def run_prompt(
         typer.Option(
             "-a",
             "--agent",
-            help="Agent YAML name in src/ara/agents/ (defaults to ARA_AGENT / 'ara').",
+            help="Agent YAML name in ara-core/src/ara/agents/ (defaults to ARA_AGENT / 'ara').",
         ),
     ] = None,
     model: Annotated[
@@ -320,7 +327,7 @@ def serve_core(
         typer.Option(
             "-a",
             "--agent",
-            help="Agent YAML name in src/ara/agents/ (defaults to ARA_AGENT / 'ara').",
+            help="Agent YAML name in ara-core/src/ara/agents/ (defaults to ARA_AGENT / 'ara').",
         ),
     ] = None,
     model: Annotated[
@@ -740,7 +747,7 @@ def show_logs(
 
 @app.command("list")
 def list_agents() -> None:
-    """List available agent YAML specs in src/ara/agents/."""
+    """List available agent YAML specs in ara-core/src/ara/agents/."""
     table = Table(title="Available Ara Agents")
     table.add_column("Name", style="bold cyan")
     table.add_column("Description")

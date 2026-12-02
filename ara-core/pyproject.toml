@@ -1,0 +1,66 @@
+[project]
+name = "ara-core"
+version = "0.1.0"
+description = "UI-framework-free Pydantic AI + Harness AG-UI 1.0 runtime, server, providers, and CLI."
+requires-python = ">=3.15"
+dependencies = [
+    "ag-ui-protocol>=1.0.0",
+    "httpx2>=2.0.0",
+    "pydantic>=2.14.4",
+    "pydantic-ai-harness[cdp-browser,code-mode,coder,prompt-injection-defender,researcher,skills]>=0.77.0",
+    "pydantic-ai-slim[ag-ui,anthropic,google,mcp,openai]>=2.77.0",
+    "pydantic-settings>=2.16.3",
+    "python-dotenv>=1.2.0",
+    "pyyaml>=6.0.2",
+    "rich>=15.0.0",
+    "starlette>=1.0.0",
+    "typer>=0.29.3",
+    "uvicorn>=0.38.0",
+]
+
+# Split optional dependencies by provider/MCP/telemetry extra so each backend only installs what it needs:
+#   uv sync --all-packages --extra chatgpt
+#   uv sync --all-packages --extra x
+#   uv sync --all-packages --extra claude
+#   uv sync --all-packages --extra google-ai
+#   uv sync --all-packages --extra mcp
+#   uv sync --all-packages --extra telemetry
+#   uv sync --all-packages --all-extras
+[project.optional-dependencies]
+chatgpt = [
+    "keyring>=25.0.0",
+    "openai>=3.0.0",
+]
+x = [
+    "keyring>=25.0.0",
+    "openai>=3.0.0",
+]
+claude = [
+    "claude-agent-sdk>=0.1.0",
+    "fastmcp>=2.0.0",
+]
+google-ai = [
+    "agent-client-protocol>=0.1.0",
+    "fastmcp>=2.0.0",
+]
+mcp = [
+    "fastmcp[tasks,events]>=4.0.0",
+]
+telemetry = [
+    "opentelemetry-exporter-otlp-proto-http>=1.38.0",
+    "opentelemetry-sdk>=1.38.0",
+]
+all = [
+    "ara-core[chatgpt,x,claude,google-ai,mcp,telemetry]",
+]
+
+[project.scripts]
+ara = "ara.cli:app"
+
+[build-system]
+requires = ["uv_build>=0.11.0,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "ara"
+namespace = true

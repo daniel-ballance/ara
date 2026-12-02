@@ -9,7 +9,7 @@ zero Ara-specific hacks so they work identically with:
 
 Optional client/host shims that light up bleeding-edge extensions (SEP-3415
 Events push wakeups, `ctx.elicit` -> Pax UI, MCP Skills, Resources/Prompts)
-live strictly quarantined under `src/ara/_shims/mcp/`.
+live strictly quarantined under `ara-core/src/ara/_shims/mcp/`.
 """
 
 from __future__ import annotations

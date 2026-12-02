@@ -1,6 +1,6 @@
 """YAML-driven Pydantic AI agent loader.
 
-Loads declarative specs from `src/ara/agents/*.yaml` (used by `ara`, `ara serve`,
+Loads declarative specs from `ara-core/src/ara/agents/*.yaml` (used by `ara`, `ara serve`,
 and programmatic callers).
 
 Launch with Ara's CLI:

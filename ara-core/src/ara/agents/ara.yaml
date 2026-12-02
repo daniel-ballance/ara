@@ -18,7 +18,7 @@ instructions: |
 
 # Capabilities come from two sources:
 #   - Core (`pydantic_ai.capabilities`): auto-registered (SetToolMetadata, Caching, ToolSearch, RetryOnModelErrors, RaiseContentFilterError, WebSearch, WebFetch, NativeCompaction, Citations, Instrumentation, IncludeToolReturnSchemas, ModelFallback, FileUnderstanding).
-#   - Harness (`pydantic_ai_harness`): resolved dynamically by `main.py` (with quarantined YAML adapters in `src/ara/_shims/main/`).
+#   - Harness (`pydantic_ai_harness`): resolved dynamically by `main.py` (with quarantined YAML adapters in `ara-core/src/ara/_shims/main/`).
 # Workspace-backed capabilities (FileSystem, Shell, RepoContext, Skills) use the
 # `LocalWorkspace` attached by `ara-core` for your launch directory.
 capabilities:

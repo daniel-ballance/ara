@@ -16,6 +16,6 @@ wheels/
 .agent-steps.db*
 .ara-workbench.db*
 
-# Svelte 5 / Vite web frontend (`web/`)
-web/node_modules/
-web/dist/
+# Svelte 5 / Vite web frontend (`ara-web/`)
+ara-web/node_modules/
+ara-web/dist/

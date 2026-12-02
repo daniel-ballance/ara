@@ -190,7 +190,9 @@ def _resolve_web_dir(explicit: Path | None = None) -> Path | None:
     if explicit is not None:
         candidates.append(explicit.expanduser().resolve())
     else:
-        candidates.append(Path(__file__).resolve().parents[3] / "web" / "dist")
+        resolved = Path(__file__).resolve()
+        if len(resolved.parents) > 4:
+            candidates.append(resolved.parents[4] / "ara-web" / "dist")
     for candidate in candidates:
         if (candidate / "index.html").is_file():
             return candidate

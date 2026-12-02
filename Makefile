@@ -13,8 +13,8 @@ TOKEN ?=
 MODE ?=
 PYTEST_ARGS ?=
 
-WEB_SOURCES := $(shell find web/src -type f 2>/dev/null) \
-	web/index.html web/package.json web/svelte.config.js web/tsconfig.json web/vite.config.ts
+WEB_SOURCES := $(shell find ara-web/src -type f 2>/dev/null) \
+	ara-web/index.html ara-web/package.json ara-web/svelte.config.js ara-web/tsconfig.json ara-web/vite.config.ts
 
 ARA_COMMON_FLAGS := \
 	$(if $(AGENT),--agent "$(AGENT)") \
@@ -37,49 +37,49 @@ help: ## Show this help message
 		END { printf "\n\033[2mOverrides: AGENT=py MODEL=chatgpt:gpt-6.1-terra HOST=0.0.0.0 PORT=8000 TOKEN=... MODE=auto EXTRAS=all\033[0m\n\n" }' $(MAKEFILE_LIST)
 
 ##@ Setup & Build
-setup: sync web-install web-build ## Full setup after clone/pull (Python deps + web UI build)
+setup: sync web-install web-build ## Full setup after clone/pull (Python workspace + web UI build)
 
-sync: ## Sync Python environment with uv (override via EXTRAS=...)
+sync: ## Sync Python workspace with uv (override via EXTRAS=...)
 	$(UV) sync --extra $(EXTRAS)
 
-web/node_modules/.package-lock.json: web/package-lock.json
-	(cd web && $(NPM) ci)
+ara-web/node_modules/.package-lock.json: ara-web/package-lock.json
+	(cd ara-web && $(NPM) ci)
 	@touch $@
 
-web/dist/index.html: web/node_modules/.package-lock.json $(WEB_SOURCES)
-	(cd web && $(NPM) run build)
+ara-web/dist/index.html: ara-web/node_modules/.package-lock.json $(WEB_SOURCES)
+	(cd ara-web && $(NPM) run build)
 
 web-install: ## Install ara-web npm dependencies
-	@if [ -f web/package-lock.json ]; then \
-		(cd web && $(NPM) ci); \
+	@if [ -f ara-web/package-lock.json ]; then \
+		(cd ara-web && $(NPM) ci); \
 	else \
-		(cd web && $(NPM) install); \
+		(cd ara-web && $(NPM) install); \
 	fi
 
-web-build: web/node_modules/.package-lock.json ## Force-build Svelte 5 ara-web bundle into web/dist/
-	(cd web && $(NPM) run build)
+web-build: ara-web/node_modules/.package-lock.json ## Force-build Svelte 5 ara-web bundle into ara-web/dist/
+	(cd ara-web && $(NPM) run build)
 
-web-check: web/node_modules/.package-lock.json ## Type-check ara-web with svelte-check
-	(cd web && $(NPM) run check)
+web-check: ara-web/node_modules/.package-lock.json ## Type-check ara-web with svelte-check
+	(cd ara-web && $(NPM) run check)
 
-web-test: web/node_modules/.package-lock.json ## Run ara-web vitest unit tests
-	(cd web && $(NPM) test)
+web-test: ara-web/node_modules/.package-lock.json ## Run ara-web vitest unit tests
+	(cd ara-web && $(NPM) test)
 
 ##@ Run & Develop
-web: web/dist/index.html ## Auto-rebuild web UI if sources changed, then start ara serve
+web: ara-web/dist/index.html ## Auto-rebuild web UI if sources changed, then start ara serve
 	@echo "Serving Ara Web UI at http://$(HOST):$(PORT)/"
 	$(UV) run ara serve $(ARA_SERVE_FLAGS)
 
-serve: ## Start ara serve directly without checking/rebuilding web/dist/
+serve: ## Start ara serve directly without checking/rebuilding ara-web/dist/
 	$(UV) run ara serve $(ARA_SERVE_FLAGS)
 
-dev: web/node_modules/.package-lock.json ## Run ara serve + Vite HMR dev server (http://localhost:5173)
+dev: ara-web/node_modules/.package-lock.json ## Run ara serve + Vite HMR dev server (http://localhost:5173)
 	@set -euo pipefail; \
 	$(UV) run ara serve $(ARA_SERVE_FLAGS) & \
 	SERVER_PID=$$!; \
 	trap 'kill $$SERVER_PID 2>/dev/null || true; wait $$SERVER_PID 2>/dev/null || true' EXIT INT TERM; \
 	echo "Backend: http://$(HOST):$(PORT) | Vite HMR: http://localhost:5173"; \
-	(cd web && ARA_BACKEND_URL="http://$(HOST):$(PORT)" $(NPM) run dev)
+	(cd ara-web && ARA_BACKEND_URL="http://$(HOST):$(PORT)" $(NPM) run dev)
 
 tui: ## Launch Ara's Textual TUI
 	$(UV) run ara $(ARA_COMMON_FLAGS)
@@ -91,14 +91,14 @@ list: ## List available YAML agent specs
 	$(UV) run ara list
 
 ##@ Verify & Maintenance
-test: ## Run pytest suite (override via PYTEST_ARGS="-k ...")
+test: ## Run pytest suite across all workspace packages (override via PYTEST_ARGS="-k ...")
 	$(UV) run pytest $(PYTEST_ARGS)
 
 check: web-check web-test web-build test ## Run full verification (svelte-check, vitest, web build, pytest, git diff)
 	git diff --check
 
 shims: ## Audit quarantined and co-located upstream shims
-	rg "SHIM\(" src/
+	rg "SHIM\(" ara-core/src/ ara-tui/src/ ara-mcp/src/
 
 clean: ## Remove generated web build and cache artifacts
-	rm -rf web/dist .pytest_cache
+	rm -rf ara-web/dist .pytest_cache

@@ -1,0 +1,17 @@
+[project]
+name = "ara-tui"
+version = "0.1.0"
+description = "Pi-inspired Textual AG-UI 1.0 TUI client for Ara."
+requires-python = ">=3.15"
+dependencies = [
+    "ara-core",
+    "textual>=8.2.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.11.0,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "ara.tui"
+namespace = true

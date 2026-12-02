@@ -3,8 +3,8 @@
 Ara enforces one clean architectural line: **`ara-core` speaks protocol; interfaces render protocol.**
 
 ```text
-  ara-core (src/ara/core/)                   Interfaces (src/ara/tui/, future ara-web, …)
-  ────────────────────────────               ────────────────────────────────────────────
+  ara-core (ara-core/src/ara/core/)          Interfaces (ara-tui/, ara-web/, …)
+  ────────────────────────────────           ──────────────────────────────────
   • Pydantic AI Agent + Harness              • Consume AG-UI 1.0 (in-process or HTTP SSE)
   • Core Plugins (.ara/plugins/*.py)         • Render A2UI surfaces natively
   • Prompt Templates (.ara/prompts/*.md)     • Render structured StatusChips in footer/bar

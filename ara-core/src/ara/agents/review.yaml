@@ -1,6 +1,6 @@
 # Strict read-only code review agent expressed through Pydantic AI + Code Mode.
 #
-# Launch with: `uv run ara -a review` (or `uv run ara run -a review "Review src/ara/"`).
+# Launch with: `uv run ara -a review` (or `uv run ara run -a review "Review ara-core/src/ara/"`).
 # Hard read-only guarantee: omits `Shell` completely and configures `FileSystem`
 # with `read_only: true` and strictly read-only tools.
 name: review

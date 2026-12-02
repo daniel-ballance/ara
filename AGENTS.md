@@ -4,63 +4,69 @@ Guidance for coding agents working in this repository (`ara`).
 
 ## Overview
 
-Ara is a minimal, YAML-driven Pydantic AI agent project built around a clean two-layer architecture:
-- **`ara-core` (`src/ara/core/`)** — UI-framework-free Pydantic AI + Harness runtime speaking **AG-UI 1.0** + **A2UI** custom events (`ara serve`), with portable Core Plugins (`.ara/plugins/`, `.ara/prompts/`, `ara.plugins` entry points).
-- **`ara-tui` (`src/ara/tui/`)** — Pi-inspired **Textual** TUI client speaking AG-UI 1.0 (in-process or via `--url`), with separate interface-only TUI Customizations (`.ara/tui/` renderers + `.ara/tui/themes/*.toml`).
-- **`ara-web` (`web/`)** — Svelte 5 + Vite + TypeScript AG-UI 1.0 + A2UI web client built to `web/dist/` and served automatically at `/` by `ara serve` (with desktop sidebar, mobile native `<dialog>` drawer, live streaming markdown, collapsible tool diffs, A2UI surfaces, Approvals/`AskUser`, and Bearer token auth).
+Ara is a minimal, YAML-driven Pydantic AI agent project organized as a flat polyglot monorepo around a virtual `uv` workspace root (`pyproject.toml`, not a Python package itself) and four peer top-level components:
+- **`ara-core` (`ara-core/`)** — UI-framework-free Pydantic AI + Harness runtime speaking **AG-UI 1.0** + **A2UI** custom events (`ara serve`, `ara run`, CLI, providers, agents, shims), with portable Core Plugins (`.ara/plugins/`, `.ara/prompts/`, `ara.plugins` entry points) and **no `textual` dependency**.
+- **`ara-tui` (`ara-tui/`)** — Pi-inspired **Textual** TUI client speaking AG-UI 1.0 (in-process or via `--url`), with separate interface-only TUI Customizations (`.ara/tui/` renderers + `.ara/tui/themes/*.toml`).
+- **`ara-web` (`ara-web/`)** — Svelte 5 + Vite + TypeScript AG-UI 1.0 + A2UI web client built to `ara-web/dist/` and served automatically at `/` by `ara serve` (with desktop sidebar, mobile native `<dialog>` drawer, live streaming markdown, collapsible tool diffs, A2UI surfaces, Approvals/`AskUser`, and Bearer token auth).
+- **`ara-mcp` (`ara-mcp/`)** — Pure, portable FastMCP 4 (MCP 2.0 `2026-07-28`) reference servers with **zero `ara-core` dependency and zero Ara shims**.
+
+The three Python workspace members share the PEP 420 `ara.*` import namespace (`ara.core`, `ara.tui`, `ara.mcp`) via `uv_build` (`namespace = true`), keeping every component's dependencies isolated while preserving clean `ara.*` imports.
 
 It prioritizes small, readable, well-commented modules serving as a reference for the Pydantic toolchain (`pydantic`, `pydantic-settings`, `pydantic-ai`, `pydantic-ai-harness`, `fastmcp`, `ag-ui-protocol`).
 
 ## Tech Stack & Environment
 
 - **Python 3.15+** — PEP 810 `lazy import` / `lazy from ... import ...` is enabled and used to keep CLI startup fast and optional provider extras isolated.
-- **Package manager / build backend:** `uv` + `uv_build` (`src/` layout).
-- **CLI:** `typer` + `rich` (`ara = "ara.cli:app"`, `ara-mcp-workbench = "ara.mcp.workbench:main"` in `pyproject.toml`).
-- **Config:** `pydantic-settings` in `src/ara/settings.py` (never scatter raw `os.getenv("ARA_...")` calls).
-- **Optional dependencies:** Provider-, MCP-, and telemetry-specific packages belong in `[project.optional-dependencies]` (`chatgpt`, `x`, `claude`, `google-ai`, `mcp`, `telemetry`, `all`), not in core `dependencies`.
+- **Package manager / build backend:** Virtual `uv` workspace at repo root + `uv_build` (`namespace = true`, `src/` layout) per Python package (`ara-core`, `ara-tui`, `ara-mcp`).
+- **CLI:** `typer` + `rich` (`ara = "ara.cli:app"` in `ara-core/pyproject.toml`, `ara-mcp-workbench = "ara.mcp.workbench:main"` in `ara-mcp/pyproject.toml`).
+- **Config:** `pydantic-settings` in `ara-core/src/ara/settings.py` (never scatter raw `os.getenv("ARA_...")` calls).
+- **Optional dependencies:** Provider-, MCP-, and telemetry-specific packages belong in `[project.optional-dependencies]` of `ara-core/pyproject.toml` (`chatgpt`, `x`, `claude`, `google-ai`, `mcp`, `telemetry`, `all`), not in core `dependencies`.
 
 ## Repository Layout
 
-- `src/ara/agents/` — Declarative YAML specs:
-  - `ara.yaml` — Kitchen-sink experimental agent (`FileSystem`, `Shell`, `CodeMode`, `FallbackCompaction`, `RepoContext`, `Skills`, `SubAgents`, `DynamicWorkflow`, etc.).
-  - `py.yaml` — Minimal Pi-inspired coding agent (`read_file`, `write_file`, `edit_file`, `shell` via `CodeMode`).
-  - `review.yaml` — Strict hard read-only code review agent (omits `Shell`, `FileSystem(read_only=True)`).
-- `src/ara/main.py` — Dynamic YAML loader (`load_agent`) resolving Harness capabilities on demand from `AgentSpec` via `ara._shims.main`.
-- `src/ara/settings.py` — Typed `AraSettings`, `ServerSettings`, `TuiSettings`, `TelemetrySettings`, and per-provider settings (`ChatGPTProviderSettings`, `XProviderSettings`, `ClaudeProviderSettings`, `GoogleAIProviderSettings`) via `pydantic-settings` with layered TOML config (`~/.config/ara/config.toml` + `.ara.toml`), `.env`, and env vars.
-- `src/ara/telemetry.py` — UI-free unified structured JSONL logging (`0600` rotating, pre-fan-out secret redaction) and OpenTelemetry (+ Pydantic AI GenAI semconv v6) tracing, metrics, logs, and pure ASGI `OTelASGIMiddleware`.
-- `src/ara/cli.py` — Typer + Rich CLI (`ara` / `ara tui`, `ara run`, `ara serve`, `ara sessions [show|fork|delete]`, `ara logs`, `ara eval`, `ara list`, `ara providers`, `ara login`).
-- `src/ara/core/` — 100% UI-framework-free AG-UI 1.0 runtime (never imports `textual`):
-  - `session.py` — `AraRuntime`, `AraAGUIAdapter`, `AraAGUIEventStream`, `build_resume_entries`.
-  - `sessions.py` — Atomic JSONL session persistence (`SessionStore`, `SessionSummary`, `sanitize_resumed_messages`, `fork`).
-  - `headless.py` — UI-free streaming runner for `ara run` (plain text or `--json` AG-UI NDJSON).
-  - `mcp_plugin.py` — Portable Core Plugin (`AraMCPPlugin`) for `.mcp.json` / MCP 2.0 servers (`/mcp`).
-  - `evals.py` — Isolated coding-agent evaluation harness (`ara eval`) + Arize Phoenix datasets/experiments/annotations publisher.
-  - `server.py` — Starlette AG-UI 1.0 HTTP SSE server (`POST /ag-ui`, `GET /health`, `GET /events`, `POST /ask-user/{id}`, `POST /commands`, `POST /reload`, `/sessions*`, `/threads*`, `/projects*`, `/p/{project_id}/*`, `/fs/dirs`, `/models`, `/model`, optional Bearer auth & CORS, `serve_agui`).
-  - `projects.py` — Persistent multi-project registry (`~/.config/ara/projects.json`, atomic `0600`) + built-in Scratch ("not a project") workspace (`~/.config/ara/scratch/`, `py.yaml`) + directory browser.
-  - `hub.py` — Option B Multi-Project Hub (`ProjectHub`) serving the primary workspace in-process and lazily spawning isolated child `ara serve --no-web --no-hub` workers per registered project & Scratch, reverse-proxied SSE-safely at `/p/{project_id}/*` via `httpx2`.
-  - `a2ui.py` — `StatusChip`, `A2UISnapshotEvent`, `A2UIDeltaEvent`, `StatusChipsEvent`, `A2UICapability`, and emit/patch helpers.
-  - `plugins.py` — Portable Core Plugin contract (`AraPlugin`, `SlashCommand`, `PluginContext`, `PromptTemplate`, `PluginRegistry` with hot-reload).
-- `src/ara/tui/` — Pi-inspired Textual AG-UI 1.0 TUI client:
+- `pyproject.toml` — Virtual `uv` workspace root (`members = ["ara-core", "ara-tui", "ara-mcp"]`), dev `pytest` group, and unified `testpaths`.
+- `ara-core/` — UI-framework-free Python runtime, server, CLI, providers, agents, shims, and tests (`ara-core/tests/`):
+  - `ara-core/src/ara/agents/` — Declarative YAML specs:
+    - `ara.yaml` — Kitchen-sink experimental agent (`FileSystem`, `Shell`, `CodeMode`, `FallbackCompaction`, `RepoContext`, `Skills`, `SubAgents`, `DynamicWorkflow`, etc.).
+    - `py.yaml` — Minimal Pi-inspired coding agent (`read_file`, `write_file`, `edit_file`, `shell` via `CodeMode`).
+    - `review.yaml` — Strict hard read-only code review agent (omits `Shell`, `FileSystem(read_only=True)`).
+  - `ara-core/src/ara/main.py` — Dynamic YAML loader (`load_agent`) resolving Harness capabilities on demand from `AgentSpec` via `ara._shims.main`.
+  - `ara-core/src/ara/settings.py` — Typed `AraSettings`, `ServerSettings`, `TuiSettings`, `TelemetrySettings`, and per-provider settings (`ChatGPTProviderSettings`, `XProviderSettings`, `ClaudeProviderSettings`, `GoogleAIProviderSettings`) via `pydantic-settings` with layered TOML config (`~/.config/ara/config.toml` + `.ara.toml`), `.env`, and env vars.
+  - `ara-core/src/ara/telemetry.py` — UI-free unified structured JSONL logging (`0600` rotating, pre-fan-out secret redaction) and OpenTelemetry (+ Pydantic AI GenAI semconv v6) tracing, metrics, logs, and pure ASGI `OTelASGIMiddleware`.
+  - `ara-core/src/ara/cli.py` — Typer + Rich CLI (`ara` / `ara tui`, `ara run`, `ara serve`, `ara sessions [show|fork|delete]`, `ara logs`, `ara eval`, `ara list`, `ara providers`, `ara login`).
+  - `ara-core/src/ara/core/` — 100% UI-framework-free AG-UI 1.0 runtime (never imports `textual`):
+    - `session.py` — `AraRuntime`, `AraAGUIAdapter`, `AraAGUIEventStream`, `build_resume_entries`.
+    - `sessions.py` — Atomic JSONL session persistence (`SessionStore`, `SessionSummary`, `sanitize_resumed_messages`, `fork`).
+    - `headless.py` — UI-free streaming runner for `ara run` (plain text or `--json` AG-UI NDJSON).
+    - `mcp_plugin.py` — Portable Core Plugin (`AraMCPPlugin`) for `.mcp.json` / MCP 2.0 servers (`/mcp`).
+    - `evals.py` — Isolated coding-agent evaluation harness (`ara eval`) + Arize Phoenix datasets/experiments/annotations publisher.
+    - `server.py` — Starlette AG-UI 1.0 HTTP SSE server (`POST /ag-ui`, `GET /health`, `GET /events`, `POST /ask-user/{id}`, `POST /commands`, `POST /reload`, `/sessions*`, `/threads*`, `/projects*`, `/p/{project_id}/*`, `/fs/dirs`, `/models`, `/model`, optional Bearer auth & CORS, `serve_agui`).
+    - `projects.py` — Persistent multi-project registry (`~/.config/ara/projects.json`, atomic `0600`) + built-in Scratch ("not a project") workspace (`~/.config/ara/scratch/`, `py.yaml`) + directory browser.
+    - `hub.py` — Option B Multi-Project Hub (`ProjectHub`) serving the primary workspace in-process and lazily spawning isolated child `ara serve --no-web --no-hub` workers per registered project & Scratch, reverse-proxied SSE-safely at `/p/{project_id}/*` via `httpx2`.
+    - `a2ui.py` — `StatusChip`, `A2UISnapshotEvent`, `A2UIDeltaEvent`, `StatusChipsEvent`, `A2UICapability`, and emit/patch helpers.
+    - `plugins.py` — Portable Core Plugin contract (`AraPlugin`, `SlashCommand`, `PluginContext`, `PromptTemplate`, `PluginRegistry` with hot-reload).
+  - `ara-core/src/ara/_shims/` — Quarantined compatibility shims isolated one module per upstream gap so they can be audited or deleted (`git rm`) when upstream catches up:
+    - `main/` — Harness/Core YAML-spec adapters (`_artifact_scanner.py`, `_models.py`, `_spec.py`, `cdp_browser.py`, `code_mode.py`, `compact_on_request.py`, `conversation_search.py`, `dynamic_workflow.py`, `fallback_compaction.py`, `memory.py`, `model_spec.py`, `repair_tool_arguments.py`, `skills.py`, `sub_agents.py`) behind `resolve_capability_type()` and `build_agent_from_spec()`.
+    - `mcp/` — MCP 2.0 client/host shims (`events.py` SEP-3415 push subscriber + zero-poll `MCPTaskEventBridge` in `wait` & `fire_and_wake` modes, `elicitation.py` `ctx.elicit` -> `AskUser`, `skills.py` `MCPSkillsCapability`, `resources_prompts.py` `MCPResourcesAndPromptsCapability`).
+  - `ara-core/src/ara/providers/`
+    - `__init__.py` — Lazy provider registry (`resolve_model`, `discover_provider_models`, `check_provider_status`, `signed_in_providers`, `login_provider`), `genai-prices` `lookup_context_window()`.
+    - `_common.py` — Shared stdlib + core `pydantic_ai` helpers (`ToolResultPayload`, `serialize_tool_return()`, message/history flattening for stateful agentic backends) with zero optional-extra imports.
+    - `_http.py` — Shared `httpx2` client factory (`create_async_http_client`, `managed_async_http_client`) imported lazily by HTTP-backed providers.
+    - `_storage.py` — `JsonCredentialStore` (OS keyring with `0600` JSON fallback under `~/.config/ara/`, backed by `pydantic` `TypeAdapter` / `pydantic_core`).
+    - `_mcp_bridge.py` — Reusable in-process localhost FastMCP Streamable HTTP bridge with per-session Bearer auth and queue-suspended `asyncio.Future` tool handoff.
+    - `chatgpt/` — `OpenAICodexProvider` / `OpenAICodexModel` branded as `chatgpt:` (falls back to `~/.codex/auth.json`).
+    - `x/` — RFC 8628 Device Code OAuth (`auth.x.ai`) + `OAuthCredentialsProvider` + `OpenAIResponsesModel` (`api.x.ai/v1`).
+    - `claude/` — `claude-agent-sdk` driving stripped-down Claude Code (`tools=[]`, `setting_sources=[]`, `strict_mcp_config=True`) over `FastMCPToolBridge`.
+    - `google_ai/` — `agent-client-protocol` driving stripped-down `agy acp --stdio --include-default-customizations=false` over `FastMCPToolBridge`.
+- `ara-tui/` — Pi-inspired Textual AG-UI 1.0 TUI client (`ara-tui/src/ara/tui/` + `ara-tui/tests/`):
   - `app.py`, `theme.tcss`, `models.py`, `state.py`, `transport.py`, `customizations.py`, and `widgets/{blocks,a2ui,composer,footer,interrupts,pickers}.py`.
-- `src/ara/mcp/` — Pure, portable FastMCP 4 (MCP 2.0 `2026-07-28`) reference servers with **zero Ara shims**:
+- `ara-web/` — Svelte 5 + Vite + TypeScript AG-UI 1.0 + A2UI web client (`ara-web/src/`, built to `ara-web/dist/`).
+- `ara-mcp/` — Pure, portable FastMCP 4 (MCP 2.0 `2026-07-28`) reference servers with **zero `ara-core` deps and zero Ara shims** (`ara-mcp/src/ara/mcp/` + `ara-mcp/tests/`):
   - `workbench.py` — SQLite-backed workspace notes & durable background job server (`ara-mcp-workbench`, stdio + Streamable HTTP) demonstrating typed Pydantic `outputSchema`, `ToolAnnotations`, `TasksExtension` (SEP-2663) + `EventsExtension` (SEP-3415 push completion), `ctx.elicit()`, `SkillCatalogProvider` (`io.modelcontextprotocol/skills`), resources/templates, and prompts.
-- `src/ara/_shims/` — Quarantined compatibility shims isolated one module per upstream gap so they can be audited or deleted (`git rm`) when upstream catches up:
-  - `main/` — Harness/Core YAML-spec adapters (`_artifact_scanner.py`, `_models.py`, `_spec.py`, `cdp_browser.py`, `code_mode.py`, `compact_on_request.py`, `conversation_search.py`, `dynamic_workflow.py`, `fallback_compaction.py`, `memory.py`, `model_spec.py`, `repair_tool_arguments.py`, `skills.py`, `sub_agents.py`) behind `resolve_capability_type()` and `build_agent_from_spec()`.
-  - `mcp/` — MCP 2.0 client/host shims (`events.py` SEP-3415 push subscriber + zero-poll `MCPTaskEventBridge` in `wait` & `fire_and_wake` modes, `elicitation.py` `ctx.elicit` -> `AskUser`, `skills.py` `MCPSkillsCapability`, `resources_prompts.py` `MCPResourcesAndPromptsCapability`).
-- `src/ara/providers/`
-  - `__init__.py` — Lazy provider registry (`resolve_model`, `discover_provider_models`, `check_provider_status`, `signed_in_providers`, `login_provider`), `genai-prices` `lookup_context_window()`.
-  - `_common.py` — Shared stdlib + core `pydantic_ai` helpers (`ToolResultPayload`, `serialize_tool_return()`, message/history flattening for stateful agentic backends) with zero optional-extra imports.
-  - `_http.py` — Shared `httpx2` client factory (`create_async_http_client`, `managed_async_http_client`) imported lazily by HTTP-backed providers.
-  - `_storage.py` — `JsonCredentialStore` (OS keyring with `0600` JSON fallback under `~/.config/ara/`, backed by `pydantic` `TypeAdapter` / `pydantic_core`).
-  - `_mcp_bridge.py` — Reusable in-process localhost FastMCP Streamable HTTP bridge with per-session Bearer auth and queue-suspended `asyncio.Future` tool handoff.
-  - `chatgpt/` — `OpenAICodexProvider` / `OpenAICodexModel` branded as `chatgpt:` (falls back to `~/.codex/auth.json`).
-  - `x/` — RFC 8628 Device Code OAuth (`auth.x.ai`) + `OAuthCredentialsProvider` + `OpenAIResponsesModel` (`api.x.ai/v1`).
-  - `claude/` — `claude-agent-sdk` driving stripped-down Claude Code (`tools=[]`, `setting_sources=[]`, `strict_mcp_config=True`) over `FastMCPToolBridge`.
-  - `google_ai/` — `agent-client-protocol` driving stripped-down `agy acp --stdio --include-default-customizations=false` over `FastMCPToolBridge`.
 
 ## Important Invariants
 
-1. **Keep `ara.core` UI-framework-free:** Never import `textual` (or any UI toolkit) from `src/ara/core/`. All runtime ↔ UI communication goes over AG-UI 1.0 events (`ara.core.session` / `ara.core.a2ui` / `ara.core.server`).
+1. **Keep `ara-core` UI-framework-free:** Never add `textual` to `ara-core/pyproject.toml` or import `textual` (or any UI toolkit) from `ara-core/src/ara/core/`. All runtime ↔ UI communication goes over AG-UI 1.0 events (`ara.core.session` / `ara.core.a2ui` / `ara.core.server`).
 2. **Keep subscription and API-key providers strictly separated:**
    - Custom provider `name` / `Model.system` must remain `chatgpt`, `x`, `claude`, `google-ai` so telemetry/reporting never mixes with `openai`, `xai`, `anthropic`, `google`.
    - `claude` unconditionally masks `ANTHROPIC_API_KEY=""` and `ANTHROPIC_AUTH_TOKEN=""` via `sdk_env()` (because `claude-agent-sdk` merges `options.env` on top of `os.environ`); `google-ai` unconditionally strips `GEMINI_API_KEY`/`GOOGLE_API_KEY` from `agy acp` subprocesses. Neither touches the parent process env, so `anthropic:`, `google:`, `openai:`, and `xai:` still read API keys normally.
@@ -78,18 +84,18 @@ It prioritizes small, readable, well-commented modules serving as a reference fo
 6. **Sanctioned protocols only:**
    - Never spoof client identity/fingerprint headers to bypass server-side checks.
 7. **Quarantine and tag shims consistently (and keep MCP servers shim-free):**
-   - Place standalone Harness/Core/MCP compatibility adapters in `src/ara/_shims/main/` or `src/ara/_shims/mcp/` (one module per upstream gap).
-   - Keep MCP servers in `src/ara/mcp/` 100% pure, portable MCP 2.0 / FastMCP 4 with zero Ara shims; all client/host extension bridges live in `src/ara/_shims/mcp/`.
-   - Keep small, provider-local workarounds co-located with their provider and tag every shim (in `_shims/` or co-located) with `SHIM(<upstream>):` + `Remove when:` so `rg "SHIM\(" src/` always gives a live index during dependency upgrades.
+   - Place standalone Harness/Core/MCP compatibility adapters in `ara-core/src/ara/_shims/main/` or `ara-core/src/ara/_shims/mcp/` (one module per upstream gap).
+   - Keep MCP servers in `ara-mcp/src/ara/mcp/` 100% pure, portable MCP 2.0 / FastMCP 4 with zero `ara-core` deps or Ara shims; all client/host extension bridges live in `ara-core/src/ara/_shims/mcp/`.
+   - Keep small, provider-local workarounds co-located with their provider and tag every shim (in `_shims/` or co-located) with `SHIM(<upstream>):` + `Remove when:` so `rg "SHIM\(" ara-core/src/ ara-tui/src/ ara-mcp/src/` always gives a live index during dependency upgrades.
 8. **Library standardization:**
    - **CLI:** `typer` + `rich` (no `argparse`; don't use `pydantic-settings`'s `CliApp`).
    - **HTTP:** `httpx2` via `ara.providers._http` (never legacy `httpx`, `requests`, `urllib`, or `aiohttp` in Ara code).
-   - **Config & env vars:** `pydantic-settings` in `src/ara/settings.py` (layered `~/.config/ara/config.toml` + `.ara.toml` + `.env` + env vars; never scatter raw `os.getenv`).
+   - **Config & env vars:** `pydantic-settings` in `ara-core/src/ara/settings.py` (layered `~/.config/ara/config.toml` + `.ara.toml` + `.env` + env vars; never scatter raw `os.getenv`).
    - **Data / JSON:** `pydantic` (`BaseModel` / `TypeAdapter` / `pydantic_core`) over `dataclasses.asdict` + stdlib `json`.
 
 ## Capability Composition & Tradeoffs
 
-`src/ara/agents/ara.yaml` is intentionally a kitchen-sink experimental spec exercising the Pydantic AI / Harness surface, while `src/ara/agents/py.yaml` is a minimal Pi-inspired spec. When building focused specs under `src/ara/agents/`, pick a deliberate subset:
+`ara-core/src/ara/agents/ara.yaml` is intentionally a kitchen-sink experimental spec exercising the Pydantic AI / Harness surface, while `ara-core/src/ara/agents/py.yaml` is a minimal Pi-inspired spec. When building focused specs under `ara-core/src/ara/agents/`, pick a deliberate subset:
 
 - **Unrestricted `Shell` vs. scoped read tools & scanners:**
   - Read tools over distinct stores (`read_memory`, `read_plan`, `search_conversation_history`, `read_tool_result`) are naturally separated by backing store, while overlapping file readers (`read_file` vs. `read_skill_file` vs. `shell`) rely only on soft prompt/tool guidance.
@@ -123,5 +129,5 @@ uv run ara serve --help
 uv run ara-mcp-workbench --help
 
 # Audit all quarantined and co-located upstream shims
-rg "SHIM\(" src/
+rg "SHIM\(" ara-core/src/ ara-tui/src/ ara-mcp/src/
 ```
