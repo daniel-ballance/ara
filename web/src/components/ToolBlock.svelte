@@ -1,37 +1,46 @@
 <script lang="ts">
-  import { extractUnifiedDiff } from '../lib/markdown';
+  import { extractStructuredDiff } from '../lib/markdown';
+  import { describeToolIntent, formatDuration } from '../lib/timeline';
+  import Icon from './Icon.svelte';
 
   interface Props {
+    id: string;
     name: string;
     argsRaw: string;
     argsComplete: boolean;
     result: string | null;
     status: 'running' | 'done' | 'error';
+    startedAtMs?: number | null;
+    endedAtMs?: number | null;
+    defaultOpen?: boolean;
+    onCopied?: (msg: string) => void;
   }
 
-  let { name, argsRaw, argsComplete, result, status }: Props = $props();
+  let {
+    id,
+    name,
+    argsRaw,
+    argsComplete,
+    result,
+    status,
+    startedAtMs = null,
+    endedAtMs = null,
+    defaultOpen = false,
+    onCopied,
+  }: Props = $props();
 
-  const diffLines = $derived(extractUnifiedDiff(name, argsRaw, result));
+  const intent = $derived(describeToolIntent(name, argsRaw));
+  const diff = $derived(extractStructuredDiff(name, argsRaw, result));
+  const duration = $derived(
+    startedAtMs && endedAtMs && endedAtMs >= startedAtMs
+      ? formatDuration(endedAtMs - startedAtMs)
+      : null,
+  );
 
-  const argPreview = $derived.by(() => {
-    const raw = argsRaw.trim();
-    if (!raw) return '';
-    try {
-      const obj = JSON.parse(raw) as Record<string, unknown>;
-      for (const key of ['path', 'file_path', 'command', 'pattern', 'query', 'url', 'code']) {
-        const val = obj[key];
-        if (typeof val === 'string' && val.trim()) {
-          const single = val.trim().replace(/\s+/g, ' ');
-          return single.length > 72 ? `${single.slice(0, 72)}…` : single;
-        }
-      }
-      const keys = Object.keys(obj);
-      return keys.length > 0 ? keys.join(', ') : '';
-    } catch {
-      const compact = raw.replace(/\s+/g, ' ');
-      return compact.length > 72 ? `${compact.slice(0, 72)}…` : compact;
-    }
-  });
+  let userToggled = $state<boolean | null>(null);
+  let copiedBlock = $state<'args' | 'result' | 'diff' | null>(null);
+
+  const isOpen = $derived(userToggled ?? (defaultOpen || status === 'error'));
 
   const formattedArgs = $derived.by(() => {
     const raw = argsRaw.trim();
@@ -47,34 +56,105 @@
     }
   });
 
-  const statusText = $derived(
-    status === 'running' ? 'Running' : status === 'error' ? 'Failed' : 'Done',
-  );
-  const statusTone = $derived(
-    status === 'running' ? 'accent' : status === 'error' ? 'error' : 'success',
-  );
+  function handleToggle(event: Event) {
+    const el = event.currentTarget as HTMLDetailsElement;
+    userToggled = el.open;
+  }
+
+  function copyText(which: 'args' | 'result' | 'diff', text: string) {
+    if (!navigator.clipboard?.writeText) return;
+    void navigator.clipboard.writeText(text).then(() => {
+      copiedBlock = which;
+      onCopied?.('Copied to clipboard');
+      window.setTimeout(() => {
+        if (copiedBlock === which) copiedBlock = null;
+      }, 1500);
+    });
+  }
 </script>
 
-<details class="tool-card" open={status === 'error' || Boolean(diffLines)}>
+<details
+  class="tool-row"
+  data-step-id={id}
+  data-status={status}
+  open={isOpen}
+  ontoggle={handleToggle}
+>
   <summary class="tool-summary">
-    <span class="tool-icon" aria-hidden="true">
-      {status === 'running' ? '⋯' : status === 'error' ? '✗' : '✓'}
+    <span class="tool-glyph" data-status={status}>
+      {#if status === 'running'}
+        <Icon name="loader-circle" size={14} class="spin" />
+      {:else if status === 'error'}
+        <Icon name="circle-x" size={14} />
+      {:else}
+        <Icon name={intent.icon} size={14} />
+      {/if}
     </span>
-    <span class="tool-name">{name}</span>
-    {#if argPreview}
-      <span class="tool-preview">{argPreview}</span>
-    {/if}
-    <span class="chip" data-tone={statusTone}>{statusText}</span>
+
+    <span class="tool-label" class:shimmer={status === 'running'}>
+      {intent.label}
+    </span>
+
+    <span class="tool-trailing">
+      {#if diff}
+        <span class="diff-mini-stats" aria-label="{diff.added} additions, {diff.removed} deletions">
+          {#if diff.added > 0}<span class="diff-stat-add">+{diff.added}</span>{/if}
+          {#if diff.removed > 0}<span class="diff-stat-del">−{diff.removed}</span>{/if}
+        </span>
+      {/if}
+      {#if duration}
+        <span class="tool-dur">{duration}</span>
+      {/if}
+      <span class="chev" aria-hidden="true">
+        <Icon name="chevron-right" size={12} />
+      </span>
+    </span>
   </summary>
 
   <div class="tool-body">
+    {#if diff}
+      <div class="diff-card" data-diff-step={id}>
+        <div class="diff-head">
+          <Icon name="file-pen-line" size={13} />
+          <span class="diff-path" title={diff.path}>{diff.path}</span>
+          {#if diff.proposed}
+            <span class="diff-badge">Proposed edit</span>
+          {/if}
+          {#if diff.added > 0}<span class="diff-stat-add">+{diff.added}</span>{/if}
+          {#if diff.removed > 0}<span class="diff-stat-del">−{diff.removed}</span>{/if}
+          <button
+            type="button"
+            class="icon-btn"
+            aria-label="Copy diff"
+            title="Copy diff"
+            onclick={() => copyText('diff', diff.lines.map((l) => l.text).join('\n'))}
+          >
+            <Icon name={copiedBlock === 'diff' ? 'check' : 'copy'} size={13} />
+          </button>
+        </div>
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+        <pre class="diff-view" role="region" aria-label="Diff for {diff.path}" tabindex="0"><code>{#each diff.lines as line}<span class="diff-line" data-kind={line.kind}>{#if diff.hasLineNumbers && line.kind !== 'hunk' && line.kind !== 'header'}<span class="diff-gutter">{line.oldLine ?? ''}</span><span class="diff-gutter">{line.newLine ?? ''}</span>{/if}<span>{line.text}</span></span>{/each}</code></pre>
+      </div>
+    {/if}
+
     {#if formattedArgs}
       <div class="tool-section">
-        <div class="section-label">
-          {name === 'run_code' ? 'Python (Code Mode)' : 'Arguments'}
-          {#if !argsComplete}
-            <span class="streaming-hint">streaming…</span>
-          {/if}
+        <div class="section-head">
+          <span class="section-label">
+            {name === 'run_code' ? 'Python (Code Mode)' : `Arguments (${name})`}
+            {#if !argsComplete}
+              <span class="streaming-hint">streaming…</span>
+            {/if}
+          </span>
+          <button
+            type="button"
+            class="icon-btn"
+            aria-label="Copy arguments"
+            title="Copy"
+            onclick={() => copyText('args', formattedArgs)}
+          >
+            <Icon name={copiedBlock === 'args' ? 'check' : 'copy'} size={13} />
+          </button>
         </div>
         <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
         <pre
@@ -86,49 +166,59 @@
       </div>
     {/if}
 
-    {#if diffLines}
+    {#if !diff && result !== null}
       <div class="tool-section">
-        <div class="section-label">Diff</div>
-        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-        <pre
-          class="diff-view"
-          role="region"
-          aria-label="{name} diff"
-          tabindex="0"
-        ><code>{#each diffLines as line}<span class="diff-line" data-kind={line.kind}>{line.text}</span>{/each}</code></pre>
-      </div>
-    {:else if result !== null}
-      <div class="tool-section">
-        <div class="section-label">Result</div>
+        <div class="section-head">
+          <span class="section-label">Output</span>
+          {#if result}
+            <button
+              type="button"
+              class="icon-btn"
+              aria-label="Copy output"
+              title="Copy"
+              onclick={() => copyText('result', result ?? '')}
+            >
+              <Icon name={copiedBlock === 'result' ? 'check' : 'copy'} size={13} />
+            </button>
+          {/if}
+        </div>
         <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
         <pre
           class="code-scroll"
           role="region"
           aria-label="{name} result"
           tabindex="0"
-        ><code>{result || '(empty output)'}</code></pre>
+        ><code>{result || '(no output)'}</code></pre>
       </div>
+    {:else if !diff && result === null && status === 'done'}
+      <p class="missing-result">Result not included in session snapshot.</p>
     {/if}
   </div>
 </details>
 
 <style>
-  .tool-card {
-    border: 1px solid var(--border);
-    border-radius: var(--radius-md);
-    background: var(--surface);
-    overflow: hidden;
+  .tool-row {
+    border: 0;
+    background: none;
   }
 
   .tool-summary {
-    display: flex;
+    display: grid;
+    grid-template-columns: var(--icon-sm) minmax(0, 1fr) auto;
     align-items: center;
-    gap: 0.5rem;
-    padding: 0.5rem 0.75rem;
+    gap: var(--sp-2);
+    min-block-size: max(1.75rem, var(--target-size));
+    padding-inline: var(--sp-2);
+    margin-inline: calc(-1 * var(--sp-2));
+    border-radius: var(--r-sm);
+    color: var(--text-muted);
+    font-size: var(--text-sm);
     cursor: pointer;
     list-style: none;
     user-select: none;
-    min-block-size: var(--target-size);
+    transition:
+      background-color var(--dur-1) var(--ease-out),
+      color var(--dur-1) var(--ease-out);
   }
 
   .tool-summary::-webkit-details-marker {
@@ -136,62 +226,114 @@
   }
 
   .tool-summary:hover {
-    background: var(--surface-hover);
+    background: var(--wash-hover);
+    color: var(--text);
   }
 
-  .tool-icon {
-    font-family: var(--font-mono);
-    font-weight: 700;
-    color: var(--fg-muted);
-    flex-shrink: 0;
+  .tool-row[data-status='error'] > .tool-summary {
+    color: var(--err-text);
   }
 
-  .tool-name {
-    font-family: var(--font-mono);
-    font-size: 0.84rem;
-    font-weight: 600;
-    flex-shrink: 0;
+  .tool-glyph {
+    display: grid;
+    place-items: center;
+    color: var(--icon-muted);
   }
 
-  .tool-preview {
+  .tool-glyph[data-status='running'] {
+    color: var(--accent);
+  }
+
+  .tool-glyph[data-status='error'] {
+    color: var(--err-text);
+  }
+
+  .tool-label {
     font-family: var(--font-mono);
-    font-size: 0.8rem;
-    color: var(--fg-muted);
-    min-inline-size: 0;
-    flex: 1;
+    font-size: var(--text-xs);
+    font-weight: 500;
+    color: inherit;
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
   }
 
+  .tool-trailing {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-2);
+    flex-shrink: 0;
+  }
+
+  .diff-mini-stats {
+    display: inline-flex;
+    gap: 4px;
+    font-family: var(--font-mono);
+    font-size: var(--text-2xs);
+    font-weight: 500;
+  }
+
+  .tool-dur {
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
+  }
+
+  .chev {
+    display: grid;
+    place-items: center;
+    color: var(--icon-muted);
+    opacity: 0;
+    transition:
+      rotate var(--dur-2) var(--ease-out),
+      opacity var(--dur-1) var(--ease-out);
+  }
+
+  .tool-summary:is(:hover, :focus-visible) .chev,
+  .tool-row[open] > .tool-summary .chev {
+    opacity: 1;
+  }
+
+  .tool-row[open] > .tool-summary .chev {
+    rotate: 90deg;
+  }
+
   .tool-body {
-    border-block-start: 1px solid var(--border);
-    padding: 0.75rem;
+    padding: var(--sp-1) 0 var(--sp-2) calc(var(--icon-sm) + var(--sp-2));
     display: flex;
     flex-direction: column;
-    gap: 0.7rem;
+    gap: var(--sp-2);
   }
 
   .tool-section {
     display: flex;
     flex-direction: column;
-    gap: 0.35rem;
+    gap: var(--sp-1);
+  }
+
+  .section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-2);
   }
 
   .section-label {
-    font-size: 0.75rem;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--fg-soft);
-    display: flex;
+    font-size: var(--text-2xs);
+    font-weight: 500;
+    color: var(--text-muted);
+    display: inline-flex;
     align-items: center;
-    gap: 0.4rem;
+    gap: var(--sp-1h);
   }
 
   .streaming-hint {
-    color: var(--accent);
-    text-transform: none;
-    letter-spacing: normal;
+    color: var(--accent-text);
+  }
+
+  .missing-result {
+    margin: 0;
+    font-size: var(--text-xs);
+    color: var(--text-faint);
+    font-style: italic;
   }
 </style>

@@ -1,17 +1,21 @@
 <script lang="ts">
-  import type { ThemeChoice } from '../lib/state.svelte';
-  import type { PluginSummary } from '../lib/types';
+  import type { IconName } from '../lib/icons';
+  import { attachBackdropLightDismiss } from '../lib/timeline';
+  import type { PluginSummary, PresetChoice, ThemeChoice } from '../lib/types';
+  import Icon from './Icon.svelte';
 
   interface Props {
     open: boolean;
     authToken: string;
     authRequired: boolean;
     theme: ThemeChoice;
+    preset: PresetChoice;
     permissionMode: string;
     plugins: PluginSummary[];
     onClose: () => void;
     onSaveToken: (token: string) => void;
     onThemeChange: (theme: ThemeChoice) => void;
+    onPresetChange: (preset: PresetChoice) => void;
     onReloadPlugins: () => void;
   }
 
@@ -20,16 +24,35 @@
     authToken,
     authRequired,
     theme,
+    preset,
     permissionMode,
     plugins,
     onClose,
     onSaveToken,
     onThemeChange,
+    onPresetChange,
     onReloadPlugins,
   }: Props = $props();
 
   let dialogEl: HTMLDialogElement | undefined = $state();
   let tokenDraft = $state('');
+
+  const SCHEMES: Array<{ id: ThemeChoice; label: string; icon: IconName }> = [
+    { id: 'system', label: 'System', icon: 'monitor' },
+    { id: 'light', label: 'Light', icon: 'sun' },
+    { id: 'dark', label: 'Dark', icon: 'moon' },
+  ];
+
+  const PRESETS: Array<{ id: PresetChoice; label: string; note: string }> = [
+    { id: 't3-slate', label: 'T3 Slate', note: 'Neutral crisp' },
+    { id: 'omarchy', label: 'Omarchy', note: 'Tokyo Night' },
+    { id: 'paper', label: 'Paper', note: 'Warm ink' },
+  ];
+
+  $effect(() => {
+    if (!dialogEl) return;
+    return attachBackdropLightDismiss(dialogEl);
+  });
 
   $effect(() => {
     if (!dialogEl) return;
@@ -46,12 +69,6 @@
     onClose();
   }
 
-  function handleBackdropClick(event: MouseEvent) {
-    if (event.target === dialogEl) {
-      dialogEl?.close();
-    }
-  }
-
   function handleTokenSubmit(event: SubmitEvent) {
     event.preventDefault();
     onSaveToken(tokenDraft);
@@ -62,21 +79,73 @@
 <dialog
   bind:this={dialogEl}
   class="modal-dialog"
+  closedby="any"
   aria-labelledby="settings-dialog-title"
   onclose={handleClose}
-  onclick={handleBackdropClick}
 >
   <header class="dialog-header">
-    <h1 id="settings-dialog-title">Connection &amp; Appearance</h1>
-    <button type="button" class="btn btn-ghost" onclick={() => dialogEl?.close()} aria-label="Close">
-      ✕
+    <h2 id="settings-dialog-title">Settings &amp; appearance</h2>
+    <button
+      type="button"
+      class="icon-btn"
+      onclick={() => dialogEl?.close()}
+      aria-label="Close"
+    >
+      <Icon name="x" size={16} />
     </button>
   </header>
 
   <div class="dialog-body">
+    <fieldset class="section fieldset-reset">
+      <legend class="field-label">Color scheme</legend>
+      <div class="segmented-track">
+        {#each SCHEMES as s}
+          <label class="segmented-item">
+            <input
+              type="radio"
+              class="visually-hidden"
+              name="ara-theme-mode"
+              value={s.id}
+              checked={theme === s.id}
+              onchange={() => onThemeChange(s.id)}
+            />
+            <Icon name={s.icon} size={14} />
+            <span>{s.label}</span>
+          </label>
+        {/each}
+      </div>
+    </fieldset>
+
+    <fieldset class="section fieldset-reset">
+      <legend class="field-label">Theme preset</legend>
+      <div class="preset-grid">
+        {#each PRESETS as p}
+          <label class="preset-card" data-preset={p.id === 't3-slate' ? undefined : p.id}>
+            <input
+              type="radio"
+              class="visually-hidden"
+              name="ara-theme-preset"
+              value={p.id}
+              checked={preset === p.id}
+              onchange={() => onPresetChange(p.id)}
+            />
+            <span class="swatch-preview" aria-hidden="true">
+              <span class="swatch-sidebar"></span>
+              <span class="swatch-canvas">
+                <span class="swatch-dot"></span>
+                <span class="swatch-line"></span>
+              </span>
+            </span>
+            <span class="preset-label">{p.label}</span>
+            <span class="preset-note">{p.note}</span>
+          </label>
+        {/each}
+      </div>
+    </fieldset>
+
     <form class="section" onsubmit={handleTokenSubmit}>
       <label for="bearer-token-input" class="field-label">
-        Server Bearer token {authRequired ? '(required by server)' : '(optional)'}
+        Server Bearer token {authRequired ? '(required)' : '(optional)'}
       </label>
       <div class="inline-row">
         <input
@@ -92,38 +161,23 @@
       <p class="hint">Stored only in this tab's sessionStorage.</p>
     </form>
 
-    <fieldset class="section theme-fieldset">
-      <legend class="field-label">Appearance</legend>
-      <div class="theme-options">
-        {#each ['system', 'light', 'dark'] as const as mode}
-          <label class="theme-pill" data-selected={theme === mode}>
-            <input
-              type="radio"
-              name="ara-theme-mode"
-              value={mode}
-              checked={theme === mode}
-              onchange={() => onThemeChange(mode)}
-            />
-            <span>{mode[0].toUpperCase() + mode.slice(1)}</span>
-          </label>
-        {/each}
-      </div>
-    </fieldset>
-
     <div class="section">
       <div class="meta-row">
-        <span class="field-label">Permission mode</span>
+        <span class="field-label">Permission policy</span>
         <span class="chip" data-tone="muted">{permissionMode}</span>
       </div>
       <div class="meta-row">
         <span class="field-label">Core plugins ({plugins.length})</span>
-        <button type="button" class="btn" onclick={onReloadPlugins}>Reload plugins</button>
+        <button type="button" class="btn btn-sm" onclick={onReloadPlugins}>
+          <Icon name="refresh-cw" size={13} />
+          <span>Reload</span>
+        </button>
       </div>
       {#if plugins.length > 0}
         <ul class="plugin-list">
           {#each plugins as p}
             <li>
-              <strong>{p.name}</strong>
+              <span class="plugin-name">{p.name}</span>
               {#if p.commands && p.commands.length > 0}
                 <span class="plugin-cmds">{p.commands.join(', ')}</span>
               {/if}
@@ -140,111 +194,198 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 0.85rem 1rem;
-    border-block-end: 1px solid var(--border);
+    min-block-size: 3rem;
+    padding-inline: var(--sp-4) var(--sp-3);
+    border-block-end: 1px solid var(--border-faint);
   }
 
-  .dialog-header h1 {
-    font-size: 1.05rem;
-    font-weight: 650;
+  .dialog-header h2 {
+    font-size: var(--text-base);
+    font-weight: 600;
   }
 
   .dialog-body {
-    padding: 0.95rem 1rem 1.1rem;
+    padding: var(--sp-4);
     display: flex;
     flex-direction: column;
-    gap: 1.1rem;
+    gap: var(--sp-5);
     overflow-y: auto;
+    overscroll-behavior-y: contain;
   }
 
   .section {
     display: flex;
     flex-direction: column;
-    gap: 0.4rem;
+    gap: var(--sp-2);
   }
 
-  .field-label {
-    font-size: 0.82rem;
-    font-weight: 600;
-    color: var(--fg-muted);
-  }
-
-  .field-input {
-    flex: 1;
-    padding: 0.45rem 0.65rem;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border);
-    background: var(--bg);
-  }
-
-  .inline-row {
-    display: flex;
-    gap: 0.45rem;
-  }
-
-  .hint {
-    margin: 0;
-    font-size: 0.78rem;
-    color: var(--fg-soft);
-  }
-
-  .theme-fieldset {
+  .fieldset-reset {
     border: 0;
     padding: 0;
     margin: 0;
   }
 
-  .theme-options {
+  .field-label {
+    font-size: var(--text-xs);
+    font-weight: 500;
+    color: var(--text-muted);
+    padding: 0;
+  }
+
+  .segmented-track {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 2px;
+    padding: 3px;
+    border-radius: var(--r-md);
+    background: var(--wash-hover);
+  }
+
+  .segmented-item {
+    justify-content: center;
+    gap: var(--sp-1h);
+    min-block-size: var(--h-control-sm);
+    border-radius: var(--r-sm);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    color: var(--text-muted);
+    transition:
+      background-color var(--dur-1) var(--ease-out),
+      color var(--dur-1) var(--ease-out);
+  }
+
+  .segmented-item:has(input:checked) {
+    background: var(--surface-raised);
+    color: var(--text);
+    box-shadow: var(--shadow-float);
+  }
+
+  .segmented-item:has(input:focus-visible) {
+    outline: 2px solid var(--ring);
+    outline-offset: 1px;
+  }
+
+  .preset-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: var(--sp-2);
+  }
+
+  .preset-card {
     display: flex;
-    flex-wrap: wrap;
-    gap: 0.45rem;
-    margin-block-start: 0.2rem;
-  }
-
-  .theme-pill {
-    padding: 0.35rem 0.75rem;
-    border-radius: var(--radius-sm);
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--sp-1);
+    padding: var(--sp-2);
+    border-radius: var(--r-md);
     border: 1px solid var(--border);
-    background: var(--bg);
-    font-size: 0.86rem;
+    background: var(--canvas);
+    color: var(--text);
+    cursor: pointer;
+    transition: border-color var(--dur-1) var(--ease-out);
   }
 
-  .theme-pill[data-selected='true'] {
-    border-color: var(--accent);
-    background: var(--accent-soft);
-    color: var(--accent);
+  .preset-card:has(input:checked) {
+    outline: 2px solid var(--ring);
+    outline-offset: -1px;
+    border-color: transparent;
+  }
+
+  .swatch-preview {
+    inline-size: 100%;
+    block-size: 2.5rem;
+    border-radius: var(--r-sm);
+    border: 1px solid var(--border);
+    overflow: hidden;
+    display: grid;
+    grid-template-columns: 30% 1fr;
+  }
+
+  .swatch-sidebar {
+    background: var(--sidebar);
+    border-inline-end: 1px solid var(--border-faint);
+  }
+
+  .swatch-canvas {
+    background: var(--canvas);
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+
+  .swatch-dot {
+    inline-size: 8px;
+    block-size: 8px;
+    border-radius: var(--r-full);
+    background: var(--accent);
+  }
+
+  .swatch-line {
+    inline-size: 72%;
+    block-size: 4px;
+    border-radius: var(--r-full);
+    background: var(--ink);
+    opacity: 0.35;
+  }
+
+  .preset-label {
+    font-size: var(--text-xs);
     font-weight: 600;
+    color: var(--text);
+  }
+
+  .preset-note {
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
+  }
+
+  .inline-row {
+    display: flex;
+    gap: var(--sp-2);
+  }
+
+  .hint {
+    margin: 0;
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
   }
 
   .meta-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 0.5rem;
+    gap: var(--sp-2);
   }
 
   .plugin-list {
     list-style: none;
-    margin: 0.25rem 0 0;
+    margin: 0;
     padding: 0;
     display: flex;
     flex-direction: column;
-    gap: 0.3rem;
-    font-size: 0.84rem;
   }
 
   .plugin-list li {
     display: flex;
     justify-content: space-between;
-    gap: 0.5rem;
-    padding: 0.35rem 0.55rem;
-    border-radius: var(--radius-sm);
-    background: var(--bg-subtle);
+    align-items: center;
+    gap: var(--sp-2);
+    padding-block: var(--sp-1h);
+    border-block-end: 1px solid var(--border-faint);
+    font-size: var(--text-xs);
+  }
+
+  .plugin-list li:last-child {
+    border-block-end: 0;
+  }
+
+  .plugin-name {
+    font-weight: 500;
   }
 
   .plugin-cmds {
     font-family: var(--font-mono);
-    font-size: 0.78rem;
-    color: var(--fg-muted);
+    color: var(--text-muted);
   }
 </style>

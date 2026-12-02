@@ -607,7 +607,12 @@ def test_serve_serves_ara_web_shell_while_protecting_api_routes(tmp_path: Path) 
                 headers={"Authorization": "Bearer secret-web-token"},
             )
             assert authed.status_code == 200
-            assert authed.json()["status"] == "ok"
+            health_payload = authed.json()
+            assert health_payload["status"] == "ok"
+            assert health_payload["workspaceName"] == tmp_path.name
+            assert health_payload["workspaceDir"] == str(tmp_path.resolve())
+            assert isinstance(health_payload["agentName"], str) and health_payload["agentName"]
+            assert "gitBranch" in health_payload
 
     asyncio.run(_run())
 

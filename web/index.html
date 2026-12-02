@@ -7,7 +7,16 @@
       content="width=device-width, initial-scale=1, viewport-fit=cover"
     />
     <meta name="color-scheme" content="light dark" />
-    <title>Ara — AG-UI Coding Agent</title>
+    <script>
+      try {
+        var d = document.documentElement;
+        var t = localStorage.getItem('ara.web.theme');
+        var p = localStorage.getItem('ara.web.preset');
+        if (t === 'light' || t === 'dark') d.dataset.theme = t;
+        if (p && p !== 't3-slate') d.dataset.preset = p;
+      } catch (e) {}
+    </script>
+    <title>Ara</title>
   </head>
   <body>
     <div id="app"></div>

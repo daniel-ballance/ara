@@ -1,6 +1,7 @@
 <script lang="ts">
   import { safeMarkdown } from '../lib/markdown';
   import type { A2UIComponent } from '../lib/types';
+  import Icon from './Icon.svelte';
 
   interface Props {
     surfaceId: string;
@@ -14,9 +15,10 @@
       label: string,
       payload: Record<string, unknown>,
     ) => void;
+    onCopied?: (msg: string) => void;
   }
 
-  let { surfaceId, title, components, raw, disabled = false, onAction }: Props = $props();
+  let { surfaceId, title, components, raw, disabled = false, onAction, onCopied }: Props = $props();
 
   function kindOf(comp: A2UIComponent): string {
     return String(comp.type ?? comp.component ?? '').toLowerCase();
@@ -55,20 +57,34 @@
       Number.isInteger(value) && Number.isInteger(total) ? `${value}/${total}` : `${pct}%`;
     return { value, total, pct, text };
   }
+
+  function calloutIcon(level: string) {
+    if (level === 'warning') return 'triangle-alert' as const;
+    if (level === 'error') return 'circle-x' as const;
+    if (level === 'success') return 'circle-check' as const;
+    return 'info' as const;
+  }
 </script>
 
-{#snippet renderComp(comp: A2UIComponent, idx: number)}
+{#snippet renderComp(comp: A2UIComponent, idx: number, isFirstAction: boolean)}
   {@const kind = kindOf(comp)}
 
   {#if kind === 'heading' || kind === 'title'}
     <p class="a2ui-heading">{String(comp.text ?? comp.label ?? '')}</p>
   {:else if kind === 'markdown' || kind === 'md'}
-    <div class="markdown-body" use:safeMarkdown={String(comp.text ?? comp.content ?? '')}></div>
+    <div
+      class="markdown-body"
+      use:safeMarkdown={{ text: String(comp.text ?? comp.content ?? ''), done: true, onCopied }}
+    ></div>
   {:else if kind === 'text' || kind === 'paragraph'}
     <p class="a2ui-text">{String(comp.text ?? comp.content ?? '')}</p>
   {:else if kind === 'callout' || kind === 'badge' || kind === 'banner'}
-    <div class="a2ui-callout" data-level={String(comp.level ?? 'info').toLowerCase()}>
-      {String(comp.text ?? comp.message ?? '')}
+    {@const lvl = String(comp.level ?? 'info').toLowerCase()}
+    <div class="a2ui-callout" data-level={lvl}>
+      <span class="callout-icon" data-level={lvl}>
+        <Icon name={calloutIcon(lvl)} size={14} />
+      </span>
+      <span>{String(comp.text ?? comp.message ?? '')}</span>
     </div>
   {:else if kind === 'progress'}
     {@const m = progressMetrics(comp)}
@@ -87,15 +103,23 @@
           {@const status = String(item.status ?? '').toLowerCase()}
           {@const done = Boolean(item.done || item.checked || status === 'done')}
           <li data-state={status || (done ? 'done' : 'pending')}>
-            <span class="check-glyph" aria-hidden="true">
-              {status === 'error' ? '✗' : done ? '✓' : status === 'running' ? '⋯' : '○'}
+            <span class="check-glyph">
+              {#if status === 'error'}
+                <Icon name="circle-x" size={14} />
+              {:else if done}
+                <Icon name="circle-check" size={14} />
+              {:else if status === 'running'}
+                <Icon name="loader-circle" size={14} class="spin" />
+              {:else}
+                <Icon name="circle" size={14} />
+              {/if}
             </span>
-            <span>{String(item.label ?? item.text ?? '')}</span>
+            <span class="check-label">{String(item.label ?? item.text ?? '')}</span>
           </li>
         {:else}
           <li>
-            <span class="check-glyph" aria-hidden="true">○</span>
-            <span>{String(entry)}</span>
+            <span class="check-glyph"><Icon name="circle" size={14} /></span>
+            <span class="check-label">{String(entry)}</span>
           </li>
         {/if}
       {/each}
@@ -103,8 +127,10 @@
   {:else if kind === 'key_value'}
     <dl class="a2ui-kv">
       {#each kvEntries(comp) as [k, v]}
-        <dt>{k}</dt>
-        <dd>{v}</dd>
+        <div class="a2ui-kv-row">
+          <dt>{k}</dt>
+          <dd>{v}</dd>
+        </div>
       {/each}
     </dl>
   {:else if kind === 'table'}
@@ -144,7 +170,7 @@
     {@const actionId = String(comp.actionId ?? comp.action ?? `action-${idx}`)}
     <button
       type="button"
-      class="btn"
+      class="btn btn-sm {isFirstAction ? 'btn-primary' : ''}"
       {disabled}
       onclick={() => onAction(surfaceId, actionId, label, asRecord(comp.payload))}
     >
@@ -162,7 +188,7 @@
           {@const actionId = optObj ? String(optObj.value ?? optObj.actionId ?? label) : label}
           <button
             type="button"
-            class="btn"
+            class="btn btn-sm {optIdx === 0 ? 'btn-primary' : ''}"
             {disabled}
             onclick={() => onAction(surfaceId, actionId, label, optObj ?? { value: label })}
           >
@@ -177,13 +203,13 @@
         <p class="a2ui-heading">{String(comp.title)}</p>
       {/if}
       {#each nestedComponents(comp) as child, childIdx}
-        {@render renderComp(child, childIdx)}
+        {@render renderComp(child, childIdx, childIdx === 0)}
       {/each}
     </div>
   {:else if kind === 'row'}
     <div class="a2ui-row">
       {#each nestedComponents(comp) as child, childIdx}
-        {@render renderComp(child, childIdx)}
+        {@render renderComp(child, childIdx, childIdx === 0)}
       {/each}
     </div>
   {:else}
@@ -192,116 +218,178 @@
   {/if}
 {/snippet}
 
-<section class="a2ui-surface" aria-label={title || 'Interactive panel'}>
-  {#if title}
-    <h2 class="a2ui-title">{title}</h2>
-  {/if}
-  {#if components.length > 0}
-    <div class="a2ui-column">
-      {#each components as comp, idx}
-        {@render renderComp(comp, idx)}
-      {/each}
-    </div>
-  {:else}
-    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-    <pre class="code-scroll" role="region" aria-label="A2UI surface JSON" tabindex="0"><code>{JSON.stringify(raw, null, 2)}</code></pre>
-  {/if}
+<section
+  class="a2ui-surface"
+  data-timeline-row-kind="surface"
+  aria-label={title || 'Interactive panel'}
+>
+  <div class="a2ui-header">
+    <span class="a2ui-header-icon">
+      <Icon name="layout-dashboard" size={14} />
+    </span>
+    <h2 class="a2ui-title">{title || 'Workspace panel'}</h2>
+  </div>
+
+  <div class="a2ui-body">
+    {#if components.length > 0}
+      <div class="a2ui-column">
+        {#each components as comp, idx}
+          {@render renderComp(comp, idx, idx === 0)}
+        {/each}
+      </div>
+    {:else}
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <pre class="code-scroll" role="region" aria-label="A2UI surface JSON" tabindex="0"><code>{JSON.stringify(raw, null, 2)}</code></pre>
+    {/if}
+  </div>
 </section>
 
 <style>
   .a2ui-surface {
     border: 1px solid var(--border);
-    border-inline-start: 3px solid var(--accent);
-    border-radius: var(--radius-md);
+    border-radius: var(--r-lg);
     background: var(--surface);
-    padding: 0.85rem 1rem;
+    overflow: clip;
+  }
+
+  .a2ui-header {
     display: flex;
-    flex-direction: column;
-    gap: 0.65rem;
+    align-items: center;
+    gap: var(--sp-2);
+    min-block-size: 2.25rem;
+    padding-inline: var(--sp-3);
+    border-block-end: 1px solid var(--border-faint);
+  }
+
+  .a2ui-header-icon {
+    display: grid;
+    place-items: center;
+    color: var(--icon-muted);
   }
 
   .a2ui-title {
-    font-size: 0.96rem;
-    font-weight: 650;
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .a2ui-body {
+    padding: var(--sp-3) var(--sp-4) var(--sp-4);
   }
 
   .a2ui-heading {
     margin: 0;
     font-weight: 600;
-    font-size: 0.9rem;
+    font-size: var(--text-sm);
   }
 
   .a2ui-text {
     margin: 0;
+    font-size: var(--text-sm);
   }
 
   .a2ui-column {
     display: flex;
     flex-direction: column;
-    gap: 0.55rem;
+    gap: var(--sp-3);
   }
 
   .a2ui-row {
     display: flex;
     flex-wrap: wrap;
-    gap: 0.45rem;
+    gap: var(--sp-2);
     align-items: center;
   }
 
   .a2ui-subcard {
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    padding: 0.7rem 0.8rem;
-    background: var(--bg-subtle);
+    border-radius: var(--r-md);
+    padding: var(--sp-3);
+    background: var(--wash-hover);
     display: flex;
     flex-direction: column;
-    gap: 0.5rem;
+    gap: var(--sp-2);
   }
 
   .a2ui-callout {
-    padding: 0.55rem 0.75rem;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border);
-    background: var(--bg-subtle);
-    font-size: 0.875rem;
+    display: flex;
+    align-items: flex-start;
+    gap: var(--sp-2);
+    padding: var(--sp-2) var(--sp-3);
+    border-radius: var(--r-md);
+    background: var(--accent-surface);
+    color: var(--text);
+    font-size: var(--text-sm);
   }
 
   .a2ui-callout[data-level='warning'] {
-    background: var(--warning-soft);
-    color: var(--warning);
+    background: var(--warning-surface);
   }
 
   .a2ui-callout[data-level='error'] {
-    background: var(--danger-soft);
-    color: var(--danger);
+    background: var(--error-surface);
   }
 
   .a2ui-callout[data-level='success'] {
-    background: var(--success-soft);
-    color: var(--success);
+    background: var(--ok-surface);
+  }
+
+  .callout-icon {
+    display: grid;
+    place-items: center;
+    margin-block-start: 2px;
+    color: var(--accent-text);
+  }
+
+  .callout-icon[data-level='warning'] {
+    color: var(--warn-text);
+  }
+
+  .callout-icon[data-level='error'] {
+    color: var(--err-text);
+  }
+
+  .callout-icon[data-level='success'] {
+    color: var(--ok-text);
   }
 
   .a2ui-progress {
     display: flex;
     flex-direction: column;
-    gap: 0.25rem;
+    gap: var(--sp-1h);
   }
 
   .a2ui-progress-header {
     display: flex;
     justify-content: space-between;
-    font-size: 0.84rem;
+    font-size: var(--text-xs);
   }
 
   .a2ui-progress progress {
+    appearance: none;
     inline-size: 100%;
-    block-size: 0.55rem;
-    accent-color: var(--accent);
+    block-size: 4px;
+    border: 0;
+    border-radius: var(--r-full);
+    background: var(--wash-press);
+    overflow: hidden;
+  }
+
+  .a2ui-progress progress::-webkit-progress-bar {
+    background: transparent;
+  }
+
+  .a2ui-progress progress::-webkit-progress-value {
+    background: var(--accent);
+    border-radius: var(--r-full);
+  }
+
+  .a2ui-progress progress::-moz-progress-bar {
+    background: var(--accent);
+    border-radius: var(--r-full);
   }
 
   .a2ui-muted {
-    color: var(--fg-muted);
-    font-variant-numeric: tabular-nums;
+    color: var(--text-muted);
   }
 
   .a2ui-checklist {
@@ -310,22 +398,32 @@
     padding: 0;
     display: flex;
     flex-direction: column;
-    gap: 0.3rem;
+    gap: var(--sp-1h);
   }
 
   .a2ui-checklist li {
     display: flex;
-    align-items: baseline;
-    gap: 0.5rem;
-    font-size: 0.89rem;
+    align-items: center;
+    gap: var(--sp-2);
+    font-size: var(--text-sm);
+  }
+
+  .check-glyph {
+    display: grid;
+    place-items: center;
+    color: var(--text-faint);
   }
 
   .a2ui-checklist li[data-state='done'] .check-glyph {
-    color: var(--success);
+    color: var(--ok);
+  }
+
+  .a2ui-checklist li[data-state='done'] .check-label {
+    color: var(--text-muted);
   }
 
   .a2ui-checklist li[data-state='error'] .check-glyph {
-    color: var(--danger);
+    color: var(--err);
   }
 
   .a2ui-checklist li[data-state='running'] .check-glyph {
@@ -333,20 +431,33 @@
   }
 
   .a2ui-kv {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr);
-    gap: 0.3rem 1rem;
     margin: 0;
-    font-size: 0.88rem;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .a2ui-kv-row {
+    display: grid;
+    grid-template-columns: minmax(5.5rem, auto) minmax(0, 1fr);
+    gap: var(--sp-3);
+    padding-block: var(--sp-1h);
+    border-block-end: 1px solid var(--border-faint);
+    align-items: baseline;
+  }
+
+  .a2ui-kv-row:last-child {
+    border-block-end: 0;
   }
 
   .a2ui-kv dt {
-    color: var(--fg-muted);
+    color: var(--text-muted);
+    font-size: var(--text-xs);
     font-weight: 500;
   }
 
   .a2ui-kv dd {
     margin: 0;
+    font-size: var(--text-sm);
   }
 
   .a2ui-table-wrap {
@@ -357,24 +468,29 @@
   .a2ui-table-wrap table {
     border-collapse: collapse;
     inline-size: 100%;
-    font-size: 0.85rem;
+    font-size: var(--text-sm);
   }
 
   .a2ui-table-wrap th,
   .a2ui-table-wrap td {
-    padding: 0.4rem 0.65rem;
-    border-block-end: 1px solid var(--border);
+    padding: var(--sp-1h) var(--sp-3);
+    border-block-end: 1px solid var(--border-faint);
     text-align: start;
   }
 
   .a2ui-table-wrap th {
-    color: var(--fg-muted);
-    font-weight: 600;
+    color: var(--text-muted);
+    font-size: var(--text-xs);
+    font-weight: 500;
+  }
+
+  .a2ui-table-wrap tbody tr:hover {
+    background: var(--wash-hover);
   }
 
   .a2ui-choice {
     display: flex;
     flex-direction: column;
-    gap: 0.45rem;
+    gap: var(--sp-2);
   }
 </style>

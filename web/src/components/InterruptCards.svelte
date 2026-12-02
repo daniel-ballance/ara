@@ -1,10 +1,11 @@
 <script lang="ts">
   import type { AskUserPrompt, InterruptDecision, InterruptPrompt } from '../lib/types';
+  import Icon from './Icon.svelte';
 
   interface Props {
     interrupts: InterruptPrompt[];
     askUser: AskUserPrompt | null;
-    disabled?: boolean;
+    isRunning?: boolean;
     onInterruptDecision: (decisions: InterruptDecision[]) => void;
     onAskUserSubmit: (
       requestId: string,
@@ -14,38 +15,41 @@
     ) => void;
   }
 
-  let { interrupts, askUser, disabled = false, onInterruptDecision, onAskUserSubmit }: Props =
-    $props();
+  let {
+    interrupts,
+    askUser,
+    isRunning = false,
+    onInterruptDecision,
+    onAskUserSubmit,
+  }: Props = $props();
 
   let selectedAnswers = $state<Record<string, string[]>>({});
   let customAnswers = $state<Record<string, string>>({});
 
   $effect(() => {
-    // Reset form selections whenever a new AskUser prompt arrives.
     if (askUser?.request_id) {
       selectedAnswers = {};
       customAnswers = {};
     }
   });
 
-  function toggleChoice(questionText: string, optionLabel: string, multi: boolean) {
-    const current = selectedAnswers[questionText] ?? [];
+  function keyFor(q: { header?: string | null; question: string }): string {
+    return (q.header && q.header.trim()) || q.question;
+  }
+
+  function toggleChoice(answerKey: string, optionLabel: string, multi: boolean) {
+    const current = selectedAnswers[answerKey] ?? [];
     if (multi) {
-      if (current.includes(optionLabel)) {
-        selectedAnswers = {
-          ...selectedAnswers,
-          [questionText]: current.filter((x) => x !== optionLabel),
-        };
-      } else {
-        selectedAnswers = {
-          ...selectedAnswers,
-          [questionText]: [...current, optionLabel],
-        };
-      }
+      selectedAnswers = {
+        ...selectedAnswers,
+        [answerKey]: current.includes(optionLabel)
+          ? current.filter((x) => x !== optionLabel)
+          : [...current, optionLabel],
+      };
     } else {
       selectedAnswers = {
         ...selectedAnswers,
-        [questionText]: [optionLabel],
+        [answerKey]: [optionLabel],
       };
     }
   }
@@ -65,26 +69,30 @@
     const answers: Record<string, string[]> = {};
     const customs: Record<string, string> = {};
     for (const q of askUser.questions) {
-      const picked = selectedAnswers[q.question] ?? [];
-      const custom = (customAnswers[q.question] ?? '').trim();
-      if (picked.length > 0) answers[q.question] = picked;
-      if (custom) customs[q.question] = custom;
+      const k = keyFor(q);
+      const picked = selectedAnswers[k] ?? [];
+      const custom = (customAnswers[k] ?? '').trim();
+      if (picked.length > 0) answers[k] = picked;
+      if (custom) customs[k] = custom;
     }
     onAskUserSubmit(askUser.request_id, answers, customs, false);
   }
 </script>
 
 {#if interrupts.length > 0}
-  <section class="interrupt-card" aria-label="Tool approval required">
-    <div class="interrupt-header">
+  <section class="tray-card" aria-label="Tool approval required">
+    <div class="tray-header">
+      <span class="tray-icon" data-tone="warn">
+        <Icon name="shield-alert" size={15} />
+      </span>
       <h2>Approval required</h2>
-      <span class="chip" data-tone="warning">{interrupts.length} pending</span>
+      <span class="tray-count">{interrupts.length} pending</span>
     </div>
 
     <ul class="interrupt-list">
       {#each interrupts as intr}
         <li>
-          <p class="interrupt-msg">{intr.message}</p>
+          <div class="interrupt-msg">{intr.message}</div>
           {#if intr.reason}
             <p class="interrupt-reason">{intr.reason}</p>
           {/if}
@@ -92,58 +100,62 @@
       {/each}
     </ul>
 
-    <div class="interrupt-actions">
+    <div class="tray-actions">
       <button
         type="button"
-        class="btn btn-primary"
-        {disabled}
-        onclick={() => approveAll(true)}
-      >
-        Approve
-      </button>
-      <button
-        type="button"
-        class="btn btn-danger"
-        {disabled}
+        class="btn btn-ghost btn-sm"
+        disabled={isRunning}
         onclick={() => approveAll(false)}
       >
         Deny
+      </button>
+      <button
+        type="button"
+        class="btn btn-primary btn-sm"
+        disabled={isRunning}
+        onclick={() => approveAll(true)}
+      >
+        Approve
       </button>
     </div>
   </section>
 {/if}
 
 {#if askUser}
-  <section class="interrupt-card ask-card" aria-label="Question from Ara">
-    <div class="interrupt-header">
+  <!-- AskUser remains answerable while a run is live (the server awaits this POST). -->
+  <section class="tray-card" aria-label="Question from Ara">
+    <div class="tray-header">
+      <span class="tray-icon" data-tone="accent">
+        <Icon name="message-circle-question" size={15} />
+      </span>
       <h2>Input requested</h2>
-      <span class="chip" data-tone="accent">Interactive</span>
     </div>
 
     <form class="ask-form" onsubmit={handleAskSubmit}>
       {#each askUser.questions as q, qIdx}
+        {@const ansKey = keyFor(q)}
         <fieldset class="ask-fieldset">
           <legend class="ask-legend">
             {#if q.header}
               <span class="ask-badge">{q.header}</span>
             {/if}
-            {q.question}
+            <span>{q.question}</span>
           </legend>
 
           {#if q.options && q.options.length > 0}
             <div class="ask-options">
               {#each q.options as opt}
-                {@const checked = (selectedAnswers[q.question] ?? []).includes(opt.label)}
+                {@const checked = (selectedAnswers[ansKey] ?? []).includes(opt.label)}
                 <label class="ask-option">
                   <input
                     type={q.multi_select ? 'checkbox' : 'radio'}
                     name="ask-q-{qIdx}"
                     value={opt.label}
                     {checked}
-                    onchange={() => toggleChoice(q.question, opt.label, Boolean(q.multi_select))}
+                    onchange={() => toggleChoice(ansKey, opt.label, Boolean(q.multi_select))}
                   />
                   <span class="ask-option-text">
-                    <strong>{opt.label}</strong>
+                    <span class="ask-option-label">{opt.label}</span>
                     {#if opt.description}
                       <span class="ask-option-desc">{opt.description}</span>
                     {/if}
@@ -161,11 +173,11 @@
               id="ask-custom-{qIdx}"
               type="text"
               class="text-input"
-              value={customAnswers[q.question] ?? ''}
+              value={customAnswers[ansKey] ?? ''}
               oninput={(e) => {
                 customAnswers = {
                   ...customAnswers,
-                  [q.question]: (e.currentTarget as HTMLInputElement).value,
+                  [ansKey]: (e.currentTarget as HTMLInputElement).value,
                 };
               }}
               placeholder="Type your answer…"
@@ -174,46 +186,63 @@
         </fieldset>
       {/each}
 
-      <div class="interrupt-actions">
-        <button type="submit" class="btn btn-primary">Submit answer</button>
+      <div class="tray-actions">
         <button
           type="button"
-          class="btn"
+          class="btn btn-ghost btn-sm"
           onclick={() => onAskUserSubmit(askUser.request_id, {}, {}, true)}
         >
           Dismiss
         </button>
+        <button type="submit" class="btn btn-primary btn-sm">Submit</button>
       </div>
     </form>
   </section>
 {/if}
 
 <style>
-  .interrupt-card {
-    border: 1px solid color-mix(in oklab, var(--warning) 45%, var(--border));
-    border-radius: var(--radius-md);
-    background: var(--surface);
-    padding: 0.9rem 1rem;
+  .tray-card {
+    border: 1px solid var(--border);
+    border-radius: var(--r-lg);
+    background: var(--surface-raised);
+    box-shadow: var(--shadow-float);
+    padding: var(--sp-3) var(--sp-4);
     display: flex;
     flex-direction: column;
-    gap: 0.7rem;
-    box-shadow: var(--shadow-sm);
+    gap: var(--sp-3);
+    max-block-size: 42dvh;
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
   }
 
-  .ask-card {
-    border-color: color-mix(in oklab, var(--accent) 45%, var(--border));
-  }
-
-  .interrupt-header {
+  .tray-header {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 0.5rem;
+    gap: var(--sp-2);
   }
 
-  .interrupt-header h2 {
-    font-size: 0.95rem;
-    font-weight: 650;
+  .tray-icon {
+    display: grid;
+    place-items: center;
+  }
+
+  .tray-icon[data-tone='warn'] {
+    color: var(--warn);
+  }
+
+  .tray-icon[data-tone='accent'] {
+    color: var(--accent);
+  }
+
+  .tray-header h2 {
+    font-size: var(--text-sm);
+    font-weight: 600;
+  }
+
+  .tray-count {
+    margin-inline-start: auto;
+    font-size: var(--text-xs);
+    color: var(--text-muted);
   }
 
   .interrupt-list {
@@ -222,108 +251,120 @@
     padding: 0;
     display: flex;
     flex-direction: column;
-    gap: 0.45rem;
+    gap: var(--sp-2);
   }
 
   .interrupt-msg {
-    margin: 0;
-    font-weight: 500;
+    font-family: var(--font-mono);
+    font-size: var(--text-xs);
+    padding: var(--sp-2) var(--sp-3);
+    border-radius: var(--r-md);
+    background: var(--code-bg);
+    border: 1px solid var(--border-faint);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
 
   .interrupt-reason {
-    margin: 0.2rem 0 0;
-    color: var(--fg-muted);
-    font-size: 0.86rem;
+    margin: var(--sp-1) 0 0;
+    color: var(--text-muted);
+    font-size: var(--text-xs);
   }
 
-  .interrupt-actions {
+  .tray-actions {
     display: flex;
-    flex-wrap: wrap;
-    gap: 0.5rem;
+    justify-content: flex-end;
+    gap: var(--sp-2);
   }
 
   .ask-form {
     display: flex;
     flex-direction: column;
-    gap: 0.8rem;
+    gap: var(--sp-3);
   }
 
   .ask-fieldset {
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    padding: 0.7rem 0.85rem;
+    border: 0;
+    padding: 0;
     margin: 0;
     display: flex;
     flex-direction: column;
-    gap: 0.55rem;
+    gap: var(--sp-2);
   }
 
   .ask-legend {
-    font-weight: 600;
-    font-size: 0.9rem;
-    padding-inline: 0.25rem;
+    font-weight: 500;
+    font-size: var(--text-sm);
+    padding: 0;
     display: flex;
     align-items: center;
-    gap: 0.45rem;
+    flex-wrap: wrap;
+    gap: var(--sp-2);
   }
 
   .ask-badge {
-    font-size: 0.72rem;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
+    font-size: var(--text-2xs);
+    font-weight: 600;
     padding: 0.1rem 0.45rem;
-    border-radius: 999px;
-    background: var(--accent-soft);
-    color: var(--accent);
+    border-radius: var(--r-full);
+    background: var(--accent-surface);
+    color: var(--accent-text);
   }
 
   .ask-options {
     display: flex;
     flex-direction: column;
-    gap: 0.3rem;
+    gap: var(--sp-1h);
   }
 
   .ask-option {
     align-items: flex-start;
-    padding: 0.35rem 0.5rem;
-    border-radius: var(--radius-sm);
+    padding: var(--sp-2) var(--sp-3);
+    border: 1px solid var(--border);
+    border-radius: var(--r-md);
+    transition:
+      background-color var(--dur-1) var(--ease-out),
+      border-color var(--dur-1) var(--ease-out);
   }
 
   .ask-option:hover {
-    background: var(--surface-hover);
+    background: var(--wash-hover);
+  }
+
+  .ask-option:has(input:checked) {
+    background: var(--accent-surface);
+    border-color: var(--accent-border);
   }
 
   .ask-option input {
     margin-block-start: 0.2rem;
+    accent-color: var(--accent);
   }
 
   .ask-option-text {
     display: flex;
     flex-direction: column;
-    gap: 0.1rem;
+    gap: 2px;
+  }
+
+  .ask-option-label {
+    font-size: var(--text-sm);
+    font-weight: 500;
   }
 
   .ask-option-desc {
-    font-size: 0.83rem;
-    color: var(--fg-muted);
+    font-size: var(--text-xs);
+    color: var(--text-muted);
   }
 
   .ask-custom {
     display: flex;
     flex-direction: column;
-    gap: 0.25rem;
+    gap: var(--sp-1);
   }
 
   .ask-custom-label {
-    font-size: 0.8rem;
-    color: var(--fg-muted);
-  }
-
-  .text-input {
-    width: 100%;
-    padding: 0.45rem 0.65rem;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    background: var(--bg);
+    font-size: var(--text-xs);
+    color: var(--text-muted);
   }
 </style>

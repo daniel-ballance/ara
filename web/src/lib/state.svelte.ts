@@ -21,18 +21,23 @@ import type {
   InterruptDecision,
   InterruptPrompt,
   ModelChoice,
+  NoticeCategory,
   PluginSummary,
+  PresetChoice,
   SessionSummary,
   StatusChip,
+  ThemeChoice,
   TranscriptItem,
   UsageTotals,
   WireMessage,
 } from './types';
 
+export type { PresetChoice, ThemeChoice };
+
 const TOKEN_STORAGE_KEY = 'ara.web.authToken';
 const THEME_STORAGE_KEY = 'ara.web.theme';
-
-export type ThemeChoice = 'system' | 'light' | 'dark';
+const PRESET_STORAGE_KEY = 'ara.web.preset';
+const SIDEBAR_STORAGE_KEY = 'ara.web.sidebarCollapsed';
 
 function makeId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -54,9 +59,27 @@ function readStoredTheme(): ThemeChoice {
     const val = localStorage.getItem(THEME_STORAGE_KEY);
     if (val === 'light' || val === 'dark' || val === 'system') return val;
   } catch {
-    // Ignore storage restriction
+    // ignore
   }
   return 'system';
+}
+
+function readStoredPreset(): PresetChoice {
+  try {
+    const val = localStorage.getItem(PRESET_STORAGE_KEY);
+    if (val === 't3-slate' || val === 'omarchy' || val === 'paper') return val;
+  } catch {
+    // ignore
+  }
+  return 't3-slate';
+}
+
+function readStoredSidebarCollapsed(): boolean {
+  try {
+    return localStorage.getItem(SIDEBAR_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
 }
 
 function looksLikeToolError(content: string): boolean {
@@ -131,10 +154,16 @@ function applyJsonPatch(
 export class AraStore {
   items = $state<TranscriptItem[]>([]);
   isRunning = $state(false);
+  runStartedAtMs = $state<number | null>(null);
   connected = $state(false);
   authRequired = $state(false);
   connectionError = $state<string | null>(null);
   threadId = $state(makeId('thread'));
+  activeSessionTitle = $state<string | null>(null);
+  workspaceName = $state('Ara');
+  workspaceDir = $state<string | null>(null);
+  agentName = $state<string | null>(null);
+  gitBranch = $state<string | null>(null);
   modelLabel = $state('connecting…');
   contextWindow = $state<number | null>(null);
   permissionMode = $state('auto');
@@ -157,6 +186,9 @@ export class AraStore {
   });
   authToken = $state(readStoredToken());
   theme = $state<ThemeChoice>(readStoredTheme());
+  preset = $state<PresetChoice>(readStoredPreset());
+  sidebarCollapsed = $state(readStoredSidebarCollapsed());
+  composerDraft = $state('');
   liveAnnouncement = $state('');
 
   private wireMessages: WireMessage[] = [];
@@ -173,14 +205,40 @@ export class AraStore {
     return { baseUrl: '', token: this.authToken || null };
   }
 
+  announce(msg: string) {
+    this.liveAnnouncement = '';
+    queueMicrotask(() => {
+      this.liveAnnouncement = msg;
+    });
+  }
+
   setTheme(choice: ThemeChoice) {
     this.theme = choice;
     try {
       localStorage.setItem(THEME_STORAGE_KEY, choice);
     } catch {
-      // Ignore storage error
+      // ignore
     }
     this.applyThemeAttribute();
+  }
+
+  setPreset(choice: PresetChoice) {
+    this.preset = choice;
+    try {
+      localStorage.setItem(PRESET_STORAGE_KEY, choice);
+    } catch {
+      // ignore
+    }
+    this.applyThemeAttribute();
+  }
+
+  toggleSidebar() {
+    this.sidebarCollapsed = !this.sidebarCollapsed;
+    try {
+      localStorage.setItem(SIDEBAR_STORAGE_KEY, String(this.sidebarCollapsed));
+    } catch {
+      // ignore
+    }
   }
 
   applyThemeAttribute() {
@@ -190,6 +248,11 @@ export class AraStore {
     } else {
       document.documentElement.setAttribute('data-theme', this.theme);
     }
+    if (this.preset === 't3-slate') {
+      document.documentElement.removeAttribute('data-preset');
+    } else {
+      document.documentElement.setAttribute('data-preset', this.preset);
+    }
   }
 
   setAuthToken(token: string) {
@@ -198,7 +261,7 @@ export class AraStore {
       if (this.authToken) sessionStorage.setItem(TOKEN_STORAGE_KEY, this.authToken);
       else sessionStorage.removeItem(TOKEN_STORAGE_KEY);
     } catch {
-      // Ignore storage error
+      // ignore
     }
   }
 
@@ -212,10 +275,14 @@ export class AraStore {
       this.modelLabel = health.model || 'unknown';
       this.contextWindow = health.contextWindow ?? null;
       this.permissionMode = health.permissionMode || 'auto';
+      this.workspaceName = health.workspaceName?.trim() || 'Ara';
+      this.workspaceDir = health.workspaceDir ?? null;
+      this.agentName = health.agentName ?? null;
+      this.gitBranch = health.gitBranch ?? null;
       this.commands = health.commands ?? [];
       this.plugins = health.plugins ?? [];
       this.statusChips = health.statusChips ?? [];
-      this.liveAnnouncement = `Connected to Ara (${this.modelLabel})`;
+      this.announce(`Connected to ${this.workspaceName} (${this.modelLabel})`);
       void this.refreshSessions();
       this.startBackgroundEventLoop();
     } catch (err) {
@@ -238,6 +305,10 @@ export class AraStore {
     this.sessionsLoading = true;
     try {
       this.sessions = await fetchSessions(this.reqOpts, { query });
+      const activeMatch = this.sessions.find((s) => s.session_id === this.threadId);
+      if (activeMatch?.title) {
+        this.activeSessionTitle = activeMatch.title;
+      }
     } catch (err) {
       if (err instanceof UnauthorizedError) {
         this.authRequired = true;
@@ -255,7 +326,12 @@ export class AraStore {
       this.models = res.models ?? [];
     } catch (err) {
       if (err instanceof UnauthorizedError) this.authRequired = true;
-      else this.addNotice(`Failed to list models: ${err instanceof Error ? err.message : String(err)}`, 'error');
+      else {
+        this.addNotice(
+          `Failed to list models: ${err instanceof Error ? err.message : String(err)}`,
+          'error',
+        );
+      }
     } finally {
       this.modelsLoading = false;
     }
@@ -267,7 +343,7 @@ export class AraStore {
       this.modelLabel = res.model;
       this.contextWindow = res.contextWindow ?? null;
       this.addNotice(`Switched model to ${res.model}`, 'info');
-      this.liveAnnouncement = `Switched model to ${res.model}`;
+      this.announce(`Switched model to ${res.model}`);
       return true;
     } catch (err) {
       this.addNotice(
@@ -283,9 +359,12 @@ export class AraStore {
     try {
       const { summary, snapshot } = await resumeSession(this.reqOpts, sessionId);
       this.threadId = summary.session_id;
+      this.activeSessionTitle = summary.title || summary.session_id.slice(0, 8);
+      if (summary.model) this.modelLabel = summary.model;
+      this.resetUsage();
       this.applyEvent(snapshot);
       this.syncWireMessagesFromSnapshot(snapshot);
-      this.addNotice(`Resumed session "${summary.title || summary.session_id.slice(0, 8)}"`, 'info');
+      this.announce(`Resumed ${this.activeSessionTitle}`);
       this.startBackgroundEventLoop();
     } catch (err) {
       this.addNotice(
@@ -300,9 +379,12 @@ export class AraStore {
     try {
       const { summary, snapshot } = await forkSession(this.reqOpts, this.threadId);
       this.threadId = summary.session_id;
+      this.activeSessionTitle = summary.title || summary.session_id.slice(0, 8);
+      if (summary.model) this.modelLabel = summary.model;
+      this.resetUsage();
       this.applyEvent(snapshot);
       this.syncWireMessagesFromSnapshot(snapshot);
-      this.addNotice(`Forked session → ${summary.title || summary.session_id.slice(0, 8)}`, 'info');
+      this.addNotice(`Forked thread → ${this.activeSessionTitle}`, 'info');
       void this.refreshSessions();
       this.startBackgroundEventLoop();
     } catch (err) {
@@ -314,13 +396,28 @@ export class AraStore {
   }
 
   async removeSession(sessionId: string) {
-    const ok = await deleteSession(this.reqOpts, sessionId);
-    if (ok) {
+    try {
+      const res = await deleteSession(this.reqOpts, sessionId);
+      if (!res.ok) {
+        this.addNotice(
+          res.detail || `Could not delete session (HTTP ${res.status})`,
+          res.status === 409 ? 'warning' : 'error',
+        );
+        return;
+      }
       this.sessions = this.sessions.filter((s) => s.session_id !== sessionId);
       if (this.threadId === sessionId) {
         this.newSession();
       }
-      this.addNotice(`Deleted session ${sessionId.slice(0, 8)}`, 'info');
+      this.announce('Deleted session');
+    } catch (err) {
+      if (err instanceof UnauthorizedError) this.authRequired = true;
+      else {
+        this.addNotice(
+          `Delete failed: ${err instanceof Error ? err.message : String(err)}`,
+          'error',
+        );
+      }
     }
   }
 
@@ -331,6 +428,13 @@ export class AraStore {
     this.pendingInterrupts = [];
     this.pendingAskUser = null;
     this.threadId = makeId('thread');
+    this.activeSessionTitle = null;
+    this.resetUsage();
+    this.announce('Started a new session');
+    this.startBackgroundEventLoop();
+  }
+
+  private resetUsage() {
     this.usage = {
       inputTokens: 0,
       outputTokens: 0,
@@ -339,8 +443,6 @@ export class AraStore {
       cachedInputTokens: 0,
       lastInputTokens: 0,
     };
-    this.liveAnnouncement = 'Started a new session';
-    this.startBackgroundEventLoop();
   }
 
   async submitInput(rawText: string) {
@@ -373,13 +475,23 @@ export class AraStore {
       }
     }
 
+    if (!this.activeSessionTitle) {
+      const compact = text.replace(/\s+/g, ' ');
+      this.activeSessionTitle = compact.length > 64 ? `${compact.slice(0, 63)}…` : compact;
+    }
+
     const userMsg: WireMessage = { id: makeId('user'), role: 'user', content: text };
     this.wireMessages.push(userMsg);
     this.items.push({ kind: 'user', id: userMsg.id, text });
     await this.executeRun();
   }
 
-  async triggerA2UIAction(surfaceId: string, actionId: string, label: string, payload: Record<string, unknown>) {
+  async triggerA2UIAction(
+    surfaceId: string,
+    actionId: string,
+    label: string,
+    payload: Record<string, unknown>,
+  ) {
     const prompt = `[A2UI action from surface ${surfaceId}] ${label} (${actionId})${
       Object.keys(payload).length > 0 ? ` payload=${JSON.stringify(payload)}` : ''
     }`;
@@ -407,7 +519,7 @@ export class AraStore {
       if (this.pendingAskUser?.request_id === requestId) {
         this.pendingAskUser = null;
       }
-      this.liveAnnouncement = cancelled ? 'Question dismissed' : 'Answer submitted';
+      this.announce(cancelled ? 'Question dismissed' : 'Answer submitted');
     } catch (err) {
       this.addNotice(
         `Failed to send answer: ${err instanceof Error ? err.message : String(err)}`,
@@ -421,13 +533,29 @@ export class AraStore {
     this.activeRunAbort = null;
     if (this.isRunning) {
       this.isRunning = false;
+      this.runStartedAtMs = null;
+      // Settle any in-flight tool/reasoning/assistant indicators so spinners stop cleanly.
+      const now = Date.now();
+      for (const item of this.items) {
+        if (item.kind === 'tool' && item.status === 'running') {
+          item.status = 'error';
+          item.endedAtMs = now;
+          if (item.result === null) item.result = 'Cancelled by user';
+        } else if (item.kind === 'reasoning' && !item.done) {
+          item.done = true;
+          item.endedAtMs = now;
+        } else if (item.kind === 'assistant' && !item.done) {
+          item.done = true;
+        }
+      }
       this.addNotice('Run cancelled', 'warning');
-      this.liveAnnouncement = 'Run cancelled';
+      this.announce('Run cancelled');
     }
   }
 
   private async runSlashCommand(command: string) {
     this.isRunning = true;
+    this.runStartedAtMs = Date.now();
     this.activeRunAbort = new AbortController();
     try {
       for await (const ev of streamCommand(this.reqOpts, command, this.activeRunAbort.signal)) {
@@ -440,12 +568,14 @@ export class AraStore {
       }
     } finally {
       this.isRunning = false;
+      this.runStartedAtMs = null;
       this.activeRunAbort = null;
     }
   }
 
   private async executeRun(resume?: InterruptDecision[]) {
     this.isRunning = true;
+    this.runStartedAtMs = Date.now();
     this.pendingInterrupts = [];
     this.streamToolCalls.clear();
     this.streamAssistantText = '';
@@ -478,7 +608,15 @@ export class AraStore {
     } finally {
       this.flushAssistantWireTurn();
       this.isRunning = false;
+      this.runStartedAtMs = null;
       this.activeRunAbort = null;
+      for (const item of this.items) {
+        if (item.kind === 'assistant' && !item.done) item.done = true;
+        if (item.kind === 'reasoning' && !item.done) {
+          item.done = true;
+          item.endedAtMs ??= Date.now();
+        }
+      }
       void this.refreshSessions();
     }
   }
@@ -493,9 +631,18 @@ export class AraStore {
       let backoffMs = 1000;
       while (!controller.signal.aborted) {
         try {
-          for await (const ev of streamBackgroundEvents(this.reqOpts, targetThread, controller.signal)) {
+          for await (const ev of streamBackgroundEvents(
+            this.reqOpts,
+            targetThread,
+            controller.signal,
+          )) {
             backoffMs = 1000;
-            if (ev.type === 'CUSTOM' && ev.name === 'ara.wakeup' && ev.value && typeof ev.value === 'object') {
+            if (
+              ev.type === 'CUSTOM' &&
+              ev.name === 'ara.wakeup' &&
+              ev.value &&
+              typeof ev.value === 'object'
+            ) {
               const prompt = String((ev.value as Record<string, unknown>).prompt ?? '').trim();
               if (prompt && !this.isRunning) {
                 void this.submitInput(prompt);
@@ -591,8 +738,12 @@ export class AraStore {
     this.wireMessages = structuredClone(raw);
   }
 
-  addNotice(text: string, level: 'info' | 'warning' | 'error' = 'info') {
-    this.items.push({ kind: 'notice', id: makeId('notice'), text, level });
+  addNotice(
+    text: string,
+    level: 'info' | 'warning' | 'error' = 'info',
+    category: NoticeCategory = 'system',
+  ) {
+    this.items.push({ kind: 'notice', id: makeId('notice'), text, level, category });
   }
 
   applyEvent(ev: AGUIEvent) {
@@ -600,11 +751,13 @@ export class AraStore {
     switch (type) {
       case 'RUN_STARTED':
         this.isRunning = true;
+        this.runStartedAtMs ??= Date.now();
         this.pendingInterrupts = [];
         return;
 
       case 'RUN_FINISHED': {
         this.isRunning = false;
+        this.runStartedAtMs = null;
         this.accumulateUsage(ev.usage);
         const outcome = ev.outcome as Record<string, unknown> | undefined;
         if (outcome && Array.isArray(outcome.interrupts) && outcome.interrupts.length > 0) {
@@ -620,21 +773,22 @@ export class AraStore {
                   : null,
             }),
           );
-          this.liveAnnouncement = 'Tool approval requested';
+          this.announce('Tool approval requested');
         } else if (outcome && outcome.type === 'cancelled') {
           this.addNotice('Run cancelled', 'warning');
         } else {
-          this.liveAnnouncement = 'Response complete';
+          this.announce('Response complete');
         }
         return;
       }
 
       case 'RUN_ERROR': {
         this.isRunning = false;
+        this.runStartedAtMs = null;
         this.accumulateUsage(ev.usage);
         const code = typeof ev.code === 'string' && ev.code ? ` (${ev.code})` : '';
         this.addNotice(`Error${code}: ${String(ev.message ?? 'Run failed')}`, 'error');
-        this.liveAnnouncement = 'Run failed with an error';
+        this.announce('Run failed with an error');
         return;
       }
 
@@ -733,6 +887,7 @@ export class AraStore {
             argsComplete: false,
             result: null,
             status: 'running',
+            startedAtMs: Date.now(),
             subagentRunId: typeof ev.subagentRunId === 'string' ? ev.subagentRunId : null,
           });
         }
@@ -752,6 +907,7 @@ export class AraStore {
             argsComplete: false,
             result: null,
             status: 'running',
+            startedAtMs: Date.now(),
           };
           this.items.push(item);
         }
@@ -774,6 +930,7 @@ export class AraStore {
             argsComplete: false,
             result: null,
             status: 'running',
+            startedAtMs: Date.now(),
             subagentRunId: typeof ev.subagentRunId === 'string' ? ev.subagentRunId : null,
           };
           this.items.push(item);
@@ -794,6 +951,7 @@ export class AraStore {
       case 'TOOL_CALL_RESULT': {
         const id = String(ev.toolCallId ?? makeId('tool'));
         const content = String(ev.content ?? '');
+        const now = Date.now();
         let item = this.items.find((it) => it.id === id && it.kind === 'tool');
         if (!item) {
           item = {
@@ -804,11 +962,14 @@ export class AraStore {
             argsComplete: true,
             result: content,
             status: looksLikeToolError(content) ? 'error' : 'done',
+            startedAtMs: now,
+            endedAtMs: now,
           };
           this.items.push(item);
         } else if (item.kind === 'tool') {
           item.argsComplete = true;
           item.result = content;
+          item.endedAtMs = now;
           item.status = looksLikeToolError(content) ? 'error' : 'done';
         }
         return;
@@ -879,7 +1040,7 @@ export class AraStore {
         }
 
         if (activityType === 'compaction') {
-          this.addNotice('Context compacted', 'info');
+          this.addNotice('Context compacted', 'info', 'compaction');
         }
         return;
       }
@@ -888,8 +1049,10 @@ export class AraStore {
         const msgId = String(ev.messageId ?? '');
         const existing = this.items.find((it) => it.id === msgId && it.kind === 'a2ui');
         if (existing && existing.kind === 'a2ui' && Array.isArray(ev.patch)) {
+          // Snapshot deep Svelte 5 $state proxy before structuredClone in applyJsonPatch.
+          const plainRaw = $state.snapshot(existing.raw) as Record<string, unknown>;
           const patched = applyJsonPatch(
-            existing.raw,
+            plainRaw,
             ev.patch as Array<Record<string, unknown>>,
           );
           existing.raw = patched;
@@ -901,6 +1064,7 @@ export class AraStore {
             patched.data && typeof patched.data === 'object'
               ? (patched.data as Record<string, unknown>)
               : {};
+          existing.patchedAtMs = Date.now();
         }
         return;
       }
@@ -950,7 +1114,7 @@ export class AraStore {
       case 'CUSTOM': {
         if (ev.name === 'ara.ask_user' && ev.value && typeof ev.value === 'object') {
           this.pendingAskUser = ev.value as AskUserPrompt;
-          this.liveAnnouncement = 'Ara asked a question';
+          this.announce('Ara asked a question');
         } else if (ev.name === 'ara.notice' && ev.value && typeof ev.value === 'object') {
           const val = ev.value as Record<string, unknown>;
           const text = String(val.text ?? '').trim();
@@ -962,19 +1126,21 @@ export class AraStore {
       }
 
       case 'SUBAGENT_STARTED': {
-        const desc = typeof ev.description === 'string' && ev.description ? `: ${ev.description}` : '';
-        this.addNotice(`Subagent started — ${String(ev.name ?? 'agent')}${desc}`, 'info');
+        const desc =
+          typeof ev.description === 'string' && ev.description ? `: ${ev.description}` : '';
+        this.addNotice(`Subagent started — ${String(ev.name ?? 'agent')}${desc}`, 'info', 'subagent');
         return;
       }
 
       case 'SUBAGENT_FINISHED':
-        this.addNotice(`Subagent finished (${String(ev.subagentRunId ?? '')})`, 'info');
+        this.addNotice(`Subagent finished (${String(ev.subagentRunId ?? '')})`, 'info', 'subagent');
         return;
 
       case 'SUBAGENT_ERROR':
         this.addNotice(
           `Subagent error (${String(ev.subagentRunId ?? '')}): ${String(ev.message ?? '')}`,
           'error',
+          'subagent',
         );
         return;
     }

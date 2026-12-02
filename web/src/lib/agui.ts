@@ -123,7 +123,7 @@ export async function forkSession(
 export async function deleteSession(
   opts: AGUIRequestOptions,
   sessionId: string,
-): Promise<boolean> {
+): Promise<{ ok: boolean; status: number; detail?: string }> {
   const resp = await fetch(
     buildUrl(opts.baseUrl ?? '', `/sessions/${encodeURIComponent(sessionId)}`),
     {
@@ -132,7 +132,8 @@ export async function deleteSession(
     },
   );
   if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
-  return resp.ok;
+  if (resp.ok) return { ok: true, status: resp.status };
+  return { ok: false, status: resp.status, detail: await readErrorDetail(resp) };
 }
 
 export async function fetchModels(

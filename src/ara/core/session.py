@@ -466,6 +466,11 @@ class AraRuntime:
         return self._thread_id
 
     @property
+    def agent_name(self) -> str:
+        name = getattr(self._agent, "name", None)
+        return str(name).strip() if name else "ara"
+
+    @property
     def model_label(self) -> str:
         return self._model_label
 

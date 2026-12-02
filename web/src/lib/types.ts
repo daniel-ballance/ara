@@ -1,5 +1,8 @@
 export type StatusTone = 'muted' | 'info' | 'accent' | 'success' | 'warning' | 'error';
 
+export type ThemeChoice = 'system' | 'light' | 'dark';
+export type PresetChoice = 't3-slate' | 'omarchy' | 'paper';
+
 export interface StatusChip {
   id: string;
   label: string;
@@ -26,23 +29,28 @@ export interface HealthResponse {
   model: string;
   contextWindow: number | null;
   permissionMode: string;
+  workspaceName?: string | null;
+  workspaceDir?: string | null;
+  agentName?: string | null;
+  gitBranch?: string | null;
   plugins: PluginSummary[];
   commands: CommandSpec[];
   statusChips: StatusChip[];
 }
 
 export interface ModelChoice {
-  ref: string;
+  model_ref: string;
   provider: string;
-  label: string;
-  description?: string | null;
+  source?: string | null;
   context_window?: number | null;
 }
 
 export interface SessionSummary {
   session_id: string;
   title: string;
-  workspace: string;
+  workspace_dir?: string;
+  workspace?: string;
+  agent_name?: string | null;
   model: string | null;
   created_at: string;
   updated_at: string;
@@ -97,6 +105,8 @@ export interface A2UIComponent {
   [key: string]: unknown;
 }
 
+export type NoticeCategory = 'system' | 'subagent' | 'compaction';
+
 export type TranscriptItem =
   | { kind: 'user'; id: string; text: string }
   | { kind: 'assistant'; id: string; text: string; done: boolean }
@@ -116,6 +126,8 @@ export type TranscriptItem =
       argsComplete: boolean;
       result: string | null;
       status: 'running' | 'done' | 'error';
+      startedAtMs?: number | null;
+      endedAtMs?: number | null;
       subagentRunId?: string | null;
     }
   | {
@@ -125,6 +137,7 @@ export type TranscriptItem =
       components: A2UIComponent[];
       data: Record<string, unknown>;
       raw: Record<string, unknown>;
+      patchedAtMs?: number | null;
     }
   | {
       kind: 'mcp-app';
@@ -139,6 +152,7 @@ export type TranscriptItem =
       id: string;
       text: string;
       level: 'info' | 'warning' | 'error';
+      category?: NoticeCategory;
     };
 
 export interface WireToolCall {

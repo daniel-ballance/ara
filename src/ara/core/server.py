@@ -64,6 +64,57 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
+def _resolve_git_metadata(workspace_dir: Path) -> tuple[str, str | None]:
+    """Resolve `(workspace_name, git_branch)` without spawning a subprocess.
+
+    Inside a linked Git worktree (e.g. `.git` pointing at `.../<repo>/.git/worktrees/<id>`),
+    uses the underlying repository directory name rather than an opaque worktree hash.
+    """
+    current = workspace_dir.resolve()
+    workspace_name = current.name or "ara"
+    for candidate in (current, *current.parents):
+        dot_git = candidate / ".git"
+        git_dir: Path | None = None
+        if dot_git.is_dir():
+            git_dir = dot_git
+            workspace_name = candidate.name or workspace_name
+        elif dot_git.is_file():
+            try:
+                raw_ptr = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                return workspace_name, None
+            if raw_ptr.lower().startswith("gitdir:"):
+                target = raw_ptr.split(":", 1)[1].strip()
+                resolved = Path(target)
+                git_dir = resolved if resolved.is_absolute() else (candidate / resolved).resolve()
+                # Linked worktrees live at `<repo>/.git/worktrees/<name>` -> recover `<repo>`.
+                commondir_file = git_dir / "commondir"
+                if commondir_file.is_file():
+                    try:
+                        rel_common = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+                        common_git = (git_dir / rel_common).resolve()
+                        if common_git.name == ".git" and common_git.parent.name:
+                            workspace_name = common_git.parent.name
+                    except OSError:
+                        pass
+                elif git_dir.parent.name == "worktrees" and git_dir.parent.parent.name == ".git":
+                    workspace_name = git_dir.parent.parent.parent.name or workspace_name
+        if git_dir is None:
+            continue
+        head_file = git_dir / "HEAD"
+        if not head_file.is_file():
+            return workspace_name, None
+        try:
+            head_text = head_file.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return workspace_name, None
+        if head_text.startswith("ref:"):
+            ref = head_text.split(":", 1)[1].strip()
+            return workspace_name, ref.removeprefix("refs/heads/") or ref
+        return workspace_name, (head_text[:7] if head_text else None)
+    return workspace_name, None
+
+
 def _resolve_web_dir(explicit: Path | None = None) -> Path | None:
     """Locate a built `ara-web` static bundle (`index.html`), if present."""
     candidates: list[Path] = []
@@ -146,6 +197,7 @@ def create_agui_app(
     shutdown_event = asyncio.Event()
 
     async def health(_request: Request) -> JSONResponse:
+        workspace_name, git_branch = _resolve_git_metadata(runtime.workspace_dir)
         return JSONResponse(
             {
                 "status": "ok",
@@ -153,6 +205,10 @@ def create_agui_app(
                 "model": runtime.model_label,
                 "contextWindow": runtime.context_window,
                 "permissionMode": runtime.permission_mode,
+                "workspaceName": workspace_name,
+                "workspaceDir": str(runtime.workspace_dir),
+                "agentName": runtime.agent_name,
+                "gitBranch": git_branch,
                 "plugins": [p.model_dump(mode="json") for p in runtime.describe_plugins()],
                 "commands": [c.model_dump(mode="json") for c in runtime.list_commands()],
                 "statusChips": [c.model_dump(mode="json") for c in runtime.status_chips()],

@@ -1,5 +1,7 @@
 <script lang="ts">
+  import { attachBackdropLightDismiss, formatTokens } from '../lib/timeline';
   import type { ModelChoice } from '../lib/types';
+  import Icon from './Icon.svelte';
 
   interface Props {
     open: boolean;
@@ -13,9 +15,15 @@
   let { open, activeModel, models, loading, onClose, onSelect }: Props = $props();
 
   let dialogEl: HTMLDialogElement | undefined = $state();
+  let filterEl: HTMLInputElement | undefined = $state();
   let filterText = $state('');
   let customRef = $state('');
   let switching = $state(false);
+
+  $effect(() => {
+    if (!dialogEl) return;
+    return attachBackdropLightDismiss(dialogEl);
+  });
 
   $effect(() => {
     if (!dialogEl) return;
@@ -23,6 +31,7 @@
       filterText = '';
       customRef = '';
       dialogEl.showModal();
+      queueMicrotask(() => filterEl?.focus());
     } else if (!open && dialogEl.open) {
       dialogEl.close();
     }
@@ -33,21 +42,15 @@
     if (!q) return models;
     return models.filter(
       (m) =>
-        m.ref.toLowerCase().includes(q) ||
-        m.label.toLowerCase().includes(q) ||
-        m.provider.toLowerCase().includes(q),
+        m.model_ref.toLowerCase().includes(q) ||
+        m.provider.toLowerCase().includes(q) ||
+        (m.source ?? '').toLowerCase().includes(q),
     );
   });
 
   function handleClose() {
     if (dialogEl) dialogEl.returnValue = '';
     onClose();
-  }
-
-  function handleBackdropClick(event: MouseEvent) {
-    if (event.target === dialogEl) {
-      dialogEl?.close();
-    }
   }
 
   async function pick(ref: string) {
@@ -68,14 +71,19 @@
 <dialog
   bind:this={dialogEl}
   class="modal-dialog"
+  closedby="any"
   aria-labelledby="model-dialog-title"
   onclose={handleClose}
-  onclick={handleBackdropClick}
 >
   <header class="dialog-header">
-    <h1 id="model-dialog-title">Switch model</h1>
-    <button type="button" class="btn btn-ghost" onclick={() => dialogEl?.close()} aria-label="Close">
-      ✕
+    <h2 id="model-dialog-title">Switch model</h2>
+    <button
+      type="button"
+      class="icon-btn"
+      onclick={() => dialogEl?.close()}
+      aria-label="Close"
+    >
+      <Icon name="x" size={16} />
     </button>
   </header>
 
@@ -83,6 +91,7 @@
     <div class="field-group">
       <label for="model-filter-input" class="field-label">Filter discovered models</label>
       <input
+        bind:this={filterEl}
         id="model-filter-input"
         type="search"
         class="field-input"
@@ -95,27 +104,30 @@
       {#if loading && models.length === 0}
         <p class="muted-note">Discovering signed-in provider models…</p>
       {:else if filteredModels.length === 0}
-        <p class="muted-note">No matching models. Enter a custom model reference below.</p>
+        <p class="muted-note">No matching models. Enter a custom reference below.</p>
       {:else}
-        {#each filteredModels as m (m.ref)}
-          {@const current = m.ref === activeModel}
+        {#each filteredModels as m (m.model_ref)}
+          {@const current = m.model_ref === activeModel}
           <button
             type="button"
             class="model-row"
             data-current={current}
             disabled={switching}
-            onclick={() => void pick(m.ref)}
+            onclick={() => void pick(m.model_ref)}
           >
-            <span class="model-row-main">
-              <span class="model-ref">{m.ref}</span>
-              {#if m.description}
-                <span class="model-desc">{m.description}</span>
-              {/if}
-            </span>
-            <span class="model-badges">
-              <span class="chip" data-tone={current ? 'accent' : 'muted'}>
-                {current ? 'Active' : m.provider}
+            <span class="model-row-left">
+              <span class="model-check" aria-hidden="true">
+                {#if current}
+                  <Icon name="check" size={14} />
+                {/if}
               </span>
+              <span class="model-ref">{m.model_ref}</span>
+            </span>
+            <span class="model-row-right">
+              {#if m.context_window}
+                <span class="model-meta">{formatTokens(m.context_window)}</span>
+              {/if}
+              <span class="model-meta">{m.provider}</span>
             </span>
           </button>
         {/each}
@@ -145,106 +157,115 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 0.85rem 1rem;
-    border-block-end: 1px solid var(--border);
+    min-block-size: 3rem;
+    padding-inline: var(--sp-4) var(--sp-3);
+    border-block-end: 1px solid var(--border-faint);
   }
 
-  .dialog-header h1 {
-    font-size: 1.05rem;
-    font-weight: 650;
+  .dialog-header h2 {
+    font-size: var(--text-base);
+    font-weight: 600;
   }
 
   .dialog-body {
-    padding: 0.95rem 1rem 1rem;
+    padding: var(--sp-4);
     display: flex;
     flex-direction: column;
-    gap: 0.85rem;
+    gap: var(--sp-4);
     overflow-y: auto;
+    overscroll-behavior-y: contain;
   }
 
   .field-group,
   .custom-model-form {
     display: flex;
     flex-direction: column;
-    gap: 0.3rem;
+    gap: var(--sp-1h);
   }
 
   .field-label {
-    font-size: 0.82rem;
-    font-weight: 550;
-    color: var(--fg-muted);
-  }
-
-  .field-input {
-    width: 100%;
-    padding: 0.45rem 0.65rem;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border);
-    background: var(--bg);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    color: var(--text-muted);
   }
 
   .inline-row {
     display: flex;
-    gap: 0.45rem;
+    gap: var(--sp-2);
   }
 
   .model-list {
     display: flex;
     flex-direction: column;
-    gap: 0.3rem;
+    gap: 1px;
     max-block-size: 18rem;
     overflow-y: auto;
-    padding-block: 0.1rem;
+    overscroll-behavior-y: contain;
   }
 
   .model-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 0.6rem;
-    padding: 0.55rem 0.7rem;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border);
-    background: var(--bg);
+    gap: var(--sp-3);
+    min-block-size: max(2.25rem, var(--target-size));
+    padding-inline: var(--sp-2) var(--sp-3);
+    border: 0;
+    border-radius: var(--r-md);
+    background: transparent;
     text-align: start;
     cursor: pointer;
+    transition: background-color var(--dur-1) var(--ease-out);
   }
 
   .model-row:hover:not(:disabled) {
-    background: var(--surface-hover);
-    border-color: var(--border-strong);
+    background: var(--wash-hover);
   }
 
   .model-row[data-current='true'] {
-    border-color: var(--accent);
-    background: var(--accent-soft);
+    background: var(--accent-surface);
   }
 
-  .model-row-main {
+  .model-row-left {
     display: flex;
-    flex-direction: column;
-    gap: 0.1rem;
+    align-items: center;
+    gap: var(--sp-2);
     min-inline-size: 0;
+  }
+
+  .model-check {
+    inline-size: 1rem;
+    display: grid;
+    place-items: center;
+    color: var(--accent-text);
+    flex-shrink: 0;
   }
 
   .model-ref {
     font-family: var(--font-mono);
-    font-size: 0.84rem;
-    font-weight: 600;
+    font-size: var(--text-xs);
+    font-weight: 500;
+    color: var(--text);
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
   }
 
-  .model-desc {
-    font-size: 0.78rem;
-    color: var(--fg-muted);
-  }
-
-  .model-badges {
+  .model-row-right {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-2);
     flex-shrink: 0;
   }
 
+  .model-meta {
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
+  }
+
   .muted-note {
-    margin: 0.4rem 0;
-    color: var(--fg-muted);
-    font-size: 0.86rem;
+    margin: var(--sp-2) 0;
+    color: var(--text-muted);
+    font-size: var(--text-sm);
   }
 </style>
