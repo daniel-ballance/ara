@@ -199,6 +199,10 @@ export class AraStore {
   sidebarCollapsed = $state(readStoredSidebarCollapsed());
   composerDraft = $state('');
   liveAnnouncement = $state('');
+  toast = $state<{ id: number; text: string; tone: 'info' | 'warning' | 'error' } | null>(null);
+
+  private toastTimer: number | null = null;
+  private toastSeq = 0;
 
   private wireMessages: WireMessage[] = [];
   private activeRunAbort: AbortController | null = null;
@@ -219,6 +223,27 @@ export class AraStore {
     queueMicrotask(() => {
       this.liveAnnouncement = msg;
     });
+  }
+
+  showToast(text: string, tone: 'info' | 'warning' | 'error' = 'info') {
+    const id = ++this.toastSeq;
+    this.toast = { id, text, tone };
+    this.announce(text);
+    if (typeof window !== 'undefined') {
+      if (this.toastTimer !== null) window.clearTimeout(this.toastTimer);
+      this.toastTimer = window.setTimeout(() => {
+        if (this.toast?.id === id) this.toast = null;
+        this.toastTimer = null;
+      }, 4200);
+    }
+  }
+
+  dismissToast() {
+    if (this.toastTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.toastTimer);
+      this.toastTimer = null;
+    }
+    this.toast = null;
   }
 
   setTheme(choice: ThemeChoice) {
@@ -482,21 +507,19 @@ export class AraStore {
     try {
       const res = await deleteSession(this.reqOpts, sessionId);
       if (!res.ok) {
-        this.addNotice(
-          res.detail || `Could not delete session (HTTP ${res.status})`,
-          res.status === 409 ? 'warning' : 'error',
-        );
+        const msg = res.detail || `Could not delete session (HTTP ${res.status})`;
+        this.showToast(msg, res.status === 409 ? 'warning' : 'error');
         return;
       }
       this.sessions = this.sessions.filter((s) => s.session_id !== sessionId);
       if (this.threadId === sessionId) {
         this.newSession();
       }
-      this.announce('Deleted session');
+      this.showToast('Session deleted', 'info');
     } catch (err) {
       if (err instanceof UnauthorizedError) this.authRequired = true;
       else {
-        this.addNotice(
+        this.showToast(
           `Delete failed: ${err instanceof Error ? err.message : String(err)}`,
           'error',
         );

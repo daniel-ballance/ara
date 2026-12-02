@@ -327,10 +327,13 @@ def test_session_fork_search_show_delete_cli_http_and_tui(
             )
             assert missing_fork.status_code == 404
 
-            # HTTP DELETE requires exact ID (prefix rejected) and refuses active session (409)
+            # HTTP DELETE requires exact ID (prefix rejected) and refuses a running session (409),
+            # while allowing deletion of an idle session cleanly.
             assert await http_transport.delete_session(http_fork.session_id[:6]) is False
-            active_del = await client.delete(f"/sessions/{fork_id}")
-            assert active_del.status_code == 409
+            running_lock = runtime._lock_for_thread(fork_id)
+            async with running_lock:
+                running_del = await client.delete(f"/sessions/{fork_id}")
+                assert running_del.status_code == 409
 
             assert await http_transport.delete_session(http_fork.session_id) is True
             assert await http_transport.delete_session(http_fork.session_id) is False

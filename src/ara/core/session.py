@@ -683,11 +683,20 @@ class AraRuntime:
         )
 
     def delete_session(self, session_id: str, *, exact: bool = False) -> bool:
-        """Delete a persisted session by exact ID (or unambiguous prefix when `exact=False`)."""
-        if exact and session_id.strip() == self._thread_id:
-            raise ValueError("Cannot delete the currently active session.")
+        """Delete a persisted session by exact ID (or unambiguous prefix when `exact=False`).
+
+        Refuses deletion (`ValueError`) only while a turn is actively running on
+        that session. Deleting the currently loaded idle session resets the
+        runtime to a fresh thread ID.
+        """
+        cleaned = session_id.strip()
+        if self._is_thread_running(cleaned):
+            raise ValueError("Cannot delete a session while a turn is actively running.")
         store = self._session_store or SessionStore()
-        return store.delete(session_id, exact=exact)
+        deleted = store.delete(cleaned, exact=exact)
+        if deleted and cleaned == self._thread_id:
+            self.reset()
+        return deleted
 
     def fork_session(
         self,

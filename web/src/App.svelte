@@ -671,6 +671,28 @@
   onReloadPlugins={() => void store.submitInput('/reload')}
 />
 
+{#if store.toast}
+  <div class="toast-banner" data-tone={store.toast.tone} role="status" aria-live="polite">
+    <Icon
+      name={store.toast.tone === 'error'
+        ? 'circle-x'
+        : store.toast.tone === 'warning'
+          ? 'triangle-alert'
+          : 'info'}
+      size={14}
+    />
+    <span>{store.toast.text}</span>
+    <button
+      type="button"
+      class="icon-btn toast-close"
+      onclick={() => store.dismissToast()}
+      aria-label="Dismiss notification"
+    >
+      <Icon name="x" size={13} />
+    </button>
+  </div>
+{/if}
+
 <div class="visually-hidden" aria-live="polite" aria-atomic="true">
   {store.liveAnnouncement}
 </div>
@@ -888,5 +910,37 @@
 
   .jump-latest-btn:hover {
     background: var(--wash-hover);
+  }
+
+  .toast-banner {
+    position: fixed;
+    inset-inline-end: max(var(--sp-4), env(safe-area-inset-right, 0px));
+    inset-block-end: max(var(--sp-4), env(safe-area-inset-bottom, 0px));
+    z-index: 40;
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-2);
+    max-inline-size: min(24rem, calc(100vw - 2rem));
+    padding: var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-3);
+    border-radius: var(--r-lg);
+    border: 1px solid var(--border);
+    background: var(--surface-overlay);
+    color: var(--text);
+    font-size: var(--text-xs);
+    box-shadow: var(--shadow-pop);
+  }
+
+  .toast-banner[data-tone='warning'] {
+    border-color: color-mix(in oklab, var(--warn) 45%, var(--border));
+    color: var(--warn-text);
+  }
+
+  .toast-banner[data-tone='error'] {
+    border-color: color-mix(in oklab, var(--err) 45%, var(--border));
+    color: var(--err-text);
+  }
+
+  .toast-close {
+    flex-shrink: 0;
   }
 </style>
