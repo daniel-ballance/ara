@@ -29,6 +29,7 @@ from typing import Any
 
 import uvicorn
 from fastmcp import FastMCP
+from fastmcp.telemetry import suppress_fastmcp_telemetry
 from fastmcp.tools import Tool, ToolResult
 from mcp.types import TextContent
 from starlette.middleware import Middleware
@@ -63,7 +64,10 @@ class _BearerAuthMiddleware:
                 response = JSONResponse({"error": "unauthorized"}, status_code=401)
                 await response(scope, receive, send)
                 return
-        await self._app(scope, receive, send)
+        # Keep the internal tool-handoff loopback uniform with direct API providers:
+        # suppress FastMCP's internal discovery/call spans while preserving propagation.
+        with suppress_fastmcp_telemetry():
+            await self._app(scope, receive, send)
 
 
 class _BridgedTool(Tool):

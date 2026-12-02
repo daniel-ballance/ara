@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
+import time
 from collections.abc import AsyncIterator, Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -28,6 +30,8 @@ from ag_ui.core import (
     RunErrorEvent,
     RunFinishedCancelledOutcome,
     RunFinishedEvent,
+    TextMessageChunkEvent,
+    TextMessageContentEvent,
     UserMessage,
 )
 from pydantic import BaseModel, Field
@@ -62,12 +66,30 @@ from ara.core.a2ui import (
 )
 from ara.core.plugins import CommandSpec, PluginRegistry, PluginSummary, ReloadResult
 from ara.core.sessions import SessionStore, SessionSummary, messages_to_agui_snapshot
+from ara.telemetry import (
+    log_event,
+    record_span_cancelled,
+    record_span_error,
+    record_span_input,
+    record_span_ok,
+    record_span_output,
+    reset_thread_id_context,
+    set_thread_id_context,
+    start_active_span,
+    telemetry_status,
+)
+
+
+def _is_content_enabled() -> bool:
+    return bool(telemetry_status().get("include_content"))
 lazy from ara.core.mcp_plugin import (
     AraMCPPlugin,
     MCPServerConfig,
     has_untrusted_project_mcp,
     load_mcp_server_configs,
 )
+
+logger = logging.getLogger("ara.core.session")
 
 ASK_USER_EVENT_NAME = "ara.ask_user"
 NOTICE_EVENT_NAME = "ara.notice"
@@ -453,13 +475,23 @@ class AraRuntime:
         hist = list(self.message_history if messages is None else messages)
         if not hist:
             return None
-        return self._session_store.save(
+        summary = self._session_store.save(
             session_id=thread_id or self._thread_id,
             workspace_dir=self.workspace_dir,
             agent_name=self._agent.name or "ara",
             model=self._model_label,
             messages=hist,
         )
+        log_event(
+            logger,
+            logging.DEBUG,
+            "Saved session",
+            event="session.save",
+            session_id=summary.session_id,
+            count=summary.message_count,
+            model=summary.model,
+        )
+        return summary
 
     def list_sessions(
         self, *, all_workspaces: bool = False, limit: int = 50
@@ -699,38 +731,154 @@ class AraRuntime:
                     self.save_session(messages=msgs, thread_id=thread_id)
 
             async def _producer() -> None:
-                try:
-                    async for agui_event in adapter.run_stream(
-                        output_type=[str, DeferredToolRequests],
-                        message_history=history_arg,
-                        conversation_id=thread_id,
-                        model=self._model_override,
-                        cancellation_token=token,
-                        capabilities=capabilities or None,
-                        workspace=workspace,
-                        on_complete=_on_complete,
-                        on_cancel=_on_cancel,
-                    ):
-                        await queue.put(agui_event)
-                    if self.status_chips():
-                        await queue.put(self.status_snapshot_event())
-                except asyncio.CancelledError:
-                    await queue.put(
-                        RunFinishedEvent(
-                            thread_id=thread_id,
-                            run_id=run_id,
-                            outcome=RunFinishedCancelledOutcome(),
-                        )
+                thread_ctx_token = set_thread_id_context(thread_id)
+                started_at = time.monotonic()
+                output_chunks: list[str] = []
+                input_prompt = prompt
+                if input_prompt is None and effective_input.messages:
+                    for msg in reversed(effective_input.messages):
+                        if getattr(msg, "role", None) == "user":
+                            content = getattr(msg, "content", None)
+                            if isinstance(content, str) and content.strip():
+                                input_prompt = content
+                                break
+
+                with start_active_span(
+                    "ara.core.turn",
+                    tracer_name="ara.core.session",
+                    kind="internal",
+                    openinference_kind="CHAIN",
+                    attributes={
+                        "ara.thread_id": thread_id,
+                        "ara.run_id": run_id,
+                        "ara.agent": self._agent.name or "ara",
+                        "ara.model": self._model_label,
+                        "ara.permission_mode": self._permission_mode,
+                        "session.id": thread_id,
+                        "gen_ai.conversation.id": thread_id,
+                    },
+                ) as span:
+                    record_span_input(span, input_prompt)
+                    log_event(
+                        logger,
+                        logging.INFO,
+                        "Core turn started",
+                        event="turn.start",
+                        agent=self._agent.name or "ara",
+                        model=self._model_label,
+                        permission_mode=self._permission_mode,
                     )
-                except Exception as exc:
-                    await queue.put(RunErrorEvent(message=str(exc)))
-                finally:
-                    # Detach active queue BEFORE sending sentinel so concurrent
-                    # background `publish_event()` calls route to background listeners
-                    # instead of landing behind the `None` sentinel.
-                    if self._active_queue is queue:
-                        self._active_queue = None
-                    await queue.put(None)
+                    outcome = "ok"
+                    try:
+                        async for agui_event in adapter.run_stream(
+                            output_type=[str, DeferredToolRequests],
+                            message_history=history_arg,
+                            conversation_id=thread_id,
+                            model=self._model_override,
+                            cancellation_token=token,
+                            capabilities=capabilities or None,
+                            workspace=workspace,
+                            on_complete=_on_complete,
+                            on_cancel=_on_cancel,
+                        ):
+                            if isinstance(
+                                agui_event, (TextMessageContentEvent, TextMessageChunkEvent)
+                            ) and agui_event.delta:
+                                output_chunks.append(agui_event.delta)
+                            if isinstance(agui_event, RunErrorEvent):
+                                outcome = "error"
+                                record_span_error(span, agui_event.message, error_type="RunError")
+                                log_event(
+                                    logger,
+                                    logging.ERROR,
+                                    "Core turn error"
+                                    if not _is_content_enabled()
+                                    else f"Core turn error: {agui_event.message}",
+                                    event="turn.error",
+                                    model=self._model_label,
+                                    outcome="error",
+                                )
+                            elif isinstance(agui_event, RunFinishedEvent) and isinstance(
+                                agui_event.outcome, RunFinishedCancelledOutcome
+                            ):
+                                outcome = "cancelled"
+                                record_span_cancelled(span)
+                                log_event(
+                                    logger,
+                                    logging.INFO,
+                                    "Core turn cancelled",
+                                    event="turn.cancelled",
+                                    model=self._model_label,
+                                    outcome="cancelled",
+                                )
+                            await queue.put(agui_event)
+                        if output_chunks:
+                            record_span_output(span, "".join(output_chunks))
+                        if outcome == "ok":
+                            record_span_ok(span)
+                        if self.status_chips():
+                            await queue.put(self.status_snapshot_event())
+                        duration_ms = int((time.monotonic() - started_at) * 1000)
+                        elapsed_label = (
+                            f"{duration_ms / 1000:.1f}s"
+                            if duration_ms >= 1000
+                            else f"{duration_ms}ms"
+                        )
+                        log_event(
+                            logger,
+                            logging.INFO,
+                            f"Core turn finished ({outcome}, {self._model_label}, {elapsed_label})",
+                            event="turn.finish",
+                            model=self._model_label,
+                            duration_ms=duration_ms,
+                            outcome=outcome,
+                        )
+                    except asyncio.CancelledError:
+                        record_span_cancelled(span)
+                        duration_ms = int((time.monotonic() - started_at) * 1000)
+                        log_event(
+                            logger,
+                            logging.INFO,
+                            "Core turn cancelled",
+                            event="turn.cancelled",
+                            model=self._model_label,
+                            duration_ms=duration_ms,
+                            outcome="cancelled",
+                        )
+                        await queue.put(
+                            RunFinishedEvent(
+                                thread_id=thread_id,
+                                run_id=run_id,
+                                outcome=RunFinishedCancelledOutcome(),
+                            )
+                        )
+                    except Exception as exc:
+                        record_span_error(span, str(exc), error_type=type(exc).__name__)
+                        duration_ms = int((time.monotonic() - started_at) * 1000)
+                        err_detail = (
+                            f"Core turn raised {type(exc).__name__}: {exc}"
+                            if _is_content_enabled()
+                            else f"Core turn raised {type(exc).__name__}"
+                        )
+                        log_event(
+                            logger,
+                            logging.ERROR,
+                            err_detail,
+                            event="turn.exception",
+                            model=self._model_label,
+                            duration_ms=duration_ms,
+                            error_type=type(exc).__name__,
+                            outcome="error",
+                        )
+                        await queue.put(RunErrorEvent(message=str(exc)))
+                    finally:
+                        reset_thread_id_context(thread_ctx_token)
+                        # Detach active queue BEFORE sending sentinel so concurrent
+                        # background `publish_event()` calls route to background listeners
+                        # instead of landing behind the `None` sentinel.
+                        if self._active_queue is queue:
+                            self._active_queue = None
+                        await queue.put(None)
 
             producer_task = asyncio.create_task(_producer(), name=f"ara-core-run-{run_id[:8]}")
             try:

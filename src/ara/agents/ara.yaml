@@ -279,7 +279,9 @@ capabilities:
   - StepPersistence:          # Append-only step log + continuable snapshots in SQLite (shared with ConversationSearch)
       backend: sqlite
       database: .agent-steps.db
-  - Instrumentation           # Core capability: OpenTelemetry / Logfire spans for runs, model requests, and tool calls
+  # Note: OpenTelemetry GenAI instrumentation is configured uniformly by `ara.telemetry`
+  # (`ARA_OTEL_ENABLED` / `OTEL_EXPORTER_OTLP_ENDPOINT`) via `Agent.instrument_all(...)`
+  # so `include_content` and `genai_version` settings stay authoritative across all agents.
 
   # --- Behaviors ---
   - DetectLoops:

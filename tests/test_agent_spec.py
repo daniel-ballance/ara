@@ -40,7 +40,7 @@ def test_ara_yaml_loads_all_capabilities_without_warnings(
     assert "PruneToolResults" in by_type
     assert "CompactOnRequest" in by_type
     assert "Citations" in by_type
-    assert "Instrumentation" in by_type
+    assert "Instrumentation" not in by_type  # Owned centrally by `ara.telemetry`
     assert "IncludeToolReturnSchemas" in by_type
     assert "BackgroundTools" in by_type
     assert "DynamicWorkflow" in by_type

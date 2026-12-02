@@ -398,6 +398,56 @@ def list_saved_sessions(
     console.print(table)
 
 
+@app.command("logs")
+def show_logs(
+    limit: Annotated[
+        int,
+        typer.Option("--limit", "-n", help="Maximum number of log entries to show."),
+    ] = 30,
+    level: Annotated[
+        str | None,
+        typer.Option("--level", help="Filter by level (DEBUG, INFO, WARNING, ERROR)."),
+    ] = None,
+    trace: Annotated[
+        str | None,
+        typer.Option("--trace", help="Filter by OTel trace_id (exact or prefix)."),
+    ] = None,
+) -> None:
+    """Inspect recent unified JSONL logs across `ara-core`, `ara-tui`, and CLI."""
+    from ara.telemetry import read_recent_logs
+
+    entries = read_recent_logs(limit=limit, level=level, trace_id=trace)
+    if not entries:
+        console.print("[dim]No matching log entries found.[/dim]")
+        return
+
+    table = Table(title="Ara Unified Logs")
+    table.add_column("Time", style="dim", no_wrap=True)
+    table.add_column("Level", no_wrap=True)
+    table.add_column("Layer", style="cyan", no_wrap=True)
+    table.add_column("Trace", style="magenta", no_wrap=True)
+    table.add_column("Message")
+
+    from rich.text import Text
+
+    for e in entries:
+        lvl_style = {
+            "ERROR": "bold red",
+            "WARNING": "yellow",
+            "INFO": "green",
+            "DEBUG": "dim",
+        }.get(e.level, "")
+        table.add_row(
+            e.ts.astimezone().strftime("%H:%M:%S"),
+            f"[{lvl_style}]{e.level}[/{lvl_style}]" if lvl_style else e.level,
+            Text(f"{e.service}/{e.layer}"),
+            e.trace_id[:8] if e.trace_id else "—",
+            Text(e.msg),
+        )
+
+    console.print(table)
+
+
 @app.command("list")
 def list_agents() -> None:
     """List available agent YAML specs in src/ara/agents/."""

@@ -17,7 +17,7 @@ runner = CliRunner()
 def test_cli_help_and_list_commands() -> None:
     help_res = runner.invoke(app, ["--help"])
     assert help_res.exit_code == 0
-    for cmd in ("tui", "run", "serve", "sessions", "list", "providers", "login"):
+    for cmd in ("tui", "run", "serve", "sessions", "logs", "list", "providers", "login"):
         assert cmd in help_res.output
 
     list_res = runner.invoke(app, ["list"])
@@ -76,11 +76,11 @@ def test_cli_run_forwards_to_headless(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_cli_and_settings_lazy_import_invariant() -> None:
-    """Importing `ara.cli` and `ara.settings` must not eagerly load heavy/UI/optional deps."""
+    """Importing `ara.cli`, `ara.settings`, and `ara.telemetry` must not eagerly load heavy/UI/OTel SDK deps."""
     code = (
-        "import sys, ara.cli, ara.settings; "
+        "import sys, ara.cli, ara.settings, ara.telemetry; "
         "bad = [m for m in ('pydantic_ai', 'textual', 'ag_ui', 'starlette', 'uvicorn', 'httpx2', "
-        "'claude_agent_sdk', 'acp', 'fastmcp', 'openai', 'stackone_defender') "
+        "'claude_agent_sdk', 'acp', 'fastmcp', 'openai', 'stackone_defender', 'opentelemetry.sdk') "
         "if m in sys.modules]; "
         "assert not bad, f'Eagerly imported: {bad}'"
     )

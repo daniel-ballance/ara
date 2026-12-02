@@ -47,8 +47,12 @@ google-ai = [
 mcp = [
     "fastmcp[tasks,events]>=4.0.0",
 ]
+telemetry = [
+    "opentelemetry-exporter-otlp-proto-http>=1.38.0",
+    "opentelemetry-sdk>=1.38.0",
+]
 all = [
-    "ara[chatgpt,x,claude,google-ai,mcp]",
+    "ara[chatgpt,x,claude,google-ai,mcp,telemetry]",
 ]
 
 [project.scripts]

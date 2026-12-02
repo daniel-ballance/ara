@@ -21,6 +21,12 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from ara.core.session import AraRuntime
+from ara.telemetry import (
+    OTelASGIMiddleware,
+    configure_telemetry,
+    flush_telemetry,
+    shutdown_telemetry,
+)
 
 
 class CommandRequest(BaseModel):
@@ -31,8 +37,8 @@ class ModelSwitchRequest(BaseModel):
     model: str
 
 
-def create_agui_app(runtime: AraRuntime) -> Starlette:
-    """Create a Starlette ASGI app serving `runtime` over AG-UI 1.0 SSE."""
+def create_agui_app(runtime: AraRuntime) -> Any:
+    """Create a Starlette ASGI app wrapped in pure ASGI OTel middleware serving `runtime`."""
 
     async def health(_request: Request) -> JSONResponse:
         return JSONResponse(
@@ -107,8 +113,14 @@ def create_agui_app(runtime: AraRuntime) -> Starlette:
         encoder = EventEncoder(accept=accept)
 
         async def _sse() -> AsyncIterator[str]:
-            async for ev in runtime.stream_run(run_input=run_input):
-                yield encoder.encode(ev)
+            stream = runtime.stream_run(run_input=run_input)
+            try:
+                async for ev in stream:
+                    yield encoder.encode(ev)
+            finally:
+                aclose = getattr(stream, "aclose", None)
+                if callable(aclose):
+                    await aclose()
 
         return StreamingResponse(_sse(), media_type=encoder.get_content_type())
 
@@ -123,8 +135,14 @@ def create_agui_app(runtime: AraRuntime) -> Starlette:
         encoder = EventEncoder(accept=accept)
 
         async def _sse() -> AsyncIterator[str]:
-            async for ev in runtime.execute_command(cmd_req.command):
-                yield encoder.encode(ev)
+            stream = runtime.execute_command(cmd_req.command)
+            try:
+                async for ev in stream:
+                    yield encoder.encode(ev)
+            finally:
+                aclose = getattr(stream, "aclose", None)
+                if callable(aclose):
+                    await aclose()
 
         try:
             # Validate command existence eagerly so unknown commands return 404.
@@ -152,8 +170,9 @@ def create_agui_app(runtime: AraRuntime) -> Starlette:
             yield
         finally:
             await runtime.aclose()
+            flush_telemetry()
 
-    return Starlette(
+    starlette_app = Starlette(
         lifespan=_lifespan,
         routes=[
             Route("/health", health, methods=["GET"]),
@@ -166,6 +185,7 @@ def create_agui_app(runtime: AraRuntime) -> Starlette:
             Route("/model", switch_model_endpoint, methods=["POST"]),
         ],
     )
+    return OTelASGIMiddleware(starlette_app)
 
 
 def serve_agui(
@@ -199,14 +219,18 @@ def serve_agui(
     if not spec_path.is_file():
         raise FileNotFoundError(f"Agent spec not found: {spec_path}")
 
-    selected_model = model_override or settings.model
-    agent = load_agent(spec_path, model=selected_model)
-    runtime = AraRuntime(
-        agent,
-        model=selected_model,
-        workspace_dir=Path.cwd().resolve(),
-        permission_mode=cast(PermissionMode, raw_mode),
-        enable_persistence=True,
-    )
-    app = create_agui_app(runtime)
-    uvicorn.run(app, host=host, port=port)
+    configure_telemetry(service_name="ara-core", settings=settings.telemetry)
+    try:
+        selected_model = model_override or settings.model
+        agent = load_agent(spec_path, model=selected_model)
+        runtime = AraRuntime(
+            agent,
+            model=selected_model,
+            workspace_dir=Path.cwd().resolve(),
+            permission_mode=cast(PermissionMode, raw_mode),
+            enable_persistence=True,
+        )
+        app = create_agui_app(runtime)
+        uvicorn.run(app, host=host, port=port)
+    finally:
+        shutdown_telemetry()

@@ -10,7 +10,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, Protocol
-from urllib.parse import quote, urljoin
+from urllib.parse import quote, urljoin, urlsplit
 from uuid import uuid4
 
 from ag_ui.core import (
@@ -41,6 +41,13 @@ from pydantic_ai.models import Model
 from pydantic_ai_harness.permissions import PermissionMode
 
 from ara.providers._http import create_async_http_client
+from ara.telemetry import (
+    inject_trace_headers,
+    record_span_cancelled,
+    record_span_error,
+    record_span_ok,
+    start_active_span,
+)
 from ara.core import (
     AraRuntime,
     CommandSpec,
@@ -396,10 +403,12 @@ class HttpAGUITransport:
 
     async def switch_model(self, model_ref: str) -> str:
         body = TypeAdapter(dict[str, str]).dump_json({"model": model_ref}).decode("utf-8")
+        headers = {"Content-Type": "application/json", **self._headers}
+        inject_trace_headers(headers)
         resp = await self._client.post(
             urljoin(self._base_url, "model"),
             content=body,
-            headers={"Content-Type": "application/json", **self._headers},
+            headers=headers,
         )
         if resp.status_code != 200:
             raise ValueError(f"Remote model switch failed (HTTP {resp.status_code}): {resp.text}")
@@ -443,9 +452,11 @@ class HttpAGUITransport:
         self, session_id: str
     ) -> tuple[SessionSummary, MessagesSnapshotEvent]:
         encoded_id = quote(session_id, safe="")
+        headers = dict(self._headers)
+        inject_trace_headers(headers)
         resp = await self._client.post(
             urljoin(self._base_url, f"sessions/{encoded_id}/resume"),
-            headers=self._headers,
+            headers=headers,
         )
         if resp.status_code != 200:
             raise ValueError(f"Remote resume failed (HTTP {resp.status_code}): {resp.text}")
@@ -503,7 +514,7 @@ class HttpAGUITransport:
     async def execute_command(self, raw: str) -> AsyncIterator[BaseEvent]:
         url = urljoin(self._base_url, "commands")
         body = TypeAdapter(dict[str, str]).dump_json({"command": raw}).decode("utf-8")
-        async for ev in self._stream_sse(url, body=body, run_id=str(uuid4())):
+        async for ev in self._stream_sse(url, body=body, run_id=str(uuid4()), track_as_run=False):
             yield ev
 
     async def stream_run(
@@ -529,7 +540,7 @@ class HttpAGUITransport:
             resume=build_resume_entries(resume) if resume else None,
         )
         body = run_input.model_dump_json(by_alias=True, exclude_none=True)
-        async for ev in self._stream_sse(self._url, body=body, run_id=run_id):
+        async for ev in self._stream_sse(self._url, body=body, run_id=run_id, track_as_run=True):
             yield ev
 
     async def _stream_sse(
@@ -538,69 +549,109 @@ class HttpAGUITransport:
         *,
         body: str,
         run_id: str,
+        track_as_run: bool = True,
     ) -> AsyncIterator[BaseEvent]:
-        headers = {
-            "Accept": "text/event-stream",
-            "Content-Type": "application/json",
-            **self._headers,
-        }
         queue: asyncio.Queue[BaseEvent | None] = asyncio.Queue()
         recorder = _RemoteHistoryRecorder(self._messages)
+        path_label = urlsplit(url).path or "/ag-ui"
 
         async def _reader() -> None:
             saw_run_started = False
-            try:
-                async with self._client.stream("POST", url, content=body, headers=headers) as response:
-                    if response.status_code >= 400:
-                        raw_err = await response.aread()
-                        detail = raw_err.decode("utf-8", errors="replace").strip()
+            errored = False
+            cancelled = False
+            with start_active_span(
+                f"HTTP POST {path_label}",
+                tracer_name="ara.tui.transport",
+                kind="client",
+                openinference_kind="CHAIN",
+                attributes={
+                    "http.request.method": "POST",
+                    "url.path": path_label,
+                    "ara.thread_id": self._thread_id,
+                    "ara.run_id": run_id,
+                },
+            ) as span:
+                headers = {
+                    "Accept": "text/event-stream",
+                    "Content-Type": "application/json",
+                    **self._headers,
+                }
+                inject_trace_headers(headers)
+                try:
+                    async with self._client.stream("POST", url, content=body, headers=headers) as response:
+                        if span is not None:
+                            span.set_attribute("http.response.status_code", response.status_code)
+                        if response.status_code >= 400:
+                            errored = True
+                            raw_err = await response.aread()
+                            detail = raw_err.decode("utf-8", errors="replace").strip()
+                            err_msg = f"HTTP {response.status_code}: {detail or 'request failed'}"
+                            record_span_error(span, err_msg)
+                            await queue.put(RunErrorEvent(message=err_msg))
+                            return
+
+                        data_lines: list[str] = []
+                        async for raw_line in response.aiter_lines():
+                            line = raw_line.rstrip("\r")
+                            if not line:
+                                if data_lines:
+                                    payload = "\n".join(data_lines).strip()
+                                    data_lines.clear()
+                                    if payload and payload != "[DONE]":
+                                        ev = _AGUI_EVENT_ADAPTER.validate_json(payload)
+                                        if isinstance(ev, RunStartedEvent):
+                                            saw_run_started = True
+                                        elif isinstance(ev, RunErrorEvent):
+                                            errored = True
+                                            record_span_error(span, ev.message)
+                                        elif isinstance(ev, RunFinishedEvent) and isinstance(
+                                            ev.outcome, RunFinishedCancelledOutcome
+                                        ):
+                                            cancelled = True
+                                            record_span_cancelled(span)
+                                        recorder.observe(ev)
+                                        await queue.put(ev)
+                                continue
+                            if line.startswith(":"):
+                                continue
+                            if line.startswith("data:"):
+                                data_lines.append(line[5:].lstrip(" "))
+
+                        if data_lines:
+                            payload = "\n".join(data_lines).strip()
+                            if payload and payload != "[DONE]":
+                                ev = _AGUI_EVENT_ADAPTER.validate_json(payload)
+                                if isinstance(ev, RunErrorEvent):
+                                    errored = True
+                                    record_span_error(span, ev.message)
+                                elif isinstance(ev, RunFinishedEvent) and isinstance(
+                                    ev.outcome, RunFinishedCancelledOutcome
+                                ):
+                                    cancelled = True
+                                    record_span_cancelled(span)
+                                recorder.observe(ev)
+                                await queue.put(ev)
+                        if not errored and not cancelled:
+                            record_span_ok(span)
+                except asyncio.CancelledError:
+                    record_span_cancelled(span)
+                    if saw_run_started:
                         await queue.put(
-                            RunErrorEvent(
-                                message=f"HTTP {response.status_code}: {detail or 'request failed'}"
+                            RunFinishedEvent(
+                                thread_id=self._thread_id,
+                                run_id=run_id,
+                                outcome=RunFinishedCancelledOutcome(),
                             )
                         )
-                        return
+                except Exception as exc:
+                    record_span_error(span, str(exc), error_type=type(exc).__name__)
+                    await queue.put(RunErrorEvent(message=str(exc)))
+                finally:
+                    await queue.put(None)
 
-                    data_lines: list[str] = []
-                    async for raw_line in response.aiter_lines():
-                        line = raw_line.rstrip("\r")
-                        if not line:
-                            if data_lines:
-                                payload = "\n".join(data_lines).strip()
-                                data_lines.clear()
-                                if payload and payload != "[DONE]":
-                                    ev = _AGUI_EVENT_ADAPTER.validate_json(payload)
-                                    if isinstance(ev, RunStartedEvent):
-                                        saw_run_started = True
-                                    recorder.observe(ev)
-                                    await queue.put(ev)
-                            continue
-                        if line.startswith(":"):
-                            continue
-                        if line.startswith("data:"):
-                            data_lines.append(line[5:].lstrip(" "))
-
-                    if data_lines:
-                        payload = "\n".join(data_lines).strip()
-                        if payload and payload != "[DONE]":
-                            ev = _AGUI_EVENT_ADAPTER.validate_json(payload)
-                            recorder.observe(ev)
-                            await queue.put(ev)
-            except asyncio.CancelledError:
-                if saw_run_started:
-                    await queue.put(
-                        RunFinishedEvent(
-                            thread_id=self._thread_id,
-                            run_id=run_id,
-                            outcome=RunFinishedCancelledOutcome(),
-                        )
-                    )
-            except Exception as exc:
-                await queue.put(RunErrorEvent(message=str(exc)))
-            finally:
-                await queue.put(None)
-
-        self._active_task = asyncio.create_task(_reader(), name=f"ara-tui-sse-{run_id[:8]}")
+        reader_task = asyncio.create_task(_reader(), name=f"ara-tui-sse-{run_id[:8]}")
+        if track_as_run:
+            self._active_task = reader_task
         try:
             while True:
                 ev = await queue.get()
@@ -608,14 +659,14 @@ class HttpAGUITransport:
                     break
                 yield ev
         finally:
-            if self._active_task is not None and not self._active_task.done():
-                self._active_task.cancel()
-            if self._active_task is not None:
-                try:
-                    await self._active_task
-                except asyncio.CancelledError:
-                    pass
-            self._active_task = None
+            if not reader_task.done():
+                reader_task.cancel()
+            try:
+                await reader_task
+            except asyncio.CancelledError:
+                pass
+            if track_as_run and self._active_task is reader_task:
+                self._active_task = None
 
     async def aclose(self) -> None:
         self.cancel()

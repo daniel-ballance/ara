@@ -18,6 +18,7 @@ are configured.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from collections import deque
 from collections.abc import Sequence
@@ -35,6 +36,9 @@ from pydantic_core import from_json, to_json
 from ara.core.a2ui import StatusChip
 from ara.core.plugins import AraPlugin, PluginContext, SlashCommand
 from ara.settings import get_settings
+from ara.telemetry import log_event
+
+logger = logging.getLogger("ara.mcp.plugin")
 
 
 class MCPServerConfig(BaseModel):
@@ -213,6 +217,14 @@ class _ServerConnection:
                 raise
             except Exception as exc:
                 self.last_error = f"{type(exc).__name__}: {exc}"
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    f"MCP server connection failed: {exc}",
+                    event="mcp.connect_error",
+                    server=self.config.name,
+                    error_type=type(exc).__name__,
+                )
                 self._plugin._publish_status()
                 return False
 

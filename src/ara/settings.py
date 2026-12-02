@@ -14,7 +14,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -213,10 +213,131 @@ class TuiSettings(_AraBaseSettings):
     url: str | None = None
 
 
+class TelemetrySettings(_AraBaseSettings):
+    """Unified logging and OpenTelemetry (+ GenAI semconv) settings.
+
+    Environment variables: `ARA_OTEL_ENABLED`, `ARA_OTEL_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`,
+    `ARA_OTEL_VIEWER_URL`, `ARA_OTEL_HEADERS` / `OTEL_EXPORTER_OTLP_HEADERS`,
+    `ARA_OTEL_SERVICE_NAME` / `OTEL_SERVICE_NAME`, `ARA_OTEL_PROJECT_NAME` / `PHOENIX_PROJECT_NAME`,
+    `ARA_OTEL_GENAI_VERSION`, `ARA_OTEL_INCLUDE_CONTENT`, `ARA_OTEL_INCLUDE_BINARY_CONTENT`,
+    `ARA_OTEL_EXPORT_LOGS`, `ARA_OTEL_EXPORT_METRICS`, `ARA_LOG_LEVEL`, `ARA_LOG_FILE`.
+    TOML section: `[telemetry]`.
+    """
+
+    _toml_section: ClassVar[str | None] = "telemetry"
+
+    model_config = SettingsConfigDict(
+        env_prefix="ARA_OTEL_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        populate_by_name=True,
+    )
+
+    enabled: bool | None = None
+    endpoint: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("ARA_OTEL_ENDPOINT", "OTEL_EXPORTER_OTLP_ENDPOINT", "endpoint"),
+    )
+    viewer_url: str | None = None
+    headers: SecretStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices("ARA_OTEL_HEADERS", "OTEL_EXPORTER_OTLP_HEADERS", "headers"),
+    )
+    service_name: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("ARA_OTEL_SERVICE_NAME", "OTEL_SERVICE_NAME", "service_name"),
+    )
+    project_name: str = Field(
+        default="ara",
+        validation_alias=AliasChoices("ARA_OTEL_PROJECT_NAME", "PHOENIX_PROJECT_NAME", "project_name"),
+    )
+    genai_version: Literal[5, 6] = 6
+    include_content: bool = False
+    include_binary_content: bool = False
+    export_logs: bool = False
+    export_metrics: bool = False
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = Field(
+        default="INFO",
+        validation_alias=AliasChoices("ARA_LOG_LEVEL", "ARA_OTEL_LOG_LEVEL", "log_level"),
+    )
+    log_file: Path | None = Field(
+        default=None,
+        validation_alias=AliasChoices("ARA_LOG_FILE", "ARA_OTEL_LOG_FILE", "log_file"),
+    )
+
+    @field_validator("genai_version", mode="before")
+    @classmethod
+    def _coerce_genai_version(cls, value: Any) -> Any:
+        if isinstance(value, str) and value.strip().isdigit():
+            return int(value.strip())
+        return value
+
+    @field_validator("log_level", mode="before")
+    @classmethod
+    def _normalize_log_level(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip().upper()
+        return value
+
+    @property
+    def resolved_enabled(self) -> bool:
+        """Tri-state enablement: explicit False always wins; None auto-enables if endpoint is set."""
+        if self.enabled is False:
+            return False
+        if self.enabled is True:
+            return True
+        return bool(self.endpoint and self.endpoint.strip())
+
+    @property
+    def resolved_endpoint(self) -> str:
+        """Base OTLP HTTP endpoint (defaults to local Arize Phoenix `http://127.0.0.1:6006`)."""
+        raw = (self.endpoint or "http://127.0.0.1:6006").strip().rstrip("/")
+        return raw
+
+    @property
+    def resolved_traces_endpoint(self) -> str:
+        base = self.resolved_endpoint
+        return base if base.endswith("/v1/traces") else f"{base}/v1/traces"
+
+    @property
+    def resolved_logs_endpoint(self) -> str:
+        base = self.resolved_endpoint.removesuffix("/v1/traces")
+        return base if base.endswith("/v1/logs") else f"{base}/v1/logs"
+
+    @property
+    def resolved_metrics_endpoint(self) -> str:
+        base = self.resolved_endpoint.removesuffix("/v1/traces")
+        return base if base.endswith("/v1/metrics") else f"{base}/v1/metrics"
+
+    @property
+    def resolved_viewer_url(self) -> str | None:
+        """Safe UI viewer URL (stripped of credentials/path when inferred from `endpoint`)."""
+        if self.viewer_url:
+            return self.viewer_url.strip().rstrip("/")
+        if not self.resolved_enabled:
+            return None
+        from urllib.parse import urlsplit
+
+        parts = urlsplit(self.resolved_endpoint)
+        if not parts.scheme or not parts.hostname:
+            return None
+        host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+        port = f":{parts.port}" if parts.port else ""
+        return f"{parts.scheme}://{host}{port}"
+
+
 class AraSettings(_AraBaseSettings):
     """Top-level Ara settings (`ARA_AGENT`, `ARA_MODEL`, `ARA_CONFIG_DIR`)."""
 
-    _nested_sections: ClassVar[tuple[str, ...]] = ("chatgpt", "x", "claude", "google_ai", "tui")
+    _nested_sections: ClassVar[tuple[str, ...]] = (
+        "chatgpt",
+        "x",
+        "claude",
+        "google_ai",
+        "tui",
+        "telemetry",
+    )
 
     model_config = SettingsConfigDict(
         env_prefix="ARA_",
@@ -236,6 +357,7 @@ class AraSettings(_AraBaseSettings):
     claude: ClaudeProviderSettings = Field(default_factory=ClaudeProviderSettings)
     google_ai: GoogleAIProviderSettings = Field(default_factory=GoogleAIProviderSettings)
     tui: TuiSettings = Field(default_factory=TuiSettings)
+    telemetry: TelemetrySettings = Field(default_factory=TelemetrySettings)
 
     @property
     def resolved_config_dir(self) -> Path:

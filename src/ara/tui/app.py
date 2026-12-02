@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import time
 from collections import deque
@@ -30,6 +31,22 @@ from textual.widget import Widget
 from textual.widgets import Input, TextArea
 
 from ara.settings import get_settings, load_dotenv_into_environ
+from ara.telemetry import (
+    configure_telemetry,
+    current_trace_id,
+    log_event,
+    read_recent_logs,
+    record_span_cancelled,
+    record_span_error,
+    record_span_input,
+    record_span_ok,
+    record_span_output,
+    reset_thread_id_context,
+    set_thread_id_context,
+    shutdown_telemetry,
+    start_active_span,
+    telemetry_status,
+)
 from ara.tui.customizations import TuiCustomizations
 from ara.tui.models import (
     A2UISurfaceItem,
@@ -82,6 +99,8 @@ from ara.tui.widgets import (
 )
 from ara.tui.widgets.footer import detect_git_branch, short_project_name
 
+logger = logging.getLogger("ara.tui.app")
+
 ARA_THEME = Theme(
     name="ara",
     dark=True,
@@ -109,6 +128,8 @@ Commands:
   /thinking                    Toggle expanded/collapsed thinking blocks (Ctrl+T)
   /plugins                     List core plugins, prompt templates & TUI customizations
   /reload                      Hot-reload core plugins (.ara/plugins/) & TUI customizations (.ara/tui/)
+  /trace                       Show last turn trace ID and OTel viewer URL
+  /logs [n]                    Show recent correlated JSONL logs (default 15)
   /copy                        Copy last assistant response to clipboard
   /quit                        Exit Ara TUI
 
@@ -136,6 +157,8 @@ _BUILTIN_SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/theme", "List or switch TUI themes"),
     ("/plugins", "List core plugins, prompts, and TUI customizations"),
     ("/reload", "Hot-reload core plugins and TUI customizations"),
+    ("/trace", "Show last turn trace ID and OTel viewer URL"),
+    ("/logs", "Show recent unified JSONL log entries"),
     ("/copy", "Copy last assistant response to clipboard"),
     ("/mode auto", "Permission mode: ask only on risky commands"),
     ("/mode full", "Permission mode: run all tools without asking"),
@@ -257,6 +280,7 @@ class AraTuiApp(App[None]):
         self._cached_files: list[str] | None = None
         self._cached_models: list[Any] | None = None
         self._resume_all_workspaces: bool = False
+        self._last_trace_id: str | None = None
 
     def _load_tui_customizations(self) -> None:
         self.customizations.reload()
@@ -571,17 +595,117 @@ class AraTuiApp(App[None]):
             await self._apply_actions(self.state.add_user_prompt(prompt))
 
         async def _consume() -> None:
+            thread_token = set_thread_id_context(self.transport.thread_id)
+            started_at = time.monotonic()
+            output_chunks: list[str] = []
             try:
-                async for event in self.transport.stream_run(prompt, resume=resume):
-                    actions = self.state.apply(event)
-                    await self._apply_actions(actions)
-            except asyncio.CancelledError:
-                pass
-            except Exception as exc:
-                await self._apply_actions(self.state.add_notice(f"Stream error: {exc}", level="error"))
-                self.state.is_running = False
-                self._set_running_chrome(False)
+                with start_active_span(
+                    "ara.tui.turn",
+                    tracer_name="ara.tui.app",
+                    kind="client",
+                    openinference_kind="CHAIN",
+                    attributes={
+                        "ara.interface": "tui",
+                        "ara.thread_id": self.transport.thread_id,
+                        "session.id": self.transport.thread_id,
+                        "gen_ai.conversation.id": self.transport.thread_id,
+                        "ara.model": self.transport.model_label,
+                        "ara.permission_mode": self._permission_mode,
+                        "ara.resume": bool(resume),
+                    },
+                ) as span:
+                    record_span_input(span, prompt)
+                    trace_id = current_trace_id()
+                    if trace_id:
+                        self._last_trace_id = trace_id
+                    log_event(
+                        logger,
+                        logging.INFO,
+                        "TUI turn started",
+                        event="tui.turn.start",
+                        interface="tui",
+                        model=self.transport.model_label,
+                        permission_mode=self._permission_mode,
+                    )
+                    tui_outcome = "ok"
+                    try:
+                        async for event in self.transport.stream_run(prompt, resume=resume):
+                            ev_type = getattr(event, "type", None)
+                            if ev_type in ("TEXT_MESSAGE_CONTENT", "TEXT_MESSAGE_CHUNK"):
+                                delta = getattr(event, "delta", None)
+                                if isinstance(delta, str) and delta:
+                                    output_chunks.append(delta)
+                            if ev_type == "RUN_ERROR":
+                                tui_outcome = "error"
+                                record_span_error(
+                                    span,
+                                    str(getattr(event, "message", "Run error")),
+                                    error_type="RunError",
+                                )
+                            elif ev_type == "RUN_FINISHED" and getattr(
+                                getattr(event, "outcome", None), "type", None
+                            ) == "cancelled":
+                                tui_outcome = "cancelled"
+                                record_span_cancelled(span)
+                            actions = self.state.apply(event)
+                            await self._apply_actions(actions)
+                    except asyncio.CancelledError:
+                        record_span_cancelled(span)
+                        duration_ms = int((time.monotonic() - started_at) * 1000)
+                        log_event(
+                            logger,
+                            logging.INFO,
+                            "TUI turn cancelled",
+                            event="tui.turn.cancelled",
+                            interface="tui",
+                            model=self.transport.model_label,
+                            duration_ms=duration_ms,
+                            outcome="cancelled",
+                        )
+                    except Exception as exc:
+                        record_span_error(span, str(exc), error_type=type(exc).__name__)
+                        duration_ms = int((time.monotonic() - started_at) * 1000)
+                        log_event(
+                            logger,
+                            logging.ERROR,
+                            f"TUI stream error ({type(exc).__name__})",
+                            event="tui.turn.error",
+                            interface="tui",
+                            model=self.transport.model_label,
+                            duration_ms=duration_ms,
+                            error_type=type(exc).__name__,
+                            outcome="error",
+                        )
+                        await self._apply_actions(
+                            self.state.add_notice(f"Stream error: {exc}", level="error")
+                        )
+                        self.state.is_running = False
+                        self._set_running_chrome(False)
+                    else:
+                        if output_chunks:
+                            record_span_output(span, "".join(output_chunks))
+                        if tui_outcome == "ok":
+                            record_span_ok(span)
+                        duration_ms = int((time.monotonic() - started_at) * 1000)
+                        elapsed_label = (
+                            f"{duration_ms / 1000:.1f}s"
+                            if duration_ms >= 1000
+                            else f"{duration_ms}ms"
+                        )
+                        log_event(
+                            logger,
+                            logging.INFO,
+                            f"TUI turn finished ({tui_outcome}, {self.transport.model_label}, {elapsed_label})",
+                            event="tui.turn.finish",
+                            interface="tui",
+                            model=self.transport.model_label,
+                            duration_ms=duration_ms,
+                            outcome=tui_outcome,
+                        )
             finally:
+                # Close the turn span & reset thread context BEFORE draining the queue
+                # so the next queued turn starts a fresh root trace instead of nesting.
+                reset_thread_id_context(thread_token)
                 self._active_run_task = None
                 await self._finalize_streaming_markdown()
                 if not self.state.pending_interrupts and self.state.pending_ask_user is None:
@@ -979,6 +1103,43 @@ class AraTuiApp(App[None]):
             await self._apply_actions(self.state.add_notice(summary))
             return
 
+        if cmd == "/trace":
+            await self._dismiss_welcome()
+            st = telemetry_status()
+            lines = [
+                f"OTel: {'active' if st['otel_active'] else 'disabled'} "
+                f"(service={st['service_name']}, project={st['project_name']})"
+            ]
+            if self._last_trace_id:
+                lines.append(f"Last trace_id: {self._last_trace_id}")
+            else:
+                lines.append("Last trace_id: (no traced turn yet)")
+            if st.get("viewer_url"):
+                lines.append(f"Viewer: {st['viewer_url']}")
+            if st.get("log_file"):
+                lines.append(f"Log file: {st['log_file']}")
+            await self._apply_actions(self.state.add_notice("\n  ".join(lines)))
+            return
+
+        if cmd == "/logs":
+            await self._dismiss_welcome()
+            limit = 15
+            if arg.isdigit():
+                limit = max(1, min(int(arg), 100))
+            entries = read_recent_logs(limit=limit)
+            if not entries:
+                await self._apply_actions(self.state.add_notice("No log entries recorded yet"))
+                return
+            lines = []
+            for e in entries:
+                ts = e.ts.astimezone().strftime("%H:%M:%S")
+                tr = f" [{e.trace_id[:8]}]" if e.trace_id else ""
+                lines.append(f"{ts} {e.level:<5} {e.layer:<6}{tr} {e.msg}")
+            await self._apply_actions(
+                self.state.add_notice(f"Recent logs ({len(entries)}):\n  " + "\n  ".join(lines))
+            )
+            return
+
         if cmd == "/copy":
             last = self.state.last_assistant_text
             if not last:
@@ -1307,35 +1468,41 @@ def launch_tui(
     resolved_mode = cast(PermissionMode, raw_mode)
 
     workspace_dir = Path.cwd().resolve()
-
-    if resolved_url:
-        transport: AGUITransport = HttpAGUITransport(resolved_url)
-    else:
-        from ara._shims.main._spec import AGENTS_DIR
-        from ara.main import load_agent
-
-        spec_path = AGENTS_DIR / f"{resolved_agent}.yaml"
-        if not spec_path.is_file():
-            raise FileNotFoundError(f"Agent spec not found: {spec_path}")
-        selected_model = model_override or settings.model
-        agent = load_agent(spec_path, model=selected_model)
-        transport = InProcessAGUITransport(
-            agent,
-            model=selected_model,
-            workspace_dir=workspace_dir,
-            permission_mode=resolved_mode,
-            enable_persistence=True,
-        )
-
-    app = AraTuiApp(
-        transport,
-        workspace_dir=workspace_dir,
-        expand_tools=tui_cfg.expand_tools,
-        show_thinking=tui_cfg.show_thinking,
-        permission_mode=resolved_mode,
-        theme_name=tui_cfg.theme,
-        initial_prompt=initial_prompt,
-        continue_session=continue_session,
-        resume_session=resume_session,
+    configure_telemetry(
+        service_name="ara-tui" if resolved_url else "ara",
+        settings=settings.telemetry,
     )
-    app.run()
+    try:
+        if resolved_url:
+            transport: AGUITransport = HttpAGUITransport(resolved_url)
+        else:
+            from ara._shims.main._spec import AGENTS_DIR
+            from ara.main import load_agent
+
+            spec_path = AGENTS_DIR / f"{resolved_agent}.yaml"
+            if not spec_path.is_file():
+                raise FileNotFoundError(f"Agent spec not found: {spec_path}")
+            selected_model = model_override or settings.model
+            agent = load_agent(spec_path, model=selected_model)
+            transport = InProcessAGUITransport(
+                agent,
+                model=selected_model,
+                workspace_dir=workspace_dir,
+                permission_mode=resolved_mode,
+                enable_persistence=True,
+            )
+
+        app = AraTuiApp(
+            transport,
+            workspace_dir=workspace_dir,
+            expand_tools=tui_cfg.expand_tools,
+            show_thinking=tui_cfg.show_thinking,
+            permission_mode=resolved_mode,
+            theme_name=tui_cfg.theme,
+            initial_prompt=initial_prompt,
+            continue_session=continue_session,
+            resume_session=resume_session,
+        )
+        app.run()
+    finally:
+        shutdown_telemetry()
