@@ -1,21 +1,20 @@
-"""Typer + Rich CLI wrapper for launching Ara agents in Pydantic Pax.
+"""Typer + Rich CLI for Ara (`ara-core` + Textual AG-UI TUI).
 
-Every Pax native flag and subcommand passes straight through:
-    uv run ara                                  # interactive Pax with Ara's provider plugins
-    uv run ara --web-remote                     # Pax Web UI bound to your SSH/LAN IP for remote browser access
-    uv run ara -m x:grok-4.7                    # use The X Subscription (or any provider:model)
-    uv run ara -p "Explain this repo"           # Pax headless mode
-    uv run ara -c                               # continue last session
-    uv run ara -a researcher                    # launch src/ara/agents/researcher.yaml
+Examples:
+    uv run ara                                  # launch Ara's Textual AG-UI TUI
+    uv run ara -a py                            # launch src/ara/agents/py.yaml
+    uv run ara -m chatgpt:gpt-6.2-sol           # override model (or x:, claude:, google-ai:, anthropic:, etc.)
+    uv run ara -p "Explain this repo"           # launch TUI with an initial prompt
+    uv run ara --url http://127.0.0.1:8000/ag-ui # attach TUI to a running `ara serve` server
+    uv run ara serve --port 8000                # serve ara-core over AG-UI 1.0 HTTP SSE
     uv run ara list                             # list available YAML agent specs
     uv run ara providers                        # show Ara's subscription providers & auth status
-    uv run ara login x                          # sign in to The X Subscription via OAuth
-    uv run ara sessions                         # Pax native subcommand (also config, plugins, update)
-    uv run pax ...                              # Pax's own CLI remains completely untouched
+    uv run ara login chatgpt                    # sign in to a subscription provider (chatgpt, x, claude, google-ai)
 """
 
+from __future__ import annotations
+
 import asyncio
-import os
 from pathlib import Path
 from typing import Annotated
 
@@ -24,133 +23,202 @@ from rich.console import Console
 from rich.table import Table
 
 # PEP 810 (Python 3.15): keep `uv run ara --help`, `list`, and `providers`
-# instant by deferring heavy PyYAML / Pax launcher imports until needed.
+# instant by deferring heavy PyYAML / Textual / Pydantic AI imports until needed.
 lazy import yaml
-from ara._shims.cli.passthrough import (
-    PASSTHROUGH_SETTINGS,
-    PaxPassthroughGroup,
-    exec_pax,
-    extract_model_arg,
-    is_pax_no_agent_invocation,
-    uses_pax_cli_only_flags,
-)
-lazy from ara._shims.cli.interactive import launch_interactive
-lazy from ara._shims.cli.web_remote import launch_web_remote
 
 AGENTS_DIR = Path(__file__).parent / "agents"
 
 console = Console()
 
 app = typer.Typer(
-    cls=PaxPassthroughGroup,
-    help="Launch Ara YAML agents in Pydantic Pax. All Pax flags and commands pass through.",
+    help="Launch Ara's Textual AG-UI TUI, serve ara-core over AG-UI 1.0, or manage subscription providers.",
     no_args_is_help=False,
 )
 
 
-@app.callback(invoke_without_command=True, context_settings=PASSTHROUGH_SETTINGS)
+def _start_tui(
+    *,
+    agent: str | None,
+    model: str | None,
+    url: str | None,
+    permission_mode: str | None,
+    prompt: str | None,
+) -> None:
+    from ara.tui.app import launch_tui
+
+    try:
+        launch_tui(
+            agent_name=agent,
+            model_override=model,
+            url=url,
+            permission_mode=permission_mode,
+            initial_prompt=prompt,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        console.print(f"[bold red]{exc}[/bold red]")
+        raise typer.Exit(code=1) from None
+
+
+@app.callback(invoke_without_command=True)
 def launch(
     ctx: typer.Context,
     agent: Annotated[
-        str,
+        str | None,
         typer.Option(
             "-a",
             "--agent",
-            help="Agent YAML name in src/ara/agents/ (e.g. 'ara'), or a MODULE:ATTR path (e.g. 'ara.main:agent').",
-        ),
-    ] = "ara",
-    web_remote: Annotated[
-        bool,
-        typer.Option(
-            "--web-remote",
-            help="Serve Pax's Web UI with Ara on your SSH/LAN IP (no local browser open).",
-        ),
-    ] = False,
-    web_host: Annotated[
-        str | None,
-        typer.Option(
-            "--web-host",
-            help="Explicit bind IP for --web-remote (defaults to SSH_CONNECTION server IP).",
+            help="Agent YAML name in src/ara/agents/ (defaults to ARA_AGENT / 'ara').",
         ),
     ] = None,
-    port: Annotated[
-        int,
+    model: Annotated[
+        str | None,
         typer.Option(
-            "--port",
-            help="Port for --web-remote (0 picks a free port).",
+            "-m",
+            "--model",
+            help="Override model as `<provider:model>` (e.g. 'chatgpt:gpt-6.2-sol', 'x:grok-4.7', 'anthropic:claude-sonnet-4-6').",
         ),
-    ] = 0,
-    pax_help: Annotated[
-        bool,
-        typer.Option("--pax-help", help="Show Pax's full native CLI help and exit."),
-    ] = False,
+    ] = None,
+    url: Annotated[
+        str | None,
+        typer.Option(
+            "--url",
+            help="Connect to an external AG-UI 1.0 HTTP SSE endpoint instead of running in-process.",
+        ),
+    ] = None,
+    permission_mode: Annotated[
+        str | None,
+        typer.Option(
+            "--permission-mode",
+            help="Local tool permission mode: 'full', 'auto' (default), or 'read-only'.",
+        ),
+    ] = None,
+    prompt: Annotated[
+        str | None,
+        typer.Option(
+            "-p",
+            "--prompt",
+            help="Optional initial prompt submitted immediately when the TUI opens.",
+        ),
+    ] = None,
 ) -> None:
-    """Start a Pax session with an Ara agent, forwarding any extra Pax flags."""
+    """Launch Ara's Pi-inspired Textual TUI powered by `ara-core` and AG-UI 1.0."""
     if ctx.invoked_subcommand is not None:
         return
 
-    if pax_help:
-        exec_pax(["--help"])
-        return
-
-    extra = list(ctx.args)
-
-    # Standalone Pax flags/commands (e.g. `--version`, `--web`, `--database ... config`)
-    # cannot be combined with `--agent`, so forward them directly to Pax.
-    if is_pax_no_agent_invocation(extra):
-        if port != 0:
-            extra = ["--port", str(port), *extra]
-        exec_pax(extra)
-        return
-
-    # If the user passed `MODULE:ATTR` directly, forward it as-is; otherwise
-    # resolve `<name>` to `src/ara/agents/<name>.yaml` via `ara.main:agent`.
-    if ":" in agent:
-        target = agent
-    else:
-        spec_path = AGENTS_DIR / f"{agent}.yaml"
-        if not spec_path.is_file():
-            console.print(f"[bold red]Agent spec not found:[/bold red] {spec_path}")
-            console.print("Run [cyan]uv run ara list[/cyan] to see available agents.")
-            raise typer.Exit(code=1)
-        os.environ["ARA_AGENT"] = agent
-        target = "ara.main:agent"
-
-    model_override, remaining = extract_model_arg(extra)
-
-    if web_remote:
-        launch_web_remote(
-            agent_target=target,
-            model_override=model_override,
-            web_host=web_host,
-            port=port,
-            extra_args=remaining,
-            console=console,
-        )
-        return
-
-    # Headless (`-p`), worktree (`-w`), and third-party session imports delegate
-    # to Pax's native CLI. If `-m` names an Ara custom provider (`x:...`), pass
-    # it via `ARA_MODEL` so `ara.main:agent` resolves the Model instance even
-    # though `pax --agent` runs with `load_plugins=False`.
-    if uses_pax_cli_only_flags(remaining):
-        from ara.providers import is_ara_model
-
-        pax_argv = ["--agent", target, *remaining]
-        if model_override is not None:
-            if is_ara_model(model_override) and target == "ara.main:agent":
-                os.environ["ARA_MODEL"] = model_override
-            else:
-                pax_argv = [*pax_argv, "-m", model_override]
-        exec_pax(pax_argv)
-        return
-
-    launch_interactive(
-        agent_target=target,
-        model_override=model_override,
-        extra_args=remaining,
-        console=console,
+    _start_tui(
+        agent=agent,
+        model=model,
+        url=url,
+        permission_mode=permission_mode,
+        prompt=prompt,
     )
+
+
+@app.command("tui")
+def run_tui(
+    agent: Annotated[
+        str | None,
+        typer.Option(
+            "-a",
+            "--agent",
+            help="Agent YAML name in src/ara/agents/ (defaults to ARA_AGENT / 'ara').",
+        ),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option(
+            "-m",
+            "--model",
+            help="Override model as `<provider:model>` (e.g. 'chatgpt:gpt-6.2-sol', 'x:grok-4.7', 'anthropic:claude-sonnet-4-6').",
+        ),
+    ] = None,
+    url: Annotated[
+        str | None,
+        typer.Option(
+            "--url",
+            help="Connect to an external AG-UI 1.0 HTTP SSE endpoint instead of running in-process.",
+        ),
+    ] = None,
+    permission_mode: Annotated[
+        str | None,
+        typer.Option(
+            "--permission-mode",
+            help="Local tool permission mode: 'full', 'auto' (default), or 'read-only'.",
+        ),
+    ] = None,
+    prompt: Annotated[
+        str | None,
+        typer.Option(
+            "-p",
+            "--prompt",
+            help="Optional initial prompt submitted immediately when the TUI opens.",
+        ),
+    ] = None,
+) -> None:
+    """Alias for launching Ara's Textual AG-UI TUI."""
+    _start_tui(
+        agent=agent,
+        model=model,
+        url=url,
+        permission_mode=permission_mode,
+        prompt=prompt,
+    )
+
+
+@app.command("serve")
+def serve_core(
+    agent: Annotated[
+        str | None,
+        typer.Option(
+            "-a",
+            "--agent",
+            help="Agent YAML name in src/ara/agents/ (defaults to ARA_AGENT / 'ara').",
+        ),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option(
+            "-m",
+            "--model",
+            help="Override model as `<provider:model>` (e.g. 'chatgpt:gpt-6.2-sol', 'x:grok-4.7', 'anthropic:claude-sonnet-4-6').",
+        ),
+    ] = None,
+    host: Annotated[
+        str,
+        typer.Option("--host", help="Bind host for the AG-UI 1.0 HTTP server."),
+    ] = "127.0.0.1",
+    port: Annotated[
+        int,
+        typer.Option("--port", help="Bind port for the AG-UI 1.0 HTTP server."),
+    ] = 8000,
+    permission_mode: Annotated[
+        str | None,
+        typer.Option(
+            "--permission-mode",
+            help="Tool permission mode: 'full', 'auto' (default), or 'read-only'.",
+        ),
+    ] = None,
+) -> None:
+    """Serve `ara-core` over AG-UI 1.0 HTTP SSE (for `ara --url` or any AG-UI frontend)."""
+    from ara.core.server import serve_agui
+    from ara.settings import get_settings
+
+    resolved_agent = agent or get_settings().agent
+    console.print(
+        f"[bold cyan]Serving ara-core ({resolved_agent})[/bold cyan] at "
+        f"[green]http://{host}:{port}/ag-ui[/green]"
+    )
+    try:
+        serve_agui(
+            agent_name=resolved_agent,
+            model_override=model,
+            host=host,
+            port=port,
+            permission_mode=permission_mode,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        console.print(f"[bold red]{exc}[/bold red]")
+        raise typer.Exit(code=1) from None
 
 
 @app.command("list")
@@ -175,18 +243,11 @@ def list_agents() -> None:
 
 @app.command("providers")
 def list_providers(
-    sync: Annotated[
+    models: Annotated[
         bool,
         typer.Option(
-            "--sync",
-            help="Discover live models for signed-in providers and seed default /model settings in Pax.",
-        ),
-    ] = False,
-    replace_codex: Annotated[
-        bool,
-        typer.Option(
-            "--replace-codex",
-            help="With --sync, migrate saved `openai-codex:*` models in Pax's /model menu to `chatgpt:*`.",
+            "--models",
+            help="Discover and print available models for all signed-in subscription providers.",
         ),
     ] = False,
 ) -> None:
@@ -194,8 +255,7 @@ def list_providers(
     from ara.providers import (
         PROVIDERS,
         check_provider_status,
-        replace_codex_models_in_pax,
-        sync_models_to_pax,
+        discover_provider_models,
     )
     from ara.providers._storage import JsonCredentialStore
 
@@ -221,28 +281,19 @@ def list_providers(
 
     console.print(table)
 
-    if sync:
+    if models:
         if not signed_in:
-            console.print("[yellow]No signed-in providers to sync.[/yellow]")
+            console.print("[yellow]No signed-in providers to query.[/yellow]")
             return
 
-        async def _sync_all() -> None:
+        async def _discover_all() -> None:
             for prefix in signed_in:
-                models = await sync_models_to_pax(prefix)
-                console.print(
-                    f"[green]Synced {len(models)} `{prefix}:` models & default settings into Pax's /model menu.[/green]"
-                )
+                discovered = await discover_provider_models(prefix)
+                console.print(f"\n[bold cyan]{prefix}:[/bold cyan] ({len(discovered)} models)")
+                for name in discovered:
+                    console.print(f"  {name}")
 
-        asyncio.run(_sync_all())
-
-        if replace_codex:
-            removed = replace_codex_models_in_pax()
-            if removed:
-                console.print(
-                    f"[green]Replaced {removed} `openai-codex:*` entries with `chatgpt:*` in Pax's /model menu.[/green]"
-                )
-            else:
-                console.print("[dim]No `openai-codex:*` entries found to replace.[/dim]")
+        asyncio.run(_discover_all())
 
 
 @app.command("login")
@@ -252,10 +303,10 @@ def login(
         typer.Argument(
             help="Provider to sign in to, e.g. 'chatgpt', 'x', 'x@work', 'claude', or 'google-ai'."
         ),
-    ] = "x",
+    ] = "chatgpt",
 ) -> None:
-    """Sign in to an Ara subscription provider and populate Pax's `/model` menu."""
-    from ara.providers import PROVIDERS, login_provider, sync_models_to_pax
+    """Sign in to an Ara subscription provider."""
+    from ara.providers import PROVIDERS, login_provider
 
     provider, sep, profile = target.partition("@")
     resolved_profile = profile or None if sep else None
@@ -264,39 +315,16 @@ def login(
         names = ", ".join(f"[cyan]{p}[/cyan]" for p in PROVIDERS)
         console.print(
             f"[bold red]Unsupported provider for `ara login`:[/bold red] {provider!r}\n"
-            f"Currently implemented: {names} (use `/login` inside Pax for Pax built-ins)."
+            f"Supported subscription providers: {names}."
         )
         raise typer.Exit(code=1)
 
-    async def _do_login() -> tuple[str, list[str]]:
-        msg = await login_provider(provider, profile=resolved_profile, console=console)
-        models = await sync_models_to_pax(provider, profile=resolved_profile)
-        return msg, models
-
     try:
-        message, models = asyncio.run(_do_login())
+        message = asyncio.run(
+            login_provider(provider, profile=resolved_profile, console=console)
+        )
     except Exception as exc:
         console.print(f"[bold red]Login failed:[/bold red] {exc}")
         raise typer.Exit(code=1) from None
 
     console.print(f"[bold green]{message}[/bold green]")
-    console.print(f"[dim]Added {len(models)} models to Pax's /model menu.[/dim]")
-
-
-# --- Pax native subcommands (forwarded without `--agent`) ---
-# Registering these as thin Typer commands lets them appear in `ara --help` and
-# pass all of their own flags/arguments (including `--help`) straight to Pax.
-
-
-def _register_pax_command(name: str, help_text: str) -> None:
-    @app.command(
-        name, help=help_text, context_settings={**PASSTHROUGH_SETTINGS, "help_option_names": []}
-    )
-    def _forward(ctx: typer.Context) -> None:
-        exec_pax([name, *ctx.args])
-
-
-_register_pax_command("config", "Pax native: inspect or edit Pax configuration.")
-_register_pax_command("plugins", "Pax native: manage Pax plugins.")
-_register_pax_command("sessions", "Pax native: list live Pax sessions.")
-_register_pax_command("update", "Pax native: update Pax.")

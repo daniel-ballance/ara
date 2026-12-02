@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Literal
 
+from pydantic import BaseModel, Field
 from pydantic_ai.models.openai_codex import OpenAICodexModel
 from pydantic_ai.native_tools import AbstractNativeTool, WebSearchTool
 from pydantic_ai.profiles import ModelProfileSpec
@@ -15,7 +16,7 @@ from ara.providers.chatgpt.provider import ChatGPTProvider
 if TYPE_CHECKING:
     from openai import AsyncOpenAI
 
-# Fallback model list mirroring Pax's `CODEX_MODELS` when catalog discovery is offline.
+# Fallback model list when live catalog discovery is offline.
 DEFAULT_MODELS: tuple[str, ...] = (
     "gpt-6.2-sol",
     "gpt-6.2-astra",
@@ -28,6 +29,15 @@ DEFAULT_MODELS: tuple[str, ...] = (
     "gpt-5.6-terra",
     "gpt-5.6-sol",
 )
+
+
+class _CatalogModelEntry(BaseModel):
+    slug: str = ""
+    visibility: str | None = None
+
+
+class _CatalogResponse(BaseModel):
+    models: list[_CatalogModelEntry] = Field(default_factory=list)
 
 
 class ChatGPTModel(OpenAICodexModel):
@@ -59,12 +69,25 @@ class ChatGPTModel(OpenAICodexModel):
         return frozenset({WebSearchTool})
 
 
-async def discover_models(provider: ChatGPTProvider | None = None) -> list[str]:
+async def discover_models(
+    provider: ChatGPTProvider | None = None,
+    *,
+    timeout: float = 15.0,
+) -> list[str]:
     """Discover models from the ChatGPT/Codex backend catalog, falling back to `DEFAULT_MODELS`."""
-    from pydantic_ai_pax.models.codex import discover
-
     prov = provider or ChatGPTProvider()
     try:
-        return await discover(prov)
+        raw = await prov.client.with_options(max_retries=0, timeout=timeout).get(
+            "/models",
+            cast_to=bytes,
+            options={"params": {"client_version": "0.1.0"}},
+        )
+        catalog = _CatalogResponse.model_validate_json(raw)
+        slugs = [
+            entry.slug
+            for entry in catalog.models
+            if entry.slug and (entry.visibility is None or entry.visibility == "list")
+        ]
+        return slugs or list(DEFAULT_MODELS)
     except Exception:
         return list(DEFAULT_MODELS)

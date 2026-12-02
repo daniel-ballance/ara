@@ -5,29 +5,34 @@ description = "Experiments using the Pydantic toolchain."
 readme = "README.md"
 requires-python = ">=3.15"
 dependencies = [
-    "ddgs>=9.0.0",
-    "markdownify>=1.2",
+    "ag-ui-protocol>=1.0.0",
+    "httpx2>=2.0.0",
     "pydantic>=2.14.4",
-    "pydantic-ai-pax>=0.77.0",
+    "pydantic-ai-harness[cdp-browser,code-mode,coder,prompt-injection-defender,researcher,skills]>=0.77.0",
+    "pydantic-ai-slim[ag-ui,anthropic,google,mcp,openai]>=2.77.0",
     "pydantic-settings>=2.16.3",
+    "python-dotenv>=1.2.0",
+    "pyyaml>=6.0.2",
     "rich>=15.0.0",
-    "stackone-defender>=0.7.0",
+    "starlette>=1.0.0",
+    "textual>=8.2.0",
     "typer>=0.29.3",
+    "uvicorn>=0.38.0",
 ]
 
-# Split dependencies by provider so each backend only installs what it needs:
+# Split optional dependencies by provider/MCP extra so each backend only installs what it needs:
+#   uv sync --extra chatgpt
 #   uv sync --extra x
 #   uv sync --extra claude
 #   uv sync --extra google-ai
+#   uv sync --extra mcp
 #   uv sync --extra all
 [project.optional-dependencies]
 chatgpt = [
-    "httpx2>=2.0.0",
     "keyring>=25.0.0",
     "openai>=3.0.0",
 ]
 x = [
-    "httpx2>=2.0.0",
     "keyring>=25.0.0",
     "openai>=3.0.0",
 ]

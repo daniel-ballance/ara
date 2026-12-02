@@ -4,8 +4,8 @@ Why this shim exists:
   1. `pydantic_ai.mcp.MCPToolset` currently runs `fastmcp[tasks]` tools by
      blocking on `tool_task.result()` (which polls `tasks/get`) and does not
      subscribe to `fastmcp[events]` (`EventsExtension`, SEP-3415) push streams.
-  2. `pydantic_ai_pax.mcp` has no session-level push event listener to wake an
-     idle or active agent session when a background MCP task completes.
+  2. There is no built-in session-level push event listener to wake an idle or
+     active agent session when a background MCP task completes.
 
 What this shim provides:
   - `MCPEventSubscriber`: holds open a SEP-3415 push subscription
@@ -18,13 +18,11 @@ What this shim provides:
         immediately when the push event arrives (no polling loop).
       * `mode="fire_and_wake"`: submits via `call_tool_task(...)`, returns a
         structured handle immediately so the agent is not blocked, and calls
-        `on_wake(occurrence)` (wired to Pax's `host.submit_prompt`) when the
-        push event arrives.
+        `on_wake(occurrence)` when the push event arrives.
 
 Remove when:
   `pydantic-ai`'s `MCPToolset` supports SEP-3415 `EventsExtension` push
-  subscriptions + non-blocking task handoff natively and `pydantic-ai-pax`'s
-  `MCPPlugin` wires push wakeups into the session inbox.
+  subscriptions and non-blocking task handoff natively.
 """
 
 from __future__ import annotations

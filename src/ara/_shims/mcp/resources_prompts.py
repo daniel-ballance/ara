@@ -1,9 +1,9 @@
-"""SHIM(pydantic-ai-pax): Surface MCP Resources & Prompts as `read_only` agent tools.
+"""SHIM(pydantic-ai): Surface MCP Resources & Prompts as `read_only` agent tools.
 
 Why this shim exists:
   `pydantic_ai.mcp.MCPToolset` implements `list_resources()`, `read_resource()`,
   `list_prompts()`, and `get_prompt()`, and FastMCP 4 serves them natively, but
-  Pax's built-in `MCPPlugin` only exposes MCP *tools* to the agent loop.
+  `MCPToolset` only exposes MCP *tools* to the agent loop by default.
 
 What this shim provides:
   `MCPResourcesAndPromptsCapability` exposes four typed, `read_only=True` tools
@@ -18,8 +18,8 @@ What this shim provides:
   folds and speculates on them automatically.
 
 Remove when:
-  `pydantic_ai_pax.mcp` exposes MCP resources and prompts directly to the agent
-  and Pax's slash-command menu.
+  `pydantic_ai.mcp.MCPToolset` exposes MCP resources and prompts directly as
+  agent tools out of the box.
 """
 
 from __future__ import annotations

@@ -44,3 +44,36 @@ def test_credential_store_pydantic_round_trip(tmp_path: Path) -> None:
 
     store.delete("x")
     assert not store.has("x")
+
+
+def test_chatgpt_discover_models_parses_catalog_and_falls_back() -> None:
+    from ara.providers.chatgpt.model import DEFAULT_MODELS, discover_models
+
+    class _FakeClient:
+        def __init__(self, payload: bytes | Exception) -> None:
+            self._payload = payload
+
+        def with_options(self, **_kwargs: object) -> _FakeClient:
+            return self
+
+        async def get(self, _path: str, **_kwargs: object) -> bytes:
+            if isinstance(self._payload, Exception):
+                raise self._payload
+            return self._payload
+
+    class _FakeProvider:
+        def __init__(self, payload: bytes | Exception) -> None:
+            self.client = _FakeClient(payload)
+
+    catalog_bytes = (
+        b'{"models": ['
+        b'{"slug": "gpt-6.2-sol", "visibility": "list"},'
+        b'{"slug": "internal-hidden", "visibility": "hide"},'
+        b'{"slug": "gpt-6.2-astra"}'
+        b"]}"
+    )
+    found = asyncio.run(discover_models(_FakeProvider(catalog_bytes)))  # type: ignore[arg-type]
+    assert found == ["gpt-6.2-sol", "gpt-6.2-astra"]
+
+    fallback = asyncio.run(discover_models(_FakeProvider(RuntimeError("offline"))))  # type: ignore[arg-type]
+    assert fallback == list(DEFAULT_MODELS)

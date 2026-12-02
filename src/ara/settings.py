@@ -2,8 +2,8 @@
 
 Precedence (highest to lowest):
   1. Explicit constructor kwargs (e.g. CLI overrides / tests)
-  2. Environment variables (`ARA_*`, plus standard host env vars like `XDG_CONFIG_HOME`,
-     `SSH_CONNECTION`, and `CODEX_HOME`)
+  2. Environment variables (`ARA_*`, plus standard host env vars like `XDG_CONFIG_HOME`
+     and `CODEX_HOME`)
   3. `.env` file in the working directory
   4. Project `./.ara.toml` overlaid on per-user `~/.config/ara/config.toml`
   5. Built-in typed defaults
@@ -12,7 +12,7 @@ Precedence (highest to lowest):
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import (
@@ -34,7 +34,6 @@ class _HostEnvSettings(BaseSettings):
 
     ara_config_dir: Path | None = Field(default=None, validation_alias="ARA_CONFIG_DIR")
     xdg_config_home: Path | None = Field(default=None, validation_alias="XDG_CONFIG_HOME")
-    ssh_connection: str | None = Field(default=None, validation_alias="SSH_CONNECTION")
 
     @property
     def resolved_config_dir(self) -> Path:
@@ -43,14 +42,6 @@ class _HostEnvSettings(BaseSettings):
             return self.ara_config_dir.expanduser()
         base = self.xdg_config_home.expanduser() if self.xdg_config_home else Path.home() / ".config"
         return base / "ara"
-
-    @property
-    def ssh_server_ip(self) -> str | None:
-        """Server IP extracted from `$SSH_CONNECTION` (`client_ip client_port server_ip server_port`)."""
-        if not self.ssh_connection:
-            return None
-        parts = self.ssh_connection.split()
-        return parts[2] if len(parts) >= 3 and parts[2] else None
 
 
 def _toml_config_files() -> tuple[Path, Path]:
@@ -198,10 +189,34 @@ class GoogleAIProviderSettings(_AraBaseSettings):
     disable_telemetry: bool = True
 
 
-class AraSettings(_AraBaseSettings):
-    """Top-level Ara settings (`ARA_AGENT`, `ARA_MODEL`, `ARA_CONFIG_DIR`, `ARA_WEB_HOST`, `ARA_PAX_PLUGINS`)."""
+class TuiSettings(_AraBaseSettings):
+    """Settings for Ara's Textual AG-UI TUI (`ara tui`).
 
-    _nested_sections: ClassVar[tuple[str, ...]] = ("chatgpt", "x", "claude", "google_ai")
+    Environment variables: `ARA_TUI_THEME`, `ARA_TUI_EXPAND_TOOLS`,
+    `ARA_TUI_SHOW_THINKING`, `ARA_TUI_PERMISSION_MODE`, `ARA_TUI_URL`.
+    TOML section: `[tui]`.
+    """
+
+    _toml_section: ClassVar[str | None] = "tui"
+
+    model_config = SettingsConfigDict(
+        env_prefix="ARA_TUI_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    theme: str = "ara"
+    expand_tools: bool = False
+    show_thinking: bool = False
+    permission_mode: Literal["full", "auto", "read-only"] = "auto"
+    url: str | None = None
+
+
+class AraSettings(_AraBaseSettings):
+    """Top-level Ara settings (`ARA_AGENT`, `ARA_MODEL`, `ARA_CONFIG_DIR`)."""
+
+    _nested_sections: ClassVar[tuple[str, ...]] = ("chatgpt", "x", "claude", "google_ai", "tui")
 
     model_config = SettingsConfigDict(
         env_prefix="ARA_",
@@ -214,14 +229,12 @@ class AraSettings(_AraBaseSettings):
     agent: str = "ara"
     model: str | None = None
     config_dir: Path | None = None
-    web_host: str | None = None
-    pax_plugins: list[str | dict[str, Any]] | None = None
     xdg_config_home: Path | None = Field(default=None, validation_alias="XDG_CONFIG_HOME")
-    ssh_connection: str | None = Field(default=None, validation_alias="SSH_CONNECTION")
     chatgpt: ChatGPTProviderSettings = Field(default_factory=ChatGPTProviderSettings)
     x: XProviderSettings = Field(default_factory=XProviderSettings)
     claude: ClaudeProviderSettings = Field(default_factory=ClaudeProviderSettings)
     google_ai: GoogleAIProviderSettings = Field(default_factory=GoogleAIProviderSettings)
+    tui: TuiSettings = Field(default_factory=TuiSettings)
 
     @property
     def resolved_config_dir(self) -> Path:
@@ -231,17 +244,9 @@ class AraSettings(_AraBaseSettings):
         base = self.xdg_config_home.expanduser() if self.xdg_config_home else Path.home() / ".config"
         return base / "ara"
 
-    @property
-    def ssh_server_ip(self) -> str | None:
-        """Server IP extracted from `$SSH_CONNECTION`, if running inside an SSH session."""
-        if not self.ssh_connection:
-            return None
-        parts = self.ssh_connection.split()
-        return parts[2] if len(parts) >= 3 and parts[2] else None
-
 
 def load_dotenv_into_environ() -> Path | None:
-    """Load the nearest `.env` file into `os.environ` for Pax and API-key provider SDKs."""
+    """Load the nearest `.env` file into `os.environ` for API-key provider SDKs."""
     from dotenv import find_dotenv, load_dotenv
 
     dotenv_path = find_dotenv(usecwd=True)

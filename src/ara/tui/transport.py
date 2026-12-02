@@ -1,0 +1,528 @@
+"""Thin AG-UI 1.0 client transports for `ara-tui`.
+
+  - `InProcessAGUITransport`: embeds `ara.core.AraRuntime` directly in-process.
+  - `HttpAGUITransport`: connects over `httpx2` SSE to `ara serve` (or any AG-UI 1.0 server).
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any, Protocol
+from urllib.parse import urljoin
+from uuid import uuid4
+
+from ag_ui.core import (
+    AssistantMessage,
+    BaseEvent,
+    Event,
+    FunctionCall,
+    MessagesSnapshotEvent,
+    RunAgentInput,
+    RunErrorEvent,
+    RunFinishedCancelledOutcome,
+    RunFinishedEvent,
+    RunStartedEvent,
+    TextMessageContentEvent,
+    TextMessageEndEvent,
+    TextMessageStartEvent,
+    ToolCall,
+    ToolCallArgsEvent,
+    ToolCallEndEvent,
+    ToolCallResultEvent,
+    ToolCallStartEvent,
+    ToolMessage,
+    UserMessage,
+)
+from pydantic import TypeAdapter
+from pydantic_ai import Agent
+from pydantic_ai.models import Model
+from pydantic_ai_harness.permissions import PermissionMode
+
+from ara.providers._http import create_async_http_client
+from ara.core import (
+    AraRuntime,
+    CommandSpec,
+    InterruptDecision,
+    PluginRegistry,
+    PluginSummary,
+    ReloadResult,
+    StatusChip,
+    build_resume_entries,
+)
+
+_AGUI_EVENT_ADAPTER: TypeAdapter[Event] = TypeAdapter(Event)
+
+
+class AGUITransport(Protocol):
+    """Protocol consumed by `ara-tui` for both in-process and HTTP `ara-core` runtimes."""
+
+    @property
+    def thread_id(self) -> str: ...
+
+    @property
+    def model_label(self) -> str: ...
+
+    @property
+    def context_window(self) -> int | None: ...
+
+    def stream_run(
+        self,
+        prompt: str | None = None,
+        *,
+        resume: list[InterruptDecision] | None = None,
+    ) -> AsyncIterator[BaseEvent]: ...
+
+    def cancel(self) -> None: ...
+
+    def answer_ask_user(
+        self,
+        request_id: str,
+        answers: dict[str, list[str]],
+        custom_answers: dict[str, str] | None = None,
+        *,
+        cancelled: bool = False,
+    ) -> None: ...
+
+    def set_model(self, model_ref: str) -> str: ...
+
+    def reset(self) -> None: ...
+
+    async def aclose(self) -> None: ...
+
+    # Optional core-plugin/command hooks (supported by `InProcessAGUITransport` and `ara serve`)
+    def list_commands(self) -> list[CommandSpec]: ...
+
+    def describe_plugins(self) -> list[PluginSummary]: ...
+
+    def status_chips(self) -> list[StatusChip]: ...
+
+    def execute_command(self, raw: str) -> AsyncIterator[BaseEvent]: ...
+
+    async def reload_plugins(self) -> ReloadResult: ...
+
+
+class InProcessAGUITransport:
+    """Thin in-process transport wrapping `ara.core.AraRuntime`."""
+
+    def __init__(
+        self,
+        agent: Agent[Any, Any] | None = None,
+        *,
+        runtime: AraRuntime | None = None,
+        model: str | Model | None = None,
+        workspace_dir: Path | None = None,
+        permission_mode: PermissionMode = "auto",
+        plugins: PluginRegistry | None = None,
+        enable_workspace: bool = True,
+        enable_permissions: bool = True,
+        enable_ask_user: bool = True,
+        enable_a2ui: bool = True,
+        thread_id: str | None = None,
+    ) -> None:
+        if runtime is not None:
+            self.runtime = runtime
+        elif agent is not None:
+            self.runtime = AraRuntime(
+                agent,
+                model=model,
+                workspace_dir=workspace_dir,
+                permission_mode=permission_mode,
+                plugins=plugins,
+                enable_workspace=enable_workspace,
+                enable_permissions=enable_permissions,
+                enable_ask_user=enable_ask_user,
+                enable_a2ui=enable_a2ui,
+                thread_id=thread_id,
+            )
+        else:
+            raise ValueError("Pass either `agent` or `runtime` to InProcessAGUITransport.")
+
+    @property
+    def thread_id(self) -> str:
+        return self.runtime.thread_id
+
+    @property
+    def model_label(self) -> str:
+        return self.runtime.model_label
+
+    @property
+    def context_window(self) -> int | None:
+        return self.runtime.context_window
+
+    @property
+    def permission_mode(self) -> PermissionMode:
+        return self.runtime.permission_mode
+
+    def set_permission_mode(self, mode: PermissionMode) -> None:
+        self.runtime.set_permission_mode(mode)
+
+    def set_model(self, model_ref: str) -> str:
+        return self.runtime.set_model(model_ref)
+
+    def reset(self) -> None:
+        self.runtime.reset()
+
+    def cancel(self) -> None:
+        self.runtime.cancel()
+
+    def answer_ask_user(
+        self,
+        request_id: str,
+        answers: dict[str, list[str]],
+        custom_answers: dict[str, str] | None = None,
+        *,
+        cancelled: bool = False,
+    ) -> None:
+        self.runtime.answer_ask_user(
+            request_id, answers, custom_answers, cancelled=cancelled
+        )
+
+    def list_commands(self) -> list[CommandSpec]:
+        return self.runtime.list_commands()
+
+    def describe_plugins(self) -> list[PluginSummary]:
+        return self.runtime.describe_plugins()
+
+    def status_chips(self) -> list[StatusChip]:
+        return self.runtime.status_chips()
+
+    def stream_run(
+        self,
+        prompt: str | None = None,
+        *,
+        resume: list[InterruptDecision] | None = None,
+    ) -> AsyncIterator[BaseEvent]:
+        return self.runtime.stream_run(prompt, resume=resume)
+
+    def execute_command(self, raw: str) -> AsyncIterator[BaseEvent]:
+        return self.runtime.execute_command(raw)
+
+    async def reload_plugins(self) -> ReloadResult:
+        return self.runtime.reload_plugins()
+
+    async def aclose(self) -> None:
+        await self.runtime.aclose()
+
+
+class _RemoteHistoryRecorder:
+    """Tracks AG-UI messages (assistant text, tool calls, tool results, snapshots) for stateless HTTP servers."""
+
+    def __init__(self, messages: list[Any]) -> None:
+        self._messages = messages
+        self._text_buffers: dict[str, list[str]] = {}
+        self._tool_buffers: dict[str, tuple[str, list[str], str | None]] = {}
+        self._assistants_by_id: dict[str, AssistantMessage] = {}
+
+    def observe(self, event: BaseEvent) -> None:
+        match event:
+            case MessagesSnapshotEvent():
+                self._messages[:] = list(event.messages)
+                self._assistants_by_id.clear()
+
+            case TextMessageStartEvent():
+                self._text_buffers.setdefault(event.message_id, [])
+
+            case TextMessageContentEvent():
+                self._text_buffers.setdefault(event.message_id, []).append(event.delta)
+
+            case TextMessageEndEvent():
+                chunks = self._text_buffers.pop(event.message_id, None)
+                if chunks is not None:
+                    content = "".join(chunks)
+                    existing = self._assistants_by_id.get(event.message_id)
+                    if existing is not None:
+                        existing.content = content
+                    elif content:
+                        msg = AssistantMessage(
+                            id=event.message_id,
+                            role="assistant",
+                            content=content,
+                        )
+                        self._messages.append(msg)
+                        self._assistants_by_id[event.message_id] = msg
+
+            case ToolCallStartEvent():
+                self._tool_buffers[event.tool_call_id] = (
+                    event.tool_call_name,
+                    [],
+                    event.parent_message_id,
+                )
+
+            case ToolCallArgsEvent():
+                buf = self._tool_buffers.get(event.tool_call_id)
+                if buf is not None:
+                    buf[1].append(event.delta)
+
+            case ToolCallEndEvent():
+                buf = self._tool_buffers.pop(event.tool_call_id, None)
+                if buf is not None:
+                    tool_name, arg_chunks, parent_id = buf
+                    call = ToolCall(
+                        id=event.tool_call_id,
+                        type="function",
+                        function=FunctionCall(name=tool_name, arguments="".join(arg_chunks)),
+                    )
+                    msg_id = parent_id or f"asst-{event.tool_call_id}"
+                    parent = self._assistants_by_id.get(msg_id)
+                    if parent is None:
+                        parent = AssistantMessage(id=msg_id, role="assistant", tool_calls=[call])
+                        self._messages.append(parent)
+                        self._assistants_by_id[msg_id] = parent
+                    else:
+                        parent.tool_calls = [*(parent.tool_calls or []), call]
+
+            case ToolCallResultEvent():
+                self._messages.append(
+                    ToolMessage(
+                        id=event.message_id,
+                        role="tool",
+                        tool_call_id=event.tool_call_id,
+                        content=event.content,
+                    )
+                )
+
+            case _:
+                pass
+
+
+class HttpAGUITransport:
+    """Connect `ara-tui` to `ara serve` or any external AG-UI 1.0 HTTP SSE endpoint via `httpx2`."""
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        thread_id: str | None = None,
+        client: Any | None = None,
+    ) -> None:
+        self._url = url
+        self._base_url = url.rsplit("/", 1)[0] + "/" if "/" in url else url
+        self._headers = dict(headers or {})
+        self._thread_id = thread_id or str(uuid4())
+        self._messages: list[Any] = []
+        self._owns_client = client is None
+        self._client = client if client is not None else create_async_http_client(timeout=None)
+        self._active_task: asyncio.Task[None] | None = None
+        self._remote_model: str | None = None
+        self._remote_context_window: int | None = None
+        self._remote_commands: list[CommandSpec] = []
+        self._remote_plugins: list[PluginSummary] = []
+        self._remote_chips: list[StatusChip] = []
+
+    @property
+    def thread_id(self) -> str:
+        return self._thread_id
+
+    @property
+    def model_label(self) -> str:
+        return self._remote_model or f"remote:{self._url}"
+
+    @property
+    def context_window(self) -> int | None:
+        return self._remote_context_window
+
+    async def sync_metadata(self) -> None:
+        """Best-effort fetch of `/health` from `ara serve` (silently skipped for generic AG-UI servers)."""
+        try:
+            resp = await self._client.get(urljoin(self._base_url, "health"), headers=self._headers)
+        except Exception:
+            return
+        if resp.status_code != 200:
+            return
+        try:
+            data = resp.json()
+        except Exception:
+            return
+        if isinstance(data, dict):
+            if isinstance(data.get("model"), str):
+                self._remote_model = data["model"]
+            if isinstance(data.get("contextWindow"), int):
+                self._remote_context_window = data["contextWindow"]
+            self._remote_commands = [
+                CommandSpec.model_validate(c)
+                for c in (data.get("commands") or [])
+                if isinstance(c, dict)
+            ]
+            self._remote_plugins = [
+                PluginSummary.model_validate(p)
+                for p in (data.get("plugins") or [])
+                if isinstance(p, dict)
+            ]
+            self._remote_chips = [
+                StatusChip.model_validate(c)
+                for c in (data.get("statusChips") or [])
+                if isinstance(c, dict)
+            ]
+
+    def list_commands(self) -> list[CommandSpec]:
+        return list(self._remote_commands)
+
+    def describe_plugins(self) -> list[PluginSummary]:
+        return list(self._remote_plugins)
+
+    def status_chips(self) -> list[StatusChip]:
+        return list(self._remote_chips)
+
+    def set_model(self, model_ref: str) -> str:
+        raise ValueError("Cannot switch models locally when connected to a remote AG-UI URL.")
+
+    def reset(self) -> None:
+        self._messages.clear()
+        self._thread_id = str(uuid4())
+
+    def cancel(self) -> None:
+        if self._active_task is not None and not self._active_task.done():
+            self._active_task.cancel()
+
+    def answer_ask_user(
+        self,
+        request_id: str,
+        answers: dict[str, list[str]],
+        custom_answers: dict[str, str] | None = None,
+        *,
+        cancelled: bool = False,
+    ) -> None:
+        return None
+
+    async def reload_plugins(self) -> ReloadResult:
+        resp = await self._client.post(urljoin(self._base_url, "reload"), headers=self._headers)
+        if resp.status_code != 200:
+            raise RuntimeError(f"Remote reload failed (HTTP {resp.status_code})")
+        data = resp.json()
+        self._remote_commands = [
+            CommandSpec.model_validate(c)
+            for c in (data.get("commands") or [])
+            if isinstance(c, dict)
+        ]
+        self._remote_chips = [
+            StatusChip.model_validate(c)
+            for c in (data.get("statusChips") or [])
+            if isinstance(c, dict)
+        ]
+        await self.sync_metadata()
+        return ReloadResult.model_validate(data)
+
+    async def execute_command(self, raw: str) -> AsyncIterator[BaseEvent]:
+        url = urljoin(self._base_url, "commands")
+        body = TypeAdapter(dict[str, str]).dump_json({"command": raw}).decode("utf-8")
+        async for ev in self._stream_sse(url, body=body, run_id=str(uuid4())):
+            yield ev
+
+    async def stream_run(
+        self,
+        prompt: str | None = None,
+        *,
+        resume: list[InterruptDecision] | None = None,
+    ) -> AsyncIterator[BaseEvent]:
+        run_id = str(uuid4())
+        if prompt is not None:
+            self._messages.append(
+                UserMessage(id=f"user-{uuid4().hex[:10]}", role="user", content=prompt)
+            )
+        run_input = RunAgentInput(
+            thread_id=self._thread_id,
+            run_id=run_id,
+            protocol_version="1.0",
+            state={},
+            messages=list(self._messages),
+            tools=[],
+            context=[],
+            forwarded_props={},
+            resume=build_resume_entries(resume) if resume else None,
+        )
+        body = run_input.model_dump_json(by_alias=True, exclude_none=True)
+        async for ev in self._stream_sse(self._url, body=body, run_id=run_id):
+            yield ev
+
+    async def _stream_sse(
+        self,
+        url: str,
+        *,
+        body: str,
+        run_id: str,
+    ) -> AsyncIterator[BaseEvent]:
+        headers = {
+            "Accept": "text/event-stream",
+            "Content-Type": "application/json",
+            **self._headers,
+        }
+        queue: asyncio.Queue[BaseEvent | None] = asyncio.Queue()
+        recorder = _RemoteHistoryRecorder(self._messages)
+
+        async def _reader() -> None:
+            saw_run_started = False
+            try:
+                async with self._client.stream("POST", url, content=body, headers=headers) as response:
+                    if response.status_code >= 400:
+                        raw_err = await response.aread()
+                        detail = raw_err.decode("utf-8", errors="replace").strip()
+                        await queue.put(
+                            RunErrorEvent(
+                                message=f"HTTP {response.status_code}: {detail or 'request failed'}"
+                            )
+                        )
+                        return
+
+                    data_lines: list[str] = []
+                    async for raw_line in response.aiter_lines():
+                        line = raw_line.rstrip("\r")
+                        if not line:
+                            if data_lines:
+                                payload = "\n".join(data_lines).strip()
+                                data_lines.clear()
+                                if payload and payload != "[DONE]":
+                                    ev = _AGUI_EVENT_ADAPTER.validate_json(payload)
+                                    if isinstance(ev, RunStartedEvent):
+                                        saw_run_started = True
+                                    recorder.observe(ev)
+                                    await queue.put(ev)
+                            continue
+                        if line.startswith(":"):
+                            continue
+                        if line.startswith("data:"):
+                            data_lines.append(line[5:].lstrip(" "))
+
+                    if data_lines:
+                        payload = "\n".join(data_lines).strip()
+                        if payload and payload != "[DONE]":
+                            ev = _AGUI_EVENT_ADAPTER.validate_json(payload)
+                            recorder.observe(ev)
+                            await queue.put(ev)
+            except asyncio.CancelledError:
+                if saw_run_started:
+                    await queue.put(
+                        RunFinishedEvent(
+                            thread_id=self._thread_id,
+                            run_id=run_id,
+                            outcome=RunFinishedCancelledOutcome(),
+                        )
+                    )
+            except Exception as exc:
+                await queue.put(RunErrorEvent(message=str(exc)))
+            finally:
+                await queue.put(None)
+
+        self._active_task = asyncio.create_task(_reader(), name=f"ara-tui-sse-{run_id[:8]}")
+        try:
+            while True:
+                ev = await queue.get()
+                if ev is None:
+                    break
+                yield ev
+        finally:
+            if self._active_task is not None and not self._active_task.done():
+                self._active_task.cancel()
+            if self._active_task is not None:
+                try:
+                    await self._active_task
+                except asyncio.CancelledError:
+                    pass
+            self._active_task = None
+
+    async def aclose(self) -> None:
+        self.cancel()
+        if self._owns_client:
+            await self._client.aclose()

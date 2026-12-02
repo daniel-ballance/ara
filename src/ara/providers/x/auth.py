@@ -355,12 +355,12 @@ class StoredXCredentialSource:
         except ValidationError as exc:
             raise UserError(
                 f"Stored `{PROVIDER_NAME}` credentials are malformed. "
-                f"Run `/login {PROVIDER_NAME}` or `uv run ara login {PROVIDER_NAME}` to sign in again."
+                f"Run `uv run ara login {PROVIDER_NAME}` to sign in again."
             ) from exc
         if creds is None:
             raise UserError(
                 f"Not signed in to `{self._account}`. "
-                f"Run `/login {self._account}` in Pax or `uv run ara login {self._account}` first."
+                f"Run `uv run ara login {self._account}` first."
             )
         return creds
 

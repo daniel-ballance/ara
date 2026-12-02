@@ -16,8 +16,7 @@ def test_layered_toml_env_and_host_aliases(
     cfg_dir.mkdir()
     (cfg_dir / "config.toml").write_text(
         'agent = "from-user-toml"\n'
-        'web_host = "10.0.0.1"\n'
-        'pax_plugins = ["persistence", "mcp"]\n'
+        'model = "chatgpt:gpt-6.2-sol"\n'
         "[x]\n"
         'auth_url = "https://user-toml.example/"\n'
         'client_id = "user-client"\n'
@@ -30,7 +29,6 @@ def test_layered_toml_env_and_host_aliases(
     proj_dir.mkdir()
     (proj_dir / ".ara.toml").write_text(
         'agent = "from-proj-toml"\n'
-        'pax_plugins = ["persistence", "hooks"]\n'
         "[x]\n"
         'auth_url = "https://proj-toml.example/"\n',
         encoding="utf-8",
@@ -38,11 +36,9 @@ def test_layered_toml_env_and_host_aliases(
 
     monkeypatch.chdir(proj_dir)
     monkeypatch.setenv("ARA_CONFIG_DIR", str(cfg_dir))
-    monkeypatch.setenv("SSH_CONNECTION", "1.2.3.4 55555 100.64.0.9 22")
     for key in (
         "ARA_AGENT",
-        "ARA_WEB_HOST",
-        "ARA_PAX_PLUGINS",
+        "ARA_MODEL",
         "ARA_X_AUTH_URL",
         "ARA_CHATGPT_CODEX_HOME",
         "CODEX_HOME",
@@ -51,9 +47,7 @@ def test_layered_toml_env_and_host_aliases(
 
     settings = get_settings()
     assert settings.agent == "from-proj-toml"
-    assert settings.web_host == "10.0.0.1"
-    assert settings.pax_plugins == ["persistence", "hooks"]
-    assert settings.ssh_server_ip == "100.64.0.9"
+    assert settings.model == "chatgpt:gpt-6.2-sol"
     assert settings.x.auth_url == "https://proj-toml.example"
     assert settings.x.client_id == "user-client"
     assert settings.chatgpt.resolved_codex_home == Path("/tmp/user-codex")
@@ -69,3 +63,12 @@ def test_layered_toml_env_and_host_aliases(
     # Explicit init kwargs still override env vars.
     explicit = XProviderSettings(auth_url="https://init.example/")
     assert explicit.auth_url == "https://init.example"
+
+    # TUI settings default to permission_mode="auto" and honor ARA_TUI_* overrides.
+    assert settings.tui.permission_mode == "auto"
+    assert settings.tui.expand_tools is False
+    monkeypatch.setenv("ARA_TUI_PERMISSION_MODE", "read-only")
+    monkeypatch.setenv("ARA_TUI_EXPAND_TOOLS", "true")
+    tui_overridden = get_settings()
+    assert tui_overridden.tui.permission_mode == "read-only"
+    assert tui_overridden.tui.expand_tools is True

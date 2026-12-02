@@ -13,7 +13,6 @@ from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 
-from ara._shims.cli import extract_agent_metadata
 from ara._shims.main._spec import AGENTS_DIR
 from ara.main import load_agent
 
@@ -30,9 +29,6 @@ def test_ara_yaml_loads_all_capabilities_without_warnings(
 
     assert not caught, f"Unexpected warnings loading ara.yaml: {[str(w.message) for w in caught]}"
     assert agent.name == "ara"
-    assert extract_agent_metadata(agent) == {
-        "pax_plugins": ["persistence", "mcp", "hooks", "notifications", "ask_user"]
-    }
 
     by_type = {
         (c.get_serialization_name() or type(c).__name__): c
@@ -156,7 +152,7 @@ def test_ara_streaming_run_workflow_background_tools_and_lazy_cdp(
     assert "write_file" not in sub_tools_seen[0]
 
 
-def test_py_yaml_loads_minimal_capabilities_and_inherits_default_pax_plugins(
+def test_py_yaml_loads_minimal_capabilities(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
@@ -168,8 +164,6 @@ def test_py_yaml_loads_minimal_capabilities_and_inherits_default_pax_plugins(
 
     assert not caught, f"Unexpected warnings loading py.yaml: {[str(w.message) for w in caught]}"
     assert agent.name == "py"
-    # Omitting metadata.pax_plugins lets `py` inherit DEFAULT_PAX_PLUGINS / TOML / env config.
-    assert extract_agent_metadata(agent) is None
 
     by_type = {
         (c.get_serialization_name() or type(c).__name__): c

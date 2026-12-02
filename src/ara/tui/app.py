@@ -1,0 +1,904 @@
+"""Pure AG-UI 1.0 Textual client (`AraTuiApp`) and CLI launcher (`launch_tui`) for `ara tui`.
+
+Clear architectural split:
+  - **Plugins** live in `ara-core` (`AraRuntime` / `transport`) and communicate
+    exclusively over AG-UI 1.0 (A2UI surfaces, structured `StatusChip`s, commands).
+  - **Customizations** live in `ara-tui` (`TuiCustomizations`: Textual themes and
+    optional custom Textual A2UI component renderers from `.ara/tui/`).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+from collections import deque
+from functools import partial
+from pathlib import Path
+from typing import cast
+
+from pydantic_ai_harness.permissions import PermissionMode
+from textual import on
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.command import DiscoveryHit, Hit, Hits, Provider
+from textual.containers import VerticalScroll
+from textual.events import Click
+from textual.theme import Theme
+from textual.widget import Widget
+from textual.widgets import Input, TextArea
+
+from ara.settings import get_settings, load_dotenv_into_environ
+from ara.tui.customizations import TuiCustomizations
+from ara.tui.models import (
+    A2UISurfaceItem,
+    AppendItemAction,
+    AskUserRequestedAction,
+    AssistantMessageItem,
+    ClearTranscriptAction,
+    InterruptDecision,
+    InterruptRequestedAction,
+    McpAppItem,
+    NoticeItem,
+    ReasoningItem,
+    RunStateChangedAction,
+    StatusChipsUpdatedAction,
+    ToolCallItem,
+    TranscriptItem,
+    UIAction,
+    UpdateItemAction,
+    UsageUpdatedAction,
+    UserPromptItem,
+)
+from ara.tui.state import TranscriptState
+from ara.tui.transport import AGUITransport, HttpAGUITransport, InProcessAGUITransport
+from ara.tui.widgets import (
+    A2UIActionTriggered,
+    A2UISurfaceBlock,
+    ActivityBar,
+    ApprovalCard,
+    ApprovalSubmitted,
+    AskUserCard,
+    AskUserSubmitted,
+    AssistantMarkdownBlock,
+    Composer,
+    McpAppBlock,
+    NoticeBlock,
+    PromptSubmitted,
+    ReasoningBlock,
+    StatusFooter,
+    ToolCallBlock,
+    UserPromptBlock,
+    WelcomeBlock,
+)
+from ara.tui.widgets.footer import detect_git_branch, short_project_name
+
+ARA_THEME = Theme(
+    name="ara",
+    dark=True,
+    background="#0e0f11",
+    surface="#16181c",
+    panel="#23262d",
+    foreground="#d6d8dc",
+    primary="#8aa4c8",
+    accent="#d9a35c",
+    success="#7fb685",
+    warning="#d9a35c",
+    error="#d7706f",
+)
+
+_SLASH_HELP = """\
+Commands:
+  /help                        Show this help
+  /clear                       Cancel active run, clear transcript, reset history
+  /model [provider:name]       Show current model or switch model for next turn
+  /mode [full|auto|read-only]  Change local permission mode
+  /theme [name]                List available themes or switch active TUI theme
+  /tools                       Toggle expanded/collapsed tool blocks (Ctrl+O)
+  /thinking                    Toggle expanded/collapsed thinking blocks (Ctrl+T)
+  /plugins                     List core plugins, prompt templates & TUI customizations
+  /reload                      Hot-reload core plugins (.ara/plugins/) & TUI customizations (.ara/tui/)
+  /copy                        Copy last assistant response to clipboard
+  /quit                        Exit Ara TUI
+
+Keys:
+  Enter                        Submit prompt (queues follow-up while running)
+  Ctrl+J (or Shift+Enter)      Insert newline
+  Escape                       Cancel active run or dismiss approval/question card
+  Ctrl+O                       Expand / collapse tool output blocks
+  Ctrl+T                       Expand / collapse thinking blocks
+  Ctrl+L                       Clear visual transcript (keeps history & active cards)
+  Ctrl+P                       Command palette (slash commands + @file picker)
+  Ctrl+C                       Copy selection, cancel run, clear composer, or quit (2x)"""
+
+_VALID_PERMISSION_MODES: tuple[PermissionMode, ...] = ("full", "auto", "read-only")
+
+
+class _AraSlashCommandsProvider(Provider):
+    """Command palette provider merging built-in TUI commands and `ara-core` plugin commands."""
+
+    _COMMANDS: tuple[tuple[str, str], ...] = (
+        ("/help", "Show keybindings and slash commands"),
+        ("/clear", "Clear transcript and conversation history"),
+        ("/tools", "Toggle expanded/collapsed tool output (Ctrl+O)"),
+        ("/thinking", "Toggle expanded/collapsed thinking blocks (Ctrl+T)"),
+        ("/theme", "List or switch TUI themes"),
+        ("/plugins", "List core plugins, prompts, and TUI customizations"),
+        ("/reload", "Hot-reload core plugins and TUI customizations"),
+        ("/copy", "Copy last assistant response to clipboard"),
+        ("/model", "Show current model"),
+        ("/mode auto", "Permission mode: ask only on risky commands"),
+        ("/mode full", "Permission mode: run all tools without asking"),
+        ("/mode read-only", "Permission mode: ask before every write or shell command"),
+        ("/quit", "Exit Ara TUI"),
+    )
+
+    def _all_commands(self, app: AraTuiApp) -> list[tuple[str, str]]:
+        combined = list(self._COMMANDS)
+        for spec in app.core_commands():
+            combined.append((spec.name, spec.description))
+        return combined
+
+    async def discover(self) -> Hits:
+        app = cast(AraTuiApp, self.app)
+        for cmd, desc in self._all_commands(app):
+            yield DiscoveryHit(cmd, partial(app.execute_slash_command, cmd), help=desc)
+
+    async def search(self, query: str) -> Hits:
+        app = cast(AraTuiApp, self.app)
+        matcher = self.matcher(query)
+        for cmd, desc in self._all_commands(app):
+            score = matcher.match(f"{cmd} {desc}")
+            if score > 0:
+                yield Hit(
+                    score,
+                    matcher.highlight(cmd),
+                    partial(app.execute_slash_command, cmd),
+                    help=desc,
+                )
+
+
+class _WorkspaceFileProvider(Provider):
+    """Command palette provider to insert `@path` file references from the workspace."""
+
+    async def search(self, query: str) -> Hits:
+        app = cast(AraTuiApp, self.app)
+        cleaned = query.lstrip("@").strip()
+        if not cleaned:
+            return
+        matcher = self.matcher(cleaned)
+        count = 0
+        for rel in app.workspace_files():
+            score = matcher.match(rel)
+            if score > 0:
+                yield Hit(
+                    score,
+                    matcher.highlight(f"@{rel}"),
+                    partial(app.insert_file_reference, rel),
+                    help="Insert file path into composer",
+                )
+                count += 1
+                if count >= 25:
+                    break
+
+
+class AraTuiApp(App[None]):
+    """Pi-inspired minimalist Textual client consuming AG-UI 1.0 streams from `ara-core`."""
+
+    CSS_PATH = "theme.tcss"
+    TITLE = "Ara"
+    COMMANDS = App.COMMANDS | {_AraSlashCommandsProvider, _WorkspaceFileProvider}
+
+    BINDINGS = [
+        Binding("ctrl+o", "toggle_tools", "Tools", show=False),
+        Binding("ctrl+t", "toggle_thinking", "Thinking", show=False),
+        Binding("ctrl+l", "clear_view", "Clear View", show=False),
+        Binding("ctrl+c", "smart_interrupt", "Interrupt", show=False),
+        Binding("escape", "cancel_run", "Cancel", show=False),
+    ]
+
+    def __init__(
+        self,
+        transport: AGUITransport,
+        *,
+        workspace_dir: Path | None = None,
+        customizations: TuiCustomizations | None = None,
+        expand_tools: bool = False,
+        show_thinking: bool = False,
+        permission_mode: PermissionMode = "auto",
+        theme_name: str = "ara",
+        initial_prompt: str | None = None,
+    ) -> None:
+        super().__init__()
+        self.register_theme(ARA_THEME)
+        self.transport = transport
+        self.workspace_dir = (workspace_dir or Path.cwd()).resolve()
+        self.customizations = (
+            customizations
+            if customizations is not None
+            else TuiCustomizations.for_workspace(self.workspace_dir)
+        )
+        self._load_tui_customizations()
+
+        self.state = TranscriptState()
+        self._tools_expanded = expand_tools
+        self._thinking_expanded = show_thinking
+        self._permission_mode: PermissionMode = permission_mode
+        self._theme_name = theme_name
+        self._initial_prompt = initial_prompt
+
+        self._widgets_by_id: dict[str, Widget] = {}
+        self._queued_prompts: deque[str] = deque()
+        self._active_run_task: asyncio.Task[None] | None = None
+        self._active_interrupt_card: Widget | None = None
+        self._welcome: WelcomeBlock | None = None
+        self._last_ctrl_c_at: float = 0.0
+        self._cached_files: list[str] | None = None
+
+    def _load_tui_customizations(self) -> None:
+        self.customizations.reload()
+        for theme in self.customizations.themes.values():
+            self.register_theme(theme)
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="transcript"):
+            self._welcome = WelcomeBlock(
+                model_label=self.transport.model_label,
+                branch=detect_git_branch(self.workspace_dir),
+                cwd_label=short_project_name(self.workspace_dir),
+            )
+            yield self._welcome
+        yield ActivityBar()
+        yield Composer()
+        yield StatusFooter(
+            workspace_dir=self.workspace_dir,
+            model_label=self.transport.model_label,
+            context_window=self.transport.context_window,
+            permission_mode=self._permission_mode,
+        )
+
+    async def on_mount(self) -> None:
+        if self._theme_name in self.available_themes:
+            self.theme = self._theme_name
+        transcript = self.query_one("#transcript", VerticalScroll)
+        transcript.anchor()
+        self.watch(transcript, "scroll_y", self._on_transcript_scroll_y)
+        self._sync_composer_mode()
+        if isinstance(self.transport, HttpAGUITransport):
+            await self.transport.sync_metadata()
+            footer = self.query_one(StatusFooter)
+            footer.model_label = self.transport.model_label
+            footer.context_window = self.transport.context_window
+        self._sync_status_chips_from_transport()
+        self.query_one(Composer).editor.focus()
+        if self._initial_prompt:
+            self.call_after_refresh(self._submit_user_input, self._initial_prompt)
+
+    async def on_unmount(self) -> None:
+        await self._cancel_active_run()
+        await self.transport.aclose()
+
+    def core_commands(self) -> list[Any]:
+        fn = getattr(self.transport, "list_commands", None)
+        return list(fn()) if callable(fn) else []
+
+    def _sync_status_chips_from_transport(self) -> None:
+        fn = getattr(self.transport, "status_chips", None)
+        if not callable(fn):
+            return
+        chips = tuple(fn())
+        self.state.status_chips = chips
+        footers = self.query(StatusFooter)
+        if footers:
+            footers.first().status_chips = chips
+
+    def workspace_files(self) -> list[str]:
+        if self._cached_files is None:
+            self._cached_files = _iter_workspace_files(self.workspace_dir, limit=600)
+        return self._cached_files
+
+    @property
+    def _is_busy(self) -> bool:
+        return (
+            (self._active_run_task is not None and not self._active_run_task.done())
+            or self._active_interrupt_card is not None
+        )
+
+    def _sync_composer_mode(self) -> None:
+        composers = self.query(Composer)
+        if not composers:
+            return
+        composer = composers.first()
+        if self._active_interrupt_card is not None:
+            composer.set_mode("approval", permission_mode=self._permission_mode)
+        elif self.state.is_running:
+            composer.set_mode("running", permission_mode=self._permission_mode)
+        else:
+            composer.set_mode("idle", permission_mode=self._permission_mode)
+
+    def _on_transcript_scroll_y(self, _value: float) -> None:
+        transcript = self.query_one("#transcript", VerticalScroll)
+        at_bottom = transcript.scroll_y >= max(0.0, transcript.max_scroll_y - 2.0)
+        bars = self.query(ActivityBar)
+        if bars:
+            bars.first().scrolled_up = not at_bottom and transcript.max_scroll_y > 0
+
+    @on(Click, "#jump-latest")
+    def _jump_to_latest(self) -> None:
+        transcript = self.query_one("#transcript", VerticalScroll)
+        transcript.scroll_end(animate=False)
+        transcript.anchor()
+        bars = self.query(ActivityBar)
+        if bars:
+            bars.first().scrolled_up = False
+
+    def insert_file_reference(self, rel_path: str) -> None:
+        self.query_one(Composer).insert_text(f"@{rel_path} ")
+
+    async def on_prompt_submitted(self, message: PromptSubmitted) -> None:
+        await self._submit_user_input(message.text)
+
+    async def _dismiss_welcome(self) -> None:
+        if self._welcome is not None:
+            await self._welcome.remove()
+            self._welcome = None
+
+    async def _submit_user_input(self, text: str) -> None:
+        if text.startswith("/"):
+            await self.execute_slash_command(text)
+            return
+
+        await self._dismiss_welcome()
+
+        if self._is_busy:
+            self._queued_prompts.append(text)
+            self.query_one(Composer).set_queue_count(len(self._queued_prompts))
+            return
+
+        await self._start_run(prompt=text)
+
+    async def _start_run(
+        self,
+        *,
+        prompt: str | None = None,
+        resume: list[InterruptDecision] | None = None,
+    ) -> None:
+        if prompt is not None:
+            await self._apply_actions(self.state.add_user_prompt(prompt))
+
+        async def _consume() -> None:
+            try:
+                async for event in self.transport.stream_run(prompt, resume=resume):
+                    actions = self.state.apply(event)
+                    await self._apply_actions(actions)
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                await self._apply_actions(self.state.add_notice(f"Stream error: {exc}", level="error"))
+                self.state.is_running = False
+                self._set_running_chrome(False)
+            finally:
+                self._active_run_task = None
+                await self._finalize_streaming_markdown()
+                if not self.state.pending_interrupts and self.state.pending_ask_user is None:
+                    await self._remove_active_card()
+                self._sync_composer_mode()
+                await self._drain_queue_if_ready()
+
+        self._active_run_task = asyncio.create_task(_consume(), name="ara-tui-consumer")
+
+    def _set_running_chrome(self, running: bool) -> None:
+        bars = self.query(ActivityBar)
+        if bars:
+            bars.first().running = running
+        footers = self.query(StatusFooter)
+        if footers:
+            footers.first().running = running
+        self._sync_composer_mode()
+
+    async def _finalize_streaming_markdown(self) -> None:
+        for widget in self._widgets_by_id.values():
+            if isinstance(widget, AssistantMarkdownBlock):
+                await widget.finish()
+
+    async def _drain_queue_if_ready(self) -> None:
+        if not self._is_busy and not self.state.pending_interrupts and self._queued_prompts:
+            next_prompt = self._queued_prompts.popleft()
+            self.query_one(Composer).set_queue_count(len(self._queued_prompts))
+            await self._start_run(prompt=next_prompt)
+
+    async def _apply_actions(self, actions: list[UIAction]) -> None:
+        transcript = self.query_one("#transcript", VerticalScroll)
+        footer = self.query_one(StatusFooter)
+
+        for action in actions:
+            match action:
+                case AppendItemAction(item=item):
+                    widget = self._make_widget(item)
+                    self._widgets_by_id[item.id] = widget
+                    await transcript.mount(widget)
+
+                case UpdateItemAction(
+                    item_id=item_id,
+                    item=item,
+                    delta=delta,
+                    done=done,
+                    render_body=render_body,
+                ):
+                    widget = self._widgets_by_id.get(item_id)
+                    if isinstance(widget, AssistantMarkdownBlock):
+                        if delta:
+                            await widget.push_delta(delta)
+                        if done:
+                            await widget.finish()
+                    elif isinstance(widget, ToolCallBlock) and isinstance(item, ToolCallItem):
+                        widget.refresh_from_item(item, render_body=render_body)
+                    elif isinstance(widget, ReasoningBlock) and isinstance(item, ReasoningItem):
+                        widget.refresh_from_item(item)
+                    elif isinstance(widget, McpAppBlock) and isinstance(item, McpAppItem):
+                        widget.refresh_from_item(item)
+                    elif isinstance(widget, A2UISurfaceBlock) and isinstance(item, A2UISurfaceItem):
+                        await widget.refresh_from_item(
+                            item,
+                            custom_renderers=self.customizations.a2ui_components,
+                        )
+
+                case RunStateChangedAction(running=running):
+                    self._set_running_chrome(running)
+
+                case UsageUpdatedAction(usage=usage):
+                    footer.usage = usage
+
+                case StatusChipsUpdatedAction(chips=chips):
+                    footer.status_chips = chips
+
+                case InterruptRequestedAction(interrupts=interrupts):
+                    await self._mount_interrupt_card(ApprovalCard(interrupts))
+
+                case AskUserRequestedAction(prompt=prompt):
+                    await self._mount_interrupt_card(AskUserCard(prompt))
+
+                case ClearTranscriptAction(keep_active_card=keep_active_card):
+                    for child in list(transcript.children):
+                        if keep_active_card and child is self._active_interrupt_card:
+                            continue
+                        await child.remove()
+                    self._widgets_by_id.clear()
+                    self._welcome = None
+                    if not keep_active_card:
+                        self._active_interrupt_card = None
+
+    def _make_widget(self, item: TranscriptItem) -> Widget:
+        match item:
+            case UserPromptItem():
+                return UserPromptBlock(item)
+            case AssistantMessageItem():
+                return AssistantMarkdownBlock(item)
+            case ReasoningItem():
+                return ReasoningBlock(item, expanded=self._thinking_expanded)
+            case ToolCallItem():
+                return ToolCallBlock(item, expanded=self._tools_expanded)
+            case McpAppItem():
+                return McpAppBlock(item, expanded=False)
+            case A2UISurfaceItem():
+                return A2UISurfaceBlock(
+                    item,
+                    custom_renderers=self.customizations.a2ui_components,
+                )
+            case NoticeItem():
+                return NoticeBlock(item)
+
+    async def _mount_interrupt_card(self, card: Widget) -> None:
+        transcript = self.query_one("#transcript", VerticalScroll)
+        await self._remove_active_card()
+        self._active_interrupt_card = card
+        await transcript.mount(card)
+        self._sync_composer_mode()
+        transcript.scroll_end(animate=False)
+
+    async def _remove_active_card(self) -> None:
+        if self._active_interrupt_card is not None:
+            await self._active_interrupt_card.remove()
+            self._active_interrupt_card = None
+            self._sync_composer_mode()
+
+    async def _cancel_active_run(self) -> None:
+        if self._active_interrupt_card is not None:
+            if isinstance(self._active_interrupt_card, AskUserCard) and self.state.pending_ask_user:
+                self.transport.answer_ask_user(
+                    self.state.pending_ask_user.request_id,
+                    {},
+                    {},
+                    cancelled=True,
+                )
+            self.state.clear_pending_ask_user()
+            self.state.clear_pending_interrupts()
+            await self._remove_active_card()
+
+        task = self._active_run_task
+        if task is not None and not task.done():
+            self.transport.cancel()
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
+            except (TimeoutError, asyncio.CancelledError):
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        self.state.is_running = False
+        self._set_running_chrome(False)
+
+    async def on_approval_submitted(self, message: ApprovalSubmitted) -> None:
+        await self._remove_active_card()
+        self.state.clear_pending_interrupts()
+        if message.receipt:
+            await self._apply_actions(self.state.add_notice(message.receipt))
+        self.query_one(Composer).editor.focus()
+        await self._start_run(prompt=None, resume=message.decisions)
+
+    async def on_ask_user_submitted(self, message: AskUserSubmitted) -> None:
+        await self._remove_active_card()
+        self.state.clear_pending_ask_user()
+        if message.receipt:
+            await self._apply_actions(self.state.add_notice(message.receipt))
+        self.query_one(Composer).editor.focus()
+        self.transport.answer_ask_user(
+            message.request_id,
+            message.answers,
+            message.custom_answers,
+            cancelled=message.cancelled,
+        )
+
+    @on(A2UIActionTriggered)
+    async def _handle_a2ui_action(self, message: A2UIActionTriggered) -> None:
+        payload_suffix = (
+            f" payload={json.dumps(message.payload, ensure_ascii=False)}"
+            if message.payload
+            else ""
+        )
+        follow_up = (
+            f"[A2UI surface={message.surface_id} action={message.action_id}] "
+            f"{message.label}{payload_suffix}"
+        )
+        await self._submit_user_input(follow_up)
+
+    # --- Actions & Slash Commands ---
+
+    def action_toggle_tools(self) -> None:
+        self._tools_expanded = not self._tools_expanded
+        for widget in self._widgets_by_id.values():
+            if isinstance(widget, ToolCallBlock):
+                widget.set_expanded(self._tools_expanded)
+
+    def action_toggle_thinking(self) -> None:
+        self._thinking_expanded = not self._thinking_expanded
+        for widget in self._widgets_by_id.values():
+            if isinstance(widget, ReasoningBlock):
+                widget.set_expanded(self._thinking_expanded)
+
+    async def action_clear_view(self) -> None:
+        await self._apply_actions(self.state.clear(keep_pending=True))
+
+    async def action_cancel_run(self) -> None:
+        if isinstance(self._active_interrupt_card, ApprovalCard) and self.state.pending_interrupts:
+            decisions = [
+                InterruptDecision(interrupt_id=intr.id, approved=False, cancelled=True)
+                for intr in self.state.pending_interrupts
+            ]
+            await self._remove_active_card()
+            self.state.clear_pending_interrupts()
+            await self._apply_actions(self.state.add_notice("approval cancelled", level="warning"))
+            self.query_one(Composer).editor.focus()
+            await self._start_run(prompt=None, resume=decisions)
+            return
+
+        if self._is_busy:
+            await self._cancel_active_run()
+            self.query_one(Composer).editor.focus()
+            await self._drain_queue_if_ready()
+
+    async def action_smart_interrupt(self) -> None:
+        focused = self.focused
+        if isinstance(focused, TextArea) and focused.selected_text:
+            self.copy_to_clipboard(focused.selected_text)
+            return
+        if isinstance(focused, Input) and focused.selected_text:
+            self.copy_to_clipboard(focused.selected_text)
+            return
+
+        if self._is_busy:
+            await self.action_cancel_run()
+            return
+
+        composer = self.query_one(Composer)
+        if composer.editor.text:
+            composer.editor.clear()
+            return
+        now = time.monotonic()
+        if now - self._last_ctrl_c_at < 1.5:
+            self.exit()
+            return
+        self._last_ctrl_c_at = now
+        self.notify("Press Ctrl+C again to quit", timeout=1.5)
+
+    async def execute_slash_command(self, raw: str) -> None:
+        parts = raw.strip().split(maxsplit=1)
+        cmd = parts[0].lower()
+        arg = parts[1].strip() if len(parts) > 1 else ""
+
+        if cmd in ("/quit", "/exit", "/q"):
+            self.exit()
+            return
+
+        if cmd == "/help":
+            await self._dismiss_welcome()
+            await self._apply_actions(self.state.add_notice(_SLASH_HELP))
+            return
+
+        if cmd == "/clear":
+            self._queued_prompts.clear()
+            self.query_one(Composer).set_queue_count(0)
+            await self._cancel_active_run()
+            self.transport.reset()
+            await self._apply_actions(self.state.clear(keep_pending=False))
+            await self._apply_actions(self.state.add_notice("Conversation cleared"))
+            return
+
+        if cmd == "/tools":
+            self.action_toggle_tools()
+            label = "expanded" if self._tools_expanded else "collapsed"
+            await self._apply_actions(self.state.add_notice(f"Tool output: {label}"))
+            return
+
+        if cmd == "/thinking":
+            self.action_toggle_thinking()
+            label = "expanded" if self._thinking_expanded else "collapsed"
+            await self._apply_actions(self.state.add_notice(f"Thinking blocks: {label}"))
+            return
+
+        if cmd == "/theme":
+            await self._dismiss_welcome()
+            if not arg:
+                names = ", ".join(sorted(self.available_themes))
+                await self._apply_actions(
+                    self.state.add_notice(f"Active theme: {self.theme}\n  Available: {names}")
+                )
+                return
+            if arg not in self.available_themes:
+                await self._apply_actions(
+                    self.state.add_notice(f"Unknown theme: {arg}", level="error")
+                )
+                return
+            self.theme = arg
+            await self._apply_actions(self.state.add_notice(f"Switched theme to {arg}"))
+            return
+
+        if cmd == "/plugins":
+            await self._dismiss_welcome()
+            lines: list[str] = []
+            desc_fn = getattr(self.transport, "describe_plugins", None)
+            plugins = list(desc_fn()) if callable(desc_fn) else []
+            for p in plugins:
+                bits: list[str] = []
+                if p.commands:
+                    bits.append(" ".join(p.commands))
+                if p.capability_count:
+                    bits.append(f"{p.capability_count} cap")
+                if p.has_status_chips:
+                    bits.append("status")
+                meta = f"  ({', '.join(bits)})" if bits else ""
+                desc = f" — {p.description}" if p.description else ""
+                lines.append(f"[core] {p.name}{meta}{desc}")
+
+            prompt_specs = [c for c in self.core_commands() if c.source == "prompt"]
+            if prompt_specs:
+                lines.append(
+                    "[prompts] " + ", ".join(c.name for c in prompt_specs)
+                )
+
+            if self.customizations.a2ui_components or self.customizations.themes:
+                bits = []
+                if self.customizations.a2ui_components:
+                    bits.append("a2ui:" + ",".join(sorted(self.customizations.a2ui_components)))
+                if self.customizations.themes:
+                    bits.append("themes:" + ",".join(sorted(self.customizations.themes)))
+                lines.append(f"[tui customizations] {', '.join(bits)}")
+
+            if not lines:
+                await self._apply_actions(
+                    self.state.add_notice(
+                        "No core plugins (.ara/plugins/) or TUI customizations (.ara/tui/) loaded"
+                    )
+                )
+                return
+            await self._apply_actions(self.state.add_notice("Loaded:\n  " + "\n  ".join(lines)))
+            return
+
+        if cmd == "/reload":
+            await self._dismiss_welcome()
+            parts_msg: list[str] = []
+            reload_fn = getattr(self.transport, "reload_plugins", None)
+            if callable(reload_fn):
+                try:
+                    res = await reload_fn()
+                    if res.loaded:
+                        parts_msg.append(f"plugins: {', '.join(res.loaded)}")
+                    if res.prompts:
+                        parts_msg.append(f"prompts: {', '.join(res.prompts)}")
+                    for err in res.errors:
+                        await self._apply_actions(
+                            self.state.add_notice(
+                                f"Plugin error ({err.source}): {err.error}", level="error"
+                            )
+                        )
+                except Exception as exc:
+                    await self._apply_actions(
+                        self.state.add_notice(f"Plugin reload failed: {exc}", level="error")
+                    )
+
+            custom_res = self.customizations.reload()
+            for theme in self.customizations.themes.values():
+                self.register_theme(theme)
+            if custom_res.components:
+                parts_msg.append(f"tui a2ui: {', '.join(custom_res.components)}")
+            if custom_res.themes:
+                parts_msg.append(f"tui themes: {', '.join(custom_res.themes)}")
+            for err in custom_res.errors:
+                await self._apply_actions(
+                    self.state.add_notice(
+                        f"TUI customization error ({err.source}): {err.error}", level="error"
+                    )
+                )
+
+            self._sync_status_chips_from_transport()
+            summary = "Reloaded " + " · ".join(parts_msg) if parts_msg else "Reloaded (nothing found)"
+            await self._apply_actions(self.state.add_notice(summary))
+            return
+
+        if cmd == "/copy":
+            last = self.state.last_assistant_text
+            if not last:
+                await self._apply_actions(
+                    self.state.add_notice("No assistant response to copy yet", level="warning")
+                )
+            else:
+                self.copy_to_clipboard(last)
+                await self._apply_actions(
+                    self.state.add_notice(f"Copied last response ({len(last):,} chars)")
+                )
+            return
+
+        if cmd == "/model":
+            if not arg:
+                await self._apply_actions(
+                    self.state.add_notice(f"Active model: {self.transport.model_label}")
+                )
+                return
+            try:
+                new_label = self.transport.set_model(arg)
+            except Exception as exc:
+                await self._apply_actions(
+                    self.state.add_notice(f"Could not switch model: {exc}", level="error")
+                )
+                return
+            footer = self.query_one(StatusFooter)
+            footer.model_label = new_label
+            footer.context_window = self.transport.context_window
+            await self._apply_actions(self.state.add_notice(f"Switched model to {new_label}"))
+            return
+
+        if cmd == "/mode":
+            if not isinstance(self.transport, InProcessAGUITransport):
+                await self._apply_actions(
+                    self.state.add_notice(
+                        "Permission mode applies only to local in-process runs", level="warning"
+                    )
+                )
+                return
+            if not arg:
+                await self._apply_actions(
+                    self.state.add_notice(f"Permission mode: {self.transport.permission_mode}")
+                )
+                return
+            if arg not in _VALID_PERMISSION_MODES:
+                await self._apply_actions(
+                    self.state.add_notice("Expected /mode full | auto | read-only", level="error")
+                )
+                return
+            mode = cast(PermissionMode, arg)
+            self.transport.set_permission_mode(mode)
+            self._permission_mode = mode
+            self.query_one(StatusFooter).permission_mode = mode
+            self._sync_composer_mode()
+            await self._apply_actions(self.state.add_notice(f"Permission mode set to {mode}"))
+            return
+
+        # Delegate unknown slash commands to `ara-core` plugins & prompt templates.
+        core_cmd_names = {c.name.lower() for c in self.core_commands()}
+        exec_fn = getattr(self.transport, "execute_command", None)
+        if cmd in core_cmd_names and callable(exec_fn):
+            await self._dismiss_welcome()
+            try:
+                async for ev in exec_fn(raw):
+                    await self._apply_actions(self.state.apply(ev))
+            except Exception as exc:
+                await self._apply_actions(
+                    self.state.add_notice(f"Command {cmd} failed: {exc}", level="error")
+                )
+            return
+
+        await self._apply_actions(
+            self.state.add_notice(f"Unknown command: {cmd} (try /help)", level="warning")
+        )
+
+
+def _iter_workspace_files(root: Path, *, limit: int = 600) -> list[str]:
+    ignored = {".git", ".venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache"}
+    results: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in ignored and not d.startswith("."))
+        for fname in sorted(filenames):
+            if fname.startswith("."):
+                continue
+            rel = Path(dirpath, fname).relative_to(root).as_posix()
+            results.append(rel)
+            if len(results) >= limit:
+                return results
+    return results
+
+
+def launch_tui(
+    *,
+    agent_name: str | None = None,
+    model_override: str | None = None,
+    url: str | None = None,
+    permission_mode: str | None = None,
+    initial_prompt: str | None = None,
+) -> None:
+    """Entrypoint invoked by `ara` / `ara tui`."""
+    load_dotenv_into_environ()
+    os.environ["PYDANTIC_AI_NO_BANNER"] = "1"
+
+    settings = get_settings()
+    tui_cfg = settings.tui
+    resolved_agent = agent_name or settings.agent
+    resolved_url = url or tui_cfg.url
+    raw_mode = permission_mode or tui_cfg.permission_mode
+    if raw_mode not in _VALID_PERMISSION_MODES:
+        raise ValueError(
+            f"Invalid permission mode {raw_mode!r}; expected full, auto, or read-only."
+        )
+    resolved_mode = cast(PermissionMode, raw_mode)
+
+    workspace_dir = Path.cwd().resolve()
+
+    if resolved_url:
+        transport: AGUITransport = HttpAGUITransport(resolved_url)
+    else:
+        from ara._shims.main._spec import AGENTS_DIR
+        from ara.main import load_agent
+
+        spec_path = AGENTS_DIR / f"{resolved_agent}.yaml"
+        if not spec_path.is_file():
+            raise FileNotFoundError(f"Agent spec not found: {spec_path}")
+        selected_model = model_override or settings.model
+        agent = load_agent(spec_path, model=selected_model)
+        transport = InProcessAGUITransport(
+            agent,
+            model=selected_model,
+            workspace_dir=workspace_dir,
+            permission_mode=resolved_mode,
+        )
+
+    app = AraTuiApp(
+        transport,
+        workspace_dir=workspace_dir,
+        expand_tools=tui_cfg.expand_tools,
+        show_thinking=tui_cfg.show_thinking,
+        permission_mode=resolved_mode,
+        theme_name=tui_cfg.theme,
+        initial_prompt=initial_prompt,
+    )
+    app.run()

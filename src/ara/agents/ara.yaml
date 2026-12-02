@@ -1,21 +1,7 @@
-# `model` is intentionally omitted: when launched via `pax --agent`, Pax uses
-# your configured Pax model (or `-m provider:model`). Set `model:` here to pin
-# a default for this agent instead.
+# `model` is intentionally omitted: pass `-m provider:model` or configure `ARA_MODEL`
+# / `.ara.toml` (set `model:` here to pin a default for this agent instead).
 name: ara
 description: General purpose agent.
-
-# Optional Pax host plugins loaded by `ara` / `ara --web-remote` (schema-valid
-# `AgentSpec.metadata`; ignored outside Pax).
-# Precedence: YAML `metadata.pax_plugins` > `AraSettings.pax_plugins`
-# (`ARA_PAX_PLUGINS` / `.env` / `.ara.toml` / `~/.config/ara/config.toml`) > defaults.
-# Omit `metadata.pax_plugins` in an agent spec to inherit your TOML/env config.
-metadata:
-  pax_plugins:
-    - persistence
-    - mcp
-    - hooks
-    - notifications
-    - ask_user
 
 instructions: |
   You are Ara, a general-purpose agent working in the current workspace.
@@ -34,12 +20,12 @@ instructions: |
 #   - Core (`pydantic_ai.capabilities`): auto-registered (SetToolMetadata, Caching, ToolSearch, RetryOnModelErrors, RaiseContentFilterError, WebSearch, WebFetch, NativeCompaction, Citations, Instrumentation, IncludeToolReturnSchemas, ModelFallback, FileUnderstanding).
 #   - Harness (`pydantic_ai_harness`): resolved dynamically by `main.py` (with quarantined YAML adapters in `src/ara/_shims/main/`).
 # Workspace-backed capabilities (FileSystem, Shell, RepoContext, Skills) use the
-# `LocalWorkspace` that Pax automatically attaches for your launch directory.
+# `LocalWorkspace` attached by `ara-core` for your launch directory.
 capabilities:
   # --- Tools ---
   - FileSystem:
       root_dir: "/"           # Mirror Coder(unrestricted_filesystem=True) / Pi: operate anywhere on disk while relative paths & context anchor to cwd
-      read_only_patterns: []  # Let Pax `/permissions` govern writes instead of hardcoding file denylists
+      read_only_patterns: []  # Let Ara's permission mode govern writes instead of hardcoding file denylists
       content_hashes: false   # Skip per-line content hashes on read_file output
       max_read_chars: 50000
       max_image_side: 1024    # Downscale large screenshots/images before sending to models (matches Harness Coder)

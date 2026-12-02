@@ -1,112 +1,74 @@
-"""Tests for CLI passthrough parsing, layered Pax plugins, and lazy-import invariants."""
+"""Tests for Ara's Typer CLI routing and strict lazy-import invariants."""
 
 from __future__ import annotations
 
 import subprocess
 import sys
-from pathlib import Path
+from typing import Any
 
 import pytest
+from typer.testing import CliRunner
 
-from ara._shims.cli.passthrough import extract_pax_session_options
-from ara.plugins.pax import build_ara_pax_plugins
+from ara.cli import app
 
-
-def test_extract_pax_session_options() -> None:
-    opts, unknown = extract_pax_session_options(
-        ["-c", "--fork-session", "--request-limit", "42", "--database=/tmp/a.db"]
-    )
-    assert opts.continue_session is True
-    assert opts.resolved_resume == ""
-    assert opts.fork_session is True
-    assert opts.request_limit == 42
-    assert opts.database == Path("/tmp/a.db")
-    assert unknown == []
-
-    opts_bare_resume, unknown2 = extract_pax_session_options(["--resume", "-x", "foo"])
-    assert opts_bare_resume.resume == ""
-    assert opts_bare_resume.resolved_resume == ""
-    assert unknown2 == ["-x", "foo"]
-
-    opts_named, unknown3 = extract_pax_session_options(
-        ["--resume", "sess-123", "--session-id=abc"]
-    )
-    assert opts_named.resume == "sess-123"
-    assert opts_named.session_id == "abc"
-    assert unknown3 == []
-
-    with pytest.raises(ValueError, match="request_limit"):
-        extract_pax_session_options(["--request-limit", "not-an-int"])
+runner = CliRunner()
 
 
-def test_build_ara_pax_plugins_precedence_and_web() -> None:
-    # 1. Defaults
-    defaults = build_ara_pax_plugins()
-    assert [p.id for p in defaults] == [
-        "ara_providers",
-        "persistence",
-        "mcp",
-        "hooks",
-        "notifications",
-        "ask_user",
-    ]
+def test_cli_help_and_list_commands() -> None:
+    help_res = runner.invoke(app, ["--help"])
+    assert help_res.exit_code == 0
+    for cmd in ("tui", "serve", "list", "providers", "login"):
+        assert cmd in help_res.output
 
-    # 2. TOML/env config over defaults (including built-in Pax plugin auto-resolution)
-    from_config = build_ara_pax_plugins(
-        agent_metadata=None, configured_plugins=["persistence", "hooks", "herdr"]
-    )
-    assert [p.id for p in from_config] == ["ara_providers", "persistence", "hooks", "herdr"]
+    list_res = runner.invoke(app, ["list"])
+    assert list_res.exit_code == 0
+    assert "ara" in list_res.output
+    assert "py" in list_res.output
 
-    # 3. YAML metadata.pax_plugins over TOML/env config
-    from_yaml = build_ara_pax_plugins(
-        agent_metadata={"pax_plugins": ["mcp", "ask_user"]},
-        configured_plugins=["persistence", "hooks"],
-    )
-    assert [p.id for p in from_yaml] == ["ara_providers", "mcp", "ask_user"]
 
-    # 4. --web-remote swaps ask_user into web.settings["ask_user"]
-    web_with_ask = build_ara_pax_plugins(
-        agent_metadata={"pax_plugins": ["persistence", "ask_user"]},
-        web_settings={"host": "127.0.0.1", "port": 8000, "open_browser": False},
-    )
-    assert [p.id for p in web_with_ask] == ["ara_providers", "persistence", "web"]
-    assert web_with_ask[-1].settings["ask_user"] is True
+def test_cli_root_and_tui_alias_invoke_launch_tui(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[dict[str, Any]] = []
 
-    web_without_ask = build_ara_pax_plugins(
-        agent_metadata={"pax_plugins": ["persistence"]},
-        web_settings={"host": "127.0.0.1", "port": 8000, "open_browser": False},
-    )
-    assert web_without_ask[-1].settings["ask_user"] is False
+    def fake_launch_tui(**kwargs: Any) -> None:
+        calls.append(kwargs)
 
-    # 5. Explicit empty list opts out of optional Pax plugins (keeps ara_providers)
-    empty = build_ara_pax_plugins(agent_metadata={"pax_plugins": []})
-    assert [p.id for p in empty] == ["ara_providers"]
+    import ara.tui.app as tui_app_mod
 
-    # 6. Custom {id, factory, settings} mapping
-    custom = build_ara_pax_plugins(
-        agent_metadata={
-            "pax_plugins": [
-                {"id": "my_plugin", "factory": "pkg.mod:Plugin", "settings": {"x": 1}}
-            ]
-        }
-    )
-    assert [p.id for p in custom] == ["ara_providers", "my_plugin"]
-    assert custom[1].factory == "pkg.mod:Plugin"
-    assert custom[1].settings == {"x": 1}
+    monkeypatch.setattr(tui_app_mod, "launch_tui", fake_launch_tui)
 
-    # 7. Unknown plugin ID raises ValueError
-    with pytest.raises(ValueError, match="Unknown Pax plugin ID"):
-        build_ara_pax_plugins(agent_metadata={"pax_plugins": ["definitely_not_a_plugin"]})
+    res_root = runner.invoke(app, ["-a", "py", "-m", "chatgpt:gpt-6.2-sol", "-p", "hi"])
+    assert res_root.exit_code == 0, res_root.output
+    assert calls[-1] == {
+        "agent_name": "py",
+        "model_override": "chatgpt:gpt-6.2-sol",
+        "url": None,
+        "permission_mode": None,
+        "initial_prompt": "hi",
+    }
+
+    res_alias = runner.invoke(app, ["tui", "--url", "http://127.0.0.1:8000/ag-ui"])
+    assert res_alias.exit_code == 0, res_alias.output
+    assert calls[-1]["url"] == "http://127.0.0.1:8000/ag-ui"
 
 
 def test_cli_and_settings_lazy_import_invariant() -> None:
-    """Importing `ara.cli` and `ara.settings` must not eagerly load heavy/optional deps."""
+    """Importing `ara.cli` and `ara.settings` must not eagerly load heavy/UI/optional deps."""
     code = (
         "import sys, ara.cli, ara.settings; "
-        "bad = [m for m in ('pydantic_ai', 'pydantic_ai_pax', 'httpx2', "
+        "bad = [m for m in ('pydantic_ai', 'textual', 'ag_ui', 'starlette', 'uvicorn', 'httpx2', "
         "'claude_agent_sdk', 'acp', 'fastmcp', 'openai', 'stackone_defender') "
         "if m in sys.modules]; "
         "assert not bad, f'Eagerly imported: {bad}'"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_core_is_ui_framework_free() -> None:
+    """Importing `ara.core` and its submodules must never pull in Textual."""
+    code = (
+        "import sys, ara.core, ara.core.a2ui, ara.core.plugins, ara.core.session, ara.core.server; "
+        "assert 'textual' not in sys.modules, 'ara.core must stay UI-framework-free'"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr or proc.stdout

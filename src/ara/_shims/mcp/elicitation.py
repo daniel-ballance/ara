@@ -1,17 +1,17 @@
-"""SHIM(pydantic-ai-pax): Bridge MCP `ctx.elicit()` to Harness/Pax `AskUser` answerers.
+"""SHIM(pydantic-ai-harness): Bridge MCP `ctx.elicit()` to Harness `AskUser` answerers.
 
 Why this shim exists:
-  `pydantic_ai.mcp.MCPToolset` accepts `elicitation_handler=`, and Pax already
-  ships an inline terminal + Web UI answerer for `pydantic_ai_harness.AskUser`,
-  but Pax's built-in `MCPPlugin` does not wire `elicitation_handler` to that
-  answerer yet.
+  `pydantic_ai.mcp.MCPToolset` accepts `elicitation_handler=`, and
+  `pydantic_ai_harness.AskUser` defines typed interactive question/answer
+  models, but there is no built-in adapter translating MCP elicitation schemas
+  into `AskUserRequest` / `AskUserResponse`.
 
 What this shim provides:
   `make_ask_user_elicitation_handler(answerer)` translates an MCP elicitation
   form schema (booleans, enums, strings, numbers) into a `AskUserRequest` of
-  `Question`s, invokes the Pax/Harness `AskUser` answerer, and converts the
-  picked `AskUserResponse` back into FastMCP's `ElicitResult` (`accept`,
-  `decline`, or `cancel`).
+  `Question`s, invokes the Harness `AskUser` answerer, and converts the picked
+  `AskUserResponse` back into FastMCP's `ElicitResult` (`accept`, `decline`,
+  or `cancel`).
 
 Note on MCP 2.0 (`2026-07-28`):
   Server-initiated `elicitation/create` requests are supported on stateful
@@ -19,8 +19,8 @@ Note on MCP 2.0 (`2026-07-28`):
   on `2026-07-28`. This handler works identically for both.
 
 Remove when:
-  `pydantic_ai_pax.mcp` wires `elicitation_handler` to Pax's inline `AskUser`
-  terminal/web answerer automatically.
+  `pydantic-ai-harness` ships a built-in `AskUser` elicitation handler for
+  `MCPToolset`.
 """
 
 from __future__ import annotations

@@ -1,9 +1,7 @@
 # Minimal Pi-inspired agent expressed through Pydantic AI + Code Mode.
 #
 # Launch with: `uv run ara -a py` (or `ARA_AGENT=py uv run ara`).
-# `model` and `metadata.pax_plugins` are intentionally omitted so `py` inherits
-# your configured Pax model and `DEFAULT_PAX_PLUGINS` (`persistence`, `mcp`,
-# `hooks`, `notifications`, `ask_user`, or your `.ara.toml` / `ARA_PAX_PLUGINS`).
+# `model` is intentionally omitted so `py` inherits `-m`, `ARA_MODEL`, or `.ara.toml`.
 name: py
 description: Minimal Pi-inspired coding agent (read, write, edit, shell via Code Mode).
 
@@ -22,7 +20,7 @@ capabilities:
   # --- Minimal Core Tools (Pi's 4 primitives) ---
   - FileSystem:
       root_dir: "/"           # Operate anywhere on disk while relative paths & context anchor to cwd
-      read_only_patterns: []  # Let Pax `/permissions` govern writes instead of hardcoded denylists
+      read_only_patterns: []  # Let Ara's permission mode govern writes instead of hardcoded denylists
       content_hashes: false   # Skip per-line content hashes on read_file output
       max_read_chars: 50000
       max_image_side: 1024    # Downscale large screenshots/images before sending to models

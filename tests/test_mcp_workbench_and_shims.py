@@ -19,17 +19,13 @@ from pydantic_ai_harness import CodeMode
 from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserRequest, AskUserResponse
 
 from ara._shims.mcp import (
-    AraMCPExtensionsPlugin,
     MCPEventSubscriber,
-    MCPExtensionServerConfig,
-    MCPExtensionsPluginSettings,
     MCPResourcesAndPromptsCapability,
     MCPSkillsCapability,
     MCPTaskEventBridge,
     make_ask_user_elicitation_handler,
 )
 from ara.mcp.workbench import WorkbenchSettings, build_workbench_server
-from ara.plugins.pax import build_ara_pax_plugins
 
 
 def _fresh_server():
@@ -397,45 +393,3 @@ def test_shim_mcp_skills_and_resources_prompts_capabilities() -> None:
             assert summary["rendered_has_roadmap"] is True
 
     asyncio.run(_run())
-
-
-def test_pax_plugin_registry_and_mcp_extensions_plugin_wiring() -> None:
-    """Verify `mcp_extensions` resolves in `build_ara_pax_plugins` and plugin commands/wakeups work."""
-    plugins = build_ara_pax_plugins(agent_metadata={"pax_plugins": ["mcp", "mcp_extensions"]})
-    by_id = {p.id: p for p in plugins}
-    assert "mcp_extensions" in by_id
-    assert by_id["mcp_extensions"].factory == "ara._shims.mcp.plugin:AraMCPExtensionsPlugin"
-
-    submitted: list[str] = []
-
-    class _FakeHost:
-        def submit_prompt(self, text: str) -> None:
-            submitted.append(text)
-
-    # Verify plugin settings model, commands, and wake handler without a full terminal UI.
-    plugin = AraMCPExtensionsPlugin(
-        _FakeHost(),
-        MCPExtensionsPluginSettings(
-            servers=[
-                MCPExtensionServerConfig(
-                    name="workbench",
-                    command="uv",
-                    args=["run", "ara-mcp-workbench"],
-                    events=["job.completed"],
-                    task_tools=["run_job"],
-                )
-            ]
-        ),
-    )
-    cmd_names = {c.name for c in plugin.get_commands()}
-    assert cmd_names == {"mcp-events", "mcp-prompt"}
-
-    class _FakeOcc:
-        event_id = "job-1:completed"
-        data = {"job_id": "job-1", "status": "completed"}
-
-    wake = plugin._make_wake_handler("workbench", "job.completed")
-    wake(_FakeOcc())
-    assert len(submitted) == 1
-    assert "workbench/job.completed" in submitted[0]
-    assert "job-1" in submitted[0]

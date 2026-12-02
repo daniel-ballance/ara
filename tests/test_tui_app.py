@@ -1,0 +1,507 @@
+"""Headless Textual Pilot UI tests for AraTuiApp."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+from pathlib import Path
+
+import pytest
+from ag_ui.core import (
+    ActivitySnapshotEvent,
+    BaseEvent,
+    CustomEvent,
+    Interrupt,
+    ReasoningEndEvent,
+    ReasoningMessageContentEvent,
+    ReasoningMessageEndEvent,
+    ReasoningMessageStartEvent,
+    ReasoningStartEvent,
+    RunFinishedEvent,
+    RunFinishedInterruptOutcome,
+    RunFinishedSuccessOutcome,
+    RunStartedEvent,
+    TextMessageContentEvent,
+    TextMessageEndEvent,
+    TextMessageStartEvent,
+    TokenUsage,
+    ToolCallArgsEvent,
+    ToolCallEndEvent,
+    ToolCallResultEvent,
+    ToolCallStartEvent,
+)
+
+from ara.tui.app import AraTuiApp
+from ara.tui.models import InterruptDecision
+from ara.tui.state import ASK_USER_EVENT_NAME
+from ara.tui.widgets import (
+    A2UISurfaceBlock,
+    ApprovalCard,
+    AskUserCard,
+    AssistantMarkdownBlock,
+    Composer,
+    McpAppBlock,
+    NoticeBlock,
+    ReasoningBlock,
+    ToolCallBlock,
+)
+
+
+class FakeAGUITransport:
+    """Scripted AG-UI 1.0 transport for deterministic Textual Pilot tests."""
+
+    def __init__(self, turns: list[list[BaseEvent]]) -> None:
+        self._turns = list(turns)
+        self.received_prompts: list[str | None] = []
+        self.received_resumes: list[list[InterruptDecision] | None] = []
+        self.ask_user_answers: list[tuple[str, dict[str, list[str]], dict[str, str] | None, bool]] = []
+        self.reset_called = False
+        self._model = "test:demo-model"
+
+    @property
+    def thread_id(self) -> str:
+        return "thread-test"
+
+    @property
+    def model_label(self) -> str:
+        return self._model
+
+    @property
+    def context_window(self) -> int | None:
+        return 100_000
+
+    async def stream_run(
+        self,
+        prompt: str | None = None,
+        *,
+        resume: list[InterruptDecision] | None = None,
+    ) -> AsyncIterator[BaseEvent]:
+        self.received_prompts.append(prompt)
+        self.received_resumes.append(resume)
+        events = self._turns.pop(0) if self._turns else []
+        for ev in events:
+            yield ev
+            await asyncio.sleep(0)
+
+    def cancel(self) -> None:
+        return None
+
+    def answer_ask_user(
+        self,
+        request_id: str,
+        answers: dict[str, list[str]],
+        custom_answers: dict[str, str] | None = None,
+        *,
+        cancelled: bool = False,
+    ) -> None:
+        self.ask_user_answers.append((request_id, answers, custom_answers, cancelled))
+
+    def set_model(self, model_ref: str) -> str:
+        self._model = model_ref
+        return model_ref
+
+    def reset(self) -> None:
+        self.reset_called = True
+
+    async def aclose(self) -> None:
+        return None
+
+
+def test_tui_streams_reasoning_tools_markdown_a2ui_and_toggles(tmp_path: Path) -> None:
+    transport = FakeAGUITransport(
+        turns=[
+            [
+                RunStartedEvent(thread_id="t1", run_id="r1", timestamp=1000),
+                ReasoningStartEvent(message_id="rs1", timestamp=1000),
+                ReasoningMessageStartEvent(message_id="rs1", role="reasoning", timestamp=1000),
+                ReasoningMessageContentEvent(message_id="rs1", delta="Thinking hard", timestamp=1200),
+                ReasoningMessageEndEvent(message_id="rs1", timestamp=2000),
+                ReasoningEndEvent(message_id="rs1", timestamp=2000),
+                ToolCallStartEvent(tool_call_id="tc1", tool_call_name="run_code"),
+                ToolCallArgsEvent(tool_call_id="tc1", delta='{"code": "await list_files()"}'),
+                ToolCallEndEvent(tool_call_id="tc1"),
+                ToolCallResultEvent(message_id="tr1", tool_call_id="tc1", content="README.md", role="tool"),
+                ActivitySnapshotEvent(
+                    message_id="mcp1",
+                    activity_type="mcp-apps",
+                    content={"resourceUri": "ui://demo/chart", "serverId": "demo"},
+                ),
+                ActivitySnapshotEvent(
+                    message_id="a2ui1",
+                    activity_type="a2ui",
+                    content={
+                        "title": "Status",
+                        "components": [
+                            {"type": "key_value", "items": {"Build": "green"}},
+                            {"type": "choice", "options": [{"label": "Deploy", "value": "deploy"}]},
+                        ],
+                    },
+                ),
+                TextMessageStartEvent(message_id="m1", role="assistant"),
+                TextMessageContentEvent(message_id="m1", delta="All checks **passed**."),
+                TextMessageEndEvent(message_id="m1"),
+                RunFinishedEvent(
+                    thread_id="t1",
+                    run_id="r1",
+                    outcome=RunFinishedSuccessOutcome(),
+                    usage=[TokenUsage(input_tokens=500, output_tokens=100, total_tokens=600)],
+                ),
+            ]
+        ]
+    )
+
+    async def _run() -> None:
+        app = AraTuiApp(transport, workspace_dir=tmp_path)
+        async with app.run_test(size=(100, 32)) as pilot:
+            composer = app.query_one(Composer)
+            composer.editor.load_text("Run checks")
+            await pilot.press("enter")
+            await pilot.pause(0.1)
+
+            assert transport.received_prompts == ["Run checks"]
+            assert len(app.query(ReasoningBlock)) == 1
+            assert len(app.query(ToolCallBlock)) == 1
+            assert len(app.query(McpAppBlock)) == 1
+            assert len(app.query(A2UISurfaceBlock)) == 1
+            assert len(app.query(AssistantMarkdownBlock)) == 1
+            assert app.state.last_assistant_text == "All checks **passed**."
+
+            tool_widget = app.query_one(ToolCallBlock)
+            reasoning_widget = app.query_one(ReasoningBlock)
+            assert tool_widget._expanded is False
+            assert reasoning_widget._expanded is False
+
+            # Ctrl+O toggles tools only; Ctrl+T toggles thinking separately (matching Pi).
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            assert tool_widget._expanded is True
+            assert reasoning_widget._expanded is False
+
+            await pilot.press("ctrl+t")
+            await pilot.pause()
+            assert reasoning_widget._expanded is True
+
+            # Slash commands: /model and /clear
+            await app.execute_slash_command("/model x:grok-4.7")
+            assert transport.model_label == "x:grok-4.7"
+
+            await app.execute_slash_command("/clear")
+            await pilot.pause()
+            assert transport.reset_called is True
+            assert len(app.query(AssistantMarkdownBlock)) == 0
+            assert len(app.query(NoticeBlock)) == 1
+
+    asyncio.run(_run())
+
+
+def test_tui_approval_interrupt_keyboard_flow(tmp_path: Path) -> None:
+    transport = FakeAGUITransport(
+        turns=[
+            [
+                RunStartedEvent(thread_id="t1", run_id="r1"),
+                RunFinishedEvent(
+                    thread_id="t1",
+                    run_id="r1",
+                    outcome=RunFinishedInterruptOutcome(
+                        interrupts=[
+                            Interrupt(
+                                id="int-tc1",
+                                reason="tool_call",
+                                tool_call_id="tc1",
+                                message="Approve shell({'command': 'git push'})?",
+                            )
+                        ]
+                    ),
+                ),
+            ],
+            [
+                RunStartedEvent(thread_id="t1", run_id="r2"),
+                TextMessageStartEvent(message_id="m2", role="assistant"),
+                TextMessageContentEvent(message_id="m2", delta="Pushed cleanly."),
+                TextMessageEndEvent(message_id="m2"),
+                RunFinishedEvent(
+                    thread_id="t1",
+                    run_id="r2",
+                    outcome=RunFinishedSuccessOutcome(),
+                ),
+            ],
+        ]
+    )
+
+    async def _run() -> None:
+        app = AraTuiApp(transport, workspace_dir=tmp_path)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await app._submit_user_input("Push branch")
+            await pilot.pause(0.1)
+
+            assert len(app.query(ApprovalCard)) == 1
+            await pilot.press("y")
+            await pilot.pause(0.1)
+
+            assert len(app.query(ApprovalCard)) == 0
+            assert transport.received_resumes[1] is not None
+            assert transport.received_resumes[1][0].approved is True
+            assert app.state.last_assistant_text == "Pushed cleanly."
+
+    asyncio.run(_run())
+
+
+def test_tui_ask_user_card_submits_answer(tmp_path: Path) -> None:
+    transport = FakeAGUITransport(
+        turns=[
+            [
+                RunStartedEvent(thread_id="t1", run_id="r1"),
+                CustomEvent(
+                    name=ASK_USER_EVENT_NAME,
+                    value={
+                        "request_id": "req-1",
+                        "questions": [
+                            {
+                                "header": "Env",
+                                "question": "Select target",
+                                "options": [{"label": "Staging"}, {"label": "Prod"}],
+                            }
+                        ],
+                    },
+                ),
+                RunFinishedEvent(
+                    thread_id="t1",
+                    run_id="r1",
+                    outcome=RunFinishedSuccessOutcome(),
+                ),
+            ]
+        ]
+    )
+
+    async def _run() -> None:
+        app = AraTuiApp(transport, workspace_dir=tmp_path)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await app._submit_user_input("Deploy")
+            await pilot.pause(0.1)
+
+            assert len(app.query(AskUserCard)) == 1
+            await pilot.click("#ask-submit-btn")
+            await pilot.pause(0.1)
+
+            assert len(app.query(AskUserCard)) == 0
+            assert transport.ask_user_answers == [("req-1", {"Env": ["Staging"]}, {}, False)]
+
+    asyncio.run(_run())
+
+
+def test_tui_followup_queue_and_a2ui_button_trigger(tmp_path: Path) -> None:
+    gate = asyncio.Event()
+
+    class GatedTransport(FakeAGUITransport):
+        async def stream_run(
+            self,
+            prompt: str | None = None,
+            *,
+            resume: list[InterruptDecision] | None = None,
+        ) -> AsyncIterator[BaseEvent]:
+            self.received_prompts.append(prompt)
+            self.received_resumes.append(resume)
+            events = self._turns.pop(0) if self._turns else []
+            for idx, ev in enumerate(events):
+                yield ev
+                if prompt == "First" and idx == 0:
+                    await gate.wait()
+                await asyncio.sleep(0)
+
+    transport = GatedTransport(
+        turns=[
+            [
+                RunStartedEvent(thread_id="t1", run_id="r1"),
+                ActivitySnapshotEvent(
+                    message_id="a2ui1",
+                    activity_type="a2ui",
+                    content={
+                        "title": "Action",
+                        "components": [
+                            {"type": "choice", "options": [{"label": "Ship it", "value": "ship"}]}
+                        ],
+                    },
+                ),
+                TextMessageStartEvent(message_id="m1", role="assistant"),
+                TextMessageContentEvent(message_id="m1", delta="First done."),
+                TextMessageEndEvent(message_id="m1"),
+                RunFinishedEvent(
+                    thread_id="t1",
+                    run_id="r1",
+                    outcome=RunFinishedSuccessOutcome(),
+                ),
+            ],
+            [
+                RunStartedEvent(thread_id="t1", run_id="r2"),
+                TextMessageStartEvent(message_id="m2", role="assistant"),
+                TextMessageContentEvent(message_id="m2", delta="Queued done."),
+                TextMessageEndEvent(message_id="m2"),
+                RunFinishedEvent(
+                    thread_id="t1",
+                    run_id="r2",
+                    outcome=RunFinishedSuccessOutcome(),
+                ),
+            ],
+            [
+                RunStartedEvent(thread_id="t1", run_id="r3"),
+                TextMessageStartEvent(message_id="m3", role="assistant"),
+                TextMessageContentEvent(message_id="m3", delta="Shipped!"),
+                TextMessageEndEvent(message_id="m3"),
+                RunFinishedEvent(
+                    thread_id="t1",
+                    run_id="r3",
+                    outcome=RunFinishedSuccessOutcome(),
+                ),
+            ],
+        ]
+    )
+
+    async def _run() -> None:
+        app = AraTuiApp(transport, workspace_dir=tmp_path)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await app._submit_user_input("First")
+            await pilot.pause(0.05)
+
+            # Submitting while running queues the follow-up.
+            await app._submit_user_input("Second queued")
+            await pilot.pause(0.05)
+            assert len(app._queued_prompts) == 1
+
+            # Release the first run; queued prompt should auto-drain next.
+            gate.set()
+            await pilot.pause(0.15)
+            assert transport.received_prompts[:2] == ["First", "Second queued"]
+            assert len(app._queued_prompts) == 0
+            assert app.state.last_assistant_text == "Queued done."
+
+            # Clicking the declarative A2UI choice button triggers a follow-up turn with surface + payload.
+            btn = app.query_one(".a2ui-button")
+            btn.scroll_visible(animate=False)
+            await pilot.pause(0.05)
+            await pilot.click(".a2ui-button")
+            await pilot.pause(0.15)
+            assert len(transport.received_prompts) == 3
+            assert transport.received_prompts[2] is not None
+            assert "surface=a2ui1" in transport.received_prompts[2]
+            assert "action=ship" in transport.received_prompts[2]
+            assert "Ship it" in transport.received_prompts[2]
+            assert app.state.last_assistant_text == "Shipped!"
+
+    asyncio.run(_run())
+
+
+def test_tui_ctrl_l_keeps_ask_user_and_esc_unwedges_queue(tmp_path: Path) -> None:
+    gate = asyncio.Event()
+
+    class AskTransport(FakeAGUITransport):
+        async def stream_run(
+            self,
+            prompt: str | None = None,
+            *,
+            resume: list[InterruptDecision] | None = None,
+        ) -> AsyncIterator[BaseEvent]:
+            self.received_prompts.append(prompt)
+            self.received_resumes.append(resume)
+            events = self._turns.pop(0) if self._turns else []
+            for idx, ev in enumerate(events):
+                yield ev
+                if prompt == "First" and idx == 1:
+                    await gate.wait()
+                await asyncio.sleep(0)
+
+        def answer_ask_user(
+            self,
+            request_id: str,
+            answers: dict[str, list[str]],
+            custom_answers: dict[str, str] | None = None,
+            *,
+            cancelled: bool = False,
+        ) -> None:
+            super().answer_ask_user(request_id, answers, custom_answers, cancelled=cancelled)
+            gate.set()
+
+    transport = AskTransport(
+        turns=[
+            [
+                RunStartedEvent(thread_id="t1", run_id="r1"),
+                CustomEvent(
+                    name=ASK_USER_EVENT_NAME,
+                    value={
+                        "request_id": "req-esc",
+                        "questions": [
+                            {
+                                "header": "Choice",
+                                "question": "Pick one",
+                                "options": [{"label": "A"}, {"label": "B"}],
+                            }
+                        ],
+                    },
+                ),
+                RunFinishedEvent(thread_id="t1", run_id="r1", outcome=RunFinishedSuccessOutcome()),
+            ],
+            [
+                RunStartedEvent(thread_id="t1", run_id="r2"),
+                TextMessageStartEvent(message_id="m2", role="assistant"),
+                TextMessageContentEvent(message_id="m2", delta="Queued ran after Esc."),
+                TextMessageEndEvent(message_id="m2"),
+                RunFinishedEvent(thread_id="t1", run_id="r2", outcome=RunFinishedSuccessOutcome()),
+            ],
+        ]
+    )
+
+    async def _run() -> None:
+        app = AraTuiApp(transport, workspace_dir=tmp_path)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await app._submit_user_input("First")
+            await pilot.pause(0.05)
+            assert len(app.query(AskUserCard)) == 1
+
+            # Ctrl+L clears transcript items without stranding the active AskUserCard.
+            await pilot.press("ctrl+l")
+            await pilot.pause(0.05)
+            assert len(app.query(AskUserCard)) == 1
+
+            # Queue a follow-up while AskUser is open, then cancel with Escape.
+            await app._submit_user_input("After esc")
+            await pilot.press("escape")
+            await pilot.pause(0.15)
+
+            assert len(app.query(AskUserCard)) == 0
+            assert transport.ask_user_answers == [("req-esc", {}, {}, True)]
+            assert transport.received_prompts == ["First", "After esc"]
+            assert app.state.last_assistant_text == "Queued ran after Esc."
+
+    asyncio.run(_run())
+
+
+def test_tui_replace_activity_snapshot_repaints_widget(tmp_path: Path) -> None:
+    transport = FakeAGUITransport(
+        turns=[
+            [
+                RunStartedEvent(thread_id="t1", run_id="r1"),
+                ActivitySnapshotEvent(
+                    message_id="surf1",
+                    activity_type="a2ui",
+                    content={"title": "Before Replace", "components": []},
+                ),
+                ActivitySnapshotEvent(
+                    message_id="surf1",
+                    activity_type="a2ui",
+                    replace=True,
+                    content={"title": "After Replace", "components": []},
+                ),
+                RunFinishedEvent(thread_id="t1", run_id="r1", outcome=RunFinishedSuccessOutcome()),
+            ]
+        ]
+    )
+
+    async def _run() -> None:
+        app = AraTuiApp(transport, workspace_dir=tmp_path)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await app._submit_user_input("Update surface")
+            await pilot.pause(0.1)
+            surf_widget = app.query_one(A2UISurfaceBlock)
+            assert surf_widget._item.title == "After Replace"
+
+    asyncio.run(_run())
+

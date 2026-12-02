@@ -1,0 +1,261 @@
+"""Data models for Ara's AG-UI Textual TUI.
+
+Wire-level runtime types (`InterruptDecision`, `AskUser*`, `StatusChip`) come
+from `ara.core`; internal reducer-to-app `UIAction` instructions use
+lightweight slotted dataclasses.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, Field
+
+from ara.core import (
+    AskUserOption,
+    AskUserPrompt,
+    AskUserQuestion,
+    InterruptDecision,
+    StatusChip,
+)
+
+__all__ = [
+    "A2UISurfaceItem",
+    "AppendItemAction",
+    "AskUserOption",
+    "AskUserPrompt",
+    "AskUserQuestion",
+    "AskUserRequestedAction",
+    "AssistantMessageItem",
+    "ClearTranscriptAction",
+    "InterruptDecision",
+    "InterruptPrompt",
+    "InterruptRequestedAction",
+    "McpAppItem",
+    "NoticeItem",
+    "ReasoningItem",
+    "RunStateChangedAction",
+    "StatusChip",
+    "StatusChipsUpdatedAction",
+    "ToolCallItem",
+    "TranscriptItem",
+    "UIAction",
+    "UpdateItemAction",
+    "UsageTotals",
+    "UsageUpdatedAction",
+    "UserPromptItem",
+]
+
+
+class UsageTotals(BaseModel):
+    """Cumulative session token usage and most recent prompt context footprint."""
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+    reasoning_tokens: int = 0
+    cached_input_tokens: int = 0
+    last_input_tokens: int = 0
+
+
+class UserPromptItem(BaseModel):
+    """One user prompt rendered in the transcript."""
+
+    kind: Literal["user"] = "user"
+    id: str
+    text: str
+
+
+class ReasoningItem(BaseModel):
+    """A model reasoning / thinking block (collapsible by default)."""
+
+    kind: Literal["reasoning"] = "reasoning"
+    id: str
+    text: str = ""
+    done: bool = False
+    started_at_ms: int | None = None
+    ended_at_ms: int | None = None
+
+    @property
+    def duration_seconds(self) -> float | None:
+        if self.started_at_ms is None or self.ended_at_ms is None:
+            return None
+        return max(0, self.ended_at_ms - self.started_at_ms) / 1000.0
+
+
+class AssistantMessageItem(BaseModel):
+    """A streamed assistant markdown message."""
+
+    kind: Literal["assistant"] = "assistant"
+    id: str
+    text: str = ""
+    done: bool = False
+
+
+class ToolCallItem(BaseModel):
+    """One tool invocation and its streamed arguments and result."""
+
+    kind: Literal["tool_call"] = "tool_call"
+    id: str
+    name: str
+    args_raw: str = ""
+    args_complete: bool = False
+    result: str = ""
+    status: Literal["running", "done", "error"] = "running"
+    parent_message_id: str | None = None
+    subagent_run_id: str | None = None
+
+    @property
+    def parsed_args(self) -> dict[str, Any] | None:
+        if not self.args_raw.strip():
+            return None
+        try:
+            loaded = json.loads(self.args_raw)
+        except json.JSONDecodeError:
+            return None
+        return loaded if isinstance(loaded, dict) else None
+
+    @property
+    def summary(self) -> str:
+        if self.args_complete:
+            parsed = self.parsed_args
+            if parsed is not None:
+                for key in ("code", "command", "path", "pattern", "query", "url", "prompt"):
+                    val = parsed.get(key)
+                    if isinstance(val, str) and val.strip():
+                        first_line = next(
+                            (ln.strip() for ln in val.splitlines() if ln.strip()),
+                            "",
+                        )
+                        return _truncate(first_line, 72)
+                compact = ", ".join(
+                    f"{k}={_truncate(str(v), 24)}" for k, v in list(parsed.items())[:3]
+                )
+                if compact:
+                    return _truncate(compact, 72)
+        raw = self.args_raw.strip()
+        if raw:
+            return _truncate(raw.splitlines()[0], 72)
+        return ""
+
+
+class McpAppItem(BaseModel):
+    """Structured summary of an MCP Apps (SEP-1865) `mcp-apps` activity payload."""
+
+    kind: Literal["mcp_app"] = "mcp_app"
+    id: str
+    resource_uri: str
+    tool_input: dict[str, Any] = Field(default_factory=dict)
+    result: dict[str, Any] = Field(default_factory=dict)
+    server_id: str | None = None
+
+
+class A2UISurfaceItem(BaseModel):
+    """Declarative A2UI surface carried over AG-UI `ACTIVITY_SNAPSHOT`/`ACTIVITY_DELTA`."""
+
+    kind: Literal["a2ui"] = "a2ui"
+    id: str
+    title: str | None = None
+    components: list[dict[str, Any]] = Field(default_factory=list)
+    data: dict[str, Any] = Field(default_factory=dict)
+    raw: dict[str, Any] = Field(default_factory=dict)
+
+
+class NoticeItem(BaseModel):
+    """Subtle inline status, warning, or error divider."""
+
+    kind: Literal["notice"] = "notice"
+    id: str
+    text: str
+    level: Literal["info", "warning", "error"] = "info"
+
+
+TranscriptItem = Annotated[
+    UserPromptItem
+    | ReasoningItem
+    | AssistantMessageItem
+    | ToolCallItem
+    | McpAppItem
+    | A2UISurfaceItem
+    | NoticeItem,
+    Field(discriminator="kind"),
+]
+
+
+class InterruptPrompt(BaseModel):
+    """Pending AG-UI 1.0 interrupt (e.g. tool approval) awaiting user input."""
+
+    id: str
+    reason: str | None = None
+    message: str = ""
+    tool_call_id: str | None = None
+    response_schema: dict[str, Any] | None = None
+    metadata: dict[str, Any] | None = None
+
+
+# --- Internal Reducer -> App UI Actions (slotted dataclasses) ---
+
+
+@dataclass(frozen=True, slots=True)
+class AppendItemAction:
+    item: TranscriptItem
+
+
+@dataclass(frozen=True, slots=True)
+class UpdateItemAction:
+    item_id: str
+    item: TranscriptItem
+    delta: str | None = None
+    done: bool = False
+    render_body: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class RunStateChangedAction:
+    running: bool
+    run_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class UsageUpdatedAction:
+    usage: UsageTotals
+
+
+@dataclass(frozen=True, slots=True)
+class StatusChipsUpdatedAction:
+    chips: tuple[StatusChip, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class InterruptRequestedAction:
+    interrupts: list[InterruptPrompt]
+
+
+@dataclass(frozen=True, slots=True)
+class AskUserRequestedAction:
+    prompt: AskUserPrompt
+
+
+@dataclass(frozen=True, slots=True)
+class ClearTranscriptAction:
+    keep_active_card: bool = False
+
+
+UIAction = (
+    AppendItemAction
+    | UpdateItemAction
+    | RunStateChangedAction
+    | UsageUpdatedAction
+    | StatusChipsUpdatedAction
+    | InterruptRequestedAction
+    | AskUserRequestedAction
+    | ClearTranscriptAction
+)
+
+
+def _truncate(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return f"{text[: limit - 1]}…"

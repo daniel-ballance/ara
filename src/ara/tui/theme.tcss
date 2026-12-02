@@ -1,0 +1,356 @@
+/* Pi-inspired minimalist Textual stylesheet for `ara tui`.
+ *
+ * Design invariants:
+ *   - Near-monochrome custom `ara` palette (accent reserved for active state & focus)
+ *   - Single 2-column gutter: col 0 glyph, col 2 all text
+ *   - Zero margin between tool/thinking/MCP rows; 1-row rhythm at speaker/prose boundaries
+ *   - 1-row borderless focusable action chips everywhere (no 3-row bevelled slabs)
+ */
+
+Screen {
+    background: $background;
+    color: $text;
+    layout: vertical;
+}
+
+#transcript {
+    height: 1fr;
+    padding: 1 2 0 2;
+    scrollbar-size-vertical: 1;
+    scrollbar-gutter: stable;
+    scrollbar-color: $foreground 15%;
+    scrollbar-color-hover: $foreground 30%;
+    scrollbar-color-active: $foreground 35%;
+    scrollbar-background: $background;
+    scrollbar-background-hover: $background;
+    scrollbar-background-active: $background;
+}
+
+/* Transient empty-state welcome */
+.welcome-block {
+    height: auto;
+    padding: 0 2;
+    margin: 0 0 1 0;
+}
+
+.welcome-title {
+    margin: 0;
+}
+
+.welcome-hints {
+    margin: 0;
+}
+
+/* Transcript rhythm: tight bursts, calm boundaries */
+.block {
+    height: auto;
+    margin: 0;
+}
+
+.user-block,
+.assistant-block,
+.a2ui-surface,
+.interrupt-card,
+.ask-user-card {
+    margin: 1 0;
+}
+
+/* User turn: quiet full-width surface band, regular weight, aligned at col 2 */
+.user-block {
+    border: none;
+    background: $surface;
+    padding: 0 2;
+}
+
+.user-text {
+    color: $text;
+    text-style: none;
+}
+
+/* Assistant prose aligned at col 2 */
+.assistant-block {
+    padding: 0 0 0 2;
+}
+
+.assistant-markdown {
+    margin: 0;
+    padding: 0;
+}
+
+MarkdownBlock > .code_inline {
+    background: $panel;
+    color: $primary;
+}
+
+MarkdownFence {
+    background: $surface;
+    margin: 1 0;
+    padding: 0 1;
+}
+
+/* Disclosure rows (thinking, tools, MCP): col 0 glyph, col 2 text, zero inter-row gap */
+.disclosure-header {
+    height: auto;
+    width: 1fr;
+    padding: 0;
+}
+
+.disclosure-left {
+    width: 1fr;
+    height: auto;
+}
+
+.disclosure-right {
+    width: auto;
+    height: auto;
+    text-align: right;
+    padding-left: 2;
+}
+
+.disclosure-body {
+    border: none;
+    margin: 0 0 1 0;
+    padding: 0 0 0 2;
+    height: auto;
+}
+
+/* Notices & receipts aligned at col 0 glyph -> col 2 text */
+.notice-block {
+    color: $text-muted;
+    padding: 0;
+    margin: 0;
+    height: auto;
+}
+
+.notice-warning {
+    color: $warning;
+}
+
+.notice-error {
+    color: $error;
+    border-left: outer $error;
+    background: $error 8%;
+    padding: 0 1;
+    margin: 1 0;
+}
+
+/* Compact 1-row borderless action chips */
+.chip-btn {
+    height: 1;
+    min-width: 0;
+    border: none;
+    padding: 0 1;
+    margin-right: 1;
+    background: $panel;
+    color: $text;
+    text-style: none;
+}
+
+.chip-btn:hover {
+    background: $foreground 18%;
+}
+
+.chip-btn:focus {
+    background: $accent;
+    color: $background;
+    text-style: bold;
+}
+
+.chip-approve {
+    color: $success;
+}
+
+.chip-deny {
+    color: $error;
+}
+
+/* Left-rail interrupt & AskUser cards (zero heavy outer boxes) */
+.interrupt-card,
+.ask-user-card {
+    border: none;
+    border-left: outer $warning;
+    background: $surface 60%;
+    padding: 0 1;
+    height: auto;
+}
+
+.ask-user-card {
+    border-left: outer $accent;
+}
+
+.interrupt-title {
+    margin: 0;
+}
+
+.interrupt-message {
+    color: $text;
+    margin: 0;
+}
+
+.interrupt-reason,
+.ask-custom {
+    margin: 1 0 0 0;
+    border: none;
+    background: $background;
+    height: 1;
+}
+
+.ask-question-label {
+    margin: 0;
+}
+
+.ask-hint {
+    margin: 0;
+}
+
+.ask-radio,
+.ask-selection {
+    height: auto;
+    max-height: 8;
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    border: none;
+}
+
+.interrupt-actions {
+    height: 1;
+    margin-top: 1;
+}
+
+/* Quiet A2UI surface: single tinted band + subtle left rail, aligned at col 2 */
+.a2ui-surface {
+    border: none;
+    border-left: outer $panel;
+    background: $surface;
+    padding: 0 1;
+    height: auto;
+}
+
+.a2ui-title,
+.a2ui-heading {
+    margin: 0;
+}
+
+.a2ui-kv,
+.a2ui-table,
+.a2ui-progress,
+.a2ui-checklist,
+.a2ui-custom {
+    margin: 0;
+    height: auto;
+}
+
+.a2ui-row,
+.a2ui-choice,
+.a2ui-card,
+.a2ui-column {
+    height: auto;
+}
+
+.a2ui-row {
+    height: 1;
+    margin-top: 1;
+}
+
+.a2ui-callout {
+    border-left: outer $accent;
+    padding: 0 1;
+    margin: 0;
+}
+
+.a2ui-callout-warning {
+    border-left: outer $warning;
+    color: $warning;
+}
+
+.a2ui-callout-error {
+    border-left: outer $error;
+    color: $error;
+}
+
+/* Live activity bar right above composer */
+.activity-bar {
+    height: 1;
+    padding: 0 2;
+    background: $background;
+}
+
+.activity-left {
+    width: 1fr;
+    height: 1;
+}
+
+.activity-jump {
+    display: none;
+    width: auto;
+    height: 1;
+    color: $accent;
+    text-align: right;
+}
+
+.activity-jump.visible {
+    display: block;
+}
+
+/* State-aware composer bar with right-aligned queue count in top rule */
+.composer-bar {
+    height: auto;
+    max-height: 8;
+    border-top: solid $foreground 20%;
+    border-bottom: solid $foreground 20%;
+    border-title-align: right;
+    border-title-color: $warning;
+    padding: 0 2;
+    background: $background;
+}
+
+.composer-bar.-running {
+    border-top: solid $accent 60%;
+    border-bottom: solid $accent 60%;
+}
+
+.composer-bar.-warning {
+    border-top: solid $warning 70%;
+    border-bottom: solid $warning 70%;
+}
+
+.composer-glyph {
+    width: 2;
+    height: auto;
+    color: $accent;
+    text-style: none;
+}
+
+.composer-glyph.-dimmed {
+    color: $text-muted;
+}
+
+#composer-input {
+    width: 1fr;
+    height: auto;
+    min-height: 1;
+    max-height: 6;
+    border: none;
+    background: transparent;
+    padding: 0;
+}
+
+/* Split 2-zone status footer */
+.status-footer {
+    height: 1;
+    padding: 0 2;
+    background: $background;
+}
+
+.footer-left {
+    width: 1fr;
+    height: 1;
+}
+
+.footer-right {
+    width: auto;
+    height: 1;
+    text-align: right;
+    padding-left: 2;
+}
