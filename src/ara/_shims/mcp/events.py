@@ -271,14 +271,22 @@ class MCPTaskEventBridge(WrapperToolset[Any]):
         args[self.correlation_arg] = corr_id
 
         if self.mode == "fire_and_wake":
-            task = await call_tool_task(self.client, remote_name, args)
-            self._tasks[corr_id] = task
-            self._pending[corr_id] = PendingMCPTask(
-                task_id=task.task_id,
+            # Register BEFORE submitting so an instant push event during submission
+            # still matches `self._pending[corr_id]` and fires `on_wake`.
+            pending_entry = PendingMCPTask(
+                task_id="submitting",
                 correlation_id=corr_id,
                 tool_name=remote_name,
                 event_name=self.subscriber.event_name,
             )
+            self._pending[corr_id] = pending_entry
+            try:
+                task = await call_tool_task(self.client, remote_name, args)
+            except BaseException:
+                self._pending.pop(corr_id, None)
+                raise
+            self._tasks[corr_id] = task
+            pending_entry.task_id = task.task_id
             return SubmittedTaskHandle(
                 task_id=task.task_id,
                 correlation_id=corr_id,

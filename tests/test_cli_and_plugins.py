@@ -1,4 +1,4 @@
-"""Tests for Ara's Typer CLI routing and strict lazy-import invariants."""
+"""Tests for Ara's Typer CLI routing and strict lazy-import / UI-free invariants."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ runner = CliRunner()
 def test_cli_help_and_list_commands() -> None:
     help_res = runner.invoke(app, ["--help"])
     assert help_res.exit_code == 0
-    for cmd in ("tui", "serve", "list", "providers", "login"):
+    for cmd in ("tui", "run", "serve", "sessions", "list", "providers", "login"):
         assert cmd in help_res.output
 
     list_res = runner.invoke(app, ["list"])
@@ -36,7 +36,7 @@ def test_cli_root_and_tui_alias_invoke_launch_tui(monkeypatch: pytest.MonkeyPatc
 
     monkeypatch.setattr(tui_app_mod, "launch_tui", fake_launch_tui)
 
-    res_root = runner.invoke(app, ["-a", "py", "-m", "chatgpt:gpt-6.2-sol", "-p", "hi"])
+    res_root = runner.invoke(app, ["-a", "py", "-m", "chatgpt:gpt-6.2-sol", "-p", "hi", "-c"])
     assert res_root.exit_code == 0, res_root.output
     assert calls[-1] == {
         "agent_name": "py",
@@ -44,11 +44,35 @@ def test_cli_root_and_tui_alias_invoke_launch_tui(monkeypatch: pytest.MonkeyPatc
         "url": None,
         "permission_mode": None,
         "initial_prompt": "hi",
+        "continue_session": True,
+        "resume_session": None,
     }
 
-    res_alias = runner.invoke(app, ["tui", "--url", "http://127.0.0.1:8000/ag-ui"])
+    res_alias = runner.invoke(
+        app, ["tui", "--url", "http://127.0.0.1:8000/ag-ui", "--resume", "abc123"]
+    )
     assert res_alias.exit_code == 0, res_alias.output
     assert calls[-1]["url"] == "http://127.0.0.1:8000/ag-ui"
+    assert calls[-1]["resume_session"] == "abc123"
+
+
+def test_cli_run_forwards_to_headless(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[dict[str, Any]] = []
+
+    async def fake_run_headless(prompt: str, **kwargs: Any) -> int:
+        seen.append({"prompt": prompt, **kwargs})
+        return 0
+
+    import ara.core.headless as headless_mod
+
+    monkeypatch.setattr(headless_mod, "run_headless", fake_run_headless)
+
+    res = runner.invoke(app, ["run", "Summarize README", "-a", "py", "-c", "--json"])
+    assert res.exit_code == 0, res.output
+    assert seen[-1]["prompt"] == "Summarize README"
+    assert seen[-1]["agent_name"] == "py"
+    assert seen[-1]["continue_session"] is True
+    assert seen[-1]["json_events"] is True
 
 
 def test_cli_and_settings_lazy_import_invariant() -> None:
@@ -64,11 +88,14 @@ def test_cli_and_settings_lazy_import_invariant() -> None:
     assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
-def test_core_is_ui_framework_free() -> None:
-    """Importing `ara.core` and its submodules must never pull in Textual."""
+def test_core_is_ui_framework_free_and_fastmcp_lazy() -> None:
+    """Importing `ara.core` submodules must never pull in Textual or eagerly load FastMCP."""
     code = (
-        "import sys, ara.core, ara.core.a2ui, ara.core.plugins, ara.core.session, ara.core.server; "
-        "assert 'textual' not in sys.modules, 'ara.core must stay UI-framework-free'"
+        "import sys, ara.core, ara.core.a2ui, ara.core.plugins, "
+        "ara.core.sessions, ara.core.session, ara.core.server, "
+        "ara.core.headless, ara.core.mcp_plugin; "
+        "assert 'textual' not in sys.modules, 'ara.core must stay UI-framework-free'; "
+        "assert 'fastmcp' not in sys.modules, 'ara.core.mcp_plugin must keep fastmcp lazy'"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr or proc.stdout

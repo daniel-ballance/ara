@@ -128,6 +128,12 @@ class AraPlugin:
     name: str = "unnamed"
     description: str = ""
 
+    def on_attach(self, runtime: Any) -> None:
+        """Optional hook called when the plugin is attached to an `AraRuntime`."""
+
+    async def aclose(self) -> None:
+        """Optional async cleanup hook called on runtime shutdown or reload."""
+
     def capabilities(self) -> Sequence[AbstractCapability[Any]]:
         return ()
 

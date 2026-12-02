@@ -37,7 +37,19 @@ lazy from ara.core.session import (
     AskUserPrompt,
     AskUserQuestion,
     InterruptDecision,
+    ModelChoice,
     build_resume_entries,
+    discover_available_models,
+)
+lazy from ara.core.sessions import (
+    SessionStore,
+    SessionSummary,
+    messages_to_agui_snapshot,
+)
+lazy from ara.core.mcp_plugin import (
+    AraMCPPlugin,
+    MCPServerConfig,
+    load_mcp_server_configs,
 )
 
 __all__ = [
@@ -49,6 +61,7 @@ __all__ = [
     "A2UISnapshotEvent",
     "AraAGUIAdapter",
     "AraAGUIEventStream",
+    "AraMCPPlugin",
     "AraPlugin",
     "AraRuntime",
     "AskUserOption",
@@ -56,17 +69,24 @@ __all__ = [
     "AskUserQuestion",
     "CommandSpec",
     "InterruptDecision",
+    "MCPServerConfig",
+    "ModelChoice",
     "PluginContext",
     "PluginLoadError",
     "PluginRegistry",
     "PluginSummary",
     "PromptTemplate",
     "ReloadResult",
+    "SessionStore",
+    "SessionSummary",
     "SlashCommand",
     "StatusChip",
     "StatusChipsEvent",
     "build_resume_entries",
+    "discover_available_models",
     "emit_status_chips",
     "emit_surface",
+    "load_mcp_server_configs",
+    "messages_to_agui_snapshot",
     "patch_surface",
 ]

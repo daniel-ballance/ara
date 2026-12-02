@@ -269,6 +269,63 @@ MarkdownFence {
     color: $error;
 }
 
+/* Inline autocomplete popup above composer (`/` commands & `@` workspace files) */
+.suggestion-popup {
+    height: auto;
+    max-height: 10;
+    border-left: outer $accent;
+    background: $surface;
+    margin: 0 2;
+    padding: 0 1;
+}
+
+.suggestion-body {
+    height: auto;
+    margin: 0;
+}
+
+.suggestion-hint {
+    height: 1;
+    margin: 0;
+}
+
+/* Inline filterable picker panel (`/model`, `/resume`) */
+.inline-picker {
+    height: auto;
+    max-height: 14;
+    border-left: outer $accent;
+    background: $surface;
+    margin: 0 2 1 2;
+    padding: 0 1;
+}
+
+.picker-header {
+    height: 1;
+    margin: 0;
+}
+
+.picker-filter {
+    height: 1;
+    border: none;
+    background: $background;
+    padding: 0 1;
+    margin: 0;
+}
+
+.picker-list {
+    height: auto;
+    max-height: 9;
+    border: none;
+    background: transparent;
+    padding: 0;
+    margin: 0;
+}
+
+.picker-hint {
+    height: 1;
+    margin: 0;
+}
+
 /* Live activity bar right above composer */
 .activity-bar {
     height: 1;

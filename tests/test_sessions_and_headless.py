@@ -1,0 +1,320 @@
+"""Tests for persistent JSONL sessions, resume replay, HTTP endpoints, and headless `ara run`."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx2
+import pytest
+from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+
+from ara.core.headless import stream_headless_runtime
+from ara.core.plugins import PluginRegistry
+from ara.core.server import create_agui_app
+from ara.core.session import AraRuntime
+from ara.core.sessions import SessionStore
+from ara.tui.models import AssistantMessageItem, ToolCallItem, UserPromptItem
+from ara.tui.state import TranscriptState
+from ara.tui.transport import HttpAGUITransport
+
+
+def _echo_history_model() -> FunctionModel:
+    async def _stream(messages: list[ModelMessage], _info: AgentInfo):
+        yield f"turn={len(messages)}"
+
+    def _sync(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(f"turn={len(messages)}")])
+
+    return FunctionModel(_sync, stream_function=_stream)
+
+
+def _tool_and_reply_model() -> FunctionModel:
+    async def _stream(messages: list[ModelMessage], _info: AgentInfo):
+        if len(messages) == 1:
+            yield DeltaToolCalls({0: DeltaToolCall(name="ping", json_args='{"msg": "hi"}')})
+            return
+        yield "ponged cleanly"
+
+    def _sync(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+        if len(messages) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name="ping", args={"msg": "hi"})])
+        return ModelResponse(parts=[TextPart("ponged cleanly")])
+
+    return FunctionModel(_sync, stream_function=_stream)
+
+
+def test_session_store_save_load_prefix_filter_and_delete(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "sessions")
+    ws_a = tmp_path / "proj-a"
+    ws_b = tmp_path / "proj-b"
+    ws_a.mkdir()
+    ws_b.mkdir()
+
+    agent = Agent(_echo_history_model(), name="py")
+    rt_a = AraRuntime(
+        agent,
+        workspace_dir=ws_a,
+        plugins=PluginRegistry(load_entry_points=False),
+        session_store=store,
+        enable_workspace=False,
+        enable_permissions=False,
+        enable_ask_user=False,
+        thread_id="aaaa1111-0000-0000-0000-000000000001",
+    )
+    rt_b = AraRuntime(
+        agent,
+        workspace_dir=ws_b,
+        plugins=PluginRegistry(load_entry_points=False),
+        session_store=store,
+        enable_workspace=False,
+        enable_permissions=False,
+        enable_ask_user=False,
+        thread_id="bbbb2222-0000-0000-0000-000000000002",
+    )
+
+    async def _run() -> None:
+        async for _ in rt_a.stream_run("First prompt in A"):
+            pass
+        async for _ in rt_b.stream_run("Prompt in B"):
+            pass
+
+    asyncio.run(_run())
+
+    only_a = store.list(workspace_dir=ws_a)
+    assert [s.session_id for s in only_a] == ["aaaa1111-0000-0000-0000-000000000001"]
+    assert only_a[0].title == "First prompt in A"
+    assert only_a[0].message_count == 2
+
+    all_sessions = store.list()
+    assert len(all_sessions) == 2
+    assert all_sessions[0].session_id == "bbbb2222-0000-0000-0000-000000000002"
+
+    # Prefix lookup works
+    meta, msgs = store.load("aaaa1111")
+    assert meta.session_id == "aaaa1111-0000-0000-0000-000000000001"
+    assert len(msgs) == 2
+
+    # Resume into a brand-new runtime preserves full message history
+    rt_resumed = AraRuntime(
+        agent,
+        workspace_dir=ws_a,
+        plugins=PluginRegistry(load_entry_points=False),
+        session_store=store,
+        enable_workspace=False,
+        enable_permissions=False,
+        enable_ask_user=False,
+    )
+    resumed = rt_resumed.resume_latest()
+    assert resumed is not None
+    summary, snapshot = resumed
+    assert summary.session_id == "aaaa1111-0000-0000-0000-000000000001"
+    assert len(snapshot.messages) == 2
+
+    # Follow-up turn sees prior history (len=3: req1, resp1, req2)
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    code = asyncio.run(
+        stream_headless_runtime(rt_resumed, "Follow-up", stdout=out_buf, stderr=err_buf)
+    )
+    assert code == 0
+    assert out_buf.getvalue().strip() == "turn=3"
+
+    assert store.delete("bbbb2222") is True
+    assert store.delete("missing") is False
+
+
+def test_resume_snapshot_replays_tool_calls_and_replies_into_transcript_state(
+    tmp_path: Path,
+) -> None:
+    store = SessionStore(tmp_path / "sessions")
+    agent = Agent(_tool_and_reply_model(), name="ara")
+
+    @agent.tool_plain
+    def ping(msg: str) -> str:
+        return f"echo:{msg}"
+
+    rt = AraRuntime(
+        agent,
+        workspace_dir=tmp_path,
+        plugins=PluginRegistry(load_entry_points=False),
+        session_store=store,
+        enable_workspace=False,
+        enable_permissions=False,
+        enable_ask_user=False,
+    )
+
+    async def _run() -> None:
+        async for _ in rt.stream_run("Say ping"):
+            pass
+
+    asyncio.run(_run())
+
+    _, snapshot = rt.resume_session(rt.thread_id)
+    state = TranscriptState()
+    state.apply(snapshot)
+
+    users = [it for it in state.items if isinstance(it, UserPromptItem)]
+    tools = [it for it in state.items if isinstance(it, ToolCallItem)]
+    assts = [it for it in state.items if isinstance(it, AssistantMessageItem)]
+    assert [u.text for u in users] == ["Say ping"]
+    assert len(tools) == 1
+    assert tools[0].name == "ping"
+    assert tools[0].result == "echo:hi"
+    assert tools[0].status == "done"
+    assert [a.text for a in assts] == ["ponged cleanly"]
+
+
+def test_headless_json_mode_emits_valid_agui_ndjson(tmp_path: Path) -> None:
+    agent = Agent(_echo_history_model(), name="py")
+    rt = AraRuntime(
+        agent,
+        workspace_dir=tmp_path,
+        plugins=PluginRegistry(load_entry_points=False),
+        enable_workspace=False,
+        enable_permissions=False,
+        enable_ask_user=False,
+    )
+    out = io.StringIO()
+    err = io.StringIO()
+    code = asyncio.run(
+        stream_headless_runtime(rt, "hello headless", json_events=True, stdout=out, stderr=err)
+    )
+    assert code == 0
+    lines = [ln for ln in out.getvalue().splitlines() if ln.strip()]
+    parsed = [json.loads(ln) for ln in lines]
+    types = [ev["type"] for ev in parsed]
+    assert "RUN_STARTED" in types
+    assert "TEXT_MESSAGE_CONTENT" in types or "TEXT_MESSAGE_CHUNK" in types
+    assert "RUN_FINISHED" in types
+
+
+def test_http_server_sessions_and_models_endpoints_roundtrip(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "sessions")
+    agent = Agent(_echo_history_model(), name="ara")
+    runtime = AraRuntime(
+        agent,
+        workspace_dir=tmp_path,
+        plugins=PluginRegistry(load_entry_points=False),
+        session_store=store,
+        enable_workspace=False,
+        enable_permissions=False,
+        enable_ask_user=False,
+    )
+    asgi_app = create_agui_app(runtime)
+
+    async def _run() -> None:
+        async for _ in runtime.stream_run("Saved over core"):
+            pass
+
+        client = httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=asgi_app),
+            base_url="http://testserver",
+        )
+        transport = HttpAGUITransport("http://testserver/ag-ui", client=client)
+        try:
+            sessions = await transport.list_sessions()
+            assert len(sessions) == 1
+            assert sessions[0].title == "Saved over core"
+
+            summary, snapshot = await transport.resume_session(sessions[0].session_id)
+            assert summary.session_id == runtime.thread_id
+            assert len(snapshot.messages) == 2
+
+            models = await transport.discover_models()
+            assert len(models) >= 1
+
+            # Switching model over HTTP updates active label & clears null context_window.
+            def fake_set(ref: str) -> str:
+                runtime._model_label = ref
+                runtime._context_window = None
+                return ref
+
+            runtime.set_model = fake_set  # type: ignore[method-assign]
+            transport._remote_context_window = 128_000
+            switched = await transport.switch_model("chatgpt:gpt-6.2-sol")
+            assert switched == "chatgpt:gpt-6.2-sol"
+            assert transport.context_window is None
+        finally:
+            await transport.aclose()
+            await client.aclose()
+
+    asyncio.run(_run())
+
+
+def test_session_id_sanitization_and_dangling_tool_call_recovery(tmp_path: Path) -> None:
+    """Reject traversal/glob IDs and repair trailing unprocessed tool calls on resume."""
+    from pydantic_ai.messages import ModelRequest, UserPromptPart
+
+    store = SessionStore(tmp_path / "sessions")
+    for bad_id in ("../escape", "**/x", "abc*", "a[0]", "a/b", ""):
+        with pytest.raises(ValueError, match="Invalid session id"):
+            store.load(bad_id)
+        assert store.delete(bad_id) is False
+
+    # Persist a broken history ending with an unanswered ToolCallPart (mid-tool crash/cancel)
+    dangling = [
+        ModelRequest(parts=[UserPromptPart(content="Run tool")]),
+        ModelResponse(parts=[ToolCallPart(tool_name="ping", args={"msg": "x"}, tool_call_id="tc-1")]),
+    ]
+    store.save(
+        session_id="dangling-1",
+        workspace_dir=tmp_path,
+        agent_name="ara",
+        model="function:test",
+        messages=dangling,
+    )
+
+    agent = Agent(_echo_history_model(), name="ara")
+    rt = AraRuntime(
+        agent,
+        workspace_dir=tmp_path,
+        plugins=PluginRegistry(load_entry_points=False),
+        session_store=store,
+        enable_workspace=False,
+        enable_permissions=False,
+        enable_ask_user=False,
+    )
+    rt.resume_session("dangling-1")
+    # Resumed session accepts a brand-new user prompt cleanly without UserError!
+    out = io.StringIO()
+    err = io.StringIO()
+    code = asyncio.run(stream_headless_runtime(rt, "Continue anyway", stdout=out, stderr=err))
+    assert code == 0
+    assert out.getvalue().strip().startswith("turn=")
+
+
+def test_headless_never_hangs_on_ask_user(tmp_path: Path) -> None:
+    """When `enable_ask_user=False` or an `ara.ask_user` event arrives, headless exits promptly."""
+    from pydantic_ai_harness.ask_user import AskUserRequest, Question, QuestionOption
+
+    agent = Agent(_echo_history_model(), name="ara")
+    rt = AraRuntime(
+        agent,
+        workspace_dir=tmp_path,
+        plugins=PluginRegistry(load_entry_points=False),
+        enable_workspace=False,
+        enable_permissions=False,
+        enable_ask_user=False,
+    )
+
+    async def _check() -> None:
+        resp = await rt._answer_ask_user(
+            AskUserRequest(
+                id="q1",
+                questions=(
+                    Question(
+                        header="Confirm",
+                        question="Proceed?",
+                        options=(QuestionOption(label="Yes"), QuestionOption(label="No")),
+                    ),
+                ),
+            )
+        )
+        assert resp.cancelled is True
+
+    asyncio.run(_check())

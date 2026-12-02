@@ -63,11 +63,19 @@ from ara.tui.widgets import (
     AskUserSubmitted,
     AssistantMarkdownBlock,
     Composer,
+    ComposerKeyNavigation,
+    InlinePickerPanel,
     McpAppBlock,
     NoticeBlock,
+    PickerCancelled,
+    PickerOption,
+    PickerSelected,
+    PickerToggleScope,
     PromptSubmitted,
     ReasoningBlock,
     StatusFooter,
+    SuggestionItem,
+    SuggestionPopup,
     ToolCallBlock,
     UserPromptBlock,
     WelcomeBlock,
@@ -91,8 +99,10 @@ ARA_THEME = Theme(
 _SLASH_HELP = """\
 Commands:
   /help                        Show this help
-  /clear                       Cancel active run, clear transcript, reset history
-  /model [provider:name]       Show current model or switch model for next turn
+  /model [provider:name]       Open interactive model picker or switch model directly
+  /resume [id]                 Open session picker or resume a saved session by ID/prefix
+  /sessions                    List saved sessions for this workspace
+  /clear                       Cancel active run, clear transcript, start fresh session
   /mode [full|auto|read-only]  Change local permission mode
   /theme [name]                List available themes or switch active TUI theme
   /tools                       Toggle expanded/collapsed tool blocks (Ctrl+O)
@@ -103,9 +113,10 @@ Commands:
   /quit                        Exit Ara TUI
 
 Keys:
+  / or @ in composer           Live autocomplete for slash commands & workspace files
   Enter                        Submit prompt (queues follow-up while running)
   Ctrl+J (or Shift+Enter)      Insert newline
-  Escape                       Cancel active run or dismiss approval/question card
+  Escape                       Dismiss picker/popup, cancel run, or dismiss approval card
   Ctrl+O                       Expand / collapse tool output blocks
   Ctrl+T                       Expand / collapse thinking blocks
   Ctrl+L                       Clear visual transcript (keeps history & active cards)
@@ -114,25 +125,29 @@ Keys:
 
 _VALID_PERMISSION_MODES: tuple[PermissionMode, ...] = ("full", "auto", "read-only")
 
+_BUILTIN_SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
+    ("/model", "Open interactive model picker (or /model <provider:name>)"),
+    ("/resume", "Open saved session picker (or /resume <id>)"),
+    ("/sessions", "List saved sessions for this workspace"),
+    ("/help", "Show keybindings and slash commands"),
+    ("/clear", "Clear transcript and start a fresh session"),
+    ("/tools", "Toggle expanded/collapsed tool output (Ctrl+O)"),
+    ("/thinking", "Toggle expanded/collapsed thinking blocks (Ctrl+T)"),
+    ("/theme", "List or switch TUI themes"),
+    ("/plugins", "List core plugins, prompts, and TUI customizations"),
+    ("/reload", "Hot-reload core plugins and TUI customizations"),
+    ("/copy", "Copy last assistant response to clipboard"),
+    ("/mode auto", "Permission mode: ask only on risky commands"),
+    ("/mode full", "Permission mode: run all tools without asking"),
+    ("/mode read-only", "Permission mode: ask before every write or shell command"),
+    ("/quit", "Exit Ara TUI"),
+)
+
 
 class _AraSlashCommandsProvider(Provider):
     """Command palette provider merging built-in TUI commands and `ara-core` plugin commands."""
 
-    _COMMANDS: tuple[tuple[str, str], ...] = (
-        ("/help", "Show keybindings and slash commands"),
-        ("/clear", "Clear transcript and conversation history"),
-        ("/tools", "Toggle expanded/collapsed tool output (Ctrl+O)"),
-        ("/thinking", "Toggle expanded/collapsed thinking blocks (Ctrl+T)"),
-        ("/theme", "List or switch TUI themes"),
-        ("/plugins", "List core plugins, prompts, and TUI customizations"),
-        ("/reload", "Hot-reload core plugins and TUI customizations"),
-        ("/copy", "Copy last assistant response to clipboard"),
-        ("/model", "Show current model"),
-        ("/mode auto", "Permission mode: ask only on risky commands"),
-        ("/mode full", "Permission mode: run all tools without asking"),
-        ("/mode read-only", "Permission mode: ask before every write or shell command"),
-        ("/quit", "Exit Ara TUI"),
-    )
+    _COMMANDS = _BUILTIN_SLASH_COMMANDS
 
     def _all_commands(self, app: AraTuiApp) -> list[tuple[str, str]]:
         combined = list(self._COMMANDS)
@@ -209,6 +224,8 @@ class AraTuiApp(App[None]):
         permission_mode: PermissionMode = "auto",
         theme_name: str = "ara",
         initial_prompt: str | None = None,
+        continue_session: bool = False,
+        resume_session: str | None = None,
     ) -> None:
         super().__init__()
         self.register_theme(ARA_THEME)
@@ -227,14 +244,19 @@ class AraTuiApp(App[None]):
         self._permission_mode: PermissionMode = permission_mode
         self._theme_name = theme_name
         self._initial_prompt = initial_prompt
+        self._continue_session = continue_session
+        self._resume_session = resume_session
 
         self._widgets_by_id: dict[str, Widget] = {}
         self._queued_prompts: deque[str] = deque()
         self._active_run_task: asyncio.Task[None] | None = None
+        self._model_discovery_task: asyncio.Task[None] | None = None
         self._active_interrupt_card: Widget | None = None
         self._welcome: WelcomeBlock | None = None
         self._last_ctrl_c_at: float = 0.0
         self._cached_files: list[str] | None = None
+        self._cached_models: list[Any] | None = None
+        self._resume_all_workspaces: bool = False
 
     def _load_tui_customizations(self) -> None:
         self.customizations.reload()
@@ -249,6 +271,8 @@ class AraTuiApp(App[None]):
                 cwd_label=short_project_name(self.workspace_dir),
             )
             yield self._welcome
+        yield InlinePickerPanel()
+        yield SuggestionPopup()
         yield ActivityBar()
         yield Composer()
         yield StatusFooter(
@@ -270,14 +294,34 @@ class AraTuiApp(App[None]):
             footer = self.query_one(StatusFooter)
             footer.model_label = self.transport.model_label
             footer.context_window = self.transport.context_window
+        elif isinstance(self.transport, InProcessAGUITransport):
+            self.transport.runtime.add_event_listener(self._on_background_event)
+            self.transport.runtime.add_wakeup_listener(self._on_background_wakeup)
         self._sync_status_chips_from_transport()
+
+        if self._resume_session:
+            await self._perform_resume(self._resume_session)
+        elif self._continue_session:
+            await self._perform_resume_latest()
+
         self.query_one(Composer).editor.focus()
         if self._initial_prompt:
             self.call_after_refresh(self._submit_user_input, self._initial_prompt)
 
     async def on_unmount(self) -> None:
+        if self._model_discovery_task is not None and not self._model_discovery_task.done():
+            self._model_discovery_task.cancel()
         await self._cancel_active_run()
         await self.transport.aclose()
+
+    async def _on_background_event(self, event: Any) -> None:
+        actions = self.state.apply(event)
+        if actions:
+            await self._dismiss_welcome()
+            await self._apply_actions(actions)
+
+    async def _on_background_wakeup(self, prompt: str) -> None:
+        await self._submit_user_input(prompt)
 
     def core_commands(self) -> list[Any]:
         fn = getattr(self.transport, "list_commands", None)
@@ -336,7 +380,166 @@ class AraTuiApp(App[None]):
     def insert_file_reference(self, rel_path: str) -> None:
         self.query_one(Composer).insert_text(f"@{rel_path} ")
 
+    # --- Live `/` Command & `@` File Autocomplete ---
+
+    def _all_slash_suggestions(self) -> list[SuggestionItem]:
+        seen: set[str] = set()
+        items: list[SuggestionItem] = []
+        for cmd, desc in _BUILTIN_SLASH_COMMANDS:
+            key = cmd.lower()
+            if key not in seen:
+                seen.add(key)
+                items.append(SuggestionItem(value=cmd, label=cmd, description=desc, kind="command"))
+        for spec in self.core_commands():
+            key = spec.name.lower()
+            if key not in seen:
+                seen.add(key)
+                items.append(
+                    SuggestionItem(
+                        value=spec.name,
+                        label=spec.name,
+                        description=spec.description,
+                        kind="command",
+                    )
+                )
+        return items
+
+    def _hide_suggestions(self) -> None:
+        popups = self.query(SuggestionPopup)
+        if popups:
+            popups.first().hide()
+        composers = self.query(Composer)
+        if composers:
+            composers.first().editor.suggestions_open = False
+
+    @on(TextArea.Changed, "#composer-input")
+    def _on_composer_changed(self, event: TextArea.Changed) -> None:
+        self._refresh_suggestions(event.text_area)
+
+    @on(TextArea.SelectionChanged, "#composer-input")
+    def _on_composer_selection_changed(self, event: TextArea.SelectionChanged) -> None:
+        self._refresh_suggestions(event.text_area)
+
+    def _refresh_suggestions(self, editor: TextArea) -> None:
+        popup = self.query_one(SuggestionPopup)
+        text = editor.text
+
+        if not text:
+            self._hide_suggestions()
+            return
+
+        row, col = editor.cursor_location
+
+        # 1. `/` slash-command trigger at the start of a single-line composer
+        if text.startswith("/") and "\n" not in text and " " not in text and row == 0:
+            needle = text.lower()
+            all_cmds = self._all_slash_suggestions()
+            prefix_hits = [it for it in all_cmds if it.value.lower().startswith(needle)]
+            sub_hits = [
+                it
+                for it in all_cmds
+                if needle[1:] in it.value.lower() and it not in prefix_hits
+            ]
+            matches = prefix_hits + sub_hits
+            if matches:
+                popup.show_suggestions(
+                    matches, kind="command", token_start=0, token_end=len(text)
+                )
+                editor.suggestions_open = True  # type: ignore[attr-defined]
+                return
+            self._hide_suggestions()
+            return
+
+        # 2. `@` workspace file trigger on the current line at the cursor
+        lines = text.split("\n")
+        line = lines[row] if 0 <= row < len(lines) else ""
+        before = line[:col]
+        at_idx = before.rfind("@")
+        if at_idx != -1 and (at_idx == 0 or before[at_idx - 1].isspace()):
+            query = before[at_idx + 1 :]
+            if not any(ch.isspace() for ch in query):
+                # Extend token end through any remaining non-whitespace suffix on this token
+                end_col = col
+                while end_col < len(line) and not line[end_col].isspace():
+                    end_col += 1
+                q_low = query.lower()
+                files = self.workspace_files()
+                if not q_low:
+                    matched_files = files[:7]
+                else:
+                    matched_files = [f for f in files if q_low in f.lower()][:7]
+                if matched_files:
+                    file_items = [
+                        SuggestionItem(
+                            value=f,
+                            label=f"@{f}",
+                            description="file",
+                            kind="file",
+                        )
+                        for f in matched_files
+                    ]
+                    line_offset = sum(len(ln) + 1 for ln in lines[:row])
+                    popup.show_suggestions(
+                        file_items,
+                        kind="file",
+                        token_start=line_offset + at_idx,
+                        token_end=line_offset + end_col,
+                    )
+                    editor.suggestions_open = True  # type: ignore[attr-defined]
+                    return
+
+        self._hide_suggestions()
+
+    @on(ComposerKeyNavigation)
+    async def _on_composer_key_nav(self, message: ComposerKeyNavigation) -> None:
+        popup = self.query_one(SuggestionPopup)
+        composer = self.query_one(Composer)
+        if not popup.is_open:
+            composer.editor.suggestions_open = False
+            return
+
+        if message.key == "escape":
+            self._hide_suggestions()
+            return
+        if message.key == "up":
+            popup.move(-1)
+            return
+        if message.key == "down":
+            popup.move(1)
+            return
+
+        selected = popup.selected_item
+        if selected is None:
+            self._hide_suggestions()
+            return
+
+        start, end = popup.token_span
+        kind = popup.trigger_kind
+        self._hide_suggestions()
+
+        if kind == "command":
+            if message.key == "enter":
+                composer.editor.record_history(selected.value)
+                composer.editor.clear()
+                await self.execute_slash_command(selected.value)
+                return
+            # Tab completes the slash command into the editor so the user can add arguments.
+            completed = f"{selected.value} "
+            composer.editor.load_text(completed)
+            composer.editor.move_cursor((0, len(completed)))
+            return
+
+        # `@file` completion replaces the `@prefix` token in-place and keeps focus in composer.
+        current = composer.editor.text
+        replacement = f"@{selected.value} "
+        updated = current[:start] + replacement + current[end:]
+        composer.editor.load_text(updated)
+        new_pos = start + len(replacement)
+        prefix_lines = updated[:new_pos].split("\n")
+        composer.editor.move_cursor((len(prefix_lines) - 1, len(prefix_lines[-1])))
+
     async def on_prompt_submitted(self, message: PromptSubmitted) -> None:
+        self._hide_suggestions()
         await self._submit_user_input(message.text)
 
     async def _dismiss_welcome(self) -> None:
@@ -409,8 +612,14 @@ class AraTuiApp(App[None]):
             await self._start_run(prompt=next_prompt)
 
     async def _apply_actions(self, actions: list[UIAction]) -> None:
-        transcript = self.query_one("#transcript", VerticalScroll)
-        footer = self.query_one(StatusFooter)
+        if not self.is_mounted:
+            return
+        transcripts = self.query("#transcript")
+        footers = self.query(StatusFooter)
+        if not transcripts or not footers:
+            return
+        transcript = cast(VerticalScroll, transcripts.first())
+        footer = footers.first()
 
         for action in actions:
             match action:
@@ -582,6 +791,17 @@ class AraTuiApp(App[None]):
         await self._apply_actions(self.state.clear(keep_pending=True))
 
     async def action_cancel_run(self) -> None:
+        picker = self.query_one(InlinePickerPanel)
+        if picker.is_open:
+            picker.close_picker()
+            self.query_one(Composer).editor.focus()
+            return
+
+        popup = self.query_one(SuggestionPopup)
+        if popup.is_open:
+            self._hide_suggestions()
+            return
+
         if isinstance(self._active_interrupt_card, ApprovalCard) and self.state.pending_interrupts:
             decisions = [
                 InterruptDecision(interrupt_id=intr.id, approved=False, cancelled=True)
@@ -718,6 +938,8 @@ class AraTuiApp(App[None]):
 
         if cmd == "/reload":
             await self._dismiss_welcome()
+            self._cached_files = None
+            self._cached_models = None
             parts_msg: list[str] = []
             reload_fn = getattr(self.transport, "reload_plugins", None)
             if callable(reload_fn):
@@ -772,21 +994,33 @@ class AraTuiApp(App[None]):
 
         if cmd == "/model":
             if not arg:
-                await self._apply_actions(
-                    self.state.add_notice(f"Active model: {self.transport.model_label}")
-                )
+                await self._open_model_picker()
                 return
-            try:
-                new_label = self.transport.set_model(arg)
-            except Exception as exc:
-                await self._apply_actions(
-                    self.state.add_notice(f"Could not switch model: {exc}", level="error")
-                )
+            await self._switch_model(arg)
+            return
+
+        if cmd == "/resume":
+            if not arg:
+                await self._open_resume_picker(all_workspaces=False)
                 return
-            footer = self.query_one(StatusFooter)
-            footer.model_label = new_label
-            footer.context_window = self.transport.context_window
-            await self._apply_actions(self.state.add_notice(f"Switched model to {new_label}"))
+            await self._perform_resume(arg)
+            return
+
+        if cmd == "/sessions":
+            await self._dismiss_welcome()
+            list_fn = getattr(self.transport, "list_sessions", None)
+            sessions = await list_fn(all_workspaces=(arg == "--all"), limit=15) if callable(list_fn) else []
+            if not sessions:
+                await self._apply_actions(self.state.add_notice("No saved sessions found"))
+                return
+            lines = [
+                f"{s.session_id[:8]}  {s.updated_at.astimezone().strftime('%m-%d %H:%M')}  "
+                f"{s.model}  ({s.message_count} msgs)  {s.title or '(untitled)'}"
+                for s in sessions
+            ]
+            await self._apply_actions(
+                self.state.add_notice("Saved sessions (use /resume to load):\n  " + "\n  ".join(lines))
+            )
             return
 
         if cmd == "/mode":
@@ -833,6 +1067,204 @@ class AraTuiApp(App[None]):
             self.state.add_notice(f"Unknown command: {cmd} (try /help)", level="warning")
         )
 
+    # --- Inline Pickers (`/model`, `/resume`) ---
+
+    async def _switch_model(self, model_ref: str) -> None:
+        try:
+            switch_fn = getattr(self.transport, "switch_model", None)
+            if callable(switch_fn):
+                new_label = await switch_fn(model_ref)
+            else:
+                new_label = self.transport.set_model(model_ref)
+        except Exception as exc:
+            await self._apply_actions(
+                self.state.add_notice(f"Could not switch model: {exc}", level="error")
+            )
+            return
+        footer = self.query_one(StatusFooter)
+        footer.model_label = new_label
+        footer.context_window = self.transport.context_window
+        await self._apply_actions(self.state.add_notice(f"Switched model to {new_label}"))
+
+    def _model_choices_to_options(self, choices: list[Any]) -> list[PickerOption]:
+        active = self.transport.model_label
+        options: list[PickerOption] = []
+        for ch in choices:
+            ref = ch.model_ref
+            ctx = f"{ch.context_window // 1000}k" if ch.context_window else ""
+            marker = "active" if ref == active else ch.source
+            detail = " · ".join(bit for bit in (marker, ctx) if bit)
+            options.append(
+                PickerOption(
+                    value=ref,
+                    label=ref,
+                    detail=detail,
+                    search_text=f"{ref} {ch.provider} {ch.source}",
+                )
+            )
+        return options
+
+    async def _open_model_picker(self) -> None:
+        picker = self.query_one(InlinePickerPanel)
+        active = self.transport.model_label
+
+        initial_options: list[PickerOption] = []
+        if self._cached_models is not None:
+            initial_options = self._model_choices_to_options(self._cached_models)
+        elif active:
+            initial_options = [
+                PickerOption(value=active, label=active, detail="active", search_text=active)
+            ]
+
+        discover_fn = getattr(self.transport, "discover_models", None)
+        subtitle = f"current: {active}" if self._cached_models is not None else "discovering signed-in providers…"
+        picker.open_picker(
+            kind="model",
+            title="Select Model",
+            subtitle=subtitle,
+            options=initial_options,
+            placeholder="Filter models (e.g. claude, chatgpt, x, google-ai)…",
+            hint="↑↓ move · enter switch · esc cancel",
+        )
+
+        if self._cached_models is None and callable(discover_fn):
+            if self._model_discovery_task is None or self._model_discovery_task.done():
+                async def _fetch() -> None:
+                    try:
+                        found = await discover_fn()
+                    except Exception:
+                        return
+                    self._cached_models = list(found)
+                    if picker.is_open and picker.kind == "model":
+                        picker.update_options(
+                            self._model_choices_to_options(self._cached_models),
+                            title="Select Model",
+                            subtitle=f"current: {self.transport.model_label} · {len(self._cached_models)} models",
+                        )
+
+                self._model_discovery_task = asyncio.create_task(
+                    _fetch(), name="ara-tui-discover-models"
+                )
+
+    async def _open_resume_picker(self, *, all_workspaces: bool) -> None:
+        self._resume_all_workspaces = all_workspaces
+        list_fn = getattr(self.transport, "list_sessions", None)
+        sessions = (
+            await list_fn(all_workspaces=all_workspaces, limit=40)
+            if callable(list_fn)
+            else []
+        )
+        if not sessions and not all_workspaces and callable(list_fn):
+            # Fall back smoothly if cwd has none but other workspaces do.
+            any_sessions = await list_fn(all_workspaces=True, limit=40)
+            if any_sessions:
+                self._resume_all_workspaces = True
+                sessions = any_sessions
+
+        if not sessions:
+            await self._apply_actions(
+                self.state.add_notice("No saved sessions available to resume")
+            )
+            return
+
+        options: list[PickerOption] = []
+        for s in sessions:
+            ts = s.updated_at.astimezone().strftime("%m-%d %H:%M")
+            ws_bit = f" · {Path(s.workspace_dir).name}" if self._resume_all_workspaces else ""
+            title = s.title or "(untitled)"
+            options.append(
+                PickerOption(
+                    value=s.session_id,
+                    label=f"{s.session_id[:8]}  {title}",
+                    detail=f"{ts} · {s.model} · {s.message_count} msgs{ws_bit}",
+                    search_text=f"{s.session_id} {title} {s.model} {s.workspace_dir}",
+                )
+            )
+
+        scope_label = "all workspaces" if self._resume_all_workspaces else short_project_name(self.workspace_dir)
+        picker = self.query_one(InlinePickerPanel)
+        picker.open_picker(
+            kind="resume",
+            title="Resume Session",
+            subtitle=f"{scope_label} ({len(options)})",
+            options=options,
+            placeholder="Filter sessions by title, model, or ID…",
+            allow_scope_toggle=True,
+            hint="↑↓ move · enter resume · tab toggle workspace · esc cancel",
+        )
+
+    async def _perform_resume(self, session_id: str) -> None:
+        if self._is_busy:
+            self._queued_prompts.clear()
+            self.query_one(Composer).set_queue_count(0)
+            await self._cancel_active_run()
+
+        resume_fn = getattr(self.transport, "resume_session", None)
+        if not callable(resume_fn):
+            await self._apply_actions(
+                self.state.add_notice("Session resume is not supported by this transport", level="warning")
+            )
+            return
+        try:
+            summary, snapshot = await resume_fn(session_id)
+        except Exception as exc:
+            await self._apply_actions(
+                self.state.add_notice(f"Could not resume session: {exc}", level="error")
+            )
+            return
+        await self._apply_resumed_snapshot(summary, snapshot)
+
+    async def _perform_resume_latest(self) -> None:
+        if self._is_busy:
+            self._queued_prompts.clear()
+            self.query_one(Composer).set_queue_count(0)
+            await self._cancel_active_run()
+
+        latest_fn = getattr(self.transport, "resume_latest", None)
+        if not callable(latest_fn):
+            return
+        resumed = await latest_fn(all_workspaces=False)
+        if resumed is None:
+            await self._apply_actions(
+                self.state.add_notice("No prior session in this workspace; starting fresh")
+            )
+            return
+        summary, snapshot = resumed
+        await self._apply_resumed_snapshot(summary, snapshot)
+
+    async def _apply_resumed_snapshot(self, summary: Any, snapshot: Any) -> None:
+        await self._dismiss_welcome()
+        actions = self.state.apply(snapshot)
+        await self._apply_actions(actions)
+        footers = self.query(StatusFooter)
+        if footers:
+            footers.first().model_label = self.transport.model_label
+            footers.first().context_window = self.transport.context_window
+        await self._apply_actions(
+            self.state.add_notice(
+                f"Resumed session {summary.session_id[:8]} ({summary.message_count} msgs · {summary.model})"
+            )
+        )
+        transcript = self.query_one("#transcript", VerticalScroll)
+        transcript.scroll_end(animate=False)
+
+    @on(PickerSelected)
+    async def _on_picker_selected(self, message: PickerSelected) -> None:
+        self.query_one(Composer).editor.focus()
+        if message.kind == "model":
+            await self._switch_model(message.value)
+        elif message.kind == "resume":
+            await self._perform_resume(message.value)
+
+    @on(PickerCancelled)
+    def _on_picker_cancelled(self, _message: PickerCancelled) -> None:
+        self.query_one(Composer).editor.focus()
+
+    @on(PickerToggleScope)
+    async def _on_picker_toggle_scope(self, message: PickerToggleScope) -> None:
+        if message.kind == "resume":
+            await self._open_resume_picker(all_workspaces=not self._resume_all_workspaces)
+
 
 def _iter_workspace_files(root: Path, *, limit: int = 600) -> list[str]:
     ignored = {".git", ".venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache"}
@@ -856,6 +1288,8 @@ def launch_tui(
     url: str | None = None,
     permission_mode: str | None = None,
     initial_prompt: str | None = None,
+    continue_session: bool = False,
+    resume_session: str | None = None,
 ) -> None:
     """Entrypoint invoked by `ara` / `ara tui`."""
     load_dotenv_into_environ()
@@ -890,6 +1324,7 @@ def launch_tui(
             model=selected_model,
             workspace_dir=workspace_dir,
             permission_mode=resolved_mode,
+            enable_persistence=True,
         )
 
     app = AraTuiApp(
@@ -900,5 +1335,7 @@ def launch_tui(
         permission_mode=resolved_mode,
         theme_name=tui_cfg.theme,
         initial_prompt=initial_prompt,
+        continue_session=continue_session,
+        resume_session=resume_session,
     )
     app.run()

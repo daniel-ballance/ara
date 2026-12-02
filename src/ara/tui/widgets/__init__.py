@@ -10,13 +10,27 @@ from ara.tui.widgets.blocks import (
     UserPromptBlock,
     WelcomeBlock,
 )
-from ara.tui.widgets.composer import ActivityBar, Composer, PromptSubmitted
+from ara.tui.widgets.composer import (
+    ActivityBar,
+    Composer,
+    ComposerKeyNavigation,
+    PromptSubmitted,
+)
 from ara.tui.widgets.footer import StatusFooter
 from ara.tui.widgets.interrupts import (
     ApprovalCard,
     ApprovalSubmitted,
     AskUserCard,
     AskUserSubmitted,
+)
+from ara.tui.widgets.pickers import (
+    InlinePickerPanel,
+    PickerCancelled,
+    PickerOption,
+    PickerSelected,
+    PickerToggleScope,
+    SuggestionItem,
+    SuggestionPopup,
 )
 
 __all__ = [
@@ -29,11 +43,19 @@ __all__ = [
     "AskUserSubmitted",
     "AssistantMarkdownBlock",
     "Composer",
+    "ComposerKeyNavigation",
+    "InlinePickerPanel",
     "McpAppBlock",
     "NoticeBlock",
+    "PickerCancelled",
+    "PickerOption",
+    "PickerSelected",
+    "PickerToggleScope",
     "PromptSubmitted",
     "ReasoningBlock",
     "StatusFooter",
+    "SuggestionItem",
+    "SuggestionPopup",
     "ToolCallBlock",
     "UserPromptBlock",
     "WelcomeBlock",

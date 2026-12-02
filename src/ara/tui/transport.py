@@ -10,7 +10,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, Protocol
-from urllib.parse import urljoin
+from urllib.parse import quote, urljoin
 from uuid import uuid4
 
 from ag_ui.core import (
@@ -45,9 +45,12 @@ from ara.core import (
     AraRuntime,
     CommandSpec,
     InterruptDecision,
+    ModelChoice,
     PluginRegistry,
     PluginSummary,
     ReloadResult,
+    SessionStore,
+    SessionSummary,
     StatusChip,
     build_resume_entries,
 )
@@ -115,6 +118,8 @@ class InProcessAGUITransport:
         workspace_dir: Path | None = None,
         permission_mode: PermissionMode = "auto",
         plugins: PluginRegistry | None = None,
+        session_store: SessionStore | None = None,
+        enable_persistence: bool = False,
         enable_workspace: bool = True,
         enable_permissions: bool = True,
         enable_ask_user: bool = True,
@@ -130,6 +135,8 @@ class InProcessAGUITransport:
                 workspace_dir=workspace_dir,
                 permission_mode=permission_mode,
                 plugins=plugins,
+                session_store=session_store,
+                enable_persistence=enable_persistence,
                 enable_workspace=enable_workspace,
                 enable_permissions=enable_permissions,
                 enable_ask_user=enable_ask_user,
@@ -201,6 +208,24 @@ class InProcessAGUITransport:
 
     async def reload_plugins(self) -> ReloadResult:
         return self.runtime.reload_plugins()
+
+    async def list_sessions(
+        self, *, all_workspaces: bool = False, limit: int = 50
+    ) -> list[SessionSummary]:
+        return self.runtime.list_sessions(all_workspaces=all_workspaces, limit=limit)
+
+    async def resume_session(
+        self, session_id: str
+    ) -> tuple[SessionSummary, MessagesSnapshotEvent]:
+        return self.runtime.resume_session(session_id)
+
+    async def resume_latest(
+        self, *, all_workspaces: bool = False
+    ) -> tuple[SessionSummary, MessagesSnapshotEvent] | None:
+        return self.runtime.resume_latest(all_workspaces=all_workspaces)
+
+    async def discover_models(self) -> list[ModelChoice]:
+        return await self.runtime.discover_models()
 
     async def aclose(self) -> None:
         await self.runtime.aclose()
@@ -367,7 +392,77 @@ class HttpAGUITransport:
         return list(self._remote_chips)
 
     def set_model(self, model_ref: str) -> str:
-        raise ValueError("Cannot switch models locally when connected to a remote AG-UI URL.")
+        raise ValueError("Use `switch_model()` for remote AG-UI endpoints.")
+
+    async def switch_model(self, model_ref: str) -> str:
+        body = TypeAdapter(dict[str, str]).dump_json({"model": model_ref}).decode("utf-8")
+        resp = await self._client.post(
+            urljoin(self._base_url, "model"),
+            content=body,
+            headers={"Content-Type": "application/json", **self._headers},
+        )
+        if resp.status_code != 200:
+            raise ValueError(f"Remote model switch failed (HTTP {resp.status_code}): {resp.text}")
+        data = resp.json()
+        if isinstance(data.get("model"), str):
+            self._remote_model = data["model"]
+        ctx_win = data.get("contextWindow")
+        self._remote_context_window = ctx_win if isinstance(ctx_win, int) else None
+        return self.model_label
+
+    async def discover_models(self) -> list[ModelChoice]:
+        try:
+            resp = await self._client.get(urljoin(self._base_url, "models"), headers=self._headers)
+        except Exception:
+            return []
+        if resp.status_code != 200:
+            return []
+        data = resp.json()
+        return [
+            ModelChoice.model_validate(item)
+            for item in (data.get("models") or [])
+            if isinstance(item, dict)
+        ]
+
+    async def list_sessions(
+        self, *, all_workspaces: bool = False, limit: int = 50
+    ) -> list[SessionSummary]:
+        suffix = "sessions?all=true" if all_workspaces else "sessions"
+        resp = await self._client.get(urljoin(self._base_url, suffix), headers=self._headers)
+        if resp.status_code != 200:
+            return []
+        data = resp.json()
+        sessions = [
+            SessionSummary.model_validate(item)
+            for item in (data.get("sessions") or [])
+            if isinstance(item, dict)
+        ]
+        return sessions[:limit]
+
+    async def resume_session(
+        self, session_id: str
+    ) -> tuple[SessionSummary, MessagesSnapshotEvent]:
+        encoded_id = quote(session_id, safe="")
+        resp = await self._client.post(
+            urljoin(self._base_url, f"sessions/{encoded_id}/resume"),
+            headers=self._headers,
+        )
+        if resp.status_code != 200:
+            raise ValueError(f"Remote resume failed (HTTP {resp.status_code}): {resp.text}")
+        data = resp.json()
+        summary = SessionSummary.model_validate(data["summary"])
+        snapshot = MessagesSnapshotEvent.model_validate(data["snapshot"])
+        self._thread_id = summary.session_id
+        self._messages[:] = list(snapshot.messages)
+        return summary, snapshot
+
+    async def resume_latest(
+        self, *, all_workspaces: bool = False
+    ) -> tuple[SessionSummary, MessagesSnapshotEvent] | None:
+        sessions = await self.list_sessions(all_workspaces=all_workspaces, limit=1)
+        if not sessions:
+            return None
+        return await self.resume_session(sessions[0].session_id)
 
     def reset(self) -> None:
         self._messages.clear()

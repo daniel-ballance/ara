@@ -25,6 +25,14 @@ class PromptSubmitted(Message):
         self.text = text
 
 
+class ComposerKeyNavigation(Message):
+    """Posted when the autocomplete popup is open and the user presses navigation/accept keys."""
+
+    def __init__(self, key: Literal["up", "down", "tab", "enter", "escape"]) -> None:
+        super().__init__()
+        self.key = key
+
+
 class ActivityBar(Horizontal):
     """1-row status strip directly above the composer: spinner/elapsed left, `↓ latest` right."""
 
@@ -91,6 +99,7 @@ class PromptTextArea(TextArea):
         self._history: list[str] = []
         self._history_index: int | None = None
         self._draft: str = ""
+        self.suggestions_open: bool = False
 
     def record_history(self, text: str) -> None:
         stripped = text.strip()
@@ -102,6 +111,12 @@ class PromptTextArea(TextArea):
         self._draft = ""
 
     async def _on_key(self, event: events.Key) -> None:
+        if self.suggestions_open and event.key in ("up", "down", "tab", "enter", "escape"):
+            event.prevent_default()
+            event.stop()
+            self.post_message(ComposerKeyNavigation(event.key))  # type: ignore[arg-type]
+            return
+
         if event.key == "enter":
             event.prevent_default()
             event.stop()

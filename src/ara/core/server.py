@@ -8,6 +8,7 @@ commands, hot-reload plugins, and render A2UI surfaces and status chips.
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,10 @@ class CommandRequest(BaseModel):
     command: str
 
 
+class ModelSwitchRequest(BaseModel):
+    model: str
+
+
 def create_agui_app(runtime: AraRuntime) -> Starlette:
     """Create a Starlette ASGI app serving `runtime` over AG-UI 1.0 SSE."""
 
@@ -33,12 +38,61 @@ def create_agui_app(runtime: AraRuntime) -> Starlette:
         return JSONResponse(
             {
                 "status": "ok",
+                "threadId": runtime.thread_id,
                 "model": runtime.model_label,
                 "contextWindow": runtime.context_window,
                 "permissionMode": runtime.permission_mode,
                 "plugins": [p.model_dump(mode="json") for p in runtime.describe_plugins()],
                 "commands": [c.model_dump(mode="json") for c in runtime.list_commands()],
                 "statusChips": [c.model_dump(mode="json") for c in runtime.status_chips()],
+            }
+        )
+
+    async def list_sessions_endpoint(request: Request) -> JSONResponse:
+        all_ws = request.query_params.get("all", "").lower() in ("1", "true", "yes")
+        sessions = runtime.list_sessions(all_workspaces=all_ws)
+        return JSONResponse(
+            {"sessions": [s.model_dump(mode="json") for s in sessions]}
+        )
+
+    async def resume_session_endpoint(request: Request) -> JSONResponse:
+        session_id = request.path_params["session_id"]
+        try:
+            summary, snapshot = runtime.resume_session(session_id)
+        except FileNotFoundError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=404)
+        except ValueError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
+        return JSONResponse(
+            {
+                "summary": summary.model_dump(mode="json"),
+                "snapshot": snapshot.model_dump(mode="json", by_alias=True),
+            }
+        )
+
+    async def list_models_endpoint(_request: Request) -> JSONResponse:
+        models = await runtime.discover_models()
+        return JSONResponse(
+            {
+                "active": runtime.model_label,
+                "models": [m.model_dump(mode="json") for m in models],
+            }
+        )
+
+    async def switch_model_endpoint(request: Request) -> JSONResponse:
+        raw = await request.body()
+        try:
+            req = ModelSwitchRequest.model_validate_json(raw)
+        except ValidationError as exc:
+            return JSONResponse({"detail": exc.errors()}, status_code=422)
+        try:
+            label = runtime.set_model(req.model)
+        except Exception as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
+        return JSONResponse(
+            {
+                "model": label,
+                "contextWindow": runtime.context_window,
             }
         )
 
@@ -92,13 +146,25 @@ def create_agui_app(runtime: AraRuntime) -> Starlette:
             }
         )
 
+    @asynccontextmanager
+    async def _lifespan(_app: Starlette) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            await runtime.aclose()
+
     return Starlette(
+        lifespan=_lifespan,
         routes=[
             Route("/health", health, methods=["GET"]),
             Route("/ag-ui", agui_run, methods=["POST"]),
             Route("/commands", run_command, methods=["POST"]),
             Route("/reload", reload_plugins, methods=["POST"]),
-        ]
+            Route("/sessions", list_sessions_endpoint, methods=["GET"]),
+            Route("/sessions/{session_id}/resume", resume_session_endpoint, methods=["POST"]),
+            Route("/models", list_models_endpoint, methods=["GET"]),
+            Route("/model", switch_model_endpoint, methods=["POST"]),
+        ],
     )
 
 
@@ -140,6 +206,7 @@ def serve_agui(
         model=selected_model,
         workspace_dir=Path.cwd().resolve(),
         permission_mode=cast(PermissionMode, raw_mode),
+        enable_persistence=True,
     )
     app = create_agui_app(runtime)
     uvicorn.run(app, host=host, port=port)

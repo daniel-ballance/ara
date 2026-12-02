@@ -229,6 +229,7 @@ class AraSettings(_AraBaseSettings):
     agent: str = "ara"
     model: str | None = None
     config_dir: Path | None = None
+    trust_project_mcp: bool = False
     xdg_config_home: Path | None = Field(default=None, validation_alias="XDG_CONFIG_HOME")
     chatgpt: ChatGPTProviderSettings = Field(default_factory=ChatGPTProviderSettings)
     x: XProviderSettings = Field(default_factory=XProviderSettings)

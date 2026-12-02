@@ -287,7 +287,10 @@ class PingPlugin(AraPlugin):
 
             # Regular prompt runs through POST /ag-ui SSE!
             await app._submit_user_input("Say hi")
-            await pilot.pause(0.15)
+            for _ in range(40):
+                if app.state.last_assistant_text == "Hello over AG-UI HTTP!":
+                    break
+                await pilot.pause(0.05)
             assert app.state.last_assistant_text == "Hello over AG-UI HTTP!"
 
         await client.aclose()

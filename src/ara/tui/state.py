@@ -15,8 +15,10 @@ from uuid import uuid4
 from ag_ui.core import (
     ActivityDeltaEvent,
     ActivitySnapshotEvent,
+    AssistantMessage,
     BaseEvent,
     CustomEvent,
+    MessagesSnapshotEvent,
     ReasoningEndEvent,
     ReasoningMessageChunkEvent,
     ReasoningMessageContentEvent,
@@ -40,6 +42,8 @@ from ag_ui.core import (
     ToolCallEndEvent,
     ToolCallResultEvent,
     ToolCallStartEvent,
+    ToolMessage,
+    UserMessage,
 )
 
 from ara.core import ASK_USER_EVENT_NAME, NOTICE_EVENT_NAME, STATUS_ACTIVITY_TYPE, StatusChip
@@ -258,12 +262,50 @@ class TranscriptState:
                     level="error",
                 )
 
+            # --- Message snapshots (session resume / full state sync) ---
+            case MessagesSnapshotEvent():
+                return self._apply_messages_snapshot(event)
+
             # --- Custom events (AskUser bridge) ---
             case CustomEvent():
                 return self._handle_custom_event(event)
 
             case _:
                 return []
+
+    def _apply_messages_snapshot(self, event: MessagesSnapshotEvent) -> list[UIAction]:
+        """Replace transcript items with a full AG-UI 1.0 `MessagesSnapshotEvent`."""
+        actions = self.clear(keep_pending=False)
+        for msg in event.messages:
+            if isinstance(msg, UserMessage):
+                content = msg.content if isinstance(msg.content, str) else str(msg.content)
+                if content:
+                    actions.append(self._append(UserPromptItem(id=msg.id, text=content)))
+            elif isinstance(msg, AssistantMessage):
+                for call in msg.tool_calls or ():
+                    tool_item = ToolCallItem(
+                        id=call.id,
+                        name=call.function.name,
+                        args_raw=call.function.arguments,
+                        args_complete=True,
+                        parent_message_id=msg.id,
+                    )
+                    actions.append(self._append(tool_item))
+                if msg.content:
+                    actions.append(
+                        self._append(
+                            AssistantMessageItem(id=msg.id, text=str(msg.content), done=True)
+                        )
+                    )
+            elif isinstance(msg, ToolMessage):
+                existing = self._by_id.get(msg.tool_call_id)
+                if isinstance(existing, ToolCallItem):
+                    existing.result = str(msg.content)
+                    existing.status = "error" if _looks_like_tool_error(existing.result) else "done"
+                    actions.append(
+                        UpdateItemAction(item_id=existing.id, item=existing, done=True, render_body=True)
+                    )
+        return actions
 
     def _append(self, item: TranscriptItem) -> AppendItemAction:
         self.items.append(item)

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -22,6 +22,7 @@ from ag_ui.core import (
     ActivitySnapshotEvent,
     BaseEvent,
     CustomEvent,
+    MessagesSnapshotEvent,
     ResumeEntry,
     RunAgentInput,
     RunErrorEvent,
@@ -46,10 +47,12 @@ from pydantic_ai_harness.permissions import PermissionMode, Permissions
 
 from ara.providers import (
     PROVIDER_SETTINGS_FAMILY,
+    discover_provider_models,
     is_ara_model,
     lookup_context_window,
     parse_provider_model,
     resolve_model,
+    signed_in_providers,
 )
 from ara.core.a2ui import (
     STATUS_ACTIVITY_TYPE,
@@ -58,9 +61,75 @@ from ara.core.a2ui import (
     StatusChip,
 )
 from ara.core.plugins import CommandSpec, PluginRegistry, PluginSummary, ReloadResult
+from ara.core.sessions import SessionStore, SessionSummary, messages_to_agui_snapshot
+lazy from ara.core.mcp_plugin import (
+    AraMCPPlugin,
+    MCPServerConfig,
+    has_untrusted_project_mcp,
+    load_mcp_server_configs,
+)
 
 ASK_USER_EVENT_NAME = "ara.ask_user"
 NOTICE_EVENT_NAME = "ara.notice"
+
+
+class ModelChoice(BaseModel):
+    """One selectable model entry surfaced by `/model` and `GET /models`."""
+
+    model_ref: str
+    provider: str
+    source: str = "subscription"
+    context_window: int | None = None
+
+
+_API_KEY_MODEL_SUGGESTIONS: tuple[tuple[str, str], ...] = (
+    ("anthropic:claude-opus-5-5", "anthropic"),
+    ("anthropic:claude-sonnet-5-5", "anthropic"),
+    ("openai:gpt-6.2-sol", "openai"),
+    ("openai:gpt-6.2-astra", "openai"),
+    ("google:gemini-4-neon", "google"),
+)
+
+
+async def discover_available_models(
+    *,
+    active_model: str | None = None,
+    include_api_suggestions: bool = True,
+) -> list[ModelChoice]:
+    """Discover selectable models across signed-in subscription providers (+ API-key defaults)."""
+    choices: list[ModelChoice] = []
+    seen: set[str] = set()
+
+    def _add(ref: str, provider: str, source: str) -> None:
+        if not ref or ref in seen:
+            return
+        seen.add(ref)
+        choices.append(
+            ModelChoice(
+                model_ref=ref,
+                provider=provider,
+                source=source,
+                context_window=_resolve_context_window(None, ref),
+            )
+        )
+
+    if active_model and ":" in active_model and not active_model.startswith("remote:"):
+        prov = active_model.partition(":")[0].partition("@")[0]
+        _add(active_model, prov, "active")
+
+    for prefix in signed_in_providers():
+        try:
+            refs = await discover_provider_models(prefix)
+        except Exception:
+            refs = []
+        for ref in refs:
+            _add(ref, prefix, "subscription")
+
+    if include_api_suggestions:
+        for ref, prov in _API_KEY_MODEL_SUGGESTIONS:
+            _add(ref, prov, "api-key")
+
+    return choices
 
 
 class InterruptDecision(BaseModel):
@@ -216,6 +285,9 @@ class AraRuntime:
         workspace_dir: Path | None = None,
         permission_mode: PermissionMode = "auto",
         plugins: PluginRegistry | None = None,
+        mcp_servers: Sequence[MCPServerConfig] | None = None,
+        session_store: SessionStore | None = None,
+        enable_persistence: bool = False,
         enable_workspace: bool = True,
         enable_permissions: bool = True,
         enable_ask_user: bool = True,
@@ -231,13 +303,35 @@ class AraRuntime:
         self._enable_a2ui = enable_a2ui
         self._thread_id = thread_id or str(uuid4())
         self.message_history: list[ModelMessage] = []
-
-        self.plugins = (
-            plugins
-            if plugins is not None
-            else PluginRegistry.for_workspace(self.workspace_dir)
+        self._session_store: SessionStore | None = (
+            session_store
+            if session_store is not None
+            else (SessionStore() if enable_persistence else None)
         )
+        self._event_listeners: list[Callable[[BaseEvent], Any]] = []
+        self._wakeup_listeners: list[Callable[[str], Any]] = []
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._run_lock = asyncio.Lock()
+
+        if plugins is not None:
+            self.plugins = plugins
+        else:
+            if mcp_servers is not None:
+                resolved_mcp = list(mcp_servers)
+                untrusted = False
+            else:
+                resolved_mcp = load_mcp_server_configs(self.workspace_dir)
+                untrusted = has_untrusted_project_mcp(self.workspace_dir)
+            builtins = (
+                [AraMCPPlugin(resolved_mcp, untrusted_project_file=untrusted)]
+                if (resolved_mcp or untrusted)
+                else []
+            )
+            self.plugins = PluginRegistry.for_workspace(
+                self.workspace_dir, builtins=builtins
+            )
         self.plugins.reload()
+        self._attach_plugins()
 
         self._model_override: Model | None = None
         self._model_label: str = "default"
@@ -249,6 +343,51 @@ class AraRuntime:
         self._pending_ask_futures: dict[str, asyncio.Future[AskUserResponse]] = {}
         self._permissions_cap = Permissions(mode=permission_mode) if enable_permissions else None
         self._a2ui_cap = A2UICapability() if enable_a2ui else None
+
+    def _spawn_bg_task(self, coro: Any) -> None:
+        task = asyncio.get_running_loop().create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    def _attach_plugins(self) -> None:
+        for plugin in self.plugins.plugins:
+            on_attach = getattr(plugin, "on_attach", None)
+            if callable(on_attach):
+                on_attach(self)
+
+    def add_event_listener(self, callback: Callable[[BaseEvent], Any]) -> None:
+        """Subscribe to background AG-UI events published outside an active turn."""
+        if callback not in self._event_listeners:
+            self._event_listeners.append(callback)
+
+    def add_wakeup_listener(self, callback: Callable[[str], Any]) -> None:
+        """Subscribe to prompt wakeups (e.g., from background MCP push events)."""
+        if callback not in self._wakeup_listeners:
+            self._wakeup_listeners.append(callback)
+
+    def publish_event(self, event: BaseEvent) -> None:
+        """Emit an AG-UI event either into the active turn queue or to background listeners."""
+        active_q = self._active_queue
+        if active_q is not None:
+            active_q.put_nowait(event)
+            return
+        for cb in list(self._event_listeners):
+            try:
+                res = cb(event)
+                if inspect.isawaitable(res):
+                    self._spawn_bg_task(res)
+            except Exception:
+                pass
+
+    def trigger_wakeup(self, prompt: str) -> None:
+        """Deliver a background wakeup prompt to connected interfaces."""
+        for cb in list(self._wakeup_listeners):
+            try:
+                res = cb(prompt)
+                if inspect.isawaitable(res):
+                    self._spawn_bg_task(res)
+            except Exception:
+                pass
 
     @property
     def thread_id(self) -> str:
@@ -299,7 +438,77 @@ class AraRuntime:
 
     def reload_plugins(self) -> ReloadResult:
         """Hot-reload `.ara/plugins/*.py` and `.ara/prompts/*.md` in place."""
-        return self.plugins.reload()
+        result = self.plugins.reload()
+        self._attach_plugins()
+        return result
+
+    @property
+    def session_store(self) -> SessionStore | None:
+        return self._session_store
+
+    def save_session(self, *, messages: Sequence[ModelMessage] | None = None, thread_id: str | None = None) -> SessionSummary | None:
+        """Persist current conversation history when persistence is enabled."""
+        if self._session_store is None:
+            return None
+        hist = list(self.message_history if messages is None else messages)
+        if not hist:
+            return None
+        return self._session_store.save(
+            session_id=thread_id or self._thread_id,
+            workspace_dir=self.workspace_dir,
+            agent_name=self._agent.name or "ara",
+            model=self._model_label,
+            messages=hist,
+        )
+
+    def list_sessions(
+        self, *, all_workspaces: bool = False, limit: int = 50
+    ) -> list[SessionSummary]:
+        """List persisted sessions newest-first."""
+        store = self._session_store or SessionStore()
+        return store.list(
+            workspace_dir=None if all_workspaces else self.workspace_dir,
+            limit=limit,
+        )
+
+    def snapshot_event(self) -> MessagesSnapshotEvent:
+        """Build an AG-UI 1.0 `MessagesSnapshotEvent` for the current history."""
+        return messages_to_agui_snapshot(self.message_history)
+
+    def resume_session(
+        self, session_id: str, *, restore_model: bool = True
+    ) -> tuple[SessionSummary, MessagesSnapshotEvent]:
+        """Load a persisted session by ID (or prefix) into this runtime."""
+        store = self._session_store or SessionStore()
+        summary, messages = store.load(session_id)
+        self._thread_id = summary.session_id
+        self.message_history = messages
+        if (
+            restore_model
+            and summary.model
+            and ":" in summary.model
+            and not summary.model.startswith(("function:", "test:", "remote:"))
+        ):
+            try:
+                self.set_model(summary.model)
+            except Exception:
+                # Keep current model if saved model's provider/extra isn't available now.
+                pass
+        return summary, messages_to_agui_snapshot(messages)
+
+    def resume_latest(
+        self, *, all_workspaces: bool = False, restore_model: bool = True
+    ) -> tuple[SessionSummary, MessagesSnapshotEvent] | None:
+        """Load the most recent session for this workspace (used by `ara -c`)."""
+        store = self._session_store or SessionStore()
+        latest = store.latest(workspace_dir=None if all_workspaces else self.workspace_dir)
+        if latest is None:
+            return None
+        return self.resume_session(latest.session_id, restore_model=restore_model)
+
+    async def discover_models(self) -> list[ModelChoice]:
+        """Discover selectable models for `/model` pickers and `GET /models`."""
+        return await discover_available_models(active_model=self._model_label)
 
     def status_chips(self) -> list[StatusChip]:
         return self.plugins.status_chips()
@@ -357,6 +566,8 @@ class AraRuntime:
         fut.set_result(AskUserResponse(answers=response_answers))
 
     async def _answer_ask_user(self, request: AskUserRequest) -> AskUserResponse:
+        if not self._enable_ask_user:
+            return AskUserResponse(cancelled=True)
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[AskUserResponse] = loop.create_future()
         self._pending_ask_futures[request.id] = fut
@@ -376,13 +587,12 @@ class AraRuntime:
                 for q in request.questions
             ],
         )
-        if self._active_queue is not None:
-            await self._active_queue.put(
-                CustomEvent(
-                    name=ASK_USER_EVENT_NAME,
-                    value=prompt.model_dump(mode="json"),
-                )
+        self.publish_event(
+            CustomEvent(
+                name=ASK_USER_EVENT_NAME,
+                value=prompt.model_dump(mode="json"),
             )
+        )
         try:
             return await fut
         finally:
@@ -432,103 +642,127 @@ class AraRuntime:
         run_input: RunAgentInput | None = None,
     ) -> AsyncIterator[BaseEvent]:
         """Run one turn through `AraAGUIAdapter` and yield AG-UI 1.0 `BaseEvent`s."""
-        run_id = run_input.run_id if run_input is not None else str(uuid4())
-        thread_id = run_input.thread_id if run_input is not None else self._thread_id
-        token = CancellationToken()
-        self._active_token = token
+        async with self._run_lock:
+            run_id = run_input.run_id if run_input is not None else str(uuid4())
+            thread_id = run_input.thread_id if run_input is not None else self._thread_id
+            token = CancellationToken()
+            queue: asyncio.Queue[BaseEvent | None] = asyncio.Queue()
+            self._active_token = token
+            self._active_queue = queue
 
-        queue: asyncio.Queue[BaseEvent | None] = asyncio.Queue()
-        self._active_queue = queue
-
-        if run_input is None:
-            input_messages = (
-                [UserMessage(id=f"user-{uuid4().hex[:10]}", role="user", content=prompt)]
-                if prompt is not None
-                else []
-            )
-            effective_input = RunAgentInput(
-                thread_id=thread_id,
-                run_id=run_id,
-                protocol_version="1.0",
-                state={},
-                messages=input_messages,
-                tools=[],
-                context=[],
-                forwarded_props={},
-                resume=build_resume_entries(resume) if resume else None,
-            )
-            history_arg: Sequence[ModelMessage] | None = self.message_history
-        else:
-            effective_input = run_input
-            # Stateless HTTP callers supply full `run_input.messages` directly.
-            history_arg = None
-
-        adapter = AraAGUIAdapter(
-            agent=self._agent,
-            run_input=effective_input,
-            include_usage=True,
-            ag_ui_version="1.0",
-        )
-        capabilities = self.runtime_capabilities()
-        workspace = LocalWorkspaceBackend(self.workspace_dir) if self._enable_workspace else None
-
-        def _on_complete(result: Any) -> None:
             if run_input is None:
-                self.message_history = list(result.all_messages())
-
-        def _on_cancel(cancelled: RunCancelled) -> None:
-            if run_input is None:
-                self.message_history = list(cancelled.all_messages())
-
-        async def _producer() -> None:
-            try:
-                async for agui_event in adapter.run_stream(
-                    output_type=[str, DeferredToolRequests],
-                    message_history=history_arg,
-                    conversation_id=thread_id,
-                    model=self._model_override,
-                    cancellation_token=token,
-                    capabilities=capabilities or None,
-                    workspace=workspace,
-                    on_complete=_on_complete,
-                    on_cancel=_on_cancel,
-                ):
-                    await queue.put(agui_event)
-                if self.status_chips():
-                    await queue.put(self.status_snapshot_event())
-            except asyncio.CancelledError:
-                await queue.put(
-                    RunFinishedEvent(
-                        thread_id=thread_id,
-                        run_id=run_id,
-                        outcome=RunFinishedCancelledOutcome(),
-                    )
+                input_messages = (
+                    [UserMessage(id=f"user-{uuid4().hex[:10]}", role="user", content=prompt)]
+                    if prompt is not None
+                    else []
                 )
-            except Exception as exc:
-                await queue.put(RunErrorEvent(message=str(exc)))
-            finally:
-                await queue.put(None)
+                effective_input = RunAgentInput(
+                    thread_id=thread_id,
+                    run_id=run_id,
+                    protocol_version="1.0",
+                    state={},
+                    messages=input_messages,
+                    tools=[],
+                    context=[],
+                    forwarded_props={},
+                    resume=build_resume_entries(resume) if resume else None,
+                )
+                history_arg: Sequence[ModelMessage] | None = self.message_history
+            else:
+                effective_input = run_input
+                # Stateless HTTP callers supply full `run_input.messages` directly.
+                history_arg = None
 
-        producer_task = asyncio.create_task(_producer(), name=f"ara-core-run-{run_id[:8]}")
-        try:
-            while True:
-                item = await queue.get()
-                if item is None:
-                    break
-                yield item
-        finally:
-            if not producer_task.done():
-                token.cancel()
-                producer_task.cancel()
+            adapter = AraAGUIAdapter(
+                agent=self._agent,
+                run_input=effective_input,
+                include_usage=True,
+                ag_ui_version="1.0",
+            )
+            capabilities = self.runtime_capabilities()
+            workspace = LocalWorkspaceBackend(self.workspace_dir) if self._enable_workspace else None
+
+            def _on_complete(result: Any) -> None:
+                msgs = list(result.all_messages())
+                if run_input is None and self._thread_id == thread_id:
+                    self.message_history = msgs
+                    self.save_session(messages=msgs, thread_id=thread_id)
+                elif run_input is not None:
+                    self.save_session(messages=msgs, thread_id=thread_id)
+
+            def _on_cancel(cancelled: RunCancelled) -> None:
+                msgs = list(cancelled.all_messages())
+                if run_input is None and self._thread_id == thread_id:
+                    self.message_history = msgs
+                    self.save_session(messages=msgs, thread_id=thread_id)
+                elif run_input is not None:
+                    self.save_session(messages=msgs, thread_id=thread_id)
+
+            async def _producer() -> None:
+                try:
+                    async for agui_event in adapter.run_stream(
+                        output_type=[str, DeferredToolRequests],
+                        message_history=history_arg,
+                        conversation_id=thread_id,
+                        model=self._model_override,
+                        cancellation_token=token,
+                        capabilities=capabilities or None,
+                        workspace=workspace,
+                        on_complete=_on_complete,
+                        on_cancel=_on_cancel,
+                    ):
+                        await queue.put(agui_event)
+                    if self.status_chips():
+                        await queue.put(self.status_snapshot_event())
+                except asyncio.CancelledError:
+                    await queue.put(
+                        RunFinishedEvent(
+                            thread_id=thread_id,
+                            run_id=run_id,
+                            outcome=RunFinishedCancelledOutcome(),
+                        )
+                    )
+                except Exception as exc:
+                    await queue.put(RunErrorEvent(message=str(exc)))
+                finally:
+                    # Detach active queue BEFORE sending sentinel so concurrent
+                    # background `publish_event()` calls route to background listeners
+                    # instead of landing behind the `None` sentinel.
+                    if self._active_queue is queue:
+                        self._active_queue = None
+                    await queue.put(None)
+
+            producer_task = asyncio.create_task(_producer(), name=f"ara-core-run-{run_id[:8]}")
             try:
-                await producer_task
-            except asyncio.CancelledError:
-                pass
-            self._active_token = None
-            self._active_queue = None
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        break
+                    yield item
+            finally:
+                if not producer_task.done():
+                    token.cancel()
+                    producer_task.cancel()
+                try:
+                    await producer_task
+                except asyncio.CancelledError:
+                    pass
+                if self._active_token is token:
+                    self._active_token = None
+                if self._active_queue is queue:
+                    self._active_queue = None
 
     async def aclose(self) -> None:
         self.cancel()
+        for plugin in self.plugins.plugins:
+            close_fn = getattr(plugin, "aclose", None)
+            if callable(close_fn):
+                try:
+                    res = close_fn()
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception:
+                    pass
 
 
 def _resolve_context_window(model: Model | None, model_ref: str) -> int | None:

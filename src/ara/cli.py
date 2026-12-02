@@ -2,19 +2,22 @@
 
 Examples:
     uv run ara                                  # launch Ara's Textual AG-UI TUI
-    uv run ara -a py                            # launch src/ara/agents/py.yaml
-    uv run ara -m chatgpt:gpt-6.2-sol           # override model (or x:, claude:, google-ai:, anthropic:, etc.)
-    uv run ara -p "Explain this repo"           # launch TUI with an initial prompt
-    uv run ara --url http://127.0.0.1:8000/ag-ui # attach TUI to a running `ara serve` server
+    uv run ara -c                               # continue the most recent session in this workspace
+    uv run ara --resume <id>                    # resume a specific saved session (prefix OK)
+    uv run ara -a py -m chatgpt:gpt-6.2-sol     # pick agent & model
+    uv run ara run "Explain this repo"          # headless non-interactive run (UI-free stdout)
+    uv run ara run "Summarize" --json           # stream raw AG-UI 1.0 NDJSON events to stdout
     uv run ara serve --port 8000                # serve ara-core over AG-UI 1.0 HTTP SSE
+    uv run ara sessions                         # list persisted sessions
     uv run ara list                             # list available YAML agent specs
-    uv run ara providers                        # show Ara's subscription providers & auth status
-    uv run ara login chatgpt                    # sign in to a subscription provider (chatgpt, x, claude, google-ai)
+    uv run ara providers [--models]             # show subscription providers & auth status
+    uv run ara login chatgpt                    # sign in to a subscription provider
 """
 
 from __future__ import annotations
 
 import asyncio
+import sys
 from pathlib import Path
 from typing import Annotated
 
@@ -22,7 +25,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-# PEP 810 (Python 3.15): keep `uv run ara --help`, `list`, and `providers`
+# PEP 810 (Python 3.15): keep `uv run ara --help`, `list`, `sessions`, and `providers`
 # instant by deferring heavy PyYAML / Textual / Pydantic AI imports until needed.
 lazy import yaml
 
@@ -31,7 +34,7 @@ AGENTS_DIR = Path(__file__).parent / "agents"
 console = Console()
 
 app = typer.Typer(
-    help="Launch Ara's Textual AG-UI TUI, serve ara-core over AG-UI 1.0, or manage subscription providers.",
+    help="Launch Ara's Textual AG-UI TUI, run headlessly, serve ara-core over AG-UI 1.0, or manage providers.",
     no_args_is_help=False,
 )
 
@@ -43,6 +46,8 @@ def _start_tui(
     url: str | None,
     permission_mode: str | None,
     prompt: str | None,
+    continue_session: bool,
+    resume: str | None,
 ) -> None:
     from ara.tui.app import launch_tui
 
@@ -53,6 +58,8 @@ def _start_tui(
             url=url,
             permission_mode=permission_mode,
             initial_prompt=prompt,
+            continue_session=continue_session,
+            resume_session=resume,
         )
     except (FileNotFoundError, ValueError) as exc:
         console.print(f"[bold red]{exc}[/bold red]")
@@ -100,6 +107,21 @@ def launch(
             help="Optional initial prompt submitted immediately when the TUI opens.",
         ),
     ] = None,
+    continue_session: Annotated[
+        bool,
+        typer.Option(
+            "-c",
+            "--continue",
+            help="Resume the most recent persisted session for this workspace.",
+        ),
+    ] = False,
+    resume: Annotated[
+        str | None,
+        typer.Option(
+            "--resume",
+            help="Resume a persisted session by ID (or prefix).",
+        ),
+    ] = None,
 ) -> None:
     """Launch Ara's Pi-inspired Textual TUI powered by `ara-core` and AG-UI 1.0."""
     if ctx.invoked_subcommand is not None:
@@ -111,6 +133,8 @@ def launch(
         url=url,
         permission_mode=permission_mode,
         prompt=prompt,
+        continue_session=continue_session,
+        resume=resume,
     )
 
 
@@ -154,6 +178,21 @@ def run_tui(
             help="Optional initial prompt submitted immediately when the TUI opens.",
         ),
     ] = None,
+    continue_session: Annotated[
+        bool,
+        typer.Option(
+            "-c",
+            "--continue",
+            help="Resume the most recent persisted session for this workspace.",
+        ),
+    ] = False,
+    resume: Annotated[
+        str | None,
+        typer.Option(
+            "--resume",
+            help="Resume a persisted session by ID (or prefix).",
+        ),
+    ] = None,
 ) -> None:
     """Alias for launching Ara's Textual AG-UI TUI."""
     _start_tui(
@@ -162,7 +201,97 @@ def run_tui(
         url=url,
         permission_mode=permission_mode,
         prompt=prompt,
+        continue_session=continue_session,
+        resume=resume,
     )
+
+
+@app.command("run")
+def run_prompt(
+    prompt: Annotated[
+        str | None,
+        typer.Argument(
+            help="Prompt to execute headlessly (reads from stdin when omitted or '-').",
+        ),
+    ] = None,
+    agent: Annotated[
+        str | None,
+        typer.Option(
+            "-a",
+            "--agent",
+            help="Agent YAML name in src/ara/agents/ (defaults to ARA_AGENT / 'ara').",
+        ),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option(
+            "-m",
+            "--model",
+            help="Override model as `<provider:model>`.",
+        ),
+    ] = None,
+    permission_mode: Annotated[
+        str | None,
+        typer.Option(
+            "--permission-mode",
+            help="Tool permission mode: 'full', 'auto' (default), or 'read-only'.",
+        ),
+    ] = None,
+    continue_session: Annotated[
+        bool,
+        typer.Option(
+            "-c",
+            "--continue",
+            help="Continue the most recent persisted session for this workspace.",
+        ),
+    ] = False,
+    resume: Annotated[
+        str | None,
+        typer.Option(
+            "--resume",
+            help="Resume a persisted session by ID (or prefix).",
+        ),
+    ] = None,
+    json_events: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Emit raw AG-UI 1.0 events as NDJSON to stdout instead of plain text.",
+        ),
+    ] = False,
+) -> None:
+    """Run one prompt headlessly via `ara-core` (no TUI; pipe-friendly stdout)."""
+    err_console = Console(stderr=True)
+    resolved_prompt = prompt
+    if resolved_prompt is None or resolved_prompt == "-":
+        if not sys.stdin.isatty():
+            resolved_prompt = sys.stdin.read().strip()
+        else:
+            resolved_prompt = ""
+    if not resolved_prompt:
+        err_console.print("[bold red]Provide a prompt argument or pipe text via stdin.[/bold red]")
+        raise typer.Exit(code=1)
+
+    from ara.core.headless import run_headless
+
+    try:
+        code = asyncio.run(
+            run_headless(
+                resolved_prompt,
+                agent_name=agent,
+                model_override=model,
+                permission_mode=permission_mode,
+                continue_session=continue_session,
+                resume_session=resume,
+                json_events=json_events,
+            )
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        err_console.print(f"[bold red]{exc}[/bold red]")
+        raise typer.Exit(code=1) from None
+
+    if code != 0:
+        raise typer.Exit(code=code)
 
 
 @app.command("serve")
@@ -219,6 +348,54 @@ def serve_core(
     except (FileNotFoundError, ValueError) as exc:
         console.print(f"[bold red]{exc}[/bold red]")
         raise typer.Exit(code=1) from None
+
+
+@app.command("sessions")
+def list_saved_sessions(
+    all_workspaces: Annotated[
+        bool,
+        typer.Option("--all", help="Show sessions across all workspaces, not just cwd."),
+    ] = False,
+    limit: Annotated[
+        int,
+        typer.Option("--limit", "-n", help="Maximum number of sessions to show."),
+    ] = 20,
+) -> None:
+    """List persisted Ara sessions (use `ara -c` or `ara --resume <id>` to continue)."""
+    from ara.core.sessions import SessionStore
+
+    store = SessionStore()
+    sessions = store.list(
+        workspace_dir=None if all_workspaces else Path.cwd().resolve(),
+        limit=limit,
+    )
+    if not sessions:
+        scope = "any workspace" if all_workspaces else str(Path.cwd().resolve())
+        console.print(f"[dim]No saved sessions found for {scope}.[/dim]")
+        return
+
+    table = Table(title="Saved Ara Sessions")
+    table.add_column("ID", style="bold cyan", no_wrap=True)
+    table.add_column("Updated", style="dim", no_wrap=True)
+    table.add_column("Model", style="magenta")
+    table.add_column("Msgs", justify="right")
+    table.add_column("Title")
+    if all_workspaces:
+        table.add_column("Workspace", style="dim")
+
+    for s in sessions:
+        row = [
+            s.session_id[:8],
+            s.updated_at.astimezone().strftime("%Y-%m-%d %H:%M"),
+            s.model,
+            str(s.message_count),
+            s.title or "(untitled)",
+        ]
+        if all_workspaces:
+            row.append(Path(s.workspace_dir).name or s.workspace_dir)
+        table.add_row(*row)
+
+    console.print(table)
 
 
 @app.command("list")
