@@ -96,9 +96,12 @@ uv run ara run "Explain pyproject.toml"
 echo "Find TODOs" | uv run ara run -a review --json  # stream raw AG-UI 1.0 NDJSON events
 
 # Remote AG-UI 1.0 server + Web UI (`ara-web`)
-cd web && npm install && npm run build && cd ..      # build Svelte 5 static bundle into web/dist/
+make setup                                           # uv sync + npm ci + build web/dist/
+make web                                             # build web/dist/ if needed and start ara serve
+make web AGENT=py MODEL=chatgpt:gpt-6.1-terra        # launch Web UI with specific agent & model
+make dev                                             # run ara serve + Vite HMR at http://localhost:5173
 uv run ara serve --host 127.0.0.1 --port 8000 --token "$ARA_SERVER_TOKEN"
-# Open http://127.0.0.1:8000/ in your browser (or run `cd web && npm run dev` for Vite HMR)
+# Open http://127.0.0.1:8000/ in your browser (run `make help` for all Makefile targets)
 
 # Sessions, logs, evals, agents, and providers
 uv run ara sessions [--all] [-q <query>]             # list or search saved sessions
