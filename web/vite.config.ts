@@ -17,6 +17,7 @@ export default defineConfig({
       '/sessions': backend,
       '/models': backend,
       '/model': backend,
+      '/reasoning': backend,
     },
   },
   build: {

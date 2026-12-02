@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatPrettyModel } from '../lib/format';
   import { attachBackdropLightDismiss, formatTokens } from '../lib/timeline';
   import type { ModelChoice } from '../lib/types';
   import Icon from './Icon.svelte';
@@ -40,12 +41,15 @@
   const filteredModels = $derived.by(() => {
     const q = filterText.trim().toLowerCase();
     if (!q) return models;
-    return models.filter(
-      (m) =>
+    return models.filter((m) => {
+      const pretty = formatPrettyModel(m.model_ref, m.display_name).toLowerCase();
+      return (
+        pretty.includes(q) ||
         m.model_ref.toLowerCase().includes(q) ||
         m.provider.toLowerCase().includes(q) ||
-        (m.source ?? '').toLowerCase().includes(q),
-    );
+        (m.source ?? '').toLowerCase().includes(q)
+      );
+    });
   });
 
   function handleClose() {
@@ -108,6 +112,7 @@
       {:else}
         {#each filteredModels as m (m.model_ref)}
           {@const current = m.model_ref === activeModel}
+          {@const pretty = formatPrettyModel(m.model_ref, m.display_name)}
           <button
             type="button"
             class="model-row"
@@ -121,13 +126,15 @@
                   <Icon name="check" size={14} />
                 {/if}
               </span>
-              <span class="model-ref">{m.model_ref}</span>
+              <span class="model-identity">
+                <span class="model-pretty">{pretty}</span>
+                <span class="model-ref">{m.model_ref}</span>
+              </span>
             </span>
             <span class="model-row-right">
               {#if m.context_window}
                 <span class="model-meta">{formatTokens(m.context_window)}</span>
               {/if}
-              <span class="model-meta">{m.provider}</span>
             </span>
           </button>
         {/each}
@@ -241,11 +248,26 @@
     flex-shrink: 0;
   }
 
-  .model-ref {
-    font-family: var(--font-mono);
-    font-size: var(--text-xs);
+  .model-identity {
+    display: flex;
+    flex-direction: column;
+    min-inline-size: 0;
+    padding-block: 3px;
+  }
+
+  .model-pretty {
+    font-size: var(--text-sm);
     font-weight: 500;
     color: var(--text);
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .model-ref {
+    font-family: var(--font-mono);
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;

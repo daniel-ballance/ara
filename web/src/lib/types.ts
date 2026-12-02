@@ -2,6 +2,7 @@ export type StatusTone = 'muted' | 'info' | 'accent' | 'success' | 'warning' | '
 
 export type ThemeChoice = 'system' | 'light' | 'dark';
 export type PresetChoice = 't3-slate' | 'omarchy' | 'paper';
+export type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
 export interface StatusChip {
   id: string;
@@ -27,6 +28,8 @@ export interface HealthResponse {
   status: string;
   threadId: string;
   model: string;
+  modelDisplayName?: string | null;
+  reasoningEffort?: ReasoningEffort | null;
   contextWindow: number | null;
   permissionMode: string;
   workspaceName?: string | null;
@@ -43,6 +46,7 @@ export interface ModelChoice {
   provider: string;
   source?: string | null;
   context_window?: number | null;
+  display_name?: string | null;
 }
 
 export interface SessionSummary {

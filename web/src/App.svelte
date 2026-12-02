@@ -10,6 +10,7 @@
   import SettingsDialog from './components/SettingsDialog.svelte';
   import SidebarRail from './components/SidebarRail.svelte';
   import WorkGroup from './components/WorkGroup.svelte';
+  import { formatPrettyModel } from './lib/format';
   import { store } from './lib/state.svelte';
   import {
     attachBackdropLightDismiss,
@@ -413,7 +414,7 @@
             <div class="welcome-copy">
               <h2>{store.workspaceName}</h2>
               <p>
-                Connected via AG-UI 1.0 · <code>{store.modelLabel}</code>
+                Connected via AG-UI 1.0 · <span class="welcome-model">{formatPrettyModel(store.modelLabel, store.modelDisplayName)}</span>
                 {#if store.gitBranch}
                   · <code>{store.gitBranch}</code>
                 {/if}
@@ -536,6 +537,8 @@
         isRunning={store.isRunning}
         connected={store.connected}
         modelLabel={store.modelLabel}
+        modelDisplayName={store.modelDisplayName}
+        reasoningEffort={store.reasoningEffort}
         permissionMode={store.permissionMode}
         commands={store.commands}
         statusChips={store.statusChips}
@@ -549,6 +552,7 @@
         onSubmit={handleSubmitPrompt}
         onCancel={() => store.cancelRun()}
         onOpenModelPicker={openModelPicker}
+        onSetReasoningEffort={(effort) => store.setReasoningEffort(effort)}
         onInterruptDecision={(decs) => void store.submitInterruptDecisions(decs)}
         onAskUserSubmit={(reqId, ans, cust, cancelled) =>
           void store.answerAskUser(reqId, ans, cust, cancelled)}
@@ -603,6 +607,8 @@
   sessions={store.sessions}
   models={store.models}
   activeModel={store.modelLabel}
+  activeModelDisplayName={store.modelDisplayName}
+  reasoningEffort={store.reasoningEffort}
   commands={store.commands}
   sidebarCollapsed={store.sidebarCollapsed}
   {allWorkExpanded}
@@ -618,6 +624,7 @@
   onForkSession={() => void store.createFork()}
   onSelectSession={(id) => void store.openSession(id)}
   onSelectModel={(ref) => void store.selectModel(ref)}
+  onSetReasoningEffort={(effort) => void store.setReasoningEffort(effort)}
   onRunCommand={(cmd) => handleSubmitPrompt(cmd)}
   onToggleSidebar={() => store.toggleSidebar()}
   onToggleAllWork={toggleAllWork}
@@ -719,6 +726,11 @@
     margin: var(--sp-1h) 0 0;
     font-size: var(--text-sm);
     color: var(--text-muted);
+  }
+
+  .welcome-model {
+    font-weight: 500;
+    color: var(--text);
   }
 
   .welcome-copy code {

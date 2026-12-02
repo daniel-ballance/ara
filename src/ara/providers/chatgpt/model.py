@@ -33,6 +33,8 @@ DEFAULT_MODELS: tuple[str, ...] = (
 
 class _CatalogModelEntry(BaseModel):
     slug: str = ""
+    display_name: str | None = None
+    title: str | None = None
     visibility: str | None = None
 
 
@@ -83,11 +85,18 @@ async def discover_models(
             options={"params": {"client_version": "0.1.0"}},
         )
         catalog = _CatalogResponse.model_validate_json(raw)
-        slugs = [
-            entry.slug
-            for entry in catalog.models
-            if entry.slug and (entry.visibility is None or entry.visibility == "list")
-        ]
+        pretty_map: dict[str, str] = {}
+        slugs: list[str] = []
+        for entry in catalog.models:
+            if entry.slug and (entry.visibility is None or entry.visibility == "list"):
+                slugs.append(entry.slug)
+                label = entry.display_name or entry.title
+                if label and label.strip():
+                    pretty_map[entry.slug] = label.strip()
+        if pretty_map:
+            from ara.providers import register_model_display_names
+
+            register_model_display_names("chatgpt", pretty_map)
         return slugs or list(DEFAULT_MODELS)
     except Exception:
         return list(DEFAULT_MODELS)

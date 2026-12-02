@@ -43,6 +43,10 @@ class ModelSwitchRequest(BaseModel):
     model: str
 
 
+class ReasoningEffortRequest(BaseModel):
+    effort: str | None = None
+
+
 class AskUserAnswerRequest(BaseModel):
     answers: dict[str, list[str]] = Field(default_factory=dict)
     custom_answers: dict[str, str] = Field(default_factory=dict)
@@ -203,6 +207,8 @@ def create_agui_app(
                 "status": "ok",
                 "threadId": runtime.thread_id,
                 "model": runtime.model_label,
+                "modelDisplayName": runtime.model_display_name,
+                "reasoningEffort": runtime.reasoning_effort,
                 "contextWindow": runtime.context_window,
                 "permissionMode": runtime.permission_mode,
                 "workspaceName": workspace_name,
@@ -378,6 +384,7 @@ def create_agui_app(
         return JSONResponse(
             {
                 "active": runtime.model_label,
+                "activeDisplayName": runtime.model_display_name,
                 "models": [m.model_dump(mode="json") for m in models],
             }
         )
@@ -395,9 +402,23 @@ def create_agui_app(
         return JSONResponse(
             {
                 "model": label,
+                "modelDisplayName": runtime.model_display_name,
+                "reasoningEffort": runtime.reasoning_effort,
                 "contextWindow": runtime.context_window,
             }
         )
+
+    async def set_reasoning_endpoint(request: Request) -> JSONResponse:
+        raw = await request.body()
+        try:
+            req = ReasoningEffortRequest.model_validate_json(raw)
+        except ValidationError as exc:
+            return JSONResponse({"detail": exc.errors()}, status_code=422)
+        try:
+            effort = runtime.set_reasoning_effort(req.effort)
+        except ValueError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
+        return JSONResponse({"reasoningEffort": effort})
 
     async def agui_run(request: Request) -> Response:
         raw = await request.body()
@@ -483,6 +504,7 @@ def create_agui_app(
         Route("/sessions/{session_id}/resume", resume_session_endpoint, methods=["POST"]),
         Route("/models", list_models_endpoint, methods=["GET"]),
         Route("/model", switch_model_endpoint, methods=["POST"]),
+        Route("/reasoning", set_reasoning_endpoint, methods=["POST"]),
     ]
 
     resolved_web_dir = _resolve_web_dir(web_dir) if serve_web else None

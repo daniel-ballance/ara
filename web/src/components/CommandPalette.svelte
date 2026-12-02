@@ -1,7 +1,18 @@
 <script lang="ts">
+  import {
+    REASONING_EFFORT_OPTIONS,
+    formatPrettyModel,
+  } from '../lib/format';
   import type { IconName } from '../lib/icons';
   import { attachBackdropLightDismiss, formatRelativeTime } from '../lib/timeline';
-  import type { CommandSpec, ModelChoice, PresetChoice, SessionSummary, ThemeChoice } from '../lib/types';
+  import type {
+    CommandSpec,
+    ModelChoice,
+    PresetChoice,
+    ReasoningEffort,
+    SessionSummary,
+    ThemeChoice,
+  } from '../lib/types';
   import Icon from './Icon.svelte';
 
   interface Props {
@@ -9,6 +20,8 @@
     sessions: SessionSummary[];
     models: ModelChoice[];
     activeModel: string;
+    activeModelDisplayName: string | null;
+    reasoningEffort: ReasoningEffort | null;
     commands: CommandSpec[];
     sidebarCollapsed: boolean;
     allWorkExpanded: boolean;
@@ -19,6 +32,7 @@
     onForkSession: () => void;
     onSelectSession: (id: string) => void;
     onSelectModel: (ref: string) => void;
+    onSetReasoningEffort: (effort: ReasoningEffort | null) => void;
     onRunCommand: (cmd: string) => void;
     onToggleSidebar: () => void;
     onToggleAllWork: () => void;
@@ -33,6 +47,8 @@
     sessions,
     models,
     activeModel,
+    activeModelDisplayName,
+    reasoningEffort,
     commands,
     sidebarCollapsed,
     allWorkExpanded,
@@ -43,6 +59,7 @@
     onForkSession,
     onSelectSession,
     onSelectModel,
+    onSetReasoningEffort,
     onRunCommand,
     onToggleSidebar,
     onToggleAllWork,
@@ -110,7 +127,7 @@
         id: 'act-model',
         group: 'Actions',
         label: 'Switch model…',
-        subtitle: activeModel,
+        subtitle: formatPrettyModel(activeModel, activeModelDisplayName),
         icon: 'chevrons-up-down',
         shortcut: '⌘⇧M',
         run: onOpenModelDialog,
@@ -163,10 +180,22 @@
       entries.push({
         id: `model-${m.model_ref}`,
         group: 'Models',
-        label: m.model_ref,
-        subtitle: m.model_ref === activeModel ? 'Active' : m.provider,
+        label: formatPrettyModel(m.model_ref, m.display_name),
+        subtitle: m.model_ref === activeModel ? 'Active' : m.model_ref,
         icon: m.model_ref === activeModel ? 'check' : 'wrench',
         run: () => onSelectModel(m.model_ref),
+      });
+    }
+
+    for (const opt of REASONING_EFFORT_OPTIONS) {
+      const active = reasoningEffort === opt.value;
+      entries.push({
+        id: `effort-${opt.value ?? 'default'}`,
+        group: 'Reasoning Effort',
+        label: `Reasoning: ${opt.label}`,
+        subtitle: active ? 'Active' : opt.description,
+        icon: active ? 'check' : 'brain',
+        run: () => onSetReasoningEffort(opt.value),
       });
     }
 

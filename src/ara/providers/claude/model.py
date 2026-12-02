@@ -119,12 +119,13 @@ async def discover_models(provider: ClaudeProvider | None = None) -> list[str]:
         return list(DEFAULT_MODELS)
 
     names: list[str] = []
+    pretty_map: dict[str, str] = {}
     for entry in raw_models:
         if isinstance(entry, str) and entry:
             names.append(entry)
         elif isinstance(entry, dict):
             # Prefer `resolvedModel` (e.g. `claude-sonnet-5-5`) over alias `value` (`sonnet`)
-            # so Pax's `/model` menu and `anthropic_model_profile` get canonical model IDs.
+            # so Ara's `/model` menu and `anthropic_model_profile` get canonical model IDs.
             slug = (
                 entry.get("resolvedModel")
                 or entry.get("value")
@@ -133,6 +134,13 @@ async def discover_models(provider: ClaudeProvider | None = None) -> list[str]:
             )
             if isinstance(slug, str) and slug:
                 names.append(slug)
+                disp = entry.get("displayName") or entry.get("label") or entry.get("name")
+                if isinstance(disp, str) and disp.strip() and disp.strip() != slug:
+                    pretty_map[slug] = disp.strip()
+    if pretty_map:
+        from ara.providers import register_model_display_names
+
+        register_model_display_names("claude", pretty_map)
     return list(dict.fromkeys(names)) or list(DEFAULT_MODELS)
 
 

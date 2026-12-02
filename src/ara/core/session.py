@@ -16,7 +16,7 @@ import logging
 import time
 from collections.abc import AsyncIterator, Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 from ag_ui.core import (
@@ -39,6 +39,7 @@ from pydantic_ai import Agent, CancellationToken, DeferredToolRequests
 from pydantic_ai.exceptions import RunCancelled
 from pydantic_ai.messages import CapabilityEvent, ModelMessage
 from pydantic_ai.models import Model, infer_model, infer_model_profile
+from pydantic_ai.settings import ModelSettings, ThinkingLevel
 from pydantic_ai.ui.ag_ui import AGUIAdapter, AGUIEventStream
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness.ask_user import (
@@ -52,6 +53,7 @@ from pydantic_ai_harness.permissions import PermissionMode, Permissions
 from ara.providers import (
     PROVIDER_SETTINGS_FAMILY,
     discover_provider_models,
+    format_model_display_name,
     is_ara_model,
     lookup_context_window,
     parse_provider_model,
@@ -95,6 +97,39 @@ ASK_USER_EVENT_NAME = "ara.ask_user"
 NOTICE_EVENT_NAME = "ara.notice"
 WAKEUP_EVENT_NAME = "ara.wakeup"
 
+REASONING_EFFORT_LEVELS: tuple[str, ...] = (
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+)
+
+
+def normalize_reasoning_effort(raw: str | bool | None) -> str | None:
+    """Normalize user/API reasoning effort values into canonical wire levels (or `None` for default)."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return None if raw else "none"
+    cleaned = raw.strip().lower()
+    if not cleaned or cleaned in ("default", "auto"):
+        return None
+    aliases = {
+        "off": "none",
+        "disabled": "none",
+        "extra": "xhigh",
+        "extra-high": "xhigh",
+        "extra_high": "xhigh",
+    }
+    normalized = aliases.get(cleaned, cleaned)
+    if normalized not in REASONING_EFFORT_LEVELS:
+        allowed = ", ".join(REASONING_EFFORT_LEVELS)
+        raise ValueError(f"Unsupported reasoning effort {raw!r}; expected one of: default, {allowed}")
+    return normalized
+
 
 class ModelChoice(BaseModel):
     """One selectable model entry surfaced by `/model` and `GET /models`."""
@@ -103,6 +138,7 @@ class ModelChoice(BaseModel):
     provider: str
     source: str = "subscription"
     context_window: int | None = None
+    display_name: str | None = None
 
 
 _API_KEY_MODEL_SUGGESTIONS: tuple[tuple[str, str], ...] = (
@@ -151,6 +187,11 @@ async def discover_available_models(
     if include_api_suggestions:
         for ref, prov in _API_KEY_MODEL_SUGGESTIONS:
             _add(ref, prov, "api-key")
+
+    # Populate pretty display names after provider discovery so any
+    # provider-supplied catalog labels apply to the active model too.
+    for choice in choices:
+        choice.display_name = format_model_display_name(choice.model_ref)
 
     return choices
 
@@ -388,6 +429,7 @@ class AraRuntime:
         self._model_label: str = "default"
         self._context_window: int | None = None
         self._init_model(model)
+        self._reasoning_effort: str | None = self._detect_default_reasoning_effort()
 
         self._active_token: CancellationToken | None = None
         self._active_queue: asyncio.Queue[BaseEvent | None] | None = None
@@ -475,8 +517,45 @@ class AraRuntime:
         return self._model_label
 
     @property
+    def model_display_name(self) -> str:
+        return format_model_display_name(self._model_label)
+
+    @property
     def context_window(self) -> int | None:
         return self._context_window
+
+    @property
+    def reasoning_effort(self) -> str | None:
+        return self._reasoning_effort
+
+    def _detect_default_reasoning_effort(self) -> str | None:
+        settings = getattr(self._agent, "model_settings", None)
+        if not isinstance(settings, dict):
+            return None
+        raw = settings.get("thinking")
+        if raw is False:
+            return "none"
+        if isinstance(raw, str):
+            try:
+                return normalize_reasoning_effort(raw)
+            except ValueError:
+                return None
+        return None
+
+    def set_reasoning_effort(self, effort: str | bool | None) -> str | None:
+        """Override reasoning/thinking effort for subsequent turns (`None` resets to default)."""
+        self._reasoning_effort = normalize_reasoning_effort(effort)
+        return self._reasoning_effort
+
+    def _build_run_model_settings(self) -> ModelSettings | None:
+        if self._reasoning_effort is None:
+            return None
+        thinking: ThinkingLevel = (
+            False
+            if self._reasoning_effort == "none"
+            else cast(ThinkingLevel, self._reasoning_effort)
+        )
+        return ModelSettings(thinking=thinking)
 
     @property
     def permission_mode(self) -> PermissionMode:
@@ -902,6 +981,7 @@ class AraRuntime:
                             message_history=history_arg,
                             conversation_id=thread_id,
                             model=self._model_override,
+                            model_settings=self._build_run_model_settings(),
                             cancellation_token=token,
                             capabilities=capabilities or None,
                             workspace=workspace,

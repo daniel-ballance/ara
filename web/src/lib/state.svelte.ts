@@ -7,12 +7,14 @@ import {
   forkSession,
   reloadPlugins,
   resumeSession,
+  setReasoningEffort,
   streamAguiRun,
   streamBackgroundEvents,
   streamCommand,
   submitAskUserAnswer,
   switchModel,
 } from './agui';
+import { formatEffortLabel, formatPrettyModel } from './format';
 import type {
   A2UIComponent,
   AGUIEvent,
@@ -24,6 +26,7 @@ import type {
   NoticeCategory,
   PluginSummary,
   PresetChoice,
+  ReasoningEffort,
   SessionSummary,
   StatusChip,
   ThemeChoice,
@@ -165,6 +168,8 @@ export class AraStore {
   agentName = $state<string | null>(null);
   gitBranch = $state<string | null>(null);
   modelLabel = $state('connecting…');
+  modelDisplayName = $state<string | null>(null);
+  reasoningEffort = $state<ReasoningEffort | null>(null);
   contextWindow = $state<number | null>(null);
   permissionMode = $state('auto');
   commands = $state<CommandSpec[]>([]);
@@ -273,6 +278,8 @@ export class AraStore {
       this.authRequired = false;
       this.threadId = health.threadId || this.threadId;
       this.modelLabel = health.model || 'unknown';
+      this.modelDisplayName = health.modelDisplayName ?? null;
+      this.reasoningEffort = health.reasoningEffort ?? null;
       this.contextWindow = health.contextWindow ?? null;
       this.permissionMode = health.permissionMode || 'auto';
       this.workspaceName = health.workspaceName?.trim() || 'Ara';
@@ -282,7 +289,9 @@ export class AraStore {
       this.commands = health.commands ?? [];
       this.plugins = health.plugins ?? [];
       this.statusChips = health.statusChips ?? [];
-      this.announce(`Connected to ${this.workspaceName} (${this.modelLabel})`);
+      this.announce(
+        `Connected to ${this.workspaceName} (${formatPrettyModel(this.modelLabel, this.modelDisplayName)})`,
+      );
       void this.refreshSessions();
       this.startBackgroundEventLoop();
     } catch (err) {
@@ -324,6 +333,12 @@ export class AraStore {
       const res = await fetchModels(this.reqOpts);
       this.modelLabel = res.active || this.modelLabel;
       this.models = res.models ?? [];
+      if (res.activeDisplayName) {
+        this.modelDisplayName = res.activeDisplayName;
+      } else {
+        const match = this.models.find((m) => m.model_ref === this.modelLabel);
+        if (match?.display_name) this.modelDisplayName = match.display_name;
+      }
     } catch (err) {
       if (err instanceof UnauthorizedError) this.authRequired = true;
       else {
@@ -341,13 +356,33 @@ export class AraStore {
     try {
       const res = await switchModel(this.reqOpts, modelRef);
       this.modelLabel = res.model;
+      this.modelDisplayName = res.modelDisplayName ?? null;
+      if (res.reasoningEffort !== undefined) {
+        this.reasoningEffort = res.reasoningEffort ?? null;
+      }
       this.contextWindow = res.contextWindow ?? null;
-      this.addNotice(`Switched model to ${res.model}`, 'info');
-      this.announce(`Switched model to ${res.model}`);
+      const pretty = formatPrettyModel(res.model, this.modelDisplayName);
+      this.addNotice(`Switched model to ${pretty}`, 'info');
+      this.announce(`Switched model to ${pretty}`);
       return true;
     } catch (err) {
       this.addNotice(
         `Model switch failed: ${err instanceof Error ? err.message : String(err)}`,
+        'error',
+      );
+      return false;
+    }
+  }
+
+  async setReasoningEffort(effort: ReasoningEffort | null): Promise<boolean> {
+    try {
+      const res = await setReasoningEffort(this.reqOpts, effort);
+      this.reasoningEffort = res.reasoningEffort ?? null;
+      this.announce(`Reasoning effort set to ${formatEffortLabel(this.reasoningEffort)}`);
+      return true;
+    } catch (err) {
+      this.addNotice(
+        `Reasoning effort update failed: ${err instanceof Error ? err.message : String(err)}`,
         'error',
       );
       return false;
@@ -360,7 +395,11 @@ export class AraStore {
       const { summary, snapshot } = await resumeSession(this.reqOpts, sessionId);
       this.threadId = summary.session_id;
       this.activeSessionTitle = summary.title || summary.session_id.slice(0, 8);
-      if (summary.model) this.modelLabel = summary.model;
+      if (summary.model && summary.model !== this.modelLabel) {
+        this.modelLabel = summary.model;
+        this.modelDisplayName =
+          this.models.find((m) => m.model_ref === summary.model)?.display_name ?? null;
+      }
       this.resetUsage();
       this.applyEvent(snapshot);
       this.syncWireMessagesFromSnapshot(snapshot);
@@ -380,7 +419,11 @@ export class AraStore {
       const { summary, snapshot } = await forkSession(this.reqOpts, this.threadId);
       this.threadId = summary.session_id;
       this.activeSessionTitle = summary.title || summary.session_id.slice(0, 8);
-      if (summary.model) this.modelLabel = summary.model;
+      if (summary.model && summary.model !== this.modelLabel) {
+        this.modelLabel = summary.model;
+        this.modelDisplayName =
+          this.models.find((m) => m.model_ref === summary.model)?.display_name ?? null;
+      }
       this.resetUsage();
       this.applyEvent(snapshot);
       this.syncWireMessagesFromSnapshot(snapshot);

@@ -162,6 +162,7 @@ def _extract_model_options(config_options: Sequence[Any] | None) -> tuple[str | 
         category = getattr(opt, "category", None)
         if opt_id == "model" or category == "model":
             values: list[str] = []
+            pretty_map: dict[str, str] = {}
             raw_opts = getattr(opt, "options", None) or []
             for item in raw_opts:
                 # Handle both flat `SessionConfigSelectOption` and grouped options.
@@ -171,10 +172,20 @@ def _extract_model_options(config_options: Sequence[Any] | None) -> tuple[str | 
                         val = getattr(sub, "value", None)
                         if isinstance(val, str) and val:
                             values.append(val)
+                            lbl = getattr(sub, "name", None)
+                            if isinstance(lbl, str) and lbl.strip():
+                                pretty_map[val] = lbl.strip()
                 else:
                     val = getattr(item, "value", None)
                     if isinstance(val, str) and val:
                         values.append(val)
+                        lbl = getattr(item, "name", None)
+                        if isinstance(lbl, str) and lbl.strip():
+                            pretty_map[val] = lbl.strip()
+            if pretty_map:
+                from ara.providers import register_model_display_names
+
+                register_model_display_names("google-ai", pretty_map)
             return str(opt_id), list(dict.fromkeys(values))
     return None, []
 

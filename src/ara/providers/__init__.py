@@ -14,6 +14,8 @@ differentiates subscription-backed access from metered API keys
 
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -29,6 +31,7 @@ class ProviderSpec:
     """Metadata describing one Ara provider prefix and its optional dependency extra."""
 
     prefix: str
+    display_name: str
     extra: str
     module: str
     summary: str
@@ -64,6 +67,7 @@ class ProviderStatus:
 PROVIDERS: dict[str, ProviderSpec] = {
     "chatgpt": ProviderSpec(
         prefix="chatgpt",
+        display_name="ChatGPT",
         extra="chatgpt",
         module="ara.providers.chatgpt",
         summary="OpenAI ChatGPT subscription (Codex backend branded as chatgpt:)",
@@ -71,6 +75,7 @@ PROVIDERS: dict[str, ProviderSpec] = {
     ),
     "x": ProviderSpec(
         prefix="x",
+        display_name="xAI",
         extra="x",
         module="ara.providers.x",
         summary="SpaceXSI / xAI Grok models via The X Subscription (OAuth)",
@@ -78,17 +83,152 @@ PROVIDERS: dict[str, ProviderSpec] = {
     ),
     "claude": ProviderSpec(
         prefix="claude",
+        display_name="Claude",
         extra="claude",
         module="ara.providers.claude",
         summary="Anthropic Claude subscription via Claude Agent SDK + FastMCP",
     ),
     "google-ai": ProviderSpec(
         prefix="google-ai",
+        display_name="Google AI",
         extra="google-ai",
         module="ara.providers.google_ai",
         summary="Google Antigravity via ACP + FastMCP",
     ),
 }
+
+# Human-friendly provider names for both custom Ara subscription prefixes and standard API keys.
+PROVIDER_DISPLAY_NAMES: dict[str, str] = {
+    **{k: v.display_name for k, v in PROVIDERS.items()},
+    "openai": "OpenAI",
+    "anthropic": "Anthropic",
+    "google": "Google",
+    "google-gla": "Google",
+    "google-vertex": "Google Vertex",
+    "xai": "xAI",
+    "openrouter": "OpenRouter",
+    "groq": "Groq",
+    "mistral": "Mistral",
+    "ollama": "Ollama",
+    "bedrock": "Bedrock",
+}
+
+# Cache of provider-supplied pretty model names populated during live model discovery
+# (keyed by `"<provider>:<slug>"`, e.g. `"google-ai:gemini-4-neon" -> "Gemini 4 Neon"`).
+_MODEL_DISPLAY_NAMES: dict[str, str] = {}
+
+_UPPER_TOKENS: dict[str, str] = {
+    "gpt": "GPT",
+    "ai": "AI",
+    "pro": "Pro",
+    "mini": "Mini",
+    "nano": "Nano",
+    "max": "Max",
+    "flash": "Flash",
+    "lite": "Lite",
+    "codex": "Codex",
+    "haiku": "Haiku",
+    "sonnet": "Sonnet",
+    "opus": "Opus",
+    "fable": "Fable",
+    "claude": "Claude",
+    "gemini": "Gemini",
+    "grok": "Grok",
+}
+
+
+def register_model_display_names(provider: str, names: Mapping[str, str]) -> None:
+    """Record provider-supplied pretty display names for discovered model slugs."""
+    prov = provider.strip().lower()
+    if not prov:
+        return
+    for slug, label in names.items():
+        clean_slug = slug.strip()
+        clean_label = label.strip()
+        if clean_slug and clean_label:
+            _MODEL_DISPLAY_NAMES[f"{prov}:{clean_slug}"] = clean_label
+
+
+def _prettify_provider_name(provider: str, profile: str | None = None) -> str:
+    base = PROVIDER_DISPLAY_NAMES.get(
+        provider.lower(),
+        " ".join(part.capitalize() for part in re.split(r"[-_]+", provider) if part),
+    )
+    return f"{base} · {profile}" if profile else base
+
+
+def _prettify_model_slug(model_slug: str, *, provider: str | None = None) -> str:
+    """Turn a raw slug like `gpt-6.1-terra` into `GPT-6.1 Terra`."""
+    slug = model_slug.strip()
+    if not slug:
+        return slug
+    # Keep OpenAI o-series lowercase prefix (`o1`, `o3-mini`, `o4-mini`).
+    if re.match(r"^o\d+(?:-|$)", slug):
+        return slug
+
+    # Strip redundant leading `claude-` when provider badge already reads `(Claude)`.
+    if provider == "claude" and slug.lower().startswith("claude-"):
+        slug = slug[len("claude-") :]
+
+    # Join dash-separated minor version numbers (`opus-5-5` -> `opus-5.5`, `fable-5-2` -> `fable-5.2`).
+    slug = re.sub(r"(?<=\b\d)-(?=\d\b)", ".", slug)
+
+    # Keep `GPT-6.1` hyphenated when `gpt` precedes a version token.
+    parts = [p for p in slug.split("-") if p]
+    out: list[str] = []
+    idx = 0
+    while idx < len(parts):
+        tok = parts[idx]
+        low = tok.lower()
+        if low == "gpt" and idx + 1 < len(parts) and re.match(r"^\d", parts[idx + 1]):
+            out.append(f"GPT-{parts[idx + 1]}")
+            idx += 2
+            continue
+        if low in _UPPER_TOKENS:
+            out.append(_UPPER_TOKENS[low])
+        elif re.match(r"^\d", tok):
+            out.append(tok)
+        else:
+            out.append(tok[0].upper() + tok[1:])
+        idx += 1
+    return " ".join(out) if out else model_slug
+
+
+def format_model_display_name(
+    model_ref: str,
+    *,
+    display_name: str | None = None,
+) -> str:
+    """Format a model ref as `Model Name (Provider)`, preferring provider-supplied names.
+
+    Examples:
+      - `chatgpt:gpt-6.1-terra` -> `GPT-6.1 Terra (ChatGPT)`
+      - `claude:claude-opus-5-5` -> `Opus 5.5 (Claude)`
+      - `google-ai:gemini-4-neon` -> `Gemini 4 Neon (Google AI)`
+    """
+    ref = model_ref.strip()
+    if not ref:
+        return ref
+    parsed = parse_provider_model(ref)
+    if parsed is None:
+        return display_name.strip() if display_name and display_name.strip() else ref
+
+    provider, profile, slug = parsed
+    provider_label = _prettify_provider_name(provider, profile)
+    raw_label = (
+        display_name.strip()
+        if display_name and display_name.strip()
+        else _MODEL_DISPLAY_NAMES.get(f"{provider.lower()}:{slug}")
+    )
+    if raw_label and not (raw_label == raw_label.lower() and raw_label == slug.lower()):
+        # Avoid double-prefixing `Claude ... (Claude)` if the provider already returned `Claude Opus 5.5`.
+        if provider == "claude" and raw_label.lower().startswith("claude "):
+            raw_label = raw_label[len("claude ") :].strip()
+        model_label = raw_label
+    else:
+        model_label = _prettify_model_slug(slug, provider=provider.lower())
+
+    return f"{model_label} ({provider_label})"
 
 # Maps each Ara provider prefix to its canonical upstream family (used for
 # `genai-prices` context-window lookup and model profile resolution).

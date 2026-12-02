@@ -3,6 +3,7 @@ import type {
   HealthResponse,
   InterruptDecision,
   ModelChoice,
+  ReasoningEffort,
   SessionSummary,
   WireMessage,
 } from './types';
@@ -138,19 +139,28 @@ export async function deleteSession(
 
 export async function fetchModels(
   opts: AGUIRequestOptions,
-): Promise<{ active: string; models: ModelChoice[] }> {
+): Promise<{ active: string; activeDisplayName?: string | null; models: ModelChoice[] }> {
   const resp = await fetch(buildUrl(opts.baseUrl ?? '', '/models'), {
     headers: buildHeaders(opts.token, { Accept: 'application/json' }),
   });
   if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
   if (!resp.ok) throw new Error(await readErrorDetail(resp));
-  return (await resp.json()) as { active: string; models: ModelChoice[] };
+  return (await resp.json()) as {
+    active: string;
+    activeDisplayName?: string | null;
+    models: ModelChoice[];
+  };
 }
 
 export async function switchModel(
   opts: AGUIRequestOptions,
   modelRef: string,
-): Promise<{ model: string; contextWindow: number | null }> {
+): Promise<{
+  model: string;
+  modelDisplayName?: string | null;
+  reasoningEffort?: ReasoningEffort | null;
+  contextWindow: number | null;
+}> {
   const resp = await fetch(buildUrl(opts.baseUrl ?? '', '/model'), {
     method: 'POST',
     headers: buildHeaders(opts.token, {
@@ -161,7 +171,29 @@ export async function switchModel(
   });
   if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
   if (!resp.ok) throw new Error(await readErrorDetail(resp));
-  return (await resp.json()) as { model: string; contextWindow: number | null };
+  return (await resp.json()) as {
+    model: string;
+    modelDisplayName?: string | null;
+    reasoningEffort?: ReasoningEffort | null;
+    contextWindow: number | null;
+  };
+}
+
+export async function setReasoningEffort(
+  opts: AGUIRequestOptions,
+  effort: ReasoningEffort | null,
+): Promise<{ reasoningEffort: ReasoningEffort | null }> {
+  const resp = await fetch(buildUrl(opts.baseUrl ?? '', '/reasoning'), {
+    method: 'POST',
+    headers: buildHeaders(opts.token, {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    }),
+    body: JSON.stringify({ effort }),
+  });
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new Error(await readErrorDetail(resp));
+  return (await resp.json()) as { reasoningEffort: ReasoningEffort | null };
 }
 
 export async function submitAskUserAnswer(

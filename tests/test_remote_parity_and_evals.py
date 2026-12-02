@@ -629,3 +629,106 @@ def test_runtime_aclose_closes_stateful_model_and_google_ai_prompt_guard(tmp_pat
     rt = AraRuntime(Agent(model), workspace_dir=tmp_path)
     asyncio.run(rt.aclose())
     assert closed == [True]
+
+
+def test_model_display_names_prefer_provider_labels_with_smart_fallback() -> None:
+    """`format_model_display_name` prefers provider-supplied labels and formats slugs cleanly."""
+    from ara.providers import (
+        _MODEL_DISPLAY_NAMES,
+        format_model_display_name,
+        register_model_display_names,
+    )
+
+    saved = dict(_MODEL_DISPLAY_NAMES)
+    try:
+        _MODEL_DISPLAY_NAMES.clear()
+        assert format_model_display_name("chatgpt:gpt-6.1-terra") == "GPT-6.1 Terra (ChatGPT)"
+        assert format_model_display_name("chatgpt@work:gpt-6.2-sol") == "GPT-6.2 Sol (ChatGPT · work)"
+        assert format_model_display_name("claude:claude-opus-5-5") == "Opus 5.5 (Claude)"
+        assert format_model_display_name("google-ai:gemini-4-neon") == "Gemini 4 Neon (Google AI)"
+        assert format_model_display_name("x:grok-4-7") == "Grok 4.7 (xAI)"
+
+        # Provider-supplied catalog names take precedence when present.
+        register_model_display_names(
+            "google-ai",
+            {"gemini-4-neon": "Gemini 4 Neon Preview"},
+        )
+        assert (
+            format_model_display_name("google-ai:gemini-4-neon")
+            == "Gemini 4 Neon Preview (Google AI)"
+        )
+
+        # Redundant `Claude ` prefix is trimmed when `(Claude)` badge is appended.
+        register_model_display_names("claude", {"claude-opus-5-5": "Claude Opus 5.5"})
+        assert format_model_display_name("claude:claude-opus-5-5") == "Opus 5.5 (Claude)"
+
+        # Raw lowercase slug echoes from a catalog still fall back to smart formatting.
+        register_model_display_names("chatgpt", {"gpt-6.1-terra": "gpt-6.1-terra"})
+        assert format_model_display_name("chatgpt:gpt-6.1-terra") == "GPT-6.1 Terra (ChatGPT)"
+    finally:
+        _MODEL_DISPLAY_NAMES.clear()
+        _MODEL_DISPLAY_NAMES.update(saved)
+
+
+def test_reasoning_effort_runtime_and_http_endpoint(tmp_path: Path) -> None:
+    """`POST /reasoning`, `GET /health`, and `AraRuntime` handle all reasoning effort levels cleanly."""
+    from ara.core.session import normalize_reasoning_effort
+
+    assert normalize_reasoning_effort(None) is None
+    assert normalize_reasoning_effort("default") is None
+    assert normalize_reasoning_effort("none") == "none"
+    assert normalize_reasoning_effort("off") == "none"
+    assert normalize_reasoning_effort(False) == "none"
+    assert normalize_reasoning_effort("extra") == "xhigh"
+    assert normalize_reasoning_effort("XHIGH") == "xhigh"
+    assert normalize_reasoning_effort("max") == "max"
+    with pytest.raises(ValueError):
+        normalize_reasoning_effort("ludicrous")
+
+    rt = AraRuntime(
+        Agent(FunctionModel(lambda _msgs, _info: ModelResponse(parts=[TextPart("ok")]))),
+        workspace_dir=tmp_path,
+    )
+    assert rt.reasoning_effort is None
+    assert rt._build_run_model_settings() is None
+
+    rt.set_reasoning_effort("none")
+    assert rt.reasoning_effort == "none"
+    assert rt._build_run_model_settings() == {"thinking": False}
+
+    rt.set_reasoning_effort("extra")
+    assert rt.reasoning_effort == "xhigh"
+    assert rt._build_run_model_settings() == {"thinking": "xhigh"}
+
+    rt.set_reasoning_effort(None)
+    assert rt.reasoning_effort is None
+    assert rt._build_run_model_settings() is None
+
+    app = create_agui_app(rt, auth_token="effort-secret")
+
+    async def _run() -> None:
+        headers = {"Authorization": "Bearer effort-secret"}
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app),
+            base_url="http://ara.local",
+        ) as client:
+            assert (await client.post("/reasoning", json={"effort": "high"})).status_code == 401
+
+            resp = await client.post("/reasoning", json={"effort": "xhigh"}, headers=headers)
+            assert resp.status_code == 200
+            assert resp.json() == {"reasoningEffort": "xhigh"}
+
+            health = await client.get("/health", headers=headers)
+            assert health.status_code == 200
+            payload = health.json()
+            assert payload["reasoningEffort"] == "xhigh"
+            assert isinstance(payload["modelDisplayName"], str) and payload["modelDisplayName"]
+
+            bad = await client.post("/reasoning", json={"effort": "invalid"}, headers=headers)
+            assert bad.status_code == 400
+
+            reset = await client.post("/reasoning", json={"effort": None}, headers=headers)
+            assert reset.status_code == 200
+            assert reset.json() == {"reasoningEffort": None}
+
+    asyncio.run(_run())
