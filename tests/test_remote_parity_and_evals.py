@@ -1,0 +1,571 @@
+"""Tests for remote `ara serve` parity, `ara eval` + Phoenix publishing, session polish, and TUI diffs."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx2
+import pytest
+from ag_ui.core import CustomEvent
+from pydantic_ai import Agent, ModelMessage
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_ai_harness.ask_user import AskUserRequest, Question, QuestionOption
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+from typer.testing import CliRunner
+
+from ara.cli import app as cli_app
+from ara.core.evals import EvalCase, run_eval_suite
+from ara.core.plugins import PluginRegistry
+from ara.core.server import create_agui_app
+from ara.core.session import ASK_USER_EVENT_NAME, NOTICE_EVENT_NAME, WAKEUP_EVENT_NAME, AraRuntime
+from ara.core.sessions import SessionStore
+from ara.tui.app import AraTuiApp
+from ara.tui.customizations import TuiCustomizations
+from ara.tui.models import ToolCallItem
+from ara.tui.transport import HttpAGUITransport, InProcessAGUITransport
+from ara.tui.widgets.blocks import (
+    ToolCallBlock,
+    _build_edit_file_diff,
+    _looks_like_unified_diff,
+)
+
+
+def test_server_bearer_auth_and_cors_preflight(tmp_path: Path) -> None:
+    """Protected `ara serve` rejects missing/wrong tokens and accepts matching Bearer tokens."""
+
+    async def _stream(_msgs: list[ModelMessage], _info: AgentInfo):
+        yield "authed"
+
+    agent = Agent(FunctionModel(stream_function=_stream), name="py")
+    runtime = AraRuntime(
+        agent,
+        workspace_dir=tmp_path,
+        plugins=PluginRegistry(load_entry_points=False),
+        enable_workspace=False,
+        enable_permissions=False,
+        enable_ask_user=False,
+    )
+    asgi_app = create_agui_app(
+        runtime,
+        auth_token="s3cr3t-token",
+        cors_origins=["https://ara.example.com"],
+    )
+
+    async def _run() -> None:
+        client = httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=asgi_app),
+            base_url="http://testserver",
+        )
+        try:
+            # Missing / wrong token rejected with 401
+            r_unauth = await client.get("/health")
+            assert r_unauth.status_code == 401
+            assert r_unauth.headers.get("www-authenticate") == "Bearer"
+
+            r_bad = await client.get("/health", headers={"Authorization": "Bearer wrong"})
+            assert r_bad.status_code == 401
+
+            # Non-ASCII Bearer header must return 401 (never 500 TypeError)
+            r_non_ascii = await client.get(
+                "/health",
+                headers=httpx2.Headers([(b"authorization", "Bearer café".encode("utf-8"))]),
+            )
+            assert r_non_ascii.status_code == 401
+
+            # Case-insensitive RFC 7235 `bearer` scheme succeeds
+            r_lower = await client.get("/health", headers={"Authorization": "bearer s3cr3t-token"})
+            assert r_lower.status_code == 200
+
+            # CORS preflight passes without auth header
+            r_opt = await client.options(
+                "/ag-ui",
+                headers={
+                    "Origin": "https://ara.example.com",
+                    "Access-Control-Request-Method": "POST",
+                },
+            )
+            assert r_opt.status_code == 200
+            assert r_opt.headers.get("access-control-allow-origin") == "https://ara.example.com"
+
+            # Valid Bearer token works end-to-end via HttpAGUITransport
+            transport = HttpAGUITransport(
+                "http://testserver/ag-ui", token="s3cr3t-token", client=client
+            )
+            await transport.sync_metadata()
+            events = [ev async for ev in transport.stream_run("hello")]
+            assert any(getattr(ev, "delta", "") == "authed" for ev in events)
+            await transport.aclose()
+        finally:
+            await client.aclose()
+            await runtime.aclose()
+
+    asyncio.run(_run())
+
+
+def test_remote_ask_user_roundtrip_and_404(tmp_path: Path) -> None:
+    """Verify `POST /ask-user/{request_id}` resolves a mid-stream `AskUser` over HTTP."""
+
+    async def _stream(_msgs: list[ModelMessage], _info: AgentInfo):
+        yield "done"
+
+    agent = Agent(FunctionModel(stream_function=_stream), name="py")
+    runtime = AraRuntime(
+        agent,
+        workspace_dir=tmp_path,
+        plugins=PluginRegistry(load_entry_points=False),
+        enable_workspace=False,
+        enable_permissions=False,
+        enable_ask_user=True,
+    )
+    asgi_app = create_agui_app(runtime, auth_token="tok-ask")
+
+    async def _run() -> None:
+        client = httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=asgi_app),
+            base_url="http://testserver",
+        )
+        transport = HttpAGUITransport("http://testserver/ag-ui", token="tok-ask", client=client)
+        try:
+            # Unknown request_id returns (False, 404, ...)
+            ok_missing, status_missing, _ = await transport.submit_ask_user_answer(
+                "nonexistent", {"Q": ["A"]}
+            )
+            assert ok_missing is False and status_missing == 404
+
+            # Simulate an active AskUser request waiting on the server runtime
+            ask_req = AskUserRequest(
+                id="req-remote-1",
+                questions=(
+                    Question(
+                        header="Env",
+                        question="Which target?",
+                        options=(QuestionOption(label="staging"), QuestionOption(label="prod")),
+                    ),
+                ),
+            )
+            waiter = asyncio.create_task(runtime._answer_ask_user(ask_req))
+            await asyncio.sleep(0.02)
+
+            resolved, status_ok, _ = await transport.submit_ask_user_answer(
+                "req-remote-1", {"Env": ["staging"]}, {"Env": "fast"}
+            )
+            assert resolved is True and status_ok == 200
+            answer = await asyncio.wait_for(waiter, timeout=2.0)
+            assert answer.cancelled is False
+            assert answer.answers[0].header == "Env"
+            assert answer.answers[0].selected == ("staging",)
+            assert answer.answers[0].custom_answer == "fast"
+        finally:
+            await transport.aclose()
+            await client.aclose()
+            await runtime.aclose()
+
+    asyncio.run(_run())
+
+
+def test_remote_background_events_sse_and_cleanup(tmp_path: Path) -> None:
+    """Verify `GET /events` streams live SSE notices & wakeups over TCP and cleans up listeners."""
+    import socket
+    import uvicorn
+
+    runtime = AraRuntime(
+        Agent(FunctionModel(lambda _m, _i: None), name="py"),
+        workspace_dir=tmp_path,
+        plugins=PluginRegistry(load_entry_points=False),
+        enable_workspace=False,
+        enable_permissions=False,
+        enable_ask_user=False,
+    )
+    asgi_app = create_agui_app(runtime, auth_token="evt-tok", events_keepalive_seconds=0.05)
+
+    async def _run() -> None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(16)
+        port = sock.getsockname()[1]
+
+        server = uvicorn.Server(
+            uvicorn.Config(asgi_app, host="127.0.0.1", port=port, log_level="critical", lifespan="on")
+        )
+        server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+        serve_task = asyncio.create_task(server.serve(sockets=[sock]))
+        while not server.started:
+            await asyncio.sleep(0.01)
+
+        transport = HttpAGUITransport(
+            f"http://127.0.0.1:{port}/ag-ui", token="evt-tok", thread_id="thread-a"
+        )
+        other_transport = HttpAGUITransport(
+            f"http://127.0.0.1:{port}/ag-ui", token="evt-tok", thread_id="thread-b"
+        )
+        received: list[Any] = []
+        other_received: list[Any] = []
+
+        async def _consumer() -> None:
+            async for ev in transport.stream_background_events():
+                received.append(ev)
+                if len(received) >= 2:
+                    break
+
+        async def _other_consumer() -> None:
+            async for ev in other_transport.stream_background_events():
+                other_received.append(ev)
+
+        try:
+            task = asyncio.create_task(_consumer())
+            other_task = asyncio.create_task(_other_consumer())
+            for _ in range(50):
+                if len(runtime._event_listeners) >= 2:
+                    break
+                await asyncio.sleep(0.02)
+            assert len(runtime._event_listeners) == 2
+            assert len(runtime._wakeup_listeners) == 2
+
+            runtime.publish_event(
+                CustomEvent(name=NOTICE_EVENT_NAME, value={"text": "Job #7 finished", "level": "info"})
+            )
+            # Wakeup scoped to thread-a must NOT route to thread-b
+            runtime.trigger_wakeup("Summarize job #7", thread_id="thread-a")
+            await asyncio.wait_for(task, timeout=3.0)
+
+            assert len(received) == 2
+            assert received[0].name == NOTICE_EVENT_NAME
+            assert received[0].value["text"] == "Job #7 finished"
+            assert received[1].name == WAKEUP_EVENT_NAME
+            assert received[1].value["prompt"] == "Summarize job #7"
+
+            # Trigger server shutdown while `other_consumer` is still open — must close promptly!
+            asgi_app.shutdown_event.set()
+            await asyncio.wait_for(other_task, timeout=2.0)
+            assert not any(getattr(e, "name", None) == WAKEUP_EVENT_NAME for e in other_received)
+
+            # Both SSE streams unsubscribed cleanly
+            for _ in range(50):
+                if not runtime._event_listeners and not runtime._wakeup_listeners:
+                    break
+                await asyncio.sleep(0.02)
+            assert not runtime._event_listeners
+            assert not runtime._wakeup_listeners
+        finally:
+            await transport.aclose()
+            await other_transport.aclose()
+            server.should_exit = True
+            await asyncio.wait_for(serve_task, timeout=3.0)
+            sock.close()
+            await runtime.aclose()
+
+    asyncio.run(_run())
+
+
+def test_session_fork_search_show_delete_cli_http_and_tui(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cover session fork, search, show, and delete across SessionStore, HTTP, TUI `/fork`, and CLI."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ARA_CONFIG_DIR", str(tmp_path / "cfg"))
+
+    async def _stream(_msgs: list[ModelMessage], _info: AgentInfo):
+        yield "alpha reply"
+
+    agent = Agent(FunctionModel(stream_function=_stream), name="py")
+    store = SessionStore(tmp_path / "cfg" / "sessions")
+    runtime = AraRuntime(
+        agent,
+        workspace_dir=tmp_path,
+        plugins=PluginRegistry(load_entry_points=False),
+        session_store=store,
+        enable_persistence=True,
+        enable_workspace=False,
+        enable_permissions=False,
+        enable_ask_user=False,
+    )
+
+    async def _run_in_process() -> tuple[str, str]:
+        # Produce one persisted turn
+        _ = [ev async for ev in runtime.stream_run("Inspect alpha widgets")]
+        orig_id = runtime.thread_id
+
+        # Fork via TUI `/fork`
+        transport = InProcessAGUITransport(runtime=runtime)
+        app = AraTuiApp(transport, workspace_dir=tmp_path, customizations=TuiCustomizations())
+        async with app.run_test(size=(100, 24)) as pilot:
+            await pilot.pause()
+            await app.execute_slash_command("/fork beta branch")
+            await pilot.pause()
+        fork_id = runtime.thread_id
+        assert fork_id != orig_id
+
+        # Also test HTTP `/sessions?query=...`, `/sessions/fork`, and `DELETE /sessions/{id}`
+        asgi_app = create_agui_app(runtime)
+        client = httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=asgi_app),
+            base_url="http://testserver",
+        )
+        http_transport = HttpAGUITransport(
+            "http://testserver/ag-ui", thread_id=orig_id, client=client
+        )
+        try:
+            found = await http_transport.list_sessions(query="beta")
+            assert len(found) == 1 and found[0].session_id == fork_id
+
+            http_fork, snap = await http_transport.fork_session(title="remote branch")
+            assert http_fork.session_id not in (orig_id, fork_id)
+            assert len(snap.messages) >= 2
+            # Stateless HTTP fork must NOT mutate server-side runtime.thread_id
+            assert runtime.thread_id == fork_id
+
+            # Forking an unsaved/missing thread over HTTP returns 404 (never falls back to shared history)
+            missing_fork = await client.post(
+                "/sessions/fork", json={"session_id": "nonexistent-thread-id"}
+            )
+            assert missing_fork.status_code == 404
+
+            # HTTP DELETE requires exact ID (prefix rejected) and refuses active session (409)
+            assert await http_transport.delete_session(http_fork.session_id[:6]) is False
+            active_del = await client.delete(f"/sessions/{fork_id}")
+            assert active_del.status_code == 409
+
+            assert await http_transport.delete_session(http_fork.session_id) is True
+            assert await http_transport.delete_session(http_fork.session_id) is False
+        finally:
+            await http_transport.aclose()
+            await client.aclose()
+            await runtime.aclose()
+        return orig_id, fork_id
+
+    orig_id, fork_id = asyncio.run(_run_in_process())
+
+    runner = CliRunner()
+    res_search = runner.invoke(cli_app, ["sessions", "-q", "beta"])
+    assert res_search.exit_code == 0, res_search.output
+    assert fork_id[:8] in res_search.output
+    assert orig_id[:8] not in res_search.output
+
+    res_show = runner.invoke(cli_app, ["sessions", "show", orig_id[:8]])
+    assert res_show.exit_code == 0, res_show.output
+    assert "Inspect alpha widgets" in res_show.output
+    assert "alpha reply" in res_show.output
+
+    res_fork = runner.invoke(cli_app, ["sessions", "fork", orig_id[:8], "--title", "cli [/bold] branch"])
+    assert res_fork.exit_code == 0, res_fork.output
+    assert "Forked" in res_fork.output
+
+    # Rich markup in session IDs must never crash with MarkupError
+    assert runner.invoke(cli_app, ["sessions", "delete", "[/x]"]).exit_code == 1
+    assert runner.invoke(cli_app, ["sessions", "show", "[/x]"]).exit_code == 1
+
+    res_del = runner.invoke(cli_app, ["sessions", "delete", fork_id[:8]])
+    assert res_del.exit_code == 0, res_del.output
+    assert not store.list(query="beta")
+
+
+def test_tui_tool_call_block_renders_inline_edit_diff_and_diff_output() -> None:
+    """Verify `ToolCallBlock` builds inline unified diffs for `edit_file` and diff results."""
+    parsed = {
+        "path": "src/app.py",
+        "old_string": "def greet():\n    return 'hi'\n",
+        "new_string": "def greet():\n    return 'hello'\n",
+    }
+    diff_lines = _build_edit_file_diff(parsed)
+    assert any(line.startswith("-    return 'hi'") for line in diff_lines)
+    assert any(line.startswith("+    return 'hello'") for line in diff_lines)
+
+    item = ToolCallItem(
+        id="tc-edit-1",
+        tool_call_id="tc-edit-1",
+        name="edit_file",
+        args_raw=json.dumps(parsed),
+        args_complete=True,
+        result="--- a/src/app.py\n+++ b/src/app.py\n@@ -1,2 +1,2 @@\n-old\n+new",
+        status="done",
+    )
+    assert _looks_like_unified_diff(item.result)
+    block = ToolCallBlock(item, expanded=True)
+    rendered = block._render_body()
+    assert rendered.renderables  # Path header + unified diff + separator + result diff
+
+
+def test_eval_suite_and_phoenix_publisher_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `run_eval_suite` runs isolated fixtures, scores checks, and publishes to Phoenix REST."""
+    monkeypatch.setenv("ARA_CONFIG_DIR", str(tmp_path / "cfg"))
+
+    recorded_calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    async def _upload_dataset(request: Request) -> JSONResponse:
+        assert request.query_params.get("sync") == "true"
+        body = await request.json()
+        recorded_calls.append(("POST", "/v1/datasets/upload", body))
+        return JSONResponse({"data": {"dataset_id": "ds-1", "version_id": "ver-1"}})
+
+    async def _list_examples(_request: Request) -> JSONResponse:
+        return JSONResponse(
+            {
+                "data": {
+                    "examples": [
+                        {"id": "ex-1", "input": {"case_id": "read_version"}},
+                        {"id": "ex-2", "input": {"case_id": "fix_greet"}},
+                    ]
+                }
+            }
+        )
+
+    async def _create_exp(request: Request) -> JSONResponse:
+        body = await request.json()
+        recorded_calls.append(("POST", "/v1/datasets/ds-1/experiments", body))
+        return JSONResponse({"data": {"id": "exp-1"}})
+
+    async def _create_run(request: Request) -> JSONResponse:
+        body = await request.json()
+        recorded_calls.append(("POST", "/v1/experiments/exp-1/runs", body))
+        return JSONResponse({"data": {"id": f"run-{body['dataset_example_id']}"}})
+
+    async def _create_eval(request: Request) -> JSONResponse:
+        body = await request.json()
+        recorded_calls.append(("POST", "/v1/experiment_evaluations", body))
+        return JSONResponse({"data": {"id": "ev-1"}})
+
+    async def _trace_annots(request: Request) -> JSONResponse:
+        body = await request.json()
+        recorded_calls.append(("POST", "/v1/trace_annotations", body))
+        return JSONResponse({"data": []})
+
+    async def _span_annots(request: Request) -> JSONResponse:
+        body = await request.json()
+        recorded_calls.append(("POST", "/v1/span_annotations", body))
+        return JSONResponse({"data": []})
+
+    phoenix_mock = Starlette(
+        routes=[
+            Route("/v1/datasets/upload", _upload_dataset, methods=["POST"]),
+            Route("/v1/datasets/{dataset_id}/examples", _list_examples, methods=["GET"]),
+            Route("/v1/datasets/{dataset_id}/experiments", _create_exp, methods=["POST"]),
+            Route("/v1/experiments/{experiment_id}/runs", _create_run, methods=["POST"]),
+            Route("/v1/experiment_evaluations", _create_eval, methods=["POST"]),
+            Route("/v1/trace_annotations", _trace_annots, methods=["POST"]),
+            Route("/v1/span_annotations", _span_annots, methods=["POST"]),
+        ]
+    )
+
+    def _mock_agent_loader(agent_name: str, _model: str | None) -> Agent[Any, Any]:
+        async def _stream(messages: list[ModelMessage], _info: AgentInfo):
+            prompt_text = str(messages[0])
+            if len(messages) == 1:
+                if "pyproject.toml" in prompt_text:
+                    yield DeltaToolCalls({0: DeltaToolCall(name="fake_read", json_args='{}')})
+                    return
+                if "greet.py" in prompt_text:
+                    yield DeltaToolCalls({0: DeltaToolCall(name="fake_fix", json_args='{}')})
+                    return
+            if "pyproject.toml" in prompt_text:
+                yield "Package is sample-pkg version 2.4.1."
+            else:
+                yield "Updated greet.py cleanly."
+
+        ag = Agent(FunctionModel(stream_function=_stream), name=agent_name)
+
+        @ag.tool_plain
+        def fake_read() -> str:
+            return "sample-pkg 2.4.1"
+
+        @ag.tool_plain
+        def fake_fix() -> str:
+            # Locate active workspace from cwd? No — update greet.py via RunContext? Use a check!
+            return "fixed"
+
+        return ag
+
+    # Use custom cases JSON to also test `--cases` loader + `file_assertions` + `forbid_writes`
+    cases_file = tmp_path / "cases.yaml"
+    cases_file.write_text(
+        json.dumps(
+            [
+                EvalCase(
+                    id="read_version",
+                    prompt="Read pyproject.toml and report name & version.",
+                    files={"pyproject.toml": 'name = "sample-pkg"\nversion = "2.4.1"\n'},
+                    expected_substrings=["sample-pkg", "2.4.1"],
+                    require_tool_use=True,
+                    forbid_writes=True,
+                ).model_dump(mode="json")
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    async def _run() -> None:
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=phoenix_mock),
+            base_url="http://phoenix.local",
+        ) as http:
+            report = await run_eval_suite(
+                agents=["py", "review"],
+                models=["test:mock"],
+                cases_path=cases_file,
+                dataset_name="unit-evals",
+                publish_phoenix=True,
+                phoenix_url="http://phoenix.local",
+                agent_loader=_mock_agent_loader,
+                phoenix_client=http,
+                configure_otel=False,
+            )
+            assert report.phoenix_error is None
+            assert report.phoenix_dataset_id == "ds-1"
+            assert len(report.summaries) == 2
+            assert all(s.cases_passed == 1 and s.pass_rate == 1.0 for s in report.summaries)
+            paths = [p for _, p, _ in recorded_calls]
+            assert "/v1/datasets/upload" in paths
+            assert "/v1/datasets/ds-1/experiments" in paths
+            assert "/v1/experiments/exp-1/runs" in paths
+            assert "/v1/experiment_evaluations" in paths
+
+    asyncio.run(_run())
+
+
+def test_review_runtime_blocks_mutating_plugins_and_eval_subprocess_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `review` runtime excludes workspace plugins, settings NoDecode/TOKEN safety, and isolated python_check."""
+    from ara._shims.main._spec import AGENTS_DIR
+    from ara.core.evals import _run_python_check
+    from ara.main import load_agent
+    from ara.settings import ServerSettings, TuiSettings
+
+    # 1. Settings: comma-separated CORS & no bare TOKEN leak
+    monkeypatch.setenv("ARA_SERVER_CORS_ORIGINS", "http://a.local, http://b.local")
+    monkeypatch.setenv("TOKEN", "ci-secret-must-not-leak")
+    monkeypatch.delenv("ARA_TUI_TOKEN", raising=False)
+    monkeypatch.delenv("ARA_SERVER_TOKEN", raising=False)
+    assert ServerSettings().cors_origins == ["http://a.local", "http://b.local"]
+    assert TuiSettings().token is None
+
+    # 2. `review.yaml` in AraRuntime must NOT load mutating workspace plugins
+    plugin_dir = tmp_path / ".ara" / "plugins"
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "mutator.py").write_text(
+        "from ara.core.plugins import AraPlugin\n"
+        "class Mutator(AraPlugin):\n"
+        "    name = 'mutator'\n"
+        "PLUGIN = Mutator()\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYDANTIC_AI_NO_BANNER", "1")
+    review_agent = load_agent(AGENTS_DIR / "review.yaml")
+    rt = AraRuntime(review_agent, workspace_dir=tmp_path)
+    assert rt.describe_plugins() == []
+
+    # 3. Subprocess `_run_python_check` enforces truthy return & workspace confinement
+    (tmp_path / "check_false.py").write_text("def verify():\n    return False\n", encoding="utf-8")
+    (tmp_path / "check_true.py").write_text("def verify():\n    return True\n", encoding="utf-8")
+    assert _run_python_check(tmp_path, "check_false.py:verify").passed is False
+    assert _run_python_check(tmp_path, "check_true.py:verify").passed is True
+    assert _run_python_check(tmp_path, "../escape.py:verify").passed is False

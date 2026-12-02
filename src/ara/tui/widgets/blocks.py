@@ -11,10 +11,12 @@ expanded bodies align cleanly with zero stray vertical padding.
 
 from __future__ import annotations
 
+import difflib
 import json
 import re
 from typing import Any
 
+from pydantic_core import from_json
 from rich.console import Group
 from rich.markup import escape
 from rich.syntax import Syntax
@@ -284,6 +286,11 @@ class ToolCallBlock(Vertical):
                     background_color="default",
                 )
             )
+        elif self._item.name == "edit_file" and parsed and (diff_lines := _build_edit_file_diff(parsed)):
+            path_label = str(parsed.get("path") or parsed.get("file_path") or "")
+            if path_label:
+                parts.append(Text(path_label, style="bold"))
+            parts.append(_render_unified_diff(_clamp_lines("\n".join(diff_lines), _MAX_EXPANDED_LINES)))
         elif self._item.name == "shell" and parsed and isinstance(parsed.get("command"), str):
             cmd = _clamp_lines(f"$ {parsed['command'].strip()}", _MAX_EXPANDED_LINES)
             parts.append(Text(cmd, style="bold"))
@@ -304,7 +311,9 @@ class ToolCallBlock(Vertical):
             )
 
         if self._item.result:
-            result_text = self._item.result.strip()
+            raw_result = self._item.result.strip()
+            is_json_result = len(raw_result) <= _MAX_RESULT_CHARS and _looks_like_json(raw_result)
+            result_text = raw_result
             if len(result_text) > _MAX_RESULT_CHARS:
                 result_text = (
                     f"{result_text[:_MAX_RESULT_CHARS]}\n… "
@@ -312,7 +321,21 @@ class ToolCallBlock(Vertical):
                 )
             if parts:
                 parts.append(Text("╌" * 24, style="dim"))
-            parts.append(Text(_clamp_lines(result_text, _MAX_EXPANDED_LINES)))
+            clamped_result = _clamp_lines(result_text, _MAX_EXPANDED_LINES)
+            if _looks_like_unified_diff(result_text):
+                parts.append(_render_unified_diff(clamped_result))
+            elif is_json_result:
+                parts.append(
+                    Syntax(
+                        clamped_result,
+                        "json",
+                        word_wrap=True,
+                        theme="ansi_dark",
+                        background_color="default",
+                    )
+                )
+            else:
+                parts.append(Text(clamped_result))
 
         if not parts:
             parts.append(Text("running…", style="dim italic"))
@@ -402,6 +425,120 @@ class NoticeBlock(Static):
             "error": "[$error]✗[/]",
         }[self._item.level]
         self.update(f"{glyph} {escape(self._item.text)}")
+
+
+_MAX_DIFF_SIDE_CHARS = 32_000
+
+
+def _extract_edit_pairs(parsed: dict[str, Any]) -> list[tuple[str, str]]:
+    """Extract `(old, new)` replacement pairs from single or batch `edit_file` arguments."""
+    pairs: list[tuple[str, str]] = []
+    reps = parsed.get("replacements")
+    if isinstance(reps, list):
+        for entry in reps[:8]:
+            if isinstance(entry, dict):
+                for old_key, new_key in (
+                    ("old_string", "new_string"),
+                    ("old_text", "new_text"),
+                    ("target", "replacement"),
+                    ("search", "replace"),
+                ):
+                    if isinstance(entry.get(old_key), str) and isinstance(entry.get(new_key), str):
+                        pairs.append((entry[old_key], entry[new_key]))
+                        break
+    if pairs:
+        return pairs
+    for old_key, new_key in (
+        ("old_string", "new_string"),
+        ("old_text", "new_text"),
+        ("target", "replacement"),
+        ("search", "replace"),
+    ):
+        if isinstance(parsed.get(old_key), str) and isinstance(parsed.get(new_key), str):
+            return [(parsed[old_key], parsed[new_key])]
+    return []
+
+
+def _build_edit_file_diff(parsed: dict[str, Any]) -> list[str]:
+    """Generate bounded unified diff lines from single or batch `edit_file` arguments."""
+    pairs = _extract_edit_pairs(parsed)
+    if not pairs:
+        return []
+    path = str(parsed.get("path") or parsed.get("file_path") or "file")
+    out: list[str] = []
+    for idx, (old_val, new_val) in enumerate(pairs):
+        if len(old_val) > _MAX_DIFF_SIDE_CHARS or len(new_val) > _MAX_DIFF_SIDE_CHARS:
+            out.append(f"@@ edit {idx + 1}: diff omitted ({len(old_val):,} -> {len(new_val):,} chars) @@")
+            continue
+        old_lines = old_val.splitlines()
+        new_lines = new_val.splitlines()
+        diff = list(
+            difflib.unified_diff(
+                old_lines,
+                new_lines,
+                fromfile=f"a/{path}" if idx == 0 else "",
+                tofile=f"b/{path}" if idx == 0 else "",
+                lineterm="",
+                n=2,
+            )
+        )
+        if not diff and old_val != new_val:
+            diff = [f"@@ trailing newline / whitespace changed ({len(old_val)} -> {len(new_val)} chars) @@"]
+        out.extend(diff)
+        if len(out) >= _MAX_EXPANDED_LINES + 4:
+            break
+    return out
+
+
+_HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
+
+
+def _looks_like_unified_diff(text: str) -> bool:
+    lines = text.splitlines()[:25]
+    has_hunk = any(_HUNK_HEADER_RE.match(ln) for ln in lines)
+    has_hdr = any(ln.startswith(("--- ", "+++ ", "diff --git ")) for ln in lines)
+    has_change = any(
+        ln.startswith(("+", "-")) and not ln.startswith(("+++ ", "--- ")) for ln in lines
+    )
+    return (has_hunk and has_change) or (has_hdr and has_change)
+
+
+def _looks_like_json(text: str) -> bool:
+    stripped = text.strip()
+    if len(stripped) < 2 or len(stripped) > _MAX_RESULT_CHARS or not (
+        (stripped.startswith("{") and stripped.endswith("}"))
+        or (stripped.startswith("[") and stripped.endswith("]"))
+    ):
+        return False
+    try:
+        from_json(stripped)
+        return True
+    except Exception:
+        return False
+
+
+def _render_unified_diff(diff_text: str) -> Text:
+    """Colorize unified diff lines cleanly without mistaking hunk content for file headers."""
+    rendered = Text()
+    in_hunk = False
+    for idx, line in enumerate(diff_text.splitlines()):
+        if idx > 0:
+            rendered.append("\n")
+        if line.startswith("diff --git "):
+            in_hunk = False
+            rendered.append(line, style="bold dim")
+        elif not in_hunk and line.startswith(("--- ", "+++ ")):
+            rendered.append(line, style="bold dim")
+        elif line.startswith("@@"):
+            in_hunk = True
+            rendered.append(line, style="#8aa4c8")
+        elif line.startswith("+"):
+            rendered.append(line, style="#7fb685")
+        elif line.startswith("-"):
+            rendered.append(line, style="#d7706f")
+        else:
+            rendered.append(line, style="dim")
+    return rendered
 
 
 def _tool_arg_preview(item: ToolCallItem) -> str:

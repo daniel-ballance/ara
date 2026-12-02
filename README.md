@@ -15,12 +15,13 @@ Install the core package plus whichever provider extras you want:
 # Everything (recommended)
 uv sync --extra all
 
-# Or pick individual provider extras:
+# Or pick individual optional extras:
 uv sync --extra chatgpt     # OpenAI ChatGPT subscription (chatgpt:)
 uv sync --extra x           # SpaceXSI / xAI The X Subscription (x:)
 uv sync --extra claude      # Anthropic Claude subscription via Claude Agent SDK + FastMCP (claude:)
 uv sync --extra google-ai   # Google Antigravity via ACP + FastMCP (google-ai:)
 uv sync --extra mcp         # Reference FastMCP 4 (MCP 2.0) server + Tasks/Events shims
+uv sync --extra telemetry   # OpenTelemetry SDK + OTLP HTTP exporters (traces, logs, metrics, GenAI semconv)
 ```
 
 *(If you also want metered `xai:` API-key access via Pydantic AI's built-in xAI provider, add `xai-sdk`: `uv add xai-sdk`. The `openai`, `anthropic`, and `google-genai` SDKs are already included.)*
@@ -79,17 +80,56 @@ You can have **both** API keys and subscription logins configured at the same ti
 ## CLI Reference
 
 ```bash
-uv run ara                                      # launch Textual AG-UI TUI in-process
-uv run ara -a py                                # launch src/ara/agents/py.yaml
-uv run ara -m chatgpt:gpt-6.2-sol               # override model for this launch
-uv run ara -p "Summarize pyproject.toml"        # open TUI and submit an initial prompt
-uv run ara --permission-mode read-only          # permission mode: full | auto | read-only
-uv run ara --url http://127.0.0.1:8000/ag-ui    # attach TUI to a running `ara serve` server
+# Interactive Textual AG-UI TUI
+uv run ara                                           # launch TUI in-process
+uv run ara -a py                                     # launch src/ara/agents/py.yaml
+uv run ara -a review                                 # launch hard read-only code review agent
+uv run ara -m chatgpt:gpt-6.2-sol                    # override model for this launch
+uv run ara -c                                        # continue the latest session in cwd
+uv run ara --resume <id>                             # resume a saved session by ID or prefix
+uv run ara -p "Summarize pyproject.toml"             # submit an initial prompt on launch
+uv run ara --permission-mode read-only               # permission mode: full | auto | read-only
+uv run ara --url http://127.0.0.1:8000/ag-ui --token "$ARA_SERVER_TOKEN"
 
-uv run ara serve --host 127.0.0.1 --port 8000   # serve ara-core over AG-UI 1.0 HTTP SSE
-uv run ara list                                 # list YAML agent specs in src/ara/agents/
-uv run ara providers [--models]                 # show provider status (and optional live catalog)
-uv run ara login <chatgpt|x|claude|google-ai>   # sign in to a subscription provider
+# Headless scripting & pipes (UI-free stdout)
+uv run ara run "Explain pyproject.toml"
+echo "Find TODOs" | uv run ara run -a review --json  # stream raw AG-UI 1.0 NDJSON events
+
+# Remote AG-UI 1.0 server (with optional Bearer auth & CORS)
+uv run ara serve --host 127.0.0.1 --port 8000 --token "$ARA_SERVER_TOKEN"
+
+# Sessions, logs, evals, agents, and providers
+uv run ara sessions [--all] [-q <query>]             # list or search saved sessions
+uv run ara sessions show <id>                        # inspect session metadata & transcript
+uv run ara sessions fork <id> [--title "..."]        # branch a session into a new ID
+uv run ara sessions delete <id>                      # delete a saved session
+uv run ara logs [-n 30] [--level ERROR] [--trace id] # merged correlated JSONL logs
+uv run ara eval -a py -m chatgpt:gpt-6.2-sol --phoenix  # run coding evals & publish to Phoenix
+uv run ara list                                      # list YAML agent specs in src/ara/agents/
+uv run ara providers [--models]                      # show provider status & live catalogs
+uv run ara login <chatgpt|x|claude|google-ai>        # sign in to a subscription provider
+```
+
+In-TUI slash commands include `/model`, `/resume`, `/fork`, `/sessions`, `/mcp`, `/trace`, `/logs`, `/mode`, `/theme`, `/tools`, `/thinking`, `/plugins`, `/reload`, `/copy`, `/clear`, and live `/` + `@file` autocomplete.
+
+## Unified Logging, OpenTelemetry GenAI & Arize Phoenix
+
+Ara writes trace-correlated `0600` rotating JSONL logs across `ara-core`, `ara-tui`, and `ara-cli` under `~/.config/ara/logs/` (inspectable via `ara logs` or `/logs`) with pre-fan-out secret redaction.
+
+To enable OpenTelemetry + GenAI Semantic Conventions (`version=6`) with a local [Arize Phoenix](https://phoenix.arize.com/) instance:
+
+```bash
+uv sync --extra telemetry
+docker run -d --name ara-phoenix -p 127.0.0.1:6006:6006 -p 127.0.0.1:4317:4317 \
+  -e PHOENIX_ENABLE_AUTH=false docker.io/arizephoenix/phoenix:latest
+
+export ARA_OTEL_ENABLED=true
+export ARA_OTEL_ENDPOINT=http://127.0.0.1:6006/v1/traces
+export ARA_OTEL_INCLUDE_CONTENT=true   # opt-in prompt/completion capture (defaults to false)
+
+# Run agent turns or evals — inspect traces, sessions, and experiments at http://127.0.0.1:6006
+uv run ara run -a py -m chatgpt:gpt-6.2-sol "Summarize pyproject.toml"
+uv run ara eval -a py -m chatgpt:gpt-6.2-sol --phoenix
 ```
 
 ## Extensions & Customizations
@@ -114,6 +154,17 @@ Managed via `pydantic-settings` with precedence `env > .env > ./.ara.toml > ~/.c
 | `ARA_TUI_THEME` | `ara` | Default TUI theme name |
 | `ARA_TUI_PERMISSION_MODE` | `auto` | Default permission mode (`full`, `auto`, `read-only`) |
 | `ARA_TUI_URL` | `None` | Default AG-UI HTTP SSE endpoint for `ara` |
+| `ARA_TUI_TOKEN` | `None` | Bearer token for `ara --url` (falls back to `ARA_SERVER_TOKEN`) |
+| `ARA_SERVER_HOST` / `ARA_SERVER_PORT` | `127.0.0.1` / `8000` | Default bind host and port for `ara serve` |
+| `ARA_SERVER_TOKEN` | `None` | Optional Bearer token protecting all `ara serve` routes *(prefer env var over `--token` CLI flag)* |
+| `ARA_SERVER_CORS_ORIGINS` | `[]` | Comma-separated (or JSON array) allowed CORS origins for `ara serve` |
+| `ARA_OTEL_ENABLED` | `None` | Tri-state OTel switch (`true`, `false`, or auto-enabled when `ARA_OTEL_ENDPOINT` is set) |
+| `ARA_OTEL_ENDPOINT` | `None` *(fallback: `http://127.0.0.1:6006`)* | OTLP HTTP base or `/v1/traces` endpoint (`OTEL_EXPORTER_OTLP_ENDPOINT`) |
+| `ARA_OTEL_PROJECT_NAME` | `ara` | Phoenix `openinference.project.name` (`PHOENIX_PROJECT_NAME`) |
+| `ARA_OTEL_INCLUDE_CONTENT` | `false` | Opt-in prompt/completion/I-O capture on OTel GenAI spans |
+| `ARA_OTEL_GENAI_VERSION` | `6` | Pydantic AI OTel GenAI semantic convention version (`5` or `6`) |
+| `ARA_LOG_LEVEL` / `ARA_LOG_FILE` | `INFO` / `~/.config/ara/logs/<svc>.jsonl` | Unified JSONL logging level and optional path override |
+| `ARA_TRUST_PROJECT_MCP` | `false` | Auto-connect project `.mcp.json` servers without `/mcp trust` |
 | `ARA_CHATGPT_CODEX_HOME` / `CODEX_HOME` | `~/.codex` | Codex CLI credential directory fallback for `chatgpt:` |
 | `ARA_X_AUTH_URL` | `https://auth.x.ai` | OAuth issuer for `x:` |
 | `ARA_X_CLIENT_ID` | *(public xAI CLI ID)* | OAuth client ID for `x:` |
@@ -154,25 +205,31 @@ To light up MCP 2.0 extensions that upstream `pydantic-ai` / `pydantic-ai-harnes
 src/ara/
 ├── __init__.py
 ├── settings.py                 # pydantic-settings typed config (ARA_*)
+├── telemetry.py                # Unified redacted JSONL logging & OTel GenAI tracing
 ├── main.py                     # YAML-driven Agent loader
-├── cli.py                      # Typer + Rich CLI (`ara`, `ara serve`, `ara list`, `ara providers`, `ara login`)
+├── cli.py                      # Typer + Rich CLI (`ara`, `run`, `serve`, `sessions`, `logs`, `eval`, `list`, `providers`, `login`)
 ├── core/                       # UI-framework-free AG-UI 1.0 runtime (`ara-core`)
 │   ├── session.py              # AraRuntime, AraAGUIAdapter, AraAGUIEventStream
-│   ├── server.py               # Starlette AG-UI 1.0 HTTP SSE server (`ara serve`)
+│   ├── sessions.py             # Atomic JSONL session persistence (`-c`, `--resume`, `/fork`)
+│   ├── headless.py             # UI-free streaming runner for `ara run`
+│   ├── mcp_plugin.py           # Portable Core Plugin for `.mcp.json` / MCP 2.0 servers
+│   ├── evals.py                # Coding-agent eval harness & Phoenix dataset/annotation publisher
+│   ├── server.py               # Starlette AG-UI 1.0 HTTP SSE server (`ara serve`, `/events`, `/ask-user`)
 │   ├── a2ui.py                 # A2UI custom events & StatusChip capability
 │   └── plugins.py              # Portable Core Plugins & prompt templates
 ├── tui/                        # Pi-inspired Textual AG-UI 1.0 client (`ara-tui`)
-│   ├── app.py                  # AraTuiApp & launch_tui()
+│   ├── app.py                  # AraTuiApp, pickers, `/`/`@` autocomplete & launch_tui()
 │   ├── state.py                # AG-UI event reducer & A2UI surface store
 │   ├── transport.py            # InProcessAGUITransport & HttpAGUITransport
 │   ├── customizations.py       # Interface-only A2UI widget renderers & themes
-│   └── widgets/                # Transcript blocks, A2UI surfaces, composer, footer, interrupts
+│   └── widgets/                # Transcript blocks (+ inline diffs), A2UI surfaces, composer, footer, interrupts
 ├── _shims/                     # Quarantined upstream compatibility shims (`rg "SHIM\(" src/`)
 │   ├── main/                   # Harness YAML-spec adapters (1 module per gap)
 │   └── mcp/                    # MCP 2.0 client/host shims (events, elicitation, skills, resources/prompts)
 ├── agents/
 │   ├── ara.yaml                # Kitchen-sink experimental agent spec
-│   └── py.yaml                 # Minimal Pi-inspired coding agent spec
+│   ├── py.yaml                 # Minimal Pi-inspired coding agent spec
+│   └── review.yaml             # Strict hard read-only code review agent spec (no Shell)
 ├── mcp/
 │   └── workbench.py            # Pure FastMCP 4 (MCP 2.0) reference server (`ara-mcp-workbench`)
 └── providers/

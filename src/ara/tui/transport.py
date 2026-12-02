@@ -7,10 +7,11 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, Protocol
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import quote, urlencode, urljoin, urlsplit
 from uuid import uuid4
 
 from ag_ui.core import (
@@ -63,6 +64,7 @@ from ara.core import (
 )
 
 _AGUI_EVENT_ADAPTER: TypeAdapter[Event] = TypeAdapter(Event)
+logger = logging.getLogger("ara.tui.transport")
 
 
 class AGUITransport(Protocol):
@@ -217,9 +219,23 @@ class InProcessAGUITransport:
         return self.runtime.reload_plugins()
 
     async def list_sessions(
-        self, *, all_workspaces: bool = False, limit: int = 50
+        self,
+        *,
+        all_workspaces: bool = False,
+        query: str | None = None,
+        limit: int = 50,
     ) -> list[SessionSummary]:
-        return self.runtime.list_sessions(all_workspaces=all_workspaces, limit=limit)
+        return self.runtime.list_sessions(
+            all_workspaces=all_workspaces, query=query, limit=limit
+        )
+
+    async def fork_session(
+        self, *, title: str | None = None
+    ) -> tuple[SessionSummary, MessagesSnapshotEvent]:
+        return self.runtime.fork_session(title=title)
+
+    async def delete_session(self, session_id: str) -> bool:
+        return self.runtime.delete_session(session_id)
 
     async def resume_session(
         self, session_id: str
@@ -327,17 +343,21 @@ class HttpAGUITransport:
         url: str,
         *,
         headers: dict[str, str] | None = None,
+        token: str | None = None,
         thread_id: str | None = None,
         client: Any | None = None,
     ) -> None:
         self._url = url
         self._base_url = url.rsplit("/", 1)[0] + "/" if "/" in url else url
         self._headers = dict(headers or {})
+        if token and not any(k.lower() == "authorization" for k in self._headers):
+            self._headers["Authorization"] = f"Bearer {token}"
         self._thread_id = thread_id or str(uuid4())
         self._messages: list[Any] = []
         self._owns_client = client is None
         self._client = client if client is not None else create_async_http_client(timeout=None)
         self._active_task: asyncio.Task[None] | None = None
+        self._aux_tasks: set[asyncio.Task[Any]] = set()
         self._remote_model: str | None = None
         self._remote_context_window: int | None = None
         self._remote_commands: list[CommandSpec] = []
@@ -434,9 +454,18 @@ class HttpAGUITransport:
         ]
 
     async def list_sessions(
-        self, *, all_workspaces: bool = False, limit: int = 50
+        self,
+        *,
+        all_workspaces: bool = False,
+        query: str | None = None,
+        limit: int = 50,
     ) -> list[SessionSummary]:
-        suffix = "sessions?all=true" if all_workspaces else "sessions"
+        params: dict[str, str] = {}
+        if all_workspaces:
+            params["all"] = "true"
+        if query and query.strip():
+            params["query"] = query.strip()
+        suffix = f"sessions?{urlencode(params)}" if params else "sessions"
         resp = await self._client.get(urljoin(self._base_url, suffix), headers=self._headers)
         if resp.status_code != 200:
             return []
@@ -447,6 +476,37 @@ class HttpAGUITransport:
             if isinstance(item, dict)
         ]
         return sessions[:limit]
+
+    async def fork_session(
+        self, *, title: str | None = None
+    ) -> tuple[SessionSummary, MessagesSnapshotEvent]:
+        payload: dict[str, Any] = {"session_id": self._thread_id}
+        if title:
+            payload["title"] = title
+        body = TypeAdapter(dict[str, Any]).dump_json(payload).decode("utf-8")
+        headers = {"Content-Type": "application/json", **self._headers}
+        inject_trace_headers(headers)
+        resp = await self._client.post(
+            urljoin(self._base_url, "sessions/fork"),
+            content=body,
+            headers=headers,
+        )
+        if resp.status_code != 200:
+            raise ValueError(f"Remote fork failed (HTTP {resp.status_code}): {resp.text}")
+        data = resp.json()
+        summary = SessionSummary.model_validate(data["summary"])
+        snapshot = MessagesSnapshotEvent.model_validate(data["snapshot"])
+        self._thread_id = summary.session_id
+        self._messages[:] = list(snapshot.messages)
+        return summary, snapshot
+
+    async def delete_session(self, session_id: str) -> bool:
+        encoded_id = quote(session_id, safe="")
+        resp = await self._client.delete(
+            urljoin(self._base_url, f"sessions/{encoded_id}"),
+            headers=self._headers,
+        )
+        return resp.status_code == 200
 
     async def resume_session(
         self, session_id: str
@@ -483,6 +543,40 @@ class HttpAGUITransport:
         if self._active_task is not None and not self._active_task.done():
             self._active_task.cancel()
 
+    async def submit_ask_user_answer(
+        self,
+        request_id: str,
+        answers: dict[str, list[str]],
+        custom_answers: dict[str, str] | None = None,
+        *,
+        cancelled: bool = False,
+    ) -> tuple[bool, int, str]:
+        """POST an interactive `AskUser` / MCP elicitation answer to `ara serve`.
+
+        Returns `(ok, status_code, detail)` so callers can distinguish stale `404`
+        requests from retryable transient errors.
+        """
+        encoded_id = quote(request_id, safe="")
+        payload = {
+            "answers": answers,
+            "custom_answers": custom_answers or {},
+            "cancelled": cancelled,
+        }
+        body = TypeAdapter(dict[str, Any]).dump_json(payload).decode("utf-8")
+        headers = {"Content-Type": "application/json", **self._headers}
+        inject_trace_headers(headers)
+        resp = await asyncio.wait_for(
+            self._client.post(
+                urljoin(self._base_url, f"ask-user/{encoded_id}"),
+                content=body,
+                headers=headers,
+            ),
+            timeout=15.0,
+        )
+        if resp.status_code == 200:
+            return True, 200, ""
+        return False, resp.status_code, resp.text.strip()[:240]
+
     def answer_ask_user(
         self,
         request_id: str,
@@ -491,7 +585,62 @@ class HttpAGUITransport:
         *,
         cancelled: bool = False,
     ) -> None:
-        return None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(
+            self.submit_ask_user_answer(
+                request_id, answers, custom_answers, cancelled=cancelled
+            ),
+            name=f"ara-tui-ask-user-{request_id[:8]}",
+        )
+        self._aux_tasks.add(task)
+
+        def _on_done(t: asyncio.Task[tuple[bool, int, str]]) -> None:
+            self._aux_tasks.discard(t)
+            if t.cancelled():
+                return
+            exc = t.exception()
+            if exc is not None:
+                logger.warning("Failed to POST AskUser answer: %s", type(exc).__name__)
+                return
+            ok, status, _detail = t.result()
+            if not ok:
+                logger.warning("Remote AskUser answer rejected (HTTP %d)", status)
+
+        task.add_done_callback(_on_done)
+
+    async def stream_background_events(self) -> AsyncIterator[BaseEvent]:
+        """Consume idle background AG-UI push events (MCP completions, notices, wakeups) from `GET /events`."""
+        query = urlencode({"thread_id": self._thread_id})
+        url = urljoin(self._base_url, f"events?{query}")
+        headers = {"Accept": "text/event-stream", **self._headers}
+        async with self._client.stream("GET", url, headers=headers) as response:
+            if response.status_code in (401, 403):
+                raise PermissionError(f"Background events unauthorized (HTTP {response.status_code})")
+            if response.status_code in (404, 405, 501):
+                return
+            if response.status_code != 200:
+                raise RuntimeError(f"Background events stream failed (HTTP {response.status_code})")
+            data_lines: list[str] = []
+            async for raw_line in response.aiter_lines():
+                line = raw_line.rstrip("\r")
+                if not line:
+                    if data_lines:
+                        payload = "\n".join(data_lines).strip()
+                        data_lines.clear()
+                        if payload and payload != "[DONE]":
+                            yield _AGUI_EVENT_ADAPTER.validate_json(payload)
+                    continue
+                if line.startswith(":"):
+                    continue
+                if line.startswith("data:"):
+                    data_lines.append(line[5:].lstrip(" "))
+            if data_lines:
+                payload = "\n".join(data_lines).strip()
+                if payload and payload != "[DONE]":
+                    yield _AGUI_EVENT_ADAPTER.validate_json(payload)
 
     async def reload_plugins(self) -> ReloadResult:
         resp = await self._client.post(urljoin(self._base_url, "reload"), headers=self._headers)
@@ -669,6 +818,17 @@ class HttpAGUITransport:
                 self._active_task = None
 
     async def aclose(self) -> None:
-        self.cancel()
+        pending: list[asyncio.Task[Any]] = []
+        if self._active_task is not None and not self._active_task.done():
+            self._active_task.cancel()
+            pending.append(self._active_task)
+        for task in list(self._aux_tasks):
+            if not task.done():
+                task.cancel()
+            pending.append(task)
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        self._active_task = None
+        self._aux_tasks.clear()
         if self._owns_client:
             await self._client.aclose()

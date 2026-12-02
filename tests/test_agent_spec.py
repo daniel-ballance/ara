@@ -286,3 +286,30 @@ def test_py_yaml_code_mode_drops_superseded_tools_and_spills_to_read_file(
 
     # No workspace-local SQLite state files created by py.yaml
     assert not list(tmp_path.glob(".agent-*.db"))
+
+
+def test_review_yaml_enforces_hard_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify review.yaml omits Shell and restricts FileSystem to strictly read-only tools."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYDANTIC_AI_NO_BANNER", "1")
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        agent = load_agent(AGENTS_DIR / "review.yaml")
+
+    assert not caught, f"Unexpected warnings loading review.yaml: {[str(w.message) for w in caught]}"
+    assert agent.name == "review"
+
+    by_type = {
+        (c.get_serialization_name() or type(c).__name__): c
+        for c in agent._root_capability.capabilities
+    }
+    assert "Shell" not in by_type
+    fs = by_type["FileSystem"]
+    assert fs.read_only is True
+    assert set(fs.tools) == {"read_file", "list_directory", "search_files", "find_files", "file_info"}
+    assert not ({"write_file", "edit_file", "create_directory"} & set(fs.tools))
+    assert "CodeMode" in by_type
+    assert "PromptInjectionDefender" in by_type

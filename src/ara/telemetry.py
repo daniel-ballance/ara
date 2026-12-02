@@ -86,7 +86,9 @@ _OTEL_DIAGNOSTIC_LOGGERS: tuple[str, ...] = (
 )
 
 _SESSION_RESUME_PATH_RE = re.compile(r"^/sessions/[^/]+/resume$")
-_SKIP_HTTP_PATHS: frozenset[str] = frozenset({"/health"})
+_SESSION_ID_PATH_RE = re.compile(r"^/sessions/[^/]+$")
+_ASK_USER_PATH_RE = re.compile(r"^/ask-user/[^/]+$")
+_SKIP_HTTP_PATHS: frozenset[str] = frozenset({"/health", "/events"})
 
 
 class LogEntry(BaseModel):
@@ -165,6 +167,10 @@ def _normalize_http_route(path: str) -> str:
     """Collapse dynamic path segments so OTel server span names stay low-cardinality."""
     if _SESSION_RESUME_PATH_RE.match(path):
         return "/sessions/{session_id}/resume"
+    if _ASK_USER_PATH_RE.match(path):
+        return "/ask-user/{request_id}"
+    if _SESSION_ID_PATH_RE.match(path) and path != "/sessions/fork":
+        return "/sessions/{session_id}"
     return path
 
 

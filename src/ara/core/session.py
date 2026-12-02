@@ -93,6 +93,7 @@ logger = logging.getLogger("ara.core.session")
 
 ASK_USER_EVENT_NAME = "ara.ask_user"
 NOTICE_EVENT_NAME = "ara.notice"
+WAKEUP_EVENT_NAME = "ara.wakeup"
 
 
 class ModelChoice(BaseModel):
@@ -296,6 +297,29 @@ class _RuntimePluginContext:
         self.queued_prompts.append(prompt)
 
 
+def _is_hard_read_only_agent(agent: Agent[Any, Any]) -> bool:
+    """Return True when `agent` is a read-only spec (FileSystem(read_only=True) and no Shell)."""
+    root_cap = getattr(agent, "_root_capability", None)
+    caps = getattr(root_cap, "capabilities", None) or ()
+    has_ro_fs = False
+    for cap in caps:
+        name = (
+            cap.get_serialization_name()
+            if callable(getattr(cap, "get_serialization_name", None))
+            else None
+        ) or type(cap).__name__
+        if name == "Shell":
+            return False
+        if name == "FileSystem":
+            if not getattr(cap, "read_only", False):
+                return False
+            tools = set(getattr(cap, "tools", ()) or ())
+            if tools & {"write_file", "edit_file", "create_directory"}:
+                return False
+            has_ro_fs = True
+    return has_ro_fs
+
+
 class AraRuntime:
     """UI-framework-free `ara-core` runtime speaking AG-UI 1.0."""
 
@@ -331,12 +355,17 @@ class AraRuntime:
             else (SessionStore() if enable_persistence else None)
         )
         self._event_listeners: list[Callable[[BaseEvent], Any]] = []
-        self._wakeup_listeners: list[Callable[[str], Any]] = []
+        self._wakeup_listeners: list[Callable[..., Any]] = []
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._run_lock = asyncio.Lock()
+        self._is_read_only_agent = _is_hard_read_only_agent(agent)
 
         if plugins is not None:
             self.plugins = plugins
+        elif self._is_read_only_agent and mcp_servers is None:
+            # Hard read-only specs (e.g. `review.yaml`) must not inherit arbitrary
+            # workspace/user plugins or mutating MCP servers by default.
+            self.plugins = PluginRegistry(load_entry_points=False)
         else:
             if mcp_servers is not None:
                 resolved_mcp = list(mcp_servers)
@@ -382,10 +411,24 @@ class AraRuntime:
         if callback not in self._event_listeners:
             self._event_listeners.append(callback)
 
-    def add_wakeup_listener(self, callback: Callable[[str], Any]) -> None:
+    def remove_event_listener(self, callback: Callable[[BaseEvent], Any]) -> None:
+        """Unsubscribe a previously registered background event listener."""
+        try:
+            self._event_listeners.remove(callback)
+        except ValueError:
+            pass
+
+    def add_wakeup_listener(self, callback: Callable[..., Any]) -> None:
         """Subscribe to prompt wakeups (e.g., from background MCP push events)."""
         if callback not in self._wakeup_listeners:
             self._wakeup_listeners.append(callback)
+
+    def remove_wakeup_listener(self, callback: Callable[..., Any]) -> None:
+        """Unsubscribe a previously registered wakeup listener."""
+        try:
+            self._wakeup_listeners.remove(callback)
+        except ValueError:
+            pass
 
     def publish_event(self, event: BaseEvent) -> None:
         """Emit an AG-UI event either into the active turn queue or to background listeners."""
@@ -401,11 +444,18 @@ class AraRuntime:
             except Exception:
                 pass
 
-    def trigger_wakeup(self, prompt: str) -> None:
-        """Deliver a background wakeup prompt to connected interfaces."""
+    def trigger_wakeup(self, prompt: str, *, thread_id: str | None = None) -> None:
+        """Deliver a background wakeup prompt scoped to `thread_id` (or active thread)."""
+        from ara.telemetry import _THREAD_ID_VAR
+
+        target_thread = thread_id or _THREAD_ID_VAR.get() or self._thread_id
         for cb in list(self._wakeup_listeners):
             try:
-                res = cb(prompt)
+                params = inspect.signature(cb).parameters
+                accepts_two = len(params) >= 2 or any(
+                    p.kind == inspect.Parameter.VAR_POSITIONAL for p in params.values()
+                )
+                res = cb(prompt, target_thread) if accepts_two else cb(prompt)
                 if inspect.isawaitable(res):
                     self._spawn_bg_task(res)
             except Exception:
@@ -494,14 +544,83 @@ class AraRuntime:
         return summary
 
     def list_sessions(
-        self, *, all_workspaces: bool = False, limit: int = 50
+        self,
+        *,
+        all_workspaces: bool = False,
+        query: str | None = None,
+        limit: int = 50,
     ) -> list[SessionSummary]:
         """List persisted sessions newest-first."""
         store = self._session_store or SessionStore()
         return store.list(
             workspace_dir=None if all_workspaces else self.workspace_dir,
+            query=query,
             limit=limit,
         )
+
+    def delete_session(self, session_id: str, *, exact: bool = False) -> bool:
+        """Delete a persisted session by exact ID (or unambiguous prefix when `exact=False`)."""
+        if exact and session_id.strip() == self._thread_id:
+            raise ValueError("Cannot delete the currently active session.")
+        store = self._session_store or SessionStore()
+        return store.delete(session_id, exact=exact)
+
+    def fork_session(
+        self,
+        *,
+        source_session_id: str | None = None,
+        title: str | None = None,
+        mutate_runtime: bool = True,
+    ) -> tuple[SessionSummary, MessagesSnapshotEvent]:
+        """Branch the active (or specified persisted) conversation into a brand-new session ID."""
+        if mutate_runtime and self._run_lock.locked():
+            raise RuntimeError("Cannot fork while a turn is active.")
+
+        store = self._session_store or SessionStore()
+        existing_title = ""
+        if source_session_id is not None:
+            # Explicit source IDs MUST load strictly; never fall back to shared runtime history.
+            meta, messages = store.load(source_session_id)
+            existing_title = meta.title
+        else:
+            messages = list(self.message_history)
+            if not messages:
+                try:
+                    meta, loaded = store.load(self._thread_id)
+                    existing_title = meta.title
+                    messages = loaded
+                except FileNotFoundError:
+                    messages = []
+            else:
+                try:
+                    meta, _ = store.load(self._thread_id)
+                    existing_title = meta.title
+                except Exception:
+                    pass
+
+        if not messages:
+            raise ValueError("Cannot fork an empty session.")
+
+        new_id = str(uuid4())
+        fork_title = title.strip() if title and title.strip() else None
+        if fork_title is None and existing_title:
+            fork_title = (
+                existing_title
+                if existing_title.endswith("(fork)")
+                else f"{existing_title} (fork)"
+            )
+        summary = store.save(
+            session_id=new_id,
+            workspace_dir=self.workspace_dir,
+            agent_name=self._agent.name or "ara",
+            model=self._model_label,
+            messages=messages,
+            title=fork_title,
+        )
+        if mutate_runtime:
+            self._thread_id = summary.session_id
+            self.message_history = messages
+        return summary, messages_to_agui_snapshot(messages)
 
     def snapshot_event(self) -> MessagesSnapshotEvent:
         """Build an AG-UI 1.0 `MessagesSnapshotEvent` for the current history."""
@@ -578,13 +697,13 @@ class AraRuntime:
         custom_answers: dict[str, str] | None = None,
         *,
         cancelled: bool = False,
-    ) -> None:
+    ) -> bool:
         fut = self._pending_ask_futures.pop(request_id, None)
         if fut is None or fut.done():
-            return
+            return False
         if cancelled:
             fut.set_result(AskUserResponse(cancelled=True))
-            return
+            return True
         custom = custom_answers or {}
         headers = list(dict.fromkeys([*answers.keys(), *custom.keys()]))
         response_answers = tuple(
@@ -596,6 +715,7 @@ class AraRuntime:
             for header in headers
         )
         fut.set_result(AskUserResponse(answers=response_answers))
+        return True
 
     async def _answer_ask_user(self, request: AskUserRequest) -> AskUserResponse:
         if not self._enable_ask_user:
@@ -626,7 +746,9 @@ class AraRuntime:
             )
         )
         try:
-            return await fut
+            return await asyncio.wait_for(fut, timeout=300.0)
+        except TimeoutError:
+            return AskUserResponse(cancelled=True)
         finally:
             self._pending_ask_futures.pop(request.id, None)
 

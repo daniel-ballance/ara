@@ -30,6 +30,7 @@ from ara.core.plugins import (
 lazy from ara.core.session import (
     ASK_USER_EVENT_NAME,
     NOTICE_EVENT_NAME,
+    WAKEUP_EVENT_NAME,
     AraAGUIAdapter,
     AraAGUIEventStream,
     AraRuntime,
@@ -55,6 +56,7 @@ lazy from ara.core.mcp_plugin import (
 __all__ = [
     "ASK_USER_EVENT_NAME",
     "NOTICE_EVENT_NAME",
+    "WAKEUP_EVENT_NAME",
     "STATUS_ACTIVITY_TYPE",
     "A2UICapability",
     "A2UIDeltaEvent",

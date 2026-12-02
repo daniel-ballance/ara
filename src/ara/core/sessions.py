@@ -158,14 +158,16 @@ class SessionStore:
         self,
         *,
         workspace_dir: Path | None = None,
+        query: str | None = None,
         limit: int = 50,
     ) -> list[SessionSummary]:
-        """List saved sessions newest-first, optionally filtered to one workspace."""
+        """List saved sessions newest-first, optionally filtered by workspace or text query."""
         directory = self.sessions_dir
         if not directory.is_dir():
             return []
 
         want_workspace = str(workspace_dir.resolve()) if workspace_dir is not None else None
+        needle = query.strip().lower() if query and query.strip() else None
         summaries: list[SessionSummary] = []
         for path in directory.glob("*.jsonl"):
             meta = self._read_meta(path)
@@ -173,21 +175,56 @@ class SessionStore:
                 continue
             if want_workspace is not None and meta.workspace_dir != want_workspace:
                 continue
+            if needle is not None:
+                haystack = f"{meta.session_id} {meta.title} {meta.model} {meta.agent_name}".lower()
+                if needle not in haystack:
+                    continue
             summaries.append(meta)
 
         summaries.sort(key=lambda s: s.updated_at, reverse=True)
         return summaries[:limit]
+
+    def fork(
+        self,
+        session_id: str,
+        *,
+        new_session_id: str | None = None,
+        title: str | None = None,
+    ) -> tuple[SessionSummary, list[ModelMessage]]:
+        """Duplicate an existing persisted session into a brand-new session ID."""
+        source_meta, messages = self.load(session_id)
+        fork_id = new_session_id or str(uuid4())
+        fork_title = (
+            title.strip()
+            if title and title.strip()
+            else (f"{source_meta.title} (fork)" if source_meta.title else "Forked session")
+        )
+        summary = self.save(
+            session_id=fork_id,
+            workspace_dir=Path(source_meta.workspace_dir),
+            agent_name=source_meta.agent_name,
+            model=source_meta.model,
+            messages=messages,
+            title=fork_title,
+        )
+        return summary, messages
 
     def latest(self, *, workspace_dir: Path | None = None) -> SessionSummary | None:
         """Return the most recently updated session (for `ara -c`)."""
         found = self.list(workspace_dir=workspace_dir, limit=1)
         return found[0] if found else None
 
-    def delete(self, session_id: str) -> bool:
-        """Delete a session by exact ID or unambiguous prefix."""
+    def delete(self, session_id: str, *, exact: bool = False) -> bool:
+        """Delete a session by exact ID (or unambiguous prefix when `exact=False`)."""
         try:
-            target = self._resolve_path(session_id)
+            target = (
+                self._path_for(session_id)
+                if exact
+                else self._resolve_path(session_id)
+            )
         except (FileNotFoundError, ValueError):
+            return False
+        if not target.is_file():
             return False
         target.unlink(missing_ok=True)
         return True

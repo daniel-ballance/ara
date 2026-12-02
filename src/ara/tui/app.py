@@ -120,7 +120,8 @@ Commands:
   /help                        Show this help
   /model [provider:name]       Open interactive model picker or switch model directly
   /resume [id]                 Open session picker or resume a saved session by ID/prefix
-  /sessions                    List saved sessions for this workspace
+  /fork [title]                Branch current conversation into a new persisted session
+  /sessions [--all] [query]    List/search saved sessions for this workspace
   /clear                       Cancel active run, clear transcript, start fresh session
   /mode [full|auto|read-only]  Change local permission mode
   /theme [name]                List available themes or switch active TUI theme
@@ -149,7 +150,8 @@ _VALID_PERMISSION_MODES: tuple[PermissionMode, ...] = ("full", "auto", "read-onl
 _BUILTIN_SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/model", "Open interactive model picker (or /model <provider:name>)"),
     ("/resume", "Open saved session picker (or /resume <id>)"),
-    ("/sessions", "List saved sessions for this workspace"),
+    ("/fork", "Branch current conversation into a new session (/fork [title])"),
+    ("/sessions", "List or search saved sessions (/sessions [--all] [query])"),
     ("/help", "Show keybindings and slash commands"),
     ("/clear", "Clear transcript and start a fresh session"),
     ("/tools", "Toggle expanded/collapsed tool output (Ctrl+O)"),
@@ -274,6 +276,7 @@ class AraTuiApp(App[None]):
         self._queued_prompts: deque[str] = deque()
         self._active_run_task: asyncio.Task[None] | None = None
         self._model_discovery_task: asyncio.Task[None] | None = None
+        self._bg_events_task: asyncio.Task[None] | None = None
         self._active_interrupt_card: Widget | None = None
         self._welcome: WelcomeBlock | None = None
         self._last_ctrl_c_at: float = 0.0
@@ -318,6 +321,10 @@ class AraTuiApp(App[None]):
             footer = self.query_one(StatusFooter)
             footer.model_label = self.transport.model_label
             footer.context_window = self.transport.context_window
+            self._bg_events_task = asyncio.create_task(
+                self._listen_remote_background_events(self.transport),
+                name="ara-tui-remote-events",
+            )
         elif isinstance(self.transport, InProcessAGUITransport):
             self.transport.runtime.add_event_listener(self._on_background_event)
             self.transport.runtime.add_wakeup_listener(self._on_background_wakeup)
@@ -333,10 +340,86 @@ class AraTuiApp(App[None]):
             self.call_after_refresh(self._submit_user_input, self._initial_prompt)
 
     async def on_unmount(self) -> None:
+        if self._bg_events_task is not None and not self._bg_events_task.done():
+            self._bg_events_task.cancel()
+            try:
+                await self._bg_events_task
+            except asyncio.CancelledError:
+                pass
         if self._model_discovery_task is not None and not self._model_discovery_task.done():
             self._model_discovery_task.cancel()
         await self._cancel_active_run()
         await self.transport.aclose()
+
+    async def _restart_remote_background_events(self) -> None:
+        if not isinstance(self.transport, HttpAGUITransport):
+            return
+        if self._bg_events_task is not None and not self._bg_events_task.done():
+            self._bg_events_task.cancel()
+            try:
+                await self._bg_events_task
+            except asyncio.CancelledError:
+                pass
+        self._bg_events_task = asyncio.create_task(
+            self._listen_remote_background_events(self.transport),
+            name="ara-tui-remote-events",
+        )
+
+    async def _listen_remote_background_events(self, transport: HttpAGUITransport) -> None:
+        """Consume idle background push events from `ara serve`'s `GET /events` with bounded reconnect."""
+        backoff = 0.5
+        failures = 0
+        while True:
+            got_event = False
+            try:
+                async for event in transport.stream_background_events():
+                    got_event = True
+                    backoff = 0.5
+                    failures = 0
+                    if (
+                        getattr(event, "type", None) == "CUSTOM"
+                        and getattr(event, "name", None) == "ara.wakeup"
+                        and isinstance(getattr(event, "value", None), dict)
+                    ):
+                        target_tid = event.value.get("thread_id")
+                        if target_tid and target_tid != transport.thread_id:
+                            continue
+                        prompt = str(event.value.get("prompt") or "").strip()
+                        if prompt:
+                            await self._on_background_wakeup(prompt)
+                        continue
+                    await self._on_background_event(event)
+                # Clean stream return without events means server doesn't support `/events` (404/405/501).
+                if not got_event:
+                    return
+                # Clean EOF after active stream (e.g. server restart) -> reconnect once backoff elapses.
+                failures += 1
+            except asyncio.CancelledError:
+                raise
+            except PermissionError:
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "Remote /events stream unauthorized",
+                    event="tui.events.unauthorized",
+                    interface="tui",
+                )
+                return
+            except Exception as exc:
+                failures += 1
+                log_event(
+                    logger,
+                    logging.DEBUG,
+                    f"Remote /events stream interrupted ({type(exc).__name__})",
+                    event="tui.events.error",
+                    interface="tui",
+                    error_type=type(exc).__name__,
+                )
+
+            if failures > 5:
+                return
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2.0, 5.0)
 
     async def _on_background_event(self, event: Any) -> None:
         actions = self.state.apply(event)
@@ -872,17 +955,52 @@ class AraTuiApp(App[None]):
         await self._start_run(prompt=None, resume=message.decisions)
 
     async def on_ask_user_submitted(self, message: AskUserSubmitted) -> None:
+        if isinstance(self.transport, HttpAGUITransport):
+            try:
+                ok, status, detail = await self.transport.submit_ask_user_answer(
+                    message.request_id,
+                    message.answers,
+                    message.custom_answers,
+                    cancelled=message.cancelled,
+                )
+            except Exception as exc:
+                await self._apply_actions(
+                    self.state.add_notice(
+                        f"Failed to send answer ({type(exc).__name__}); retry or press Esc to cancel.",
+                        level="error",
+                    )
+                )
+                return
+            if not ok:
+                if status == 404:
+                    await self._remove_active_card()
+                    self.state.clear_pending_ask_user()
+                    await self._apply_actions(
+                        self.state.add_notice("Question expired on server.", level="warning")
+                    )
+                    self.query_one(Composer).editor.focus()
+                    return
+                await self._apply_actions(
+                    self.state.add_notice(
+                        f"Server rejected answer (HTTP {status}: {detail or 'error'}); retry or press Esc to cancel.",
+                        level="error",
+                    )
+                )
+                return
+        else:
+            self.transport.answer_ask_user(
+                message.request_id,
+                message.answers,
+                message.custom_answers,
+                cancelled=message.cancelled,
+            )
+
         await self._remove_active_card()
         self.state.clear_pending_ask_user()
         if message.receipt:
             await self._apply_actions(self.state.add_notice(message.receipt))
         self.query_one(Composer).editor.focus()
-        self.transport.answer_ask_user(
-            message.request_id,
-            message.answers,
-            message.custom_answers,
-            cancelled=message.cancelled,
-        )
+        await self._drain_queue_if_ready()
 
     @on(A2UIActionTriggered)
     async def _handle_a2ui_action(self, message: A2UIActionTriggered) -> None:
@@ -1167,10 +1285,43 @@ class AraTuiApp(App[None]):
             await self._perform_resume(arg)
             return
 
+        if cmd == "/fork":
+            await self._dismiss_welcome()
+            fork_fn = getattr(self.transport, "fork_session", None)
+            if not callable(fork_fn):
+                await self._apply_actions(
+                    self.state.add_notice(
+                        "Session forking is not supported on this transport", level="warning"
+                    )
+                )
+                return
+            try:
+                summary, _snapshot = await fork_fn(title=arg or None)
+            except Exception as exc:
+                await self._apply_actions(
+                    self.state.add_notice(f"Could not fork session: {exc}", level="error")
+                )
+                return
+            await self._restart_remote_background_events()
+            await self._apply_actions(
+                self.state.add_notice(
+                    f"Forked into new session {summary.session_id[:8]} "
+                    f"({summary.message_count} msgs · {summary.title or 'untitled'})"
+                )
+            )
+            return
+
         if cmd == "/sessions":
             await self._dismiss_welcome()
             list_fn = getattr(self.transport, "list_sessions", None)
-            sessions = await list_fn(all_workspaces=(arg == "--all"), limit=15) if callable(list_fn) else []
+            tokens = arg.split()
+            all_ws = "--all" in tokens
+            query_text = " ".join(t for t in tokens if t != "--all").strip() or None
+            sessions = (
+                await list_fn(all_workspaces=all_ws, query=query_text, limit=15)
+                if callable(list_fn)
+                else []
+            )
             if not sessions:
                 await self._apply_actions(self.state.add_notice("No saved sessions found"))
                 return
@@ -1397,6 +1548,7 @@ class AraTuiApp(App[None]):
         await self._dismiss_welcome()
         actions = self.state.apply(snapshot)
         await self._apply_actions(actions)
+        await self._restart_remote_background_events()
         footers = self.query(StatusFooter)
         if footers:
             footers.first().model_label = self.transport.model_label
@@ -1447,6 +1599,7 @@ def launch_tui(
     agent_name: str | None = None,
     model_override: str | None = None,
     url: str | None = None,
+    token: str | None = None,
     permission_mode: str | None = None,
     initial_prompt: str | None = None,
     continue_session: bool = False,
@@ -1460,6 +1613,11 @@ def launch_tui(
     tui_cfg = settings.tui
     resolved_agent = agent_name or settings.agent
     resolved_url = url or tui_cfg.url
+    resolved_token = (
+        token
+        if token is not None
+        else (tui_cfg.token.get_secret_value() if tui_cfg.token else None)
+    )
     raw_mode = permission_mode or tui_cfg.permission_mode
     if raw_mode not in _VALID_PERMISSION_MODES:
         raise ValueError(
@@ -1474,7 +1632,7 @@ def launch_tui(
     )
     try:
         if resolved_url:
-            transport: AGUITransport = HttpAGUITransport(resolved_url)
+            transport: AGUITransport = HttpAGUITransport(resolved_url, token=resolved_token)
         else:
             from ara._shims.main._spec import AGENTS_DIR
             from ara.main import load_agent

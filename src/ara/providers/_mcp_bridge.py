@@ -3,7 +3,7 @@
 Both `claude` (Claude Agent SDK driving Claude Code) and `google-ai` (ACP driving
 Antigravity) are full agent harnesses rather than raw completion endpoints. To keep
 Ara's Pydantic AI `Agent` loop—`CodeMode`, `FileSystem`, `Shell`, compaction, loop
-detection, and Pax's tool UI—in charge, this bridge implements a **queue-suspended
+detection, and Ara's AG-UI tool streaming—in charge, this bridge implements a **queue-suspended
 FastMCP server**:
 
 1. Ara exposes `model_request_parameters.function_tools` (e.g. `run_code`) as MCP
@@ -194,7 +194,7 @@ class FastMCPToolBridge:
         )
         self._server = uvicorn.Server(config)
         # SHIM(uvicorn): Prevent uvicorn from installing process-wide SIGINT/SIGTERM
-        # handlers that conflict with Pax's terminal signal handling.
+        # handlers that conflict with Ara's terminal signal handling.
         # Remove when: `uvicorn.Config` supports disabling signal handler installation.
         self._server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
         self._serve_task = asyncio.create_task(self._server.serve(sockets=[sock]))

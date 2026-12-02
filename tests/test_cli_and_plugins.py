@@ -24,6 +24,7 @@ def test_cli_help_and_list_commands() -> None:
     assert list_res.exit_code == 0
     assert "ara" in list_res.output
     assert "py" in list_res.output
+    assert "review" in list_res.output
 
 
 def test_cli_root_and_tui_alias_invoke_launch_tui(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -42,6 +43,7 @@ def test_cli_root_and_tui_alias_invoke_launch_tui(monkeypatch: pytest.MonkeyPatc
         "agent_name": "py",
         "model_override": "chatgpt:gpt-6.2-sol",
         "url": None,
+        "token": None,
         "permission_mode": None,
         "initial_prompt": "hi",
         "continue_session": True,
@@ -49,10 +51,12 @@ def test_cli_root_and_tui_alias_invoke_launch_tui(monkeypatch: pytest.MonkeyPatc
     }
 
     res_alias = runner.invoke(
-        app, ["tui", "--url", "http://127.0.0.1:8000/ag-ui", "--resume", "abc123"]
+        app,
+        ["tui", "--url", "http://127.0.0.1:8000/ag-ui", "--token", "tok-123", "--resume", "abc123"],
     )
     assert res_alias.exit_code == 0, res_alias.output
     assert calls[-1]["url"] == "http://127.0.0.1:8000/ag-ui"
+    assert calls[-1]["token"] == "tok-123"
     assert calls[-1]["resume_session"] == "abc123"
 
 

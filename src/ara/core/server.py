@@ -7,20 +7,25 @@ commands, hot-reload plugins, and render A2UI surfaces and status chips.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+import asyncio
+import ipaddress
+import secrets
+import sys
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from ag_ui.core import BaseEvent, RunAgentInput
+from ag_ui.core import BaseEvent, CustomEvent, RunAgentInput
 from ag_ui.encoder import EventEncoder
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 from starlette.applications import Starlette
+from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from ara.core.session import AraRuntime
+from ara.core.session import WAKEUP_EVENT_NAME, AraRuntime
 from ara.telemetry import (
     OTelASGIMiddleware,
     configure_telemetry,
@@ -37,8 +42,70 @@ class ModelSwitchRequest(BaseModel):
     model: str
 
 
-def create_agui_app(runtime: AraRuntime) -> Any:
-    """Create a Starlette ASGI app wrapped in pure ASGI OTel middleware serving `runtime`."""
+class AskUserAnswerRequest(BaseModel):
+    answers: dict[str, list[str]] = Field(default_factory=dict)
+    custom_answers: dict[str, str] = Field(default_factory=dict)
+    cancelled: bool = False
+
+
+class ForkSessionRequest(BaseModel):
+    session_id: str | None = None
+    title: str | None = None
+
+
+def _is_loopback_host(host: str) -> bool:
+    cleaned = host.strip().rstrip(".").lower()
+    if cleaned in ("localhost",):
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
+class _BearerAuthMiddleware:
+    """Pure ASGI Bearer token guard (SSE-safe, byte-level constant-time comparison, RFC 7235)."""
+
+    def __init__(self, app: Any, *, token: str, allow_cors_preflight: bool = False) -> None:
+        self._app = app
+        self._expected_bytes = token.encode("utf-8")
+        self._allow_preflight = allow_cors_preflight
+
+    def _is_authorized(self, raw_header: bytes) -> bool:
+        parts = raw_header.strip().split(None, 1)
+        if len(parts) != 2 or parts[0].lower() != b"bearer":
+            return False
+        return secrets.compare_digest(parts[1].strip(), self._expected_bytes)
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "http":
+            method = str(scope.get("method") or "").upper()
+            if not (self._allow_preflight and method == "OPTIONS"):
+                raw_auth = b""
+                for key, value in scope.get("headers") or ():
+                    if isinstance(key, bytes) and key.lower() == b"authorization":
+                        raw_auth = value if isinstance(value, bytes) else b""
+                        break
+                if not self._is_authorized(raw_auth):
+                    resp = JSONResponse(
+                        {"detail": "Unauthorized"},
+                        status_code=401,
+                        headers={"WWW-Authenticate": "Bearer"},
+                    )
+                    await resp(scope, receive, send)
+                    return
+        await self._app(scope, receive, send)
+
+
+def create_agui_app(
+    runtime: AraRuntime,
+    *,
+    auth_token: str | None = None,
+    cors_origins: Sequence[str] | None = None,
+    events_keepalive_seconds: float = 15.0,
+) -> Any:
+    """Create a Starlette ASGI app serving `runtime` with optional Bearer auth, CORS, and OTel."""
+    shutdown_event = asyncio.Event()
 
     async def health(_request: Request) -> JSONResponse:
         return JSONResponse(
@@ -56,10 +123,53 @@ def create_agui_app(runtime: AraRuntime) -> Any:
 
     async def list_sessions_endpoint(request: Request) -> JSONResponse:
         all_ws = request.query_params.get("all", "").lower() in ("1", "true", "yes")
-        sessions = runtime.list_sessions(all_workspaces=all_ws)
+        query = request.query_params.get("query") or None
+        sessions = runtime.list_sessions(all_workspaces=all_ws, query=query)
         return JSONResponse(
             {"sessions": [s.model_dump(mode="json") for s in sessions]}
         )
+
+    async def fork_session_endpoint(request: Request) -> JSONResponse:
+        raw = await request.body()
+        source_session_id: str | None = None
+        title: str | None = None
+        if raw.strip():
+            try:
+                req = ForkSessionRequest.model_validate_json(raw)
+                source_session_id = req.session_id
+                title = req.title
+            except ValidationError as exc:
+                return JSONResponse({"detail": exc.errors()}, status_code=422)
+        try:
+            # Stateless HTTP forks NEVER mutate server-wide `_thread_id` / `message_history`.
+            summary, snapshot = runtime.fork_session(
+                source_session_id=source_session_id,
+                title=title,
+                mutate_runtime=False,
+            )
+        except FileNotFoundError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=404)
+        except RuntimeError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=409)
+        except ValueError as exc:
+            status = 409 if "ambiguous" in str(exc).lower() else 400
+            return JSONResponse({"detail": str(exc)}, status_code=status)
+        return JSONResponse(
+            {
+                "summary": summary.model_dump(mode="json"),
+                "snapshot": snapshot.model_dump(mode="json", by_alias=True),
+            }
+        )
+
+    async def delete_session_endpoint(request: Request) -> JSONResponse:
+        session_id = request.path_params["session_id"]
+        try:
+            deleted = runtime.delete_session(session_id, exact=True)
+        except ValueError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=409)
+        if not deleted:
+            return JSONResponse({"detail": f"Session not found: {session_id}"}, status_code=404)
+        return JSONResponse({"deleted": True, "sessionId": session_id})
 
     async def resume_session_endpoint(request: Request) -> JSONResponse:
         session_id = request.path_params["session_id"]
@@ -74,6 +184,99 @@ def create_agui_app(runtime: AraRuntime) -> Any:
                 "summary": summary.model_dump(mode="json"),
                 "snapshot": snapshot.model_dump(mode="json", by_alias=True),
             }
+        )
+
+    async def answer_ask_user_endpoint(request: Request) -> JSONResponse:
+        request_id = request.path_params["request_id"]
+        raw = await request.body()
+        try:
+            req = AskUserAnswerRequest.model_validate_json(raw)
+        except ValidationError as exc:
+            return JSONResponse({"detail": exc.errors()}, status_code=422)
+        resolved = runtime.answer_ask_user(
+            request_id,
+            req.answers,
+            req.custom_answers,
+            cancelled=req.cancelled,
+        )
+        if not resolved:
+            return JSONResponse(
+                {"detail": f"No pending question for request_id: {request_id}"},
+                status_code=404,
+            )
+        return JSONResponse({"ok": True, "requestId": request_id})
+
+    async def background_events_endpoint(request: Request) -> Response:
+        accept = request.headers.get("accept", "text/event-stream")
+        encoder = EventEncoder(accept=accept)
+        want_thread = (request.query_params.get("thread_id") or "").strip() or None
+        queue: asyncio.Queue[BaseEvent] = asyncio.Queue(maxsize=256)
+
+        def _enqueue(ev: BaseEvent) -> None:
+            if queue.full():
+                try:
+                    queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                queue.put_nowait(ev)
+            except asyncio.QueueFull:
+                pass
+
+        def _push_event(ev: BaseEvent) -> None:
+            _enqueue(ev)
+
+        def _push_wakeup(prompt: str, target_thread_id: str | None = None) -> None:
+            # Scope wakeups to the subscribed conversation thread when specified.
+            if want_thread and target_thread_id and target_thread_id != want_thread:
+                return
+            _enqueue(
+                CustomEvent(
+                    name=WAKEUP_EVENT_NAME,
+                    value={"prompt": prompt, "thread_id": target_thread_id},
+                )
+            )
+
+        async def _sse() -> AsyncIterator[str]:
+            runtime.add_event_listener(_push_event)
+            runtime.add_wakeup_listener(_push_wakeup)
+            try:
+                yield ": connected\n\n"
+                while not shutdown_event.is_set():
+                    if await request.is_disconnected():
+                        break
+                    get_task = asyncio.create_task(queue.get())
+                    stop_task = asyncio.create_task(shutdown_event.wait())
+                    try:
+                        done, pending = await asyncio.wait(
+                            {get_task, stop_task},
+                            timeout=events_keepalive_seconds,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for p in pending:
+                            p.cancel()
+                        if pending:
+                            await asyncio.gather(*pending, return_exceptions=True)
+                    except asyncio.CancelledError:
+                        get_task.cancel()
+                        stop_task.cancel()
+                        await asyncio.gather(get_task, stop_task, return_exceptions=True)
+                        raise
+
+                    if stop_task in done or shutdown_event.is_set():
+                        break
+                    if get_task in done:
+                        yield encoder.encode(get_task.result())
+                    else:
+                        yield ": keepalive\n\n"
+            finally:
+                runtime.remove_event_listener(_push_event)
+                runtime.remove_wakeup_listener(_push_wakeup)
+
+        return StreamingResponse(
+            _sse(),
+            media_type=encoder.get_content_type(),
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
     async def list_models_endpoint(_request: Request) -> JSONResponse:
@@ -169,6 +372,7 @@ def create_agui_app(runtime: AraRuntime) -> Any:
         try:
             yield
         finally:
+            shutdown_event.set()
             await runtime.aclose()
             flush_telemetry()
 
@@ -176,25 +380,49 @@ def create_agui_app(runtime: AraRuntime) -> Any:
         lifespan=_lifespan,
         routes=[
             Route("/health", health, methods=["GET"]),
+            Route("/events", background_events_endpoint, methods=["GET"]),
             Route("/ag-ui", agui_run, methods=["POST"]),
+            Route("/ask-user/{request_id}", answer_ask_user_endpoint, methods=["POST"]),
             Route("/commands", run_command, methods=["POST"]),
             Route("/reload", reload_plugins, methods=["POST"]),
             Route("/sessions", list_sessions_endpoint, methods=["GET"]),
+            Route("/sessions/fork", fork_session_endpoint, methods=["POST"]),
+            Route("/sessions/{session_id}", delete_session_endpoint, methods=["DELETE"]),
             Route("/sessions/{session_id}/resume", resume_session_endpoint, methods=["POST"]),
             Route("/models", list_models_endpoint, methods=["GET"]),
             Route("/model", switch_model_endpoint, methods=["POST"]),
         ],
     )
-    return OTelASGIMiddleware(starlette_app)
+    app: Any = starlette_app
+    resolved_origins = [o.strip() for o in (cors_origins or ()) if o.strip()]
+    if auth_token:
+        app = _BearerAuthMiddleware(
+            app,
+            token=auth_token,
+            allow_cors_preflight=bool(resolved_origins),
+        )
+    if resolved_origins:
+        app = CORSMiddleware(
+            app,
+            allow_origins=resolved_origins,
+            allow_credentials=False,
+            allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+            allow_headers=["Authorization", "Content-Type", "Accept", "traceparent", "tracestate"],
+        )
+    wrapped: Any = OTelASGIMiddleware(app)
+    wrapped.shutdown_event = shutdown_event
+    return wrapped
 
 
 def serve_agui(
     *,
     agent_name: str | None = None,
     model_override: str | None = None,
-    host: str = "127.0.0.1",
-    port: int = 8000,
+    host: str | None = None,
+    port: int | None = None,
     permission_mode: str | None = None,
+    token: str | None = None,
+    cors_origins: Sequence[str] | None = None,
 ) -> None:
     """Load an Ara agent into `AraRuntime` and serve it via Uvicorn on `http://host:port/ag-ui`."""
     import os
@@ -211,9 +439,27 @@ def serve_agui(
 
     settings = get_settings()
     resolved_agent = agent_name or settings.agent
+    resolved_host = host or settings.server.host
+    resolved_port = port if port is not None else settings.server.port
+    resolved_token = (
+        token
+        if token is not None
+        else (settings.server.token.get_secret_value() if settings.server.token else None)
+    )
+    resolved_cors = (
+        list(cors_origins) if cors_origins is not None else list(settings.server.cors_origins)
+    )
     raw_mode = permission_mode or settings.tui.permission_mode
     if raw_mode not in ("full", "auto", "read-only"):
         raise ValueError(f"Invalid permission mode {raw_mode!r}; expected full, auto, or read-only.")
+
+    if not resolved_token and (not _is_loopback_host(resolved_host) or resolved_cors):
+        sys.stderr.write(
+            f"Warning: starting `ara serve` on {resolved_host!r}"
+            f"{' with CORS enabled' if resolved_cors else ''} without "
+            "`ARA_SERVER_TOKEN` / `--token` leaves the agent unauthenticated.\n"
+        )
+        sys.stderr.flush()
 
     spec_path = AGENTS_DIR / f"{resolved_agent}.yaml"
     if not spec_path.is_file():
@@ -230,7 +476,25 @@ def serve_agui(
             permission_mode=cast(PermissionMode, raw_mode),
             enable_persistence=True,
         )
-        app = create_agui_app(runtime)
-        uvicorn.run(app, host=host, port=port)
+        app = create_agui_app(
+            runtime,
+            auth_token=resolved_token,
+            cors_origins=resolved_cors,
+        )
+
+        class _GracefulSSEServer(uvicorn.Server):
+            """Signal open `/events` SSE streams to close immediately on SIGINT/SIGTERM."""
+
+            def handle_exit(self, sig: int, frame: Any) -> None:
+                app.shutdown_event.set()
+                super().handle_exit(sig, frame)
+
+        config = uvicorn.Config(
+            app,
+            host=resolved_host,
+            port=resolved_port,
+            timeout_graceful_shutdown=3,
+        )
+        _GracefulSSEServer(config).run()
     finally:
         shutdown_telemetry()

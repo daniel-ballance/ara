@@ -12,11 +12,13 @@ Precedence (highest to lowest):
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, ClassVar, Literal
+from typing import Annotated, Any, ClassVar, Literal
 
 from pydantic import AliasChoices, Field, SecretStr, field_validator
+from pydantic_core import from_json
 from pydantic_settings import (
     BaseSettings,
+    NoDecode,
     PydanticBaseSettingsSource,
     SettingsConfigDict,
     TomlConfigSettingsSource,
@@ -189,11 +191,53 @@ class GoogleAIProviderSettings(_AraBaseSettings):
     disable_telemetry: bool = True
 
 
+class ServerSettings(_AraBaseSettings):
+    """Settings for the `ara serve` AG-UI 1.0 HTTP SSE server.
+
+    Environment variables: `ARA_SERVER_HOST`, `ARA_SERVER_PORT`,
+    `ARA_SERVER_TOKEN`, `ARA_SERVER_CORS_ORIGINS`.
+    TOML section: `[server]`.
+    """
+
+    _toml_section: ClassVar[str | None] = "server"
+
+    model_config = SettingsConfigDict(
+        env_prefix="ARA_SERVER_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        populate_by_name=True,
+    )
+
+    host: str = "127.0.0.1"
+    port: int = 8000
+    token: SecretStr | None = None
+    cors_origins: Annotated[list[str], NoDecode] = Field(default_factory=list)
+
+    @field_validator("cors_origins", mode="before")
+    @classmethod
+    def _coerce_cors_origins(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return []
+            if stripped.startswith("["):
+                try:
+                    parsed = from_json(stripped)
+                    if isinstance(parsed, list):
+                        return [str(part).strip() for part in parsed if str(part).strip()]
+                except Exception:
+                    pass
+            return [part.strip() for part in stripped.split(",") if part.strip()]
+        return value
+
+
 class TuiSettings(_AraBaseSettings):
     """Settings for Ara's Textual AG-UI TUI (`ara tui`).
 
     Environment variables: `ARA_TUI_THEME`, `ARA_TUI_EXPAND_TOOLS`,
-    `ARA_TUI_SHOW_THINKING`, `ARA_TUI_PERMISSION_MODE`, `ARA_TUI_URL`.
+    `ARA_TUI_SHOW_THINKING`, `ARA_TUI_PERMISSION_MODE`, `ARA_TUI_URL`,
+    `ARA_TUI_TOKEN` (falls back to `ARA_SERVER_TOKEN`).
     TOML section: `[tui]`.
     """
 
@@ -204,6 +248,7 @@ class TuiSettings(_AraBaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        populate_by_name=True,
     )
 
     theme: str = "ara"
@@ -211,6 +256,10 @@ class TuiSettings(_AraBaseSettings):
     show_thinking: bool = False
     permission_mode: Literal["full", "auto", "read-only"] = "auto"
     url: str | None = None
+    token: SecretStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices("ARA_TUI_TOKEN", "ARA_SERVER_TOKEN"),
+    )
 
 
 class TelemetrySettings(_AraBaseSettings):
@@ -335,6 +384,7 @@ class AraSettings(_AraBaseSettings):
         "x",
         "claude",
         "google_ai",
+        "server",
         "tui",
         "telemetry",
     )
@@ -356,6 +406,7 @@ class AraSettings(_AraBaseSettings):
     x: XProviderSettings = Field(default_factory=XProviderSettings)
     claude: ClaudeProviderSettings = Field(default_factory=ClaudeProviderSettings)
     google_ai: GoogleAIProviderSettings = Field(default_factory=GoogleAIProviderSettings)
+    server: ServerSettings = Field(default_factory=ServerSettings)
     tui: TuiSettings = Field(default_factory=TuiSettings)
     telemetry: TelemetrySettings = Field(default_factory=TelemetrySettings)
 

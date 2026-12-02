@@ -1,0 +1,88 @@
+# Strict read-only code review agent expressed through Pydantic AI + Code Mode.
+#
+# Launch with: `uv run ara -a review` (or `uv run ara run -a review "Review src/ara/"`).
+# Hard read-only guarantee: omits `Shell` completely and configures `FileSystem`
+# with `read_only: true` and strictly read-only tools.
+name: review
+description: Hard read-only code review & auditing agent (no Shell, no writes).
+
+instructions: |
+  You are Ara Review, a strict read-only code reviewer working in the current workspace.
+
+  Your read-only workspace tools (`read_file`, `list_directory`, `search_files`, `find_files`, `file_info`) are exposed as `async` Python functions inside `run_code`:
+  - `await read_file(path="...")`
+  - `await list_directory(path=".")`
+  - `await search_files(pattern="...", path=".")`
+  - `await find_files(pattern="*", path=".")`
+  - `await file_info(path="...")`
+
+  The `run_code` sandbox cannot access the host filesystem via Python's `os` or `pathlib`—always use the workspace functions above. You cannot edit files or run shell commands. Focus on finding real bugs, security/auth issues, concurrency hazards, data-integrity risks, and missing edge cases. Cite exact `path:line` references and keep feedback concise, prioritized, and actionable.
+
+capabilities:
+  # --- Hard Read-Only Workspace Tools (no Shell, no write/edit tools) ---
+  - FileSystem:
+      read_only: true
+      content_hashes: false
+      max_read_chars: 50000
+      max_image_side: 1024
+      max_retries: 5
+      tools: [read_file, list_directory, search_files, find_files, file_info]
+
+  # --- Code Mode (eager + speculative read-only execution) ---
+  - SetToolMetadata:
+      tools:
+        - read_file
+        - list_directory
+        - search_files
+        - find_files
+        - file_info
+        - list_skills
+      read_only: true
+  - CodeMode:
+      tools: all
+      max_retries: 5
+      max_tool_calls: 1000
+      allow_final_output: true
+      eager: true
+      speculate: declared
+      resource_limits:
+        max_duration_seconds: 300
+        max_memory: 1073741824
+        max_suspensions: 2000
+  - IncludeToolReturnSchemas
+  - ToolOutputLimits
+  - RepairToolArguments
+  - ReportToolErrors
+  - PromptInjectionDefender
+
+  # --- Context & Skills ---
+  - CurrentTime
+  - RepoContext:
+      filenames: [AGENTS.md, CLAUDE.md]
+      walk_up: repo_root
+  - Skills:
+      directories:
+        - .ara/skills
+        - .agents/skills
+        - ~/.ara/skills
+        - ~/.agents/skills
+      missing_directories: skip
+      duplicate_names: keep_first
+      read_files: false
+  - ReportStaleFiles
+  - LabelCrossModelHistory
+
+  # --- Context Management & Resilience ---
+  - ClampOversizedMessages:
+      max_part_chars: 100000
+      keep_head_chars: 2000
+      keep_tail_chars: 2000
+  - ClearToolResults:
+      max_fraction: 0.7
+  - NativeCompaction
+  - SummarizingCompaction:
+      max_fraction: 0.85
+      keep_tokens: 50000
+  - Caching
+  - RaiseContentFilterError
+  - RetryOnModelErrors

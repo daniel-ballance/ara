@@ -1,1 +1,1 @@
-"""Ara: YAML-driven Pydantic AI agents launched with Pydantic Pax."""
+"""Ara: YAML-driven Pydantic AI agents over `ara-core` (AG-UI 1.0) and `ara-tui`."""

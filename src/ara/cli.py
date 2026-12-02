@@ -23,6 +23,7 @@ from typing import Annotated
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 # PEP 810 (Python 3.15): keep `uv run ara --help`, `list`, `sessions`, and `providers`
@@ -44,6 +45,7 @@ def _start_tui(
     agent: str | None,
     model: str | None,
     url: str | None,
+    token: str | None,
     permission_mode: str | None,
     prompt: str | None,
     continue_session: bool,
@@ -56,13 +58,14 @@ def _start_tui(
             agent_name=agent,
             model_override=model,
             url=url,
+            token=token,
             permission_mode=permission_mode,
             initial_prompt=prompt,
             continue_session=continue_session,
             resume_session=resume,
         )
     except (FileNotFoundError, ValueError) as exc:
-        console.print(f"[bold red]{exc}[/bold red]")
+        console.print(f"[bold red]{escape(str(exc))}[/bold red]")
         raise typer.Exit(code=1) from None
 
 
@@ -90,6 +93,13 @@ def launch(
         typer.Option(
             "--url",
             help="Connect to an external AG-UI 1.0 HTTP SSE endpoint instead of running in-process.",
+        ),
+    ] = None,
+    token: Annotated[
+        str | None,
+        typer.Option(
+            "--token",
+            help="Bearer token for authenticating against a protected `ara serve` endpoint.",
         ),
     ] = None,
     permission_mode: Annotated[
@@ -131,6 +141,7 @@ def launch(
         agent=agent,
         model=model,
         url=url,
+        token=token,
         permission_mode=permission_mode,
         prompt=prompt,
         continue_session=continue_session,
@@ -161,6 +172,13 @@ def run_tui(
         typer.Option(
             "--url",
             help="Connect to an external AG-UI 1.0 HTTP SSE endpoint instead of running in-process.",
+        ),
+    ] = None,
+    token: Annotated[
+        str | None,
+        typer.Option(
+            "--token",
+            help="Bearer token for authenticating against a protected `ara serve` endpoint.",
         ),
     ] = None,
     permission_mode: Annotated[
@@ -199,6 +217,7 @@ def run_tui(
         agent=agent,
         model=model,
         url=url,
+        token=token,
         permission_mode=permission_mode,
         prompt=prompt,
         continue_session=continue_session,
@@ -313,13 +332,13 @@ def serve_core(
         ),
     ] = None,
     host: Annotated[
-        str,
-        typer.Option("--host", help="Bind host for the AG-UI 1.0 HTTP server."),
-    ] = "127.0.0.1",
+        str | None,
+        typer.Option("--host", help="Bind host for the AG-UI 1.0 HTTP server (defaults to ARA_SERVER_HOST / 127.0.0.1)."),
+    ] = None,
     port: Annotated[
-        int,
-        typer.Option("--port", help="Bind port for the AG-UI 1.0 HTTP server."),
-    ] = 8000,
+        int | None,
+        typer.Option("--port", help="Bind port for the AG-UI 1.0 HTTP server (defaults to ARA_SERVER_PORT / 8000)."),
+    ] = None,
     permission_mode: Annotated[
         str | None,
         typer.Option(
@@ -327,46 +346,83 @@ def serve_core(
             help="Tool permission mode: 'full', 'auto' (default), or 'read-only'.",
         ),
     ] = None,
+    token: Annotated[
+        str | None,
+        typer.Option(
+            "--token",
+            help="Optional Bearer token protecting all server endpoints (defaults to ARA_SERVER_TOKEN).",
+        ),
+    ] = None,
+    cors_origin: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--cors-origin",
+            help="Allowed browser CORS origin (repeatable; defaults to ARA_SERVER_CORS_ORIGINS).",
+        ),
+    ] = None,
 ) -> None:
     """Serve `ara-core` over AG-UI 1.0 HTTP SSE (for `ara --url` or any AG-UI frontend)."""
     from ara.core.server import serve_agui
     from ara.settings import get_settings
 
-    resolved_agent = agent or get_settings().agent
+    settings = get_settings()
+    resolved_agent = agent or settings.agent
+    resolved_host = host or settings.server.host
+    resolved_port = port if port is not None else settings.server.port
+    has_auth = bool(token or settings.server.token)
+    auth_note = " [dim](Bearer auth enabled)[/dim]" if has_auth else ""
     console.print(
         f"[bold cyan]Serving ara-core ({resolved_agent})[/bold cyan] at "
-        f"[green]http://{host}:{port}/ag-ui[/green]"
+        f"[green]http://{resolved_host}:{resolved_port}/ag-ui[/green]{auth_note}"
     )
     try:
         serve_agui(
             agent_name=resolved_agent,
             model_override=model,
-            host=host,
-            port=port,
+            host=resolved_host,
+            port=resolved_port,
             permission_mode=permission_mode,
+            token=token,
+            cors_origins=cors_origin,
         )
     except (FileNotFoundError, ValueError) as exc:
-        console.print(f"[bold red]{exc}[/bold red]")
+        console.print(f"[bold red]{escape(str(exc))}[/bold red]")
         raise typer.Exit(code=1) from None
 
 
-@app.command("sessions")
+sessions_app = typer.Typer(
+    help="List, inspect, fork, or delete persisted Ara sessions.",
+    no_args_is_help=False,
+)
+app.add_typer(sessions_app, name="sessions")
+
+
+@sessions_app.callback(invoke_without_command=True)
 def list_saved_sessions(
+    ctx: typer.Context,
     all_workspaces: Annotated[
         bool,
         typer.Option("--all", help="Show sessions across all workspaces, not just cwd."),
     ] = False,
+    query: Annotated[
+        str | None,
+        typer.Option("--query", "-q", help="Filter sessions by ID, title, model, or agent."),
+    ] = None,
     limit: Annotated[
         int,
         typer.Option("--limit", "-n", help="Maximum number of sessions to show."),
     ] = 20,
 ) -> None:
     """List persisted Ara sessions (use `ara -c` or `ara --resume <id>` to continue)."""
+    if ctx.invoked_subcommand is not None:
+        return
+
     from ara.core.sessions import SessionStore
 
     store = SessionStore()
     sessions = store.list(
         workspace_dir=None if all_workspaces else Path.cwd().resolve(),
+        query=query,
         limit=limit,
     )
     if not sessions:
@@ -383,19 +439,237 @@ def list_saved_sessions(
     if all_workspaces:
         table.add_column("Workspace", style="dim")
 
+    from rich.text import Text
+
     for s in sessions:
-        row = [
+        row: list[str | Text] = [
             s.session_id[:8],
             s.updated_at.astimezone().strftime("%Y-%m-%d %H:%M"),
-            s.model,
+            Text(s.model),
             str(s.message_count),
-            s.title or "(untitled)",
+            Text(s.title or "(untitled)"),
         ]
         if all_workspaces:
-            row.append(Path(s.workspace_dir).name or s.workspace_dir)
+            row.append(Text(Path(s.workspace_dir).name or s.workspace_dir))
         table.add_row(*row)
 
     console.print(table)
+
+
+@sessions_app.command("show")
+def show_saved_session(
+    session_id: Annotated[str, typer.Argument(help="Session ID or unambiguous prefix.")],
+    limit: Annotated[
+        int,
+        typer.Option("--limit", "-n", help="Maximum number of messages to display."),
+    ] = 20,
+) -> None:
+    """Inspect a saved session's metadata and message transcript preview."""
+    from rich.text import Text
+
+    from ara.core.sessions import SessionStore, messages_to_agui_snapshot
+
+    store = SessionStore()
+    try:
+        summary, messages = store.load(session_id)
+    except (FileNotFoundError, ValueError) as exc:
+        console.print(f"[bold red]{escape(str(exc))}[/bold red]")
+        raise typer.Exit(code=1) from None
+
+    console.print(
+        f"[bold cyan]{escape(summary.session_id)}[/bold cyan]  "
+        f"[magenta]{escape(summary.model)}[/magenta]  "
+        f"[dim]{escape(summary.agent_name)} · {summary.message_count} msgs · {escape(summary.workspace_dir)}[/dim]"
+    )
+    if summary.title:
+        console.print(Text(f"Title: {summary.title}", style="bold"))
+
+    snapshot = messages_to_agui_snapshot(messages)
+    shown = snapshot.messages[-limit:] if limit > 0 else snapshot.messages
+    if not shown:
+        console.print("[dim](no displayable messages)[/dim]")
+        return
+
+    for msg in shown:
+        role = getattr(msg, "role", "unknown")
+        content = getattr(msg, "content", None) or ""
+        tool_calls = getattr(msg, "tool_calls", None) or []
+        role_style = {"user": "bold cyan", "assistant": "bold green", "tool": "dim"}.get(
+            role, "dim"
+        )
+        preview = " ".join(str(content).split())[:220]
+        if not preview and tool_calls:
+            names = ", ".join(tc.function.name for tc in tool_calls)
+            preview = f"[tool calls: {names}]"
+        line = Text()
+        line.append(f"{role:<9} ", style=role_style)
+        line.append(preview or "(empty)")
+        console.print(line)
+
+
+@sessions_app.command("fork")
+def fork_saved_session(
+    session_id: Annotated[str, typer.Argument(help="Source session ID or unambiguous prefix.")],
+    title: Annotated[
+        str | None,
+        typer.Option("--title", "-t", help="Optional title for the forked session."),
+    ] = None,
+) -> None:
+    """Branch a saved session into a brand-new session ID."""
+    from ara.core.sessions import SessionStore
+
+    store = SessionStore()
+    try:
+        summary, _messages = store.fork(session_id, title=title)
+    except (FileNotFoundError, ValueError) as exc:
+        console.print(f"[bold red]{escape(str(exc))}[/bold red]")
+        raise typer.Exit(code=1) from None
+
+    console.print(
+        f"[bold green]Forked[/bold green] into [cyan]{escape(summary.session_id[:8])}[/cyan] "
+        f"({summary.message_count} msgs · {escape(summary.title or 'untitled')})"
+    )
+
+
+@sessions_app.command("delete")
+def delete_saved_session(
+    session_id: Annotated[str, typer.Argument(help="Session ID or unambiguous prefix to delete.")],
+) -> None:
+    """Delete a saved session by ID or prefix."""
+    from ara.core.sessions import SessionStore
+
+    store = SessionStore()
+    if not store.delete(session_id):
+        console.print(
+            f"[bold red]Session not found (or ambiguous prefix):[/bold red] {escape(session_id)}"
+        )
+        raise typer.Exit(code=1)
+    console.print(f"[green]Deleted session {escape(session_id)}[/green]")
+
+
+@app.command("eval")
+def run_evals(
+    agent: Annotated[
+        list[str] | None,
+        typer.Option(
+            "-a",
+            "--agent",
+            help="Agent YAML name(s) to evaluate (repeatable; defaults to ARA_AGENT / 'ara').",
+        ),
+    ] = None,
+    model: Annotated[
+        list[str] | None,
+        typer.Option(
+            "-m",
+            "--model",
+            help="Model(s) to evaluate as `<provider:model>` (repeatable).",
+        ),
+    ] = None,
+    cases: Annotated[
+        Path | None,
+        typer.Option("--cases", help="Optional YAML/JSON file with custom eval cases."),
+    ] = None,
+    case: Annotated[
+        list[str] | None,
+        typer.Option("--case", help="Filter to specific case ID(s) (repeatable)."),
+    ] = None,
+    dataset: Annotated[
+        str,
+        typer.Option("--dataset", help="Dataset name used in reports and Phoenix uploads."),
+    ] = "ara-evals",
+    phoenix: Annotated[
+        bool,
+        typer.Option(
+            "--phoenix",
+            help="Publish dataset, experiments, evaluations, and trace annotations to Arize Phoenix.",
+        ),
+    ] = False,
+    phoenix_url: Annotated[
+        str | None,
+        typer.Option(
+            "--phoenix-url",
+            help="Explicit Arize Phoenix base URL (implies --phoenix; defaults to viewer URL / http://127.0.0.1:6006).",
+        ),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit full EvalRunReport JSON to stdout."),
+    ] = False,
+) -> None:
+    """Run coding-agent benchmarks across specs/models and optionally publish to Arize Phoenix."""
+    from ara.core.evals import run_eval_suite
+    from ara.settings import get_settings
+
+    settings = get_settings()
+    resolved_agents = list(agent) if agent else [settings.agent]
+    resolved_models: list[str | None] = list(model) if model else [settings.model]
+    should_publish = phoenix or bool(phoenix_url)
+
+    try:
+        report = asyncio.run(
+            run_eval_suite(
+                agents=resolved_agents,
+                models=resolved_models,
+                cases_path=cases,
+                case_ids=case,
+                dataset_name=dataset,
+                publish_phoenix=should_publish,
+                phoenix_url=phoenix_url,
+            )
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        console.print(f"[bold red]{escape(str(exc))}[/bold red]")
+        raise typer.Exit(code=1) from None
+
+    if json_output:
+        sys.stdout.write(report.model_dump_json(indent=2) + "\n")
+        sys.stdout.flush()
+    else:
+        table = Table(title=f"Ara Eval Summary ({report.dataset_name})")
+        table.add_column("Agent", style="bold cyan")
+        table.add_column("Model", style="magenta")
+        table.add_column("Pass", justify="right")
+        table.add_column("Score", justify="right")
+        table.add_column("P50", justify="right", style="dim")
+        table.add_column("Errors", justify="right")
+
+        from rich.text import Text
+
+        for s in report.summaries:
+            if s.cases_total == 0:
+                pass_cell = "[dim]skipped (0/0)[/dim]"
+                score_cell = "—"
+            else:
+                pass_style = "green" if s.cases_passed == s.cases_total else "yellow"
+                pass_cell = f"[{pass_style}]{s.cases_passed}/{s.cases_total} ({s.pass_rate * 100:.0f}%)[/{pass_style}]"
+                score_cell = f"{s.avg_score:.2f}"
+            err_style = "bold red" if s.errors else "dim"
+            table.add_row(
+                Text(s.agent),
+                Text(s.model),
+                pass_cell,
+                score_cell,
+                f"{s.latency_p50_ms}ms",
+                f"[{err_style}]{s.errors}[/{err_style}]",
+            )
+        console.print(table)
+
+        if report.phoenix_dataset_id and not report.phoenix_error:
+            console.print(
+                f"[green]Published to Phoenix[/green] ({escape(str(report.phoenix_url or ''))}): "
+                f"dataset={escape(report.phoenix_dataset_id)}, annotations={report.phoenix_annotations_sent}"
+            )
+        elif report.phoenix_dataset_id and report.phoenix_error:
+            console.print(
+                f"[yellow]Partially published to Phoenix[/yellow] "
+                f"(dataset={escape(report.phoenix_dataset_id)}, annotations={report.phoenix_annotations_sent}): "
+                f"{escape(report.phoenix_error)}"
+            )
+        elif report.phoenix_error:
+            console.print(f"[bold red]Phoenix publish failed:[/bold red] {escape(report.phoenix_error)}")
+
+    if any(not r.passed for r in report.results) or (should_publish and bool(report.phoenix_error)):
+        raise typer.Exit(code=1)
 
 
 @app.command("logs")
