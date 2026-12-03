@@ -711,7 +711,10 @@ class AraRuntime:
         self._reload_lock = asyncio.Lock()
         self._start_lock = asyncio.Lock()
         self._started = False
+        self._closed = False
         self._retired_generations: dict[int, PluginGeneration] = {}
+        self._inflight_generations: dict[int, PluginGeneration] = {}
+        self._inflight_lifecycle_tasks: set[asyncio.Task[Any]] = set()
         self._issued_surfaces: dict[str, tuple[str, int]] = {}
         self._extension_help_cap: Any | None = (
             self._build_extension_help_capability()
@@ -1293,24 +1296,69 @@ class AraRuntime:
             defer_loading=True,
         )
 
-    def _bind_generation_hosts(self, generation: PluginGeneration) -> None:
-        """Bind `_RuntimeHost` instances to newly admitted extensions (preserving reused ones)."""
+    def _bind_generation_hosts(
+        self, generation: PluginGeneration, *, update_existing: bool = False
+    ) -> None:
+        """Bind `_RuntimeHost` instances to newly admitted extensions.
+
+        Reused extensions keep their prior `_generation_id` until commit
+        (`update_existing=True`) so a losing concurrent reload never corrupts
+        the active generation's surface ownership.
+        """
         for loaded in generation.extensions:
             if loaded.host is None:
                 loaded.host = _RuntimeHost(self, loaded, generation.generation_id)
-            else:
-                # Update generation id on reused host so newly emitted surfaces match current generation.
+            elif update_existing:
                 loaded.host._generation_id = generation.generation_id
+
+    def _referenced_extension_ids(self, *, exclude_gen_id: int | None = None) -> set[int]:
+        """Return object ids of extensions still referenced by any live, retired, or in-flight generation.
+
+        Must be called while holding `self._reload_lock`.
+        """
+        ids: set[int] = set()
+        if self.plugins.current.generation_id != exclude_gen_id:
+            ids.update(id(ext) for ext in self.plugins.current.extensions)
+        for gid, gen in self._retired_generations.items():
+            if gid != exclude_gen_id:
+                ids.update(id(ext) for ext in gen.extensions)
+        for gid, gen in self._inflight_generations.items():
+            if gid != exclude_gen_id:
+                ids.update(id(ext) for ext in gen.extensions)
+        return ids
+
+    async def _stop_extensions(self, extensions: Sequence[LoadedExtension]) -> None:
+        """Stop lifespans on `extensions`, shielding cleanup from repeated cancellation."""
+        cancelled = False
+        for loaded in extensions:
+            handle = loaded.lifespan
+            loaded.lifespan = None
+            loaded.started = False
+            if handle is None:
+                continue
+            while True:
+                try:
+                    await handle.stop()
+                    break
+                except asyncio.CancelledError:
+                    cancelled = True
+                except Exception:
+                    break
+        if cancelled:
+            raise asyncio.CancelledError
 
     async def _start_generation(
         self, generation: PluginGeneration
     ) -> tuple[PluginGeneration, list[PluginLoadError]]:
         """Start lifespans and resolve `ext.use(factory)` for not-yet-started extensions."""
-        self._bind_generation_hosts(generation)
+        self._bind_generation_hosts(generation, update_existing=False)
         start_errors: list[PluginLoadError] = []
         surviving: list[LoadedExtension] = []
+        newly_started: list[LoadedExtension] = []
 
         for loaded in generation.extensions:
+            if self._closed:
+                break
             if loaded.started:
                 surviving.append(loaded)
                 continue
@@ -1321,8 +1369,8 @@ class AraRuntime:
                         loaded.extension._lifespan_factory,
                         loaded.host,
                     )
-                    await handle.start()
                     loaded.lifespan = handle
+                    await handle.start()
                 resolved_uses: list[Any] = []
                 for item in loaded.extension._uses:
                     cap = item(loaded.host) if callable(item) else item
@@ -1330,13 +1378,27 @@ class AraRuntime:
                         resolved_uses.append(cap)
                 loaded.resolved_uses = resolved_uses
                 loaded.started = True
+                newly_started.append(loaded)
                 surviving.append(loaded)
+            except asyncio.CancelledError:
+                to_clean = [*newly_started]
+                if loaded not in to_clean:
+                    to_clean.append(loaded)
+                try:
+                    await self._stop_extensions(to_clean)
+                except asyncio.CancelledError:
+                    pass
+                raise
             except BaseException as exc:
                 if isinstance(exc, KeyboardInterrupt):
                     raise
                 if loaded.lifespan is not None:
-                    await loaded.lifespan.stop()
+                    try:
+                        await loaded.lifespan.stop()
+                    except Exception:
+                        pass
                     loaded.lifespan = None
+                loaded.started = False
                 start_errors.append(
                     PluginLoadError(
                         source=loaded.source_label,
@@ -1356,34 +1418,23 @@ class AraRuntime:
         )
         return cleaned, start_errors
 
-    async def _stop_generation_unshared(
-        self,
-        old_gen: PluginGeneration,
-        keep_extensions: set[int],
-    ) -> None:
-        """Stop lifespans on `old_gen` that are not reused by the new generation."""
-        for loaded in old_gen.extensions:
-            if id(loaded) in keep_extensions:
-                continue
-            if loaded.lifespan is not None:
-                try:
-                    await loaded.lifespan.stop()
-                except Exception:
-                    pass
-                loaded.lifespan = None
-            loaded.started = False
-
-    def _schedule_generation_retire(
-        self, old_gen: PluginGeneration, new_gen: PluginGeneration
-    ) -> None:
-        keep_ids = {id(ext) for ext in new_gen.extensions}
+    def _schedule_generation_retire(self, old_gen: PluginGeneration) -> None:
+        """Retire `old_gen` once drained, stopping only extensions unreferenced everywhere."""
         old_gen.mark_retired()
         self._retired_generations[old_gen.generation_id] = old_gen
 
         async def _retire() -> None:
             try:
                 await old_gen.wait_drained()
-                await self._stop_generation_unshared(old_gen, keep_ids)
+                async with self._reload_lock:
+                    self._retired_generations.pop(old_gen.generation_id, None)
+                    keep_ids = self._referenced_extension_ids()
+                    to_stop = [ext for ext in old_gen.extensions if id(ext) not in keep_ids]
+                if to_stop:
+                    await self._stop_extensions(to_stop)
+            except asyncio.CancelledError:
+                # `aclose()` cancels background retire tasks and then sweeps all remaining lifespans.
+                raise
             finally:
                 self._retired_generations.pop(old_gen.generation_id, None)
 
@@ -1399,15 +1450,41 @@ class AraRuntime:
 
     async def start(self) -> None:
         """Start initial extension lifespans (idempotent; safe for server lifespan & TUI mount)."""
-        if self._started:
+        if self._started or self._closed:
             return
         async with self._start_lock:
-            if self._started:
+            if self._started or self._closed:
                 return
-            started_gen, start_errors = await self._start_generation(self.plugins.current)
-            if start_errors:
-                self.plugins.commit(started_gen)
-            self._started = True
+            task = asyncio.current_task()
+            async with self._reload_lock:
+                if self._started or self._closed:
+                    return
+                initial_gen = self.plugins.current
+                self._inflight_generations[initial_gen.generation_id] = initial_gen
+                if task is not None:
+                    self._inflight_lifecycle_tasks.add(task)
+
+            cleanup_exts: list[LoadedExtension] = []
+            try:
+                started_gen, start_errors = await self._start_generation(initial_gen)
+                async with self._reload_lock:
+                    self._inflight_generations.pop(initial_gen.generation_id, None)
+                    if self._closed or self.plugins.current.generation_id > initial_gen.generation_id:
+                        keep_ids = set() if self._closed else self._referenced_extension_ids()
+                        cleanup_exts = [
+                            ext for ext in started_gen.extensions if id(ext) not in keep_ids
+                        ]
+                    else:
+                        if start_errors:
+                            self.plugins.commit(started_gen)
+                        self._bind_generation_hosts(self.plugins.current, update_existing=True)
+                        self._started = True
+                if cleanup_exts:
+                    await self._stop_extensions(cleanup_exts)
+            finally:
+                self._inflight_generations.pop(initial_gen.generation_id, None)
+                if task is not None:
+                    self._inflight_lifecycle_tasks.discard(task)
 
     async def request_reload(self) -> ReloadResult:
         """Reload extensions, prompts, and MCP servers using refcounted generation snapshots.
@@ -1416,7 +1493,19 @@ class AraRuntime:
         or hooks cannot deadlock on reload. Active turns/commands keep their leased
         generation until they finish; new turns/commands immediately see the new generation.
         """
+        task = asyncio.current_task()
         async with self._reload_lock:
+            if self._closed:
+                active_gen = self.plugins.current
+                return ReloadResult(
+                    loaded=[],
+                    plugins=[],
+                    prompts=[],
+                    errors=list(active_gen.errors),
+                    untrusted_workspace=active_gen.untrusted_workspace,
+                    untrusted_items=list(active_gen.untrusted_items),
+                    applies_next_turn=False,
+                )
             builtins_override = (
                 self._build_managed_builtins()
                 if (self._owns_registry and self._allow_extensions)
@@ -1426,47 +1515,64 @@ class AraRuntime:
                 base_tool_names=self._base_agent_tool_names,
                 builtins_override=builtins_override,
             )
-
-        # Start only new/changed lifespans outside `_reload_lock`.
-        started_gen, _start_errors = await self._start_generation(candidate)
+            self._inflight_generations[candidate.generation_id] = candidate
+            if task is not None:
+                self._inflight_lifecycle_tasks.add(task)
 
         old_gen: PluginGeneration | None = None
-        async with self._reload_lock:
-            if self.plugins.current.generation_id > started_gen.generation_id:
-                # A newer reload already committed; clean up unshared lifespans on ours.
-                keep_ids = {id(ext) for ext in self.plugins.current.extensions}
-                active_gen = self.plugins.current
-                cleanup_loser = started_gen
-            else:
-                if builtins_override is not None:
-                    self.plugins.set_builtins(builtins_override)
-                old_gen = self.plugins.commit(started_gen)
-                self._started = True
-                active_gen = started_gen
-                cleanup_loser = None
-                # Prune surfaces issued by retired generations.
-                stale_ids = [
-                    sid
-                    for sid, (_pname, gid) in self._issued_surfaces.items()
-                    if gid != active_gen.generation_id
-                ]
-                for sid in stale_ids:
-                    self._issued_surfaces.pop(sid, None)
+        cleanup_exts: list[LoadedExtension] = []
+        committed = False
+        try:
+            # Start only new/changed lifespans outside `_reload_lock`.
+            started_gen, _start_errors = await self._start_generation(candidate)
 
-        if cleanup_loser is not None:
-            await self._stop_generation_unshared(cleanup_loser, keep_ids)
-        elif old_gen is not None:
-            self._schedule_generation_retire(old_gen, active_gen)
+            async with self._reload_lock:
+                self._inflight_generations.pop(candidate.generation_id, None)
+                if self._closed or self.plugins.current.generation_id > started_gen.generation_id:
+                    # Runtime closed or a newer reload already committed; stop unreferenced lifespans.
+                    keep_ids = set() if self._closed else self._referenced_extension_ids()
+                    active_gen = self.plugins.current
+                    cleanup_exts = [
+                        ext for ext in started_gen.extensions if id(ext) not in keep_ids
+                    ]
+                else:
+                    if builtins_override is not None:
+                        self.plugins.set_builtins(builtins_override)
+                    old_gen = self.plugins.commit(started_gen)
+                    self._bind_generation_hosts(started_gen, update_existing=True)
+                    self._started = True
+                    active_gen = started_gen
+                    committed = True
+                    # Prune surfaces issued by retired generations.
+                    stale_ids = [
+                        sid
+                        for sid, (_pname, gid) in self._issued_surfaces.items()
+                        if gid != active_gen.generation_id
+                    ]
+                    for sid in stale_ids:
+                        self._issued_surfaces.pop(sid, None)
+                    if old_gen is not None:
+                        self._schedule_generation_retire(old_gen)
+
+            if cleanup_exts:
+                await self._stop_extensions(cleanup_exts)
+        finally:
+            self._inflight_generations.pop(candidate.generation_id, None)
+            if task is not None:
+                self._inflight_lifecycle_tasks.discard(task)
 
         result = ReloadResult(
-            loaded=[e.name for e in active_gen.extensions],
-            plugins=active_gen.summaries(),
-            prompts=sorted(active_gen.prompts.keys()),
+            loaded=[e.name for e in active_gen.extensions] if not self._closed else [],
+            plugins=active_gen.summaries() if not self._closed else [],
+            prompts=sorted(active_gen.prompts.keys()) if not self._closed else [],
             errors=list(active_gen.errors),
             untrusted_workspace=active_gen.untrusted_workspace,
             untrusted_items=list(active_gen.untrusted_items),
-            applies_next_turn=bool(self._active_queues),
+            applies_next_turn=bool(self._active_queues) if committed else False,
         )
+
+        if self._closed:
+            return result
 
         # Notify reload listeners (e.g. WebAssetIndex) before broadcasting to clients.
         for cb in list(self._reload_listeners):
@@ -3182,6 +3288,7 @@ class AraRuntime:
                 )
 
     async def aclose(self) -> None:
+        self._closed = True
         self.cancel()
         for task in list(self._detached_run_tasks.values()):
             if not task.done():
@@ -3190,39 +3297,56 @@ class AraRuntime:
             await asyncio.gather(*self._detached_run_tasks.values(), return_exceptions=True)
             self._detached_run_tasks.clear()
             self._detached_run_responses.clear()
-        producers = self._producer_tasks - {asyncio.current_task()}
+        current_task = asyncio.current_task()
+        producers = self._producer_tasks - {current_task}
         for task in producers:
             if not task.done():
                 task.cancel()
         if producers:
             await asyncio.gather(*producers, return_exceptions=True)
+        # Cancel & drain in-flight start() / request_reload() tasks so none can commit or leak after close.
+        inflight = [t for t in list(self._inflight_lifecycle_tasks) if t is not current_task]
+        for task in inflight:
+            if not task.done():
+                task.cancel()
+        if inflight:
+            await asyncio.gather(*inflight, return_exceptions=True)
+        self._inflight_lifecycle_tasks.clear()
+        # Cancel background retire/event tasks before sweeping remaining lifespans.
+        if self._bg_tasks:
+            bg_tasks = [t for t in list(self._bg_tasks) if t is not current_task]
+            for task in bg_tasks:
+                if not task.done():
+                    task.cancel()
+            if bg_tasks:
+                await asyncio.gather(*bg_tasks, return_exceptions=True)
+            self._bg_tasks.clear()
         self._perf.close()
         self._client_perf_runs.clear()
         self._thread_pending_interrupts.clear()
         self._thread_interrupt_ended_at.clear()
-        # Stop all current and retired extension lifespans cleanly.
-        all_gens = [self.plugins.current, *list(self._retired_generations.values())]
+        # Stop all current, retired, and any leftover in-flight extension lifespans cleanly.
+        all_gens = [
+            self.plugins.current,
+            *list(self._retired_generations.values()),
+            *list(self._inflight_generations.values()),
+        ]
         seen_ext_ids: set[int] = set()
+        to_stop: list[LoadedExtension] = []
         for gen in all_gens:
             for loaded in gen.extensions:
                 if id(loaded) in seen_ext_ids:
                     continue
                 seen_ext_ids.add(id(loaded))
-                if loaded.lifespan is not None:
-                    try:
-                        await loaded.lifespan.stop()
-                    except Exception:
-                        pass
-                    loaded.lifespan = None
-                loaded.started = False
+                to_stop.append(loaded)
+        if to_stop:
+            try:
+                await self._stop_extensions(to_stop)
+            except asyncio.CancelledError:
+                pass
         self._retired_generations.clear()
+        self._inflight_generations.clear()
         self._issued_surfaces.clear()
-        if self._bg_tasks:
-            for task in list(self._bg_tasks):
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
-            self._bg_tasks.clear()
         # Cleanly close stateful subprocess-backed models (e.g. `claude:`, `google-ai:`)
         # before event-loop shutdown so async generators never tear down cross-task.
         candidates: list[Any] = [

@@ -481,14 +481,27 @@ class LifespanHandle:
         self._stop.set()
         if task.done():
             return
+        cancelled = False
         try:
             await asyncio.wait_for(asyncio.shield(task), timeout=self._stop_timeout)
-        except (TimeoutError, asyncio.CancelledError):
+            return
+        except TimeoutError:
             task.cancel()
+        except asyncio.CancelledError:
+            cancelled = True
+            task.cancel()
+        # Drain cancelled lifespan task even across repeated direct Task.cancel() deliveries.
+        while not task.done():
             try:
-                await asyncio.wait_for(task, timeout=2.0)
+                await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
+                break
+            except asyncio.CancelledError:
+                cancelled = True
+                task.cancel()
             except BaseException:
-                pass
+                break
+        if cancelled:
+            raise asyncio.CancelledError
 
 
 # ── Loaded Extension & Refcounted Generation ─────────────────────────────────

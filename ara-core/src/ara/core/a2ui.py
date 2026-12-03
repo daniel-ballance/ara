@@ -338,6 +338,8 @@ async def emit_status_chips(
 
 
 def _validate_model_surface_id(surface_id: str) -> None:
+    if not surface_id.strip():
+        raise ModelRetry("Invalid surface_id: surface_id must be a non-empty string.")
     if ":" in surface_id:
         raise ModelRetry(
             f"Invalid surface_id {surface_id!r}: model-authored surfaces cannot contain `:` "
