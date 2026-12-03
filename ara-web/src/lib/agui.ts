@@ -987,7 +987,7 @@ export async function arrangeThreadSurfaces(
   opts: AGUIRequestOptions,
   threadId: string,
   body: { expectedLayoutRev?: number; order?: string[]; sizes?: Record<string, TileSize> },
-): Promise<{ ok: boolean; commit: CanvasCommitValue }> {
+): Promise<{ ok: boolean; commit: CanvasCommitValue | null }> {
   const resp = await fetch(
     buildUrl(opts.baseUrl ?? '', `/threads/${encodeURIComponent(threadId)}/surfaces/arrange`),
     {
@@ -1001,7 +1001,7 @@ export async function arrangeThreadSurfaces(
   );
   if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
   if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
-  return (await resp.json()) as { ok: boolean; commit: CanvasCommitValue };
+  return (await resp.json()) as { ok: boolean; commit: CanvasCommitValue | null };
 }
 
 export async function resetThreadSurfacesLayout(
@@ -1077,6 +1077,9 @@ export async function triggerThreadSurfaceAction(
   opts: AGUIRequestOptions,
   threadId: string,
   body: {
+    model?: string;
+    reasoningEffort?: ReasoningEffort;
+    permissionMode?: PermissionMode;
     instanceId?: string;
     surfaceId?: string;
     actionId?: string;

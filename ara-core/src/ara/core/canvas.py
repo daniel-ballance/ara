@@ -1,4 +1,4 @@
-"""Server-owned Dynamic Canvas domain model, state machine, and patch engine.
+"""Server-owned Dynamic Canvas domain model, state machine.
 
 100% UI-framework-free (only stdlib + Pydantic). Both `ara-web` and `ara-tui`
 render projections committed here via `CUSTOM("ara.canvas.commit")` events and
@@ -8,14 +8,16 @@ thread snapshot hydration.
 from __future__ import annotations
 
 import copy
+import re
 import time
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
+from unicodedata import category
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from pydantic_core import to_json
+from pydantic_core import to_json, to_jsonable_python
 
 from ara.core.a2ui import (
     BASIC_CATALOG_ID,
@@ -29,10 +31,10 @@ from ara.core.a2ui import (
 )
 
 CANVAS_COMMIT_EVENT_NAME = "ara.canvas.commit"
-SURFACE_ACTION_EVENT_NAME = "ara.surface.action"
 _UNSET: Any = object()
 
 MAX_CANVAS_TILES = 24
+MAX_INLINE_SURFACES = 64
 MAX_SURFACE_PAYLOAD_BYTES = 128 * 1024
 MAX_TURN_CHECKPOINTS = 64
 MAX_OP_IDS = 256
@@ -56,7 +58,7 @@ CommitOp = Literal[
 ]
 CommitActor = Literal["model", "extension", "user", "system"]
 
-_FORBIDDEN_PATCH_SEGMENTS = frozenset({"__proto__", "constructor", "prototype"})
+_FORBIDDEN_DATA_MODEL_KEYS = frozenset({"__proto__", "constructor", "prototype"})
 
 
 class CanvasError(Exception):
@@ -105,6 +107,7 @@ class ExtensionBinding(BaseModel):
     runtime_id: str
     ext_instance_uid: str
     generation_id: int
+    component_scope_prefix: str = ""
     declared_actions: list[str] = Field(default_factory=list)
     button_actions: dict[str, str] = Field(default_factory=dict, alias="buttonActions")
 
@@ -114,7 +117,7 @@ class SurfaceInteraction(BaseModel):
 
     action_id: str
     label: str = ""
-    status: Literal["pending", "sent", "queued", "completed", "expired"] = "sent"
+    status: Literal["pending", "sent", "queued", "completed", "failed", "expired"] = "sent"
     at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 
@@ -226,6 +229,17 @@ class CanvasCommit(BaseModel):
 # ── Component ID Normalization & Server-Side Patching ────────────────────────
 
 
+def _validate_data_model_keys(value: Any) -> None:
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if key in _FORBIDDEN_DATA_MODEL_KEYS:
+                raise ValueError(f"Forbidden dataModel key {key!r}")
+            _validate_data_model_keys(child)
+    elif isinstance(value, (list, tuple)):
+        for child in value:
+            _validate_data_model_keys(child)
+
+
 def _build_validated_a2ui_payload(
     surface_id: str,
     *,
@@ -241,6 +255,7 @@ def _build_validated_a2ui_payload(
     from a2ui.core.exceptions import A2uiError
 
     try:
+        _validate_data_model_keys(data_model)
         create_op = build_create_surface(
             surface_id,
             root=root,
@@ -250,6 +265,7 @@ def _build_validated_a2ui_payload(
             catalog_id=catalog_id,
             validate=True,
         )
+        _validate_data_model_keys(create_op["createSurface"].get("dataModel"))
     except (A2uiError, ValidationError, ValueError, TypeError) as exc:
         raise CanvasError(
             "invalid_payload",
@@ -298,6 +314,9 @@ def _apply_v1_data_model_update(
     from ara.core.a2ui import get_basic_catalog
 
     try:
+        _validate_data_model_keys(value)
+        if path and any(part in _FORBIDDEN_DATA_MODEL_KEYS for part in path.split("/")):
+            raise ValueError("Forbidden dataModel path segment")
         create_op = build_create_surface(
             surface_id,
             components=existing.components,
@@ -321,6 +340,7 @@ def _apply_v1_data_model_update(
             next_dm = copy.deepcopy(raw_dm) if isinstance(raw_dm, dict) else {}
         finally:
             proc.dispose()
+        _validate_data_model_keys(next_dm)
         validate_surface_topology(existing.components, next_dm)
         return next_dm
     except (A2uiError, ValidationError, ValueError, TypeError) as exc:
@@ -338,6 +358,7 @@ def _merge_v1_components(
     remove_component_ids: Sequence[str] | None = None,
     surface_id: str,
     catalog_id: str,
+    scope_prefix: str = "",
 ) -> list[dict[str, Any]]:
     """Upsert and/or remove A2UI v1.0 components in an existing flat adjacency list."""
     from a2ui.core.exceptions import A2uiError
@@ -350,6 +371,8 @@ def _merge_v1_components(
 
     if remove_component_ids:
         for cid in remove_component_ids:
+            if scope_prefix and cid != "root" and not cid.startswith(scope_prefix):
+                cid = scope_prefix + cid
             if cid not in comp_map:
                 raise CanvasError(
                     "component_not_found",
@@ -373,6 +396,10 @@ def _merge_v1_components(
                 f"Invalid A2UI v1.0 components ({type(exc).__name__}): {exc}",
             ) from exc
         if flat:
+            if scope_prefix:
+                flat, _ = scope_component_ids(flat, prefix=scope_prefix, partial=True)
+            if root is not None:
+                comp_map.clear()
             for c in flat:
                 cid = c.get("id")
                 if not isinstance(cid, str) or not cid.strip():
@@ -409,300 +436,14 @@ def _check_payload_size(payload: SurfacePayload) -> None:
         )
 
 
-def _walk_collect_ids(
-    components: Sequence[dict[str, Any]],
-    seen: set[str],
-    ordered_ids: list[str],
-) -> None:
-    for comp in components:
-        if not isinstance(comp, dict):
-            continue
-        cid = comp.get("id")
-        if isinstance(cid, str) and cid.strip():
-            cleaned = cid.strip()
-            if cleaned in seen:
-                raise CanvasError(
-                    "duplicate_component_id",
-                    f"Duplicate component id {cleaned!r} within surface.",
-                    hint="Use unique `id` values across all components in a surface.",
-                )
-            seen.add(cleaned)
-            ordered_ids.append(cleaned)
-        children = comp.get("children")
-        if isinstance(children, list):
-            _walk_collect_ids(children, seen, ordered_ids)
-
-
-def _walk_assign_ids(
-    components: list[dict[str, Any]],
-    seen: set[str],
-    ordered_ids: list[str],
-    counter: list[int],
-) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
-    for comp in components:
-        if not isinstance(comp, dict):
-            raise CanvasError(
-                "invalid_component",
-                f"Expected component object, got {type(comp).__name__}.",
-            )
-        item = copy.deepcopy(comp)
-        cid = item.get("id")
-        if isinstance(cid, str) and cid.strip():
-            cleaned = cid.strip()
-            item["id"] = cleaned
-        else:
-            while True:
-                counter[0] += 1
-                candidate = f"c{counter[0]}"
-                if candidate not in seen:
-                    break
-            item["id"] = candidate
-            seen.add(candidate)
-            ordered_ids.append(candidate)
-        children = item.get("children")
-        if isinstance(children, list):
-            item["children"] = _walk_assign_ids(children, seen, ordered_ids, counter)
-        out.append(item)
-    return out
-
-
-def normalize_components(
-    components: Sequence[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], list[str]]:
-    """Validate component dicts, check unique IDs, and assign stable `c1..cN` IDs."""
-    raw_list = [copy.deepcopy(c) for c in components]
-    seen: set[str] = set()
-    ordered_ids: list[str] = []
-    _walk_collect_ids(raw_list, seen, ordered_ids)
-    counter = [0]
-    normalized = _walk_assign_ids(raw_list, seen, ordered_ids, counter)
-    return normalized, ordered_ids
-
-
 def collect_component_ids(components: Sequence[dict[str, Any]]) -> list[str]:
-    """Return all component IDs in document order."""
-    seen: set[str] = set()
-    ordered: list[str] = []
-    _walk_collect_ids(components, seen, ordered)
-    return ordered
+    return [component["id"] for component in components if isinstance(component.get("id"), str)]
 
 
-def apply_component_updates(
-    existing: Sequence[dict[str, Any]],
-    *,
-    set_components: dict[str, dict[str, Any]] | None = None,
-    remove_component_ids: Sequence[str] | None = None,
-) -> tuple[list[dict[str, Any]], list[str]]:
-    """Surgically update/append/remove components by stable component `id`."""
-    remove_set = {rid.strip() for rid in (remove_component_ids or []) if rid and rid.strip()}
-    set_map: dict[str, dict[str, Any]] = {}
-    for cid, comp in (set_components or {}).items():
-        cleaned = cid.strip()
-        if not cleaned:
-            raise CanvasError("invalid_component_id", "Component id cannot be empty.")
-        if not isinstance(comp, dict):
-            raise CanvasError(
-                "invalid_component",
-                f"Component {cleaned!r} must be a dict, got {type(comp).__name__}.",
-            )
-        patched = copy.deepcopy(comp)
-        patched["id"] = cleaned
-        set_map[cleaned] = patched
-
-    existing_ids = set(collect_component_ids(existing))
-    missing_removes = sorted(remove_set - existing_ids)
-    if missing_removes:
-        raise CanvasError(
-            "component_not_found",
-            f"Cannot remove unknown component id(s): {', '.join(missing_removes)}.",
-            hint=f"Valid component ids: {', '.join(sorted(existing_ids)) or '(none)'}.",
-            details={"valid_component_ids": sorted(existing_ids)},
-        )
-
-    replaced: set[str] = set()
-
-    def _transform(nodes: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-        result: list[dict[str, Any]] = []
-        for node in nodes:
-            nid = str(node.get("id") or "")
-            if nid and nid in remove_set:
-                continue
-            if nid and nid in set_map:
-                replaced.add(nid)
-                result.append(copy.deepcopy(set_map[nid]))
-                continue
-            cloned = copy.deepcopy(node)
-            children = cloned.get("children")
-            if isinstance(children, list):
-                cloned["children"] = _transform(children)
-            result.append(cloned)
-        return result
-
-    updated = _transform(existing)
-    for cid, comp in set_map.items():
-        if cid not in replaced and cid not in remove_set:
-            updated.append(copy.deepcopy(comp))
-
-    return normalize_components(updated)
-
-
-def _decode_pointer(path: str) -> list[str]:
-    if not isinstance(path, str) or (path != "" and not path.startswith("/")):
-        raise CanvasError("invalid_patch", f"Invalid JSON Pointer {path!r}.")
-    if path == "":
-        return []
-    tokens: list[str] = []
-    for raw in path[1:].split("/"):
-        # Reject invalid tilde escape sequences
-        idx = 0
-        while idx < len(raw):
-            if raw[idx] == "~":
-                if idx + 1 >= len(raw) or raw[idx + 1] not in ("0", "1"):
-                    raise CanvasError("invalid_patch", f"Invalid escape in pointer {path!r}.")
-                idx += 2
-            else:
-                idx += 1
-        seg = raw.replace("~1", "/").replace("~0", "~")
-        if seg in _FORBIDDEN_PATCH_SEGMENTS:
-            raise CanvasError("invalid_patch", f"Forbidden pointer segment {seg!r}.")
-        tokens.append(seg)
-    return tokens
-
-
-def _parse_array_index(seg: str, length: int, *, allow_dash: bool = False) -> int:
-    if allow_dash and seg == "-":
-        return length
-    if seg == "0" or (seg.isdigit() and not seg.startswith("0")):
-        val = int(seg)
-        if 0 <= val < length or (allow_dash and val == length):
-            return val
-    raise CanvasError("invalid_patch", f"Array index {seg!r} out of range for length {length}.")
-
-
-def _resolve_parent(doc: Any, tokens: list[str]) -> tuple[Any, str]:
-    if not tokens:
-        raise CanvasError("invalid_patch", "Empty JSON Pointer is not supported for field ops.")
-    parent = doc
-    for seg in tokens[:-1]:
-        if isinstance(parent, list):
-            idx = _parse_array_index(seg, len(parent))
-            parent = parent[idx]
-        elif isinstance(parent, dict):
-            if seg not in parent:
-                raise CanvasError("invalid_patch", f"Path segment {seg!r} does not exist.")
-            parent = parent[seg]
-        else:
-            raise CanvasError("invalid_patch", f"Cannot traverse into {type(parent).__name__}.")
-    return parent, tokens[-1]
-
-
-def _get_at(doc: Any, tokens: list[str]) -> Any:
-    cur = doc
-    for seg in tokens:
-        if isinstance(cur, list):
-            cur = cur[_parse_array_index(seg, len(cur))]
-        elif isinstance(cur, dict):
-            if seg not in cur:
-                raise CanvasError("invalid_patch", f"Path segment {seg!r} does not exist.")
-            cur = cur[seg]
-        else:
-            raise CanvasError("invalid_patch", f"Cannot traverse into {type(cur).__name__}.")
-    return cur
-
-
-def apply_rfc6902_patch(
-    doc: dict[str, Any],
-    ops: Sequence[dict[str, Any]],
-) -> dict[str, Any]:
-    """Strict server-side RFC 6902 JSON Patch applier (`add`, `replace`, `remove`, `move`, `copy`, `test`)."""
-    result = copy.deepcopy(doc)
-    for raw_op in ops:
-        if not isinstance(raw_op, dict):
-            raise CanvasError("invalid_patch", "Each patch operation must be an object.")
-        op = raw_op.get("op")
-        path = raw_op.get("path")
-        if op not in ("add", "replace", "remove", "move", "copy", "test"):
-            raise CanvasError("invalid_patch", f"Unsupported patch op {op!r}.")
-        if not isinstance(path, str):
-            raise CanvasError("invalid_patch", f"Patch op {op!r} missing string `path`.")
-        tokens = _decode_pointer(path)
-
-        if op == "test":
-            if "value" not in raw_op:
-                raise CanvasError("invalid_patch", "Patch op 'test' requires `value`.")
-            actual = _get_at(result, tokens)
-            expected = raw_op["value"]
-            if type(actual) is not type(expected) or actual != expected:
-                raise CanvasError("patch_test_failed", f"RFC 6902 test failed at {path!r}.")
-            continue
-
-        if op in ("move", "copy"):
-            from_path = raw_op.get("from")
-            if not isinstance(from_path, str):
-                raise CanvasError("invalid_patch", f"Patch op {op!r} requires string `from`.")
-            from_tokens = _decode_pointer(from_path)
-            if op == "move" and from_tokens == tokens:
-                # RFC 6902 §4.4: moving a location to itself is a valid no-op.
-                _get_at(result, from_tokens)
-                continue
-            if op == "move" and len(from_tokens) < len(tokens) and tokens[: len(from_tokens)] == from_tokens:
-                raise CanvasError("invalid_patch", "Cannot move a location into a child of itself.")
-            val = copy.deepcopy(_get_at(result, from_tokens))
-            if op == "move":
-                fp, fl = _resolve_parent(result, from_tokens)
-                if isinstance(fp, list):
-                    fp.pop(_parse_array_index(fl, len(fp)))
-                elif isinstance(fp, dict):
-                    fp.pop(fl)
-            parent, leaf = _resolve_parent(result, tokens)
-            if isinstance(parent, list):
-                idx = _parse_array_index(leaf, len(parent), allow_dash=True)
-                parent.insert(idx, val)
-            elif isinstance(parent, dict):
-                parent[leaf] = val
-            else:
-                raise CanvasError("invalid_patch", f"Cannot write into {type(parent).__name__}.")
-            continue
-
-        parent, leaf = _resolve_parent(result, tokens)
-        if op == "remove":
-            if isinstance(parent, list):
-                parent.pop(_parse_array_index(leaf, len(parent)))
-            elif isinstance(parent, dict):
-                if leaf not in parent:
-                    raise CanvasError("invalid_patch", f"Key {leaf!r} does not exist at {path!r}.")
-                del parent[leaf]
-            else:
-                raise CanvasError("invalid_patch", f"Cannot remove from {type(parent).__name__}.")
-        elif op == "add":
-            if "value" not in raw_op:
-                raise CanvasError("invalid_patch", "Patch op 'add' requires `value`.")
-            val = copy.deepcopy(raw_op["value"])
-            if isinstance(parent, list):
-                idx = _parse_array_index(leaf, len(parent), allow_dash=True)
-                parent.insert(idx, val)
-            elif isinstance(parent, dict):
-                parent[leaf] = val
-            else:
-                raise CanvasError("invalid_patch", f"Cannot add to {type(parent).__name__}.")
-        elif op == "replace":
-            if "value" not in raw_op:
-                raise CanvasError("invalid_patch", "Patch op 'replace' requires `value`.")
-            val = copy.deepcopy(raw_op["value"])
-            if isinstance(parent, list):
-                idx = _parse_array_index(leaf, len(parent))
-                parent[idx] = val
-            elif isinstance(parent, dict):
-                if leaf not in parent:
-                    raise CanvasError("invalid_patch", f"Key {leaf!r} does not exist at {path!r}.")
-                parent[leaf] = val
-            else:
-                raise CanvasError("invalid_patch", f"Cannot replace in {type(parent).__name__}.")
-    return result
-
-
-# ── Wire Serialization Helpers ───────────────────────────────────────────────
+def _manifest_token(value: Any, limit: int) -> str:
+    text = re.sub(r"[\r\n\t]+", " ", str(value))
+    escaped = "".join(ascii(ch)[1:-1] if category(ch)[0] == "C" or category(ch) in {"Zl", "Zp"} else ch for ch in text)
+    return escaped[:limit]
 
 
 def _layout_to_wire(layout: CanvasLayout) -> dict[str, Any]:
@@ -714,6 +455,13 @@ def _layout_to_wire(layout: CanvasLayout) -> dict[str, Any]:
 
 
 def _surface_to_wire(rec: SurfaceRecord) -> dict[str, Any]:
+    removed_a2ui = rec.placement == "removed" and isinstance(rec.payload, A2UIPayload)
+    payload = rec.payload.model_dump(
+        mode="json", by_alias=True, exclude_none=True,
+        exclude={"components", "data_model"} if removed_a2ui else None,
+    )
+    if removed_a2ui:
+        payload.update(components=[], dataModel={})
     out: dict[str, Any] = {
         "instanceId": rec.instance_id,
         "surfaceId": rec.surface_id,
@@ -721,7 +469,7 @@ def _surface_to_wire(rec: SurfaceRecord) -> dict[str, Any]:
         "placement": rec.placement,
         "contentRev": rec.content_rev,
         "size": rec.size,
-        "payload": rec.payload.model_dump(mode="json", by_alias=True, exclude_none=True),
+        "payload": payload,
         "stale": rec.stale,
         "createdAt": rec.created_at.isoformat(),
         "updatedAt": rec.updated_at.isoformat(),
@@ -734,6 +482,8 @@ def _surface_to_wire(rec: SurfaceRecord) -> dict[str, Any]:
         }
     if rec.extension_binding is not None:
         out["extensionName"] = rec.extension_binding.extension_name
+    elif rec.owner_kind == "extension":
+        out["extensionName"] = rec.surface_id.split(":", 1)[0]
     if rec.last_interaction is not None:
         out["lastInteraction"] = {
             "actionId": rec.last_interaction.action_id,
@@ -793,6 +543,7 @@ class ThreadSurfaceState(BaseModel):
     active_by_name: dict[str, str] = Field(default_factory=dict)
     layout: CanvasLayout = Field(default_factory=CanvasLayout)
     turn_checkpoints: list[TurnSurfaceCheckpoint] = Field(default_factory=list)
+    checkpoint_floor_turn: int | None = None
     # instance_id -> {str(content_rev): SurfacePayload} for turn-N fork reconstruction
     revision_archive: dict[str, dict[str, SurfacePayload]] = Field(default_factory=dict)
     # Bounded op_id -> instance_id cache for idempotent render retries
@@ -914,26 +665,24 @@ class ThreadSurfaceState(BaseModel):
 
         Returns `(next_state, commit_or_none, record, auto_promoted_legacy)`.
         """
-        cleaned_id = surface_id.strip()
-        if not cleaned_id:
-            raise CanvasError("invalid_surface_id", "surface_id must be a non-empty string.")
+        cleaned_id = surface_id
         if owner_kind == "model" and ":" in cleaned_id:
-            raise CanvasError(
-                "reserved_namespace",
-                f"Model-authored surface_id {cleaned_id!r} cannot contain `:` "
-                "(the `<extension>:<id>` namespace is reserved for core extensions).",
-            )
-        if owner_kind == "extension" and ":" not in cleaned_id:
-            raise CanvasError(
-                "invalid_surface_id",
-                f"Extension surface_id {cleaned_id!r} must be namespaced as `<extension>:<local>`.",
-            )
+            raise CanvasError("reserved_namespace", "Model surface IDs cannot use extension namespaces.")
+        pattern = r"[A-Za-z0-9_.-]{1,64}"
+        if owner_kind == "extension":
+            pattern += r":[A-Za-z0-9_.-]{1,96}"
+        if not re.fullmatch(pattern, cleaned_id):
+            raise CanvasError("invalid_surface_id", "Invalid surface ID. Use a short ASCII slug.")
+        if extension_binding is not None and extension_binding.extension_name != cleaned_id.split(":", 1)[0]:
+            raise CanvasError("not_owner", "The surface is outside the extension's namespace.")
 
         # Idempotent op_id retry
         if op_id and op_id in self.op_ids:
             existing_iid = self.op_ids[op_id]
             existing_rec = self.surfaces.get(existing_iid)
             if existing_rec is not None:
+                if existing_rec.surface_id != cleaned_id or existing_rec.owner_kind != owner_kind:
+                    raise CanvasError("op_id_conflict", "The operation ID belongs to another surface.")
                 return self, None, existing_rec, False
 
         ts = now or datetime.now(UTC)
@@ -958,7 +707,7 @@ class ThreadSurfaceState(BaseModel):
             )
         _check_payload_size(payload)
         resolved_binding = (
-            extension_binding.model_copy(update={"button_actions": dict(button_actions)})
+            extension_binding.model_copy(update={"button_actions": dict(button_actions), "component_scope_prefix": scope_prefix or ""})
             if extension_binding is not None
             else None
         )
@@ -1047,6 +796,8 @@ class ThreadSurfaceState(BaseModel):
             return nxt, commit, rec, auto_promoted
 
         # Fresh creation
+        if target == "inline" and len(self.active_inline_records()) >= MAX_INLINE_SURFACES:
+            raise CanvasError("inline_limit_reached", f"Already at {MAX_INLINE_SURFACES} active inline surfaces.")
         if target == "canvas" and len(self.layout.order) >= MAX_CANVAS_TILES:
             raise CanvasError(
                 "tile_limit_reached",
@@ -1117,6 +868,7 @@ class ThreadSurfaceState(BaseModel):
         data_model_path: str | None = None,
         data_model_value: Any = _UNSET,
         extension_binding: ExtensionBinding | None = None,
+        scope_prefix: str | None = None,
         reveal_hint: RevealHint = "none",
         now: datetime | None = None,
     ) -> tuple[ThreadSurfaceState, CanvasCommit, SurfaceRecord]:
@@ -1181,6 +933,15 @@ class ThreadSurfaceState(BaseModel):
         new_comps = copy.deepcopy(rec.payload.components)
         new_dm = copy.deepcopy(rec.payload.data_model)
 
+        prefix = cur.extension_binding.component_scope_prefix if cur.extension_binding else ""
+        if cur.extension_binding and not prefix:
+            # Older sidecars stored scoped component IDs without a separate prefix.
+            ids = [cid for cid in collect_component_ids(new_comps) if cid != "root"]
+            match = re.match(r"g\d+_n\d+_", ids[0]) if ids else None
+            if match and all(cid.startswith(match[0]) for cid in ids):
+                prefix = match[0]
+        if root is not None and scope_prefix is not None:
+            prefix = scope_prefix
         if root is not None or components is not None or remove_component_ids is not None:
             new_comps = _merge_v1_components(
                 new_comps,
@@ -1189,6 +950,7 @@ class ThreadSurfaceState(BaseModel):
                 remove_component_ids=remove_component_ids,
                 surface_id=rec.surface_id,
                 catalog_id=rec.payload.catalog_id,
+                scope_prefix=prefix,
             )
 
         if data_model_value is not _UNSET:
@@ -1199,11 +961,16 @@ class ThreadSurfaceState(BaseModel):
                 path=data_model_path,
                 value=data_model_value,
             )
-        elif data_model is not None:
-            new_dm = copy.deepcopy(data_model)
-
         try:
-            validate_surface_topology(new_comps, new_dm)
+            if data_model is not None and data_model_value is _UNSET:
+                _validate_data_model_keys(data_model)
+                new_dm = to_jsonable_python(data_model)
+            _validate_data_model_keys(new_dm)
+            if data_model is not None and data_model_value is _UNSET:
+                build_create_surface(rec.surface_id, components=new_comps, data_model=new_dm,
+                                     catalog_id=rec.payload.catalog_id, validate=True)
+            else:
+                validate_surface_topology(new_comps, new_dm)
         except (A2uiError, ValidationError, ValueError, TypeError) as exc:
             raise CanvasError(
                 "invalid_payload",
@@ -1229,11 +996,11 @@ class ThreadSurfaceState(BaseModel):
             if extension_binding is not None:
                 rec.extension_binding = extension_binding.model_copy(
                     deep=True,
-                    update={"button_actions": btn_actions},
+                    update={"button_actions": btn_actions, "component_scope_prefix": prefix},
                 )
             elif rec.extension_binding is not None:
                 rec.extension_binding = rec.extension_binding.model_copy(
-                    update={"button_actions": btn_actions}
+                    update={"button_actions": btn_actions, "component_scope_prefix": prefix}
                 )
         nxt._archive_payload(rec.instance_id, rec.content_rev, new_payload)
         nxt.canvas_rev += 1
@@ -1283,8 +1050,8 @@ class ThreadSurfaceState(BaseModel):
                 f"Surface {cur.surface_id!r} is owned by an extension and cannot be promoted by the model.",
             )
         if actor == "extension" and (
-            cur.extension_binding is None
-            or (extension_name is not None and cur.extension_binding.extension_name != extension_name)
+            cur.owner_kind != "extension"
+            or (extension_name is not None and cur.surface_id.split(":", 1)[0] != extension_name)
         ):
             raise CanvasError("not_owner", f"Extension {extension_name!r} does not own {cur.surface_id!r}.")
 
@@ -1334,8 +1101,10 @@ class ThreadSurfaceState(BaseModel):
         order: Sequence[str] | None = None,
         sizes: dict[str, TileSize] | None = None,
         now: datetime | None = None,
-    ) -> tuple[ThreadSurfaceState, CanvasCommit]:
+    ) -> tuple[ThreadSurfaceState, CanvasCommit | None]:
         """Reorder and/or resize active Canvas tiles atomically."""
+        if order is None and sizes is None:
+            raise CanvasError("invalid_layout", "Specify a tile order or sizes.")
         if expected_layout_rev is not None and self.layout.layout_rev != expected_layout_rev:
             raise CanvasError(
                 "stale_revision",
@@ -1392,6 +1161,8 @@ class ThreadSurfaceState(BaseModel):
                     rec.updated_at = ts
                     changed_surfaces.append(rec.model_copy(deep=True))
 
+        if nxt.layout.order == self.layout.order and not changed_surfaces:
+            return self, None
         if actor == "user":
             nxt.layout.user_arranged = True
         nxt.layout.layout_rev += 1
@@ -1449,8 +1220,8 @@ class ThreadSurfaceState(BaseModel):
                 f"Surface {cur.surface_id!r} is owned by an extension and cannot be removed by the model.",
             )
         if actor == "extension" and (
-            cur.extension_binding is None
-            or (extension_name is not None and cur.extension_binding.extension_name != extension_name)
+            cur.owner_kind != "extension"
+            or (extension_name is not None and cur.surface_id.split(":", 1)[0] != extension_name)
         ):
             raise CanvasError("not_owner", f"Extension {extension_name!r} does not own {cur.surface_id!r}.")
         if actor == "user" and cur.placement == "inline":
@@ -1558,7 +1329,7 @@ class ThreadSurfaceState(BaseModel):
         instance_id: str,
         action_id: str,
         label: str = "",
-        status: Literal["pending", "sent", "queued", "completed", "expired"] = "sent",
+        status: Literal["pending", "sent", "queued", "completed", "failed", "expired"] = "sent",
         now: datetime | None = None,
     ) -> tuple[ThreadSurfaceState, CanvasCommit | None]:
         """Attach user interaction status outside frozen surface payload (never bumps `content_rev`)."""
@@ -1593,7 +1364,7 @@ class ThreadSurfaceState(BaseModel):
         new_generation_id: int,
         now: datetime | None = None,
     ) -> tuple[ThreadSurfaceState, CanvasCommit | None]:
-        """Re-stamp reused extension surfaces (clearing stale if active) and mark retired ones stale."""
+        """Re-stamp live reused extension surfaces and mark retired ones stale."""
         nxt = self.model_copy(deep=True)
         ts = now or datetime.now(UTC)
         changed_surfaces: list[SurfaceRecord] = []
@@ -1602,16 +1373,13 @@ class ThreadSurfaceState(BaseModel):
             if rec.placement == "removed" or rec.owner_kind != "extension":
                 continue
             binding = rec.extension_binding
+            if rec.stale:
+                continue
             if binding is not None and binding.ext_instance_uid in active_ext_uids:
                 if binding.generation_id != new_generation_id:
                     binding.generation_id = new_generation_id
                     changed_any = True
-                if rec.stale:
-                    rec.stale = False
-                    rec.updated_at = ts
-                    changed_surfaces.append(rec.model_copy(deep=True))
-                    changed_any = True
-            elif not rec.stale:
+            else:
                 rec.stale = True
                 rec.updated_at = ts
                 changed_surfaces.append(rec.model_copy(deep=True))
@@ -1665,6 +1433,7 @@ class ThreadSurfaceState(BaseModel):
         nxt.turn_checkpoints.sort(key=lambda c: c.turn_index)
         if len(nxt.turn_checkpoints) > MAX_TURN_CHECKPOINTS:
             nxt.turn_checkpoints = nxt.turn_checkpoints[-MAX_TURN_CHECKPOINTS:]
+            nxt.checkpoint_floor_turn = nxt.turn_checkpoints[0].turn_index
         nxt._prune_archive()
         return nxt
 
@@ -1672,6 +1441,7 @@ class ThreadSurfaceState(BaseModel):
         """Reset turn checkpoints after compaction so post-compaction turn indices stay aligned."""
         nxt = self.model_copy(deep=True)
         nxt.turn_checkpoints.clear()
+        nxt.checkpoint_floor_turn = rebase_turn_index
         if rebase_turn_index is not None:
             nxt = nxt.record_turn_checkpoint(rebase_turn_index)
         else:
@@ -1693,40 +1463,53 @@ class ThreadSurfaceState(BaseModel):
             for rec in forked.surfaces.values():
                 if rec.owner_kind == "extension":
                     rec.stale = True
+                    rec.extension_binding = None
             return forked
 
-        # Reconstruct exact state at <= turn_index (or oldest retained checkpoint if trimmed).
-        if not self.turn_checkpoints:
-            return ThreadSurfaceState(thread_id=new_thread_id)
         matching = [cp for cp in self.turn_checkpoints if cp.turn_index <= turn_index]
-        cp = matching[-1] if matching else self.turn_checkpoints[0]
+        if not matching:
+            if self.checkpoint_floor_turn is None or not self.turn_checkpoints:
+                return ThreadSurfaceState(thread_id=new_thread_id)
+            matching = self.turn_checkpoints[:1]
+        cp = matching[-1]
 
         reconstructed_surfaces: dict[str, SurfaceRecord] = {}
         active_by_name: dict[str, str] = {}
         new_archive: dict[str, dict[str, SurfacePayload]] = {}
+        latest_states: dict[str, tuple[SurfacePlacement, TileSize, int]] = {}
+        for checkpoint in matching:
+            latest_states.update(checkpoint.surface_states)
+            for iid, (_, _, rev) in checkpoint.surface_states.items():
+                orig = self.surfaces.get(iid)
+                if orig is None:
+                    continue
+                bucket = new_archive.setdefault(iid, {})
+                if str(rev) in bucket:
+                    continue
+                payload = self.revision_archive.get(iid, {}).get(str(rev))
+                if payload is None and orig.content_rev == rev:
+                    payload = orig.payload
+                if payload is not None:
+                    bucket[str(rev)] = payload.model_copy(deep=True)
 
-        for iid, (placement, size, content_rev) in cp.surface_states.items():
+        for iid, (placement, size, rev) in latest_states.items():
             orig = self.surfaces.get(iid)
-            if orig is None:
+            payload = new_archive.get(iid, {}).get(str(rev))
+            if orig is None or payload is None:
                 continue
-            archived_payload = self.revision_archive.get(iid, {}).get(str(content_rev))
-            payload = (
-                archived_payload.model_copy(deep=True)
-                if archived_payload is not None
-                else orig.payload.model_copy(deep=True)
-            )
             rec = orig.model_copy(deep=True)
-            rec.placement = placement
+            rec.placement = placement if iid in cp.surface_states else "removed"
             rec.size = size
-            rec.content_rev = content_rev
-            rec.payload = payload
-            if placement != "removed":
+            rec.content_rev = rev
+            rec.payload = payload.model_copy(deep=True)
+            rec.last_interaction = None
+            if rec.placement != "removed":
                 rec.removed_at = None
                 active_by_name[rec.surface_id] = iid
             if rec.owner_kind == "extension":
                 rec.stale = True
+                rec.extension_binding = None
             reconstructed_surfaces[iid] = rec
-            new_archive[iid] = {str(content_rev): payload.model_copy(deep=True)}
 
         valid_order = [
             iid
@@ -1743,7 +1526,8 @@ class ThreadSurfaceState(BaseModel):
                 layout_rev=cp.layout.layout_rev,
                 user_arranged=cp.layout.user_arranged,
             ),
-            turn_checkpoints=[c.model_copy(deep=True) for c in (matching or [cp])],
+            turn_checkpoints=[c.model_copy(deep=True) for c in matching],
+            checkpoint_floor_turn=self.checkpoint_floor_turn,
             revision_archive=new_archive,
         )
 
@@ -1778,7 +1562,7 @@ class ThreadSurfaceState(BaseModel):
                 f"[Canvas layout_rev={self.layout.layout_rev} arrangement={owner_tag} count={len(canvas_tiles)}/{MAX_CANVAS_TILES}]"
             )
             for idx, rec in enumerate(canvas_tiles[:MAX_CANVAS_TILES]):
-                title = rec.payload.title or rec.surface_id
+                title = _manifest_token(rec.payload.title or rec.surface_id, 80)
                 flags: list[str] = [
                     "extension:readonly" if rec.owner_kind == "extension" else "model",
                     f"rev={rec.content_rev}",
@@ -1789,27 +1573,27 @@ class ThreadSurfaceState(BaseModel):
                 comp_summary = ""
                 if isinstance(rec.payload, A2UIPayload) and rec.payload.components:
                     preview = [
-                        f"{c.get('id', '?')}:{c.get('component', '?')}"
+                        f"{_manifest_token(c.get('id', '?'), 32)}:{_manifest_token(c.get('component', '?'), 32)}"
                         for c in rec.payload.components[:8]
                     ]
                     if len(rec.payload.components) > 8:
                         preview.append(f"+{len(rec.payload.components) - 8}")
                     dm_keys = (
-                        f" dataModel={list(rec.payload.data_model.keys())[:6]}"
+                        f" dataModel={[_manifest_token(key, 32) for key in list(rec.payload.data_model)[:6]]}"
                         if rec.payload.data_model
                         else ""
                     )
                     comp_summary = f" [{', '.join(preview)}]{dm_keys}"
                 lines.append(
-                    f"- canvas[{idx}] id={rec.surface_id} ({', '.join(flags)}) {title!r}{comp_summary}"
+                    f"- canvas[{idx}] id={_manifest_token(rec.surface_id, 161)} ({', '.join(flags)}) {title!r}{comp_summary}"
                 )
 
         if inline_cards:
             lines.append("[Recent inline cards (frozen; call promote_surface to edit on Canvas)]")
             for rec in inline_cards:
-                title = rec.payload.title or rec.surface_id
+                title = _manifest_token(rec.payload.title or rec.surface_id, 80)
                 owner = "extension:readonly" if rec.owner_kind == "extension" else "model"
-                lines.append(f"- inline id={rec.surface_id} ({owner}) {title!r}")
+                lines.append(f"- inline id={_manifest_token(rec.surface_id, 161)} ({owner}) {title!r}")
 
         lines.append("Call read_canvas(surface_id) for full component details.")
         return "\n".join(lines)

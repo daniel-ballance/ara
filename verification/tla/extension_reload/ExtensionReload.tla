@@ -212,16 +212,66 @@ IssueOrUpdateSurface(e) ==
         turnPhase, turnGen, closePhase, reconcilePending
        >>
 
+SurfaceExists == surfaceExt # "none" \/ surfaceStale
+
+CanRemoveSurface(e) == e = genExt[currentGen]
+
+RemoveSurface(e) ==
+    /\ startedFlag
+    /\ ~closed
+    /\ extState[e] = "running"
+    /\ SurfaceExists
+    /\ IF CanRemoveSurface(e) THEN
+         /\ surfaceExt' = "none"
+         /\ surfaceGen' = 0
+         /\ surfaceStale' = FALSE
+       ELSE
+         UNCHANGED <<surfaceExt, surfaceGen, surfaceStale>>
+    /\ UNCHANGED <<
+        currentGen, nextGenId, genExt, genRef, genRetired, genInRetiredMap, inflightGens,
+        retirePhase, extState, startCount, hostGen, startedFlag, closed,
+        startPhase, startKeep, reloadPhase, reloadGen, reloadExt, reloadKeep,
+        turnPhase, turnGen, closePhase, reconcilePending
+       >>
+
+\* Follow the new thread's tile after cloning. Its payload survives without its binding.
+ForkSurface ==
+    /\ ~closed
+    /\ surfaceExt # "none"
+    /\ surfaceExt' = "none"
+    /\ surfaceGen' = 0
+    /\ surfaceStale' = TRUE
+    /\ UNCHANGED <<
+        currentGen, nextGenId, genExt, genRef, genRetired, genInRetiredMap, inflightGens,
+        retirePhase, extState, startCount, hostGen, startedFlag, closed,
+        startPhase, startKeep, reloadPhase, reloadGen, reloadExt, reloadKeep,
+        turnPhase, turnGen, closePhase, reconcilePending
+       >>
+
+\* The tile represents a real matching Button. Dispatch observes admission
+\* in this slice; leasing and releasing the handler generation are modeled above.
+VerifyAction ==
+    IF surfaceExt \in Exts THEN
+        /\ ~surfaceStale
+        /\ surfaceExt = genExt[currentGen]
+        /\ extState[surfaceExt] = "running"
+    ELSE FALSE
+
+DispatchAction(accepted) ==
+    /\ ~closed
+    /\ accepted = VerifyAction
+    /\ UNCHANGED vars
+
 \* --- Per-reload _reconcile_surfaces_after_reload() ---
 \* Runs outside _reload_lock, possibly out-of-order across concurrent reloads r1/r2.
 \* Recomputes active_ext_uids and generation_id from live plugins.current inside _surface_lock.
 ReconcileSurface(r) ==
     /\ reconcilePending[r]
     /\ ~closed
-    /\ IF surfaceExt # "none" THEN
+    /\ IF SurfaceExists /\ ~surfaceStale THEN
          IF surfaceExt = genExt[currentGen] THEN
            /\ surfaceGen' = currentGen
-           /\ surfaceStale' = FALSE
+           /\ UNCHANGED surfaceStale
          ELSE
            /\ surfaceStale' = TRUE
            /\ UNCHANGED surfaceGen
@@ -426,6 +476,8 @@ Next ==
     \/ AcquireTurn
     \/ ReleaseTurn
     \/ \E e \in Exts : IssueOrUpdateSurface(e)
+    \/ \E e \in Exts : RemoveSurface(e)
+    \/ ForkSurface
     \/ \E r \in Reloads : ReconcileSurface(r)
     \/ \E r \in Reloads, reuse \in BOOLEAN : PrepareReload(r, reuse)
     \/ \E r \in Reloads : BeginReloadStart(r)
@@ -438,6 +490,8 @@ Next ==
     \/ FinishClose
     \/ TerminalStutter
 
+\* Dispatch-only stuttering must not hide a lifecycle deadlock. Dispatch is
+\* already allowed by the stuttering closure of Next.
 Spec == Init /\ [][Next]_vars
 
 \* --- Safety Invariants ---
@@ -473,12 +527,22 @@ NoLeakedRetiredLifespan ==
 
 \* 6. Once reconciled and idle, every non-stale extension surface is owned by currentGen's running extension.
 ValidSurfaceOwnership ==
-    (~closed
-     /\ startedFlag
-     /\ startPhase \in {"idle", "done", "cancelled"}
-     /\ \A r \in Reloads : ~reconcilePending[r] /\ reloadPhase[r] \in {"idle", "done", "cancelled"}
-     /\ surfaceExt # "none"
-     /\ ~surfaceStale)
-    => (surfaceExt = genExt[currentGen] /\ surfaceGen = currentGen /\ extState[surfaceExt] = "running")
+    /\ \A e \in Exts : CanRemoveSurface(e) => e = genExt[currentGen]
+    /\ ((surfaceExt = "none") <=> (surfaceGen = 0))
+    /\ (~closed
+        /\ startedFlag
+        /\ startPhase \in {"idle", "done", "cancelled"}
+        /\ \A r \in Reloads : ~reconcilePending[r] /\ reloadPhase[r] \in {"idle", "done", "cancelled"}
+        /\ surfaceExt # "none"
+        /\ ~surfaceStale)
+       => (surfaceExt = genExt[currentGen] /\ surfaceGen = currentGen /\ extState[surfaceExt] = "running")
+
+\* Check both directions, including warm reuse before generation re-stamping.
+ValidActionDispatch ==
+    IF closed THEN ~(ENABLED DispatchAction(TRUE))
+    ELSE (ENABLED DispatchAction(TRUE)) =
+         (\E e \in Exts : ~surfaceStale /\ surfaceExt = e /\
+             genExt[currentGen] = e /\ extState[e] = "running")
+
 
 ====

@@ -190,6 +190,7 @@ class NoticeItem(BaseModel):
     id: str
     text: str
     level: Literal["info", "warning", "error"] = "info"
+    starts_turn: bool = False
 
 
 TranscriptItem = Annotated[
@@ -221,6 +222,7 @@ class InterruptPrompt(BaseModel):
 @dataclass(frozen=True, slots=True)
 class AppendItemAction:
     item: TranscriptItem
+    before_item_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

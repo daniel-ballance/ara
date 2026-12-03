@@ -88,7 +88,7 @@ def status_chips(host: Host[ChecksConfig]) -> list[StatusChip]:
 - `host.thread_id` — invoking turn/command/action thread ID.
 - `host.config` — validated Pydantic model loaded from `[plugins.<name>]` in `~/.config/ara/config.toml` (layered with trusted `<project>/.ara.toml`).
 - `host.state` — value yielded by `@ext.lifespan`.
-- `host.surface(local_id, *, root, components, data_model, send_data_model, title, target="inline"|"canvas", size="compact"|"normal"|"wide", replace, reveal_hint="auto"|"user"|"silent", thread_id)` — builds, validates against official Google A2UI v1.0 Basic Catalog (`a2ui-core`), and emits a spoof-proof `<plugin>:<local_id>` surface (`:` is rejected in `local_id` and in model surface tools). Pass `target="canvas"` for live updatable dashboards/status panels (inline cards are content-immutable once rendered).
+- `host.surface(local_id, *, root, components, data_model, send_data_model, title, target="inline"|"canvas", size="compact"|"normal"|"wide", replace, reveal_hint="none"|"auto"|"user", thread_id)` — builds, validates against official Google A2UI v1.0 Basic Catalog (`a2ui-core`), and emits a spoof-proof `<plugin>:<local_id>` surface (`:` is rejected in `local_id` and in model surface tools). Pass `target="canvas"` for live updatable dashboards/status panels (inline cards are content-immutable once rendered).
 - `host.update_components(local_id, ...)`, `host.update_data_model(local_id, path=..., value=...)`, `host.delete_surface(local_id)` (alias `host.remove_surface(local_id)`), `host.notify(text, level=...)`, `host.refresh_status()`, `host.ask_user(request)`, `host.send_prompt(text)`, `host.request_reload()`.
 
 ### Refcounted Hot Reload & Direct Actions

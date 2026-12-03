@@ -22,6 +22,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import RLock
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
@@ -90,6 +91,9 @@ class SessionStore:
 
     def __init__(self, sessions_dir: Path | None = None) -> None:
         self._explicit_dir = sessions_dir
+        self._surface_write_lock = RLock()
+        self._written_canvas_revs: dict[str, int] = {}
+        self._deleted_surface_sessions: set[str] = set()
 
     @property
     def sessions_dir(self) -> Path:
@@ -105,8 +109,22 @@ class SessionStore:
         safe_id = _validate_session_id(session_id)
         return self.sessions_dir / f"{safe_id}.surfaces.json"
 
-    def save_surfaces(self, state: ThreadSurfaceState) -> None:
+    def save_surfaces(self, state: ThreadSurfaceState) -> bool:
         """Atomically persist `ThreadSurfaceState` sidecar (`<id>.surfaces.json`, mode 0600)."""
+        with self._surface_write_lock:
+            thread_id = state.thread_id
+            if thread_id in self._deleted_surface_sessions:
+                return False
+            if thread_id not in self._written_canvas_revs:
+                disk = self.load_surfaces(thread_id)
+                self._written_canvas_revs[thread_id] = disk.canvas_rev
+            if state.canvas_rev < self._written_canvas_revs[thread_id]:
+                return False
+            self._write_surfaces(state)
+            self._written_canvas_revs[thread_id] = state.canvas_rev
+            return True
+
+    def _write_surfaces(self, state: ThreadSurfaceState) -> None:
         directory = self.sessions_dir
         directory.mkdir(parents=True, exist_ok=True)
         target = self._surfaces_path_for(state.thread_id)
@@ -150,10 +168,12 @@ class SessionStore:
             target = self._surfaces_path_for(session_id)
         except ValueError:
             return False
-        if not target.is_file():
-            return False
-        target.unlink(missing_ok=True)
-        return True
+        with self._surface_write_lock:
+            self._deleted_surface_sessions.add(session_id)
+            self._written_canvas_revs.pop(session_id, None)
+            existed = target.is_file()
+            target.unlink(missing_ok=True)
+            return existed
 
     def save(
         self,
@@ -265,7 +285,9 @@ class SessionStore:
                     if timing is not None:
                         fh.flush()
                         size = os.fstat(fh.fileno()).st_size
-                os.replace(tmp_path, target)
+                with self._surface_write_lock:
+                    os.replace(tmp_path, target)
+                    self._deleted_surface_sessions.discard(session_id)
             except Exception:
                 try:
                     tmp_path.unlink(missing_ok=True)
@@ -494,10 +516,11 @@ class SessionStore:
             if exact:
                 return self.delete_surfaces(session_id)
             return False
-        existed = target.is_file()
-        target.unlink(missing_ok=True)
-        sidecar_existed = self.delete_surfaces(target.stem)
-        return existed or sidecar_existed
+        with self._surface_write_lock:
+            existed = target.is_file()
+            target.unlink(missing_ok=True)
+            sidecar_existed = self.delete_surfaces(target.stem)
+            return existed or sidecar_existed
 
     def _resolve_path(self, session_id: str) -> Path:
         cleaned = _validate_session_id(session_id)

@@ -419,7 +419,7 @@ class A2UISurfaceBlock(Vertical):
                 pass
         for btn, node in self._bound_buttons:
             try:
-                btn.disabled = not bool(node.is_valid)
+                btn.disabled = self._item.stale or (not bool(node.is_valid))
                 btn.label = _plain_text(_extract_node_text(node.props.get("child")) or node.component_id)
             except Exception:
                 pass
@@ -442,7 +442,7 @@ class A2UISurfaceBlock(Vertical):
                     compact=True,
                 )
                 return [btn]
-            return [Static(_plain_text(f"{title} · Removed from Canvas", style="dim"), classes="a2ui-text")]
+            return [Static(_plain_text(f"{title} · Removed", style="dim"), classes="a2ui-text")]
 
         widgets: list[Widget] = []
         header_bits: list[Widget] = []
@@ -518,7 +518,8 @@ class A2UISurfaceBlock(Vertical):
         if self._item.last_interaction:
             lbl = str(self._item.last_interaction.get("label") or self._item.last_interaction.get("actionId") or "")
             st = str(self._item.last_interaction.get("status") or "sent")
-            widgets.append(Static(_plain_text(f"↳ {st}: {lbl}", style="dim"), classes="a2ui-text"))
+            status_label = "Failed" if st == "failed" else st
+            widgets.append(Static(_plain_text(f"↳ {status_label}: {lbl}", style="dim"), classes="a2ui-text"))
         return widgets
 
     def _raw_button_action(self, node: ComponentNode) -> Mapping[str, Any]:

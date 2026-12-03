@@ -108,6 +108,27 @@ function unescapePyLiteral(raw: string): string {
  * skipping comments and string bodies. Falls back to `null` for control flow or
  * dynamic expressions so we never fabricate intent.
  */
+const surfaceToolVerbs: Record<string, string> = {
+  render_surface: 'Render',
+  update_surface: 'Update',
+  promote_surface: 'Promote',
+  arrange_canvas: 'Arrange',
+  remove_surface: 'Remove',
+  read_canvas: 'Read',
+  a2ui_create_surface: 'Render',
+  a2ui_update_components: 'Update',
+  a2ui_update_data_model: 'Update',
+  a2ui_delete_surface: 'Remove',
+};
+
+function describeSurfaceTool(name: string, surfaceId: string | null, isCodeMode: boolean): ToolIntent | null {
+  if (!Object.hasOwn(surfaceToolVerbs, name)) return null;
+  const verb = surfaceToolVerbs[name];
+  const target = surfaceId ? truncateMiddle(surfaceId, 44) : null;
+  const fallback = name.endsWith('_canvas') ? 'Canvas' : 'surface';
+  return { icon: 'layout-dashboard', verb, target, label: verb + ' ' + (target ?? fallback), category: 'surface', isCodeMode };
+}
+
 function inspectRunCodeLiteral(code: string): ToolIntent | null {
   const trimmed = code.trim();
   if (!trimmed) return null;
@@ -137,7 +158,7 @@ function inspectRunCodeLiteral(code: string): ToolIntent | null {
 
   // Only summarize when the script is a single concise top-level tool call.
   const callRegex =
-    /(?:^|(?:[a-zA-Z_]\w*\s*=\s*))(?:await\s+)?(read_file|edit_file|write_file|shell|grep|list_files|file_info|a2ui_create_surface|a2ui_update_components|a2ui_update_data_model|a2ui_delete_surface)\s*\(([\s\S]*)\)\s*$/;
+    /(?:^|(?:[a-zA-Z_]\w*\s*=\s*))(?:await\s+)?(read_file|edit_file|write_file|shell|grep|list_files|file_info|a2ui_create_surface|a2ui_update_components|a2ui_update_data_model|a2ui_delete_surface|render_surface|update_surface|promote_surface|arrange_canvas|remove_surface|read_canvas)\s*\(([\s\S]*)\)\s*$/;
   const singleLineMatch = trimmed.match(callRegex);
   if (!singleLineMatch || logicalLines.length > 3) {
     // Allow multiline triple-quoted string inside a single shell/edit/write call
@@ -237,31 +258,7 @@ function inspectRunCodeLiteral(code: string): ToolIntent | null {
     };
   }
 
-  if (
-    fnName === 'a2ui_create_surface' ||
-    fnName === 'a2ui_update_components' ||
-    fnName === 'a2ui_update_data_model' ||
-    fnName === 'a2ui_delete_surface'
-  ) {
-    const sid = extractStringArg(['surface_id']);
-    const target = sid ? truncateMiddle(sid, 44) : null;
-    const verb =
-      fnName === 'a2ui_create_surface'
-        ? 'Render'
-        : fnName === 'a2ui_delete_surface'
-          ? 'Remove'
-          : 'Update';
-    return {
-      icon: 'layout-dashboard',
-      verb,
-      target,
-      label: target ? `${verb} ${target}` : `${verb} surface`,
-      category: 'surface',
-      isCodeMode: true,
-    };
-  }
-
-  return null;
+  return describeSurfaceTool(fnName, extractStringArg(['surface_id']), true);
 }
 
 export function describeToolIntent(name: string, argsRaw: string): ToolIntent {
@@ -381,29 +378,8 @@ export function describeToolIntent(name: string, argsRaw: string): ToolIntent {
     };
   }
 
-  if (
-    name === 'a2ui_create_surface' ||
-    name === 'a2ui_update_components' ||
-    name === 'a2ui_update_data_model' ||
-    name === 'a2ui_delete_surface'
-  ) {
-    const sid = pickStr(['surface_id']);
-    const target = sid ? truncateMiddle(sid, 44) : null;
-    const verb =
-      name === 'a2ui_create_surface'
-        ? 'Render'
-        : name === 'a2ui_delete_surface'
-          ? 'Remove'
-          : 'Update';
-    return {
-      icon: 'layout-dashboard',
-      verb,
-      target,
-      label: target ? `${verb} ${target}` : `${verb} surface`,
-      category: 'surface',
-      isCodeMode: false,
-    };
-  }
+  const surfaceTool = describeSurfaceTool(name, pickStr(['surface_id']), false);
+  if (surfaceTool) return surfaceTool;
 
   const fallback = pickStr(['path', 'file_path', 'command', 'pattern', 'query', 'url']);
   const target = fallback ? truncateMiddle(fallback, 48) : null;
@@ -589,6 +565,7 @@ export function groupTimelineRows(
   // Index inline-born surfaces by their stable `anchor.toolCallId`.
   const byToolCallId = new Map<string, SurfaceRecord[]>();
   const unanchoredCommandCards: SurfaceRecord[] = [];
+  const byTurn = new Map<number, SurfaceRecord[]>();
   if (surfacesById) {
     for (const rec of Object.values(surfacesById)) {
       if (rec.placement !== 'inline' && !rec.anchor) continue;
@@ -599,7 +576,14 @@ export function groupTimelineRows(
         bucket.push(rec);
         byToolCallId.set(tcid, bucket);
       } else if (rec.placement === 'inline' || rec.anchor) {
-        unanchoredCommandCards.push(rec);
+        const turn = rec.anchor?.turnIndex;
+        if (typeof turn === 'number' && Number.isInteger(turn) && turn >= 0) {
+          const bucket = byTurn.get(turn) ?? [];
+          bucket.push(rec);
+          byTurn.set(turn, bucket);
+        } else {
+          unanchoredCommandCards.push(rec);
+        }
       }
     }
     for (const bucket of byToolCallId.values()) {
@@ -631,6 +615,7 @@ export function groupTimelineRows(
     emitAnchoredForSteps(steps);
   };
 
+  let turn = 0;
   for (const item of items) {
     if (item.kind === 'assistant' && !item.text.trim()) {
       continue;
@@ -643,6 +628,14 @@ export function groupTimelineRows(
 
     flushWork();
 
+    if (item.kind === 'user' || (item.kind === 'surface-action' && item.mode === 'turn')) {
+      for (const rec of byTurn.get(turn) ?? []) {
+        const row = surfaceToInlineRow(rec);
+        if (row) rows.push(row);
+      }
+      byTurn.delete(turn);
+      turn += 1;
+    }
     if (item.kind === 'user' || item.kind === 'assistant') {
       rows.push({ rowKind: 'message', id: item.id, item });
     } else if (item.kind === 'surface-action') {
@@ -676,7 +669,7 @@ export function groupTimelineRows(
   }
 
   // Inline cards without a toolCallId (e.g. legacy slash command inline cards) append cleanly.
-  for (const rec of unanchoredCommandCards) {
+  for (const rec of [...[...byTurn.values()].flat(), ...unanchoredCommandCards]) {
     if (emittedSurfaceIds.has(rec.instanceId)) continue;
     const row = surfaceToInlineRow(rec);
     if (row) rows.push(row);

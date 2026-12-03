@@ -22,6 +22,8 @@ import type {
 
 export interface CanvasSliceState {
   canvasRev: number;
+  canvasNeedsResync: boolean;
+  canvasDraftBaselines: Record<string, Record<string, unknown>>;
   canvasLayout: CanvasLayout;
   surfacesById: Record<string, SurfaceRecord>;
 }
@@ -29,6 +31,8 @@ export interface CanvasSliceState {
 export function createEmptyCanvasSlice(): CanvasSliceState {
   return {
     canvasRev: 0,
+    canvasNeedsResync: false,
+    canvasDraftBaselines: {},
     canvasLayout: { order: [], layoutRev: 0, userArranged: false },
     surfacesById: {},
   };
@@ -40,14 +44,18 @@ export function hydrateCanvasProjection(
 ): void {
   if (!proj) {
     slice.canvasRev = 0;
+    slice.canvasNeedsResync = false;
+    slice.canvasDraftBaselines = {};
     slice.canvasLayout = { order: [], layoutRev: 0, userArranged: false };
     slice.surfacesById = {};
     return;
   }
+  if (!Number.isSafeInteger(proj.canvasRev) || proj.canvasRev < slice.canvasRev) return;
   const map: Record<string, SurfaceRecord> = {};
+  const baselines: CanvasSliceState["canvasDraftBaselines"] = {};
   for (const rec of proj.surfaces ?? []) {
     if (rec && typeof rec.instanceId === 'string') {
-      map[rec.instanceId] = structuredClone(rec);
+      map[rec.instanceId] = mergeCanvasRecord(slice, rec, baselines);
     }
   }
   slice.canvasRev = typeof proj.canvasRev === 'number' ? proj.canvasRev : 0;
@@ -59,6 +67,8 @@ export function hydrateCanvasProjection(
       }
     : { order: [], layoutRev: 0, userArranged: false };
   slice.surfacesById = map;
+  slice.canvasDraftBaselines = baselines;
+  slice.canvasNeedsResync = false;
 }
 
 /**
@@ -79,9 +89,9 @@ export interface ParsedSurfaceActionPrompt {
 
 export function parseSurfaceActionPrompt(content: string): ParsedSurfaceActionPrompt | null {
   if (!content.startsWith(SURFACE_ACTION_PREFIX)) return null;
-  const endIdx = content.indexOf(']]');
-  if (endIdx < 0) return null;
-  const jsonPart = content.slice(SURFACE_ACTION_PREFIX.length, endIdx).trim();
+  const header = content.split(/\r?\n/, 1)[0];
+  if (!header.endsWith(']]')) return null;
+  const jsonPart = header.slice(SURFACE_ACTION_PREFIX.length, -2).trim();
   try {
     const parsed = JSON.parse(jsonPart) as Record<string, unknown>;
     if (!parsed || typeof parsed !== 'object') return null;
@@ -101,26 +111,89 @@ export function parseSurfaceActionPrompt(content: string): ParsedSurfaceActionPr
   }
 }
 
+export function updateCanvasDraft(
+  slice: CanvasSliceState, instanceId: string, dataModel: Record<string, unknown>,
+): void {
+  const rec = slice.surfacesById[instanceId];
+  if (!rec || rec.placement === 'removed' || rec.payload.kind !== 'a2ui') return;
+  if (!Object.hasOwn(slice.canvasDraftBaselines, instanceId)) {
+    slice.canvasDraftBaselines[instanceId] = rec.payload.dataModel ?? {};
+  }
+  slice.surfacesById[instanceId] = { ...rec, payload: { ...rec.payload, dataModel } };
+}
+
+function isJsonRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function sameJson(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((value, i) => sameJson(value, b[i]));
+  }
+  if (!isJsonRecord(a) || !isJsonRecord(b)) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length
+    && keys.every((key) => Object.hasOwn(b, key) && sameJson(a[key], b[key]));
+}
+
+function mergeDraft(baseline: unknown, local: unknown, incoming: unknown): unknown {
+  if (sameJson(baseline, incoming)) return local;
+  if (isJsonRecord(baseline) && isJsonRecord(local) && isJsonRecord(incoming)) {
+    const keys = new Set([...Object.keys(local), ...Object.keys(incoming)]);
+    const entries = [];
+    for (const key of keys) {
+      const own = (obj: Record<string, unknown>) => Object.hasOwn(obj, key) ? obj[key] : undefined;
+      const value = mergeDraft(own(baseline), own(local), own(incoming));
+      if (value !== undefined) entries.push([key, value]);
+    }
+    return Object.fromEntries(entries);
+  }
+  if (Array.isArray(baseline) && Array.isArray(local) && Array.isArray(incoming)
+      && baseline.length === local.length && baseline.length === incoming.length) {
+    return incoming.map((value, i) => mergeDraft(baseline[i], local[i], value));
+  }
+  return incoming;
+}
+
+function mergeCanvasRecord(
+  slice: CanvasSliceState, rec: SurfaceRecord, baselines: CanvasSliceState['canvasDraftBaselines'],
+): SurfaceRecord {
+  const next = structuredClone(rec);
+  const id = rec.instanceId;
+  const previous = slice.surfacesById[id];
+  const baseline = slice.canvasDraftBaselines[id];
+  if (!baseline || previous?.payload.kind !== 'a2ui'
+      || next.placement === 'removed' || next.payload.kind !== 'a2ui') {
+    delete baselines[id];
+    return next;
+  }
+  const incoming = next.payload.dataModel ?? {};
+  baselines[id] = incoming;
+  next.payload.dataModel = previous.contentRev === next.contentRev
+    ? previous.payload.dataModel ?? {}
+    : mergeDraft(baseline, previous.payload.dataModel ?? {}, incoming) as Record<string, unknown>;
+  return next;
+}
+
 export function applyCanvasCommit(
   slice: CanvasSliceState,
   commit: CanvasCommitValue,
 ): 'applied' | 'duplicate' | 'gap' {
-  if (typeof commit.canvasRev !== 'number') return 'duplicate';
+  if (!Number.isSafeInteger(commit.canvasRev)) return 'duplicate';
   if (commit.canvasRev <= slice.canvasRev) return 'duplicate';
-  const hasGap = commit.canvasRev > slice.canvasRev + 1;
-
-  const nextMap: Record<string, SurfaceRecord> = { ...slice.surfacesById };
-  if (commit.surface && typeof commit.surface.instanceId === 'string') {
-    nextMap[commit.surface.instanceId] = structuredClone(commit.surface);
-  }
-  if (Array.isArray(commit.surfaces)) {
-    for (const rec of commit.surfaces) {
-      if (rec && typeof rec.instanceId === 'string') {
-        nextMap[rec.instanceId] = structuredClone(rec);
-      }
+  slice.canvasNeedsResync ||= commit.canvasRev > slice.canvasRev + 1;
+  const nextMap = { ...slice.surfacesById };
+  const baselines = { ...slice.canvasDraftBaselines };
+  const changed = Array.isArray(commit.surfaces) ? [...commit.surfaces] : [];
+  if (commit.surface) changed.unshift(commit.surface);
+  for (const rec of changed) {
+    if (rec && typeof rec.instanceId === 'string') {
+      nextMap[rec.instanceId] = mergeCanvasRecord(slice, rec, baselines);
     }
   }
   slice.surfacesById = nextMap;
+  slice.canvasDraftBaselines = baselines;
   if (commit.layout) {
     slice.canvasLayout = {
       order: Array.isArray(commit.layout.order) ? [...commit.layout.order] : [],
@@ -129,7 +202,7 @@ export function applyCanvasCommit(
     };
   }
   slice.canvasRev = commit.canvasRev;
-  return hasGap ? 'gap' : 'applied';
+  return slice.canvasNeedsResync ? 'gap' : 'applied';
 }
 
 export interface StreamToolBuffer {
@@ -823,30 +896,6 @@ export function applyAguiEvent(
       } else if (ev.name === 'ara.ask_user_resolved') {
         const id = (ev.value as { request_id?: string } | null)?.request_id;
         if (id && state.pendingAskUser?.request_id === id) state.pendingAskUser = null;
-      } else if (ev.name === 'ara.surface.action' && ev.value && typeof ev.value === 'object') {
-        const val = ev.value as Record<string, unknown>;
-        const instanceId = String(val.instanceId ?? '');
-        const surfaceId = String(val.surfaceId ?? '');
-        const title = String(val.title ?? surfaceId);
-        const actionId = String(val.actionId ?? '');
-        const label = String(val.label ?? actionId);
-        const mode = val.mode === 'steer' ? 'steer' : 'turn';
-        const chipId =
-          typeof ev.seq === 'number'
-            ? `sact-${ev.seq}`
-            : makeId('sact');
-        if (!state.items.some((it) => it.kind === 'surface-action' && it.id === chipId)) {
-          state.items.push({
-            kind: 'surface-action',
-            id: chipId,
-            instanceId,
-            surfaceId,
-            title,
-            actionId,
-            label,
-            mode,
-          });
-        }
       } else if (ev.name === 'ara.notice' && ev.value && typeof ev.value === 'object') {
         const val = ev.value as Record<string, unknown>;
         const text = String(val.text ?? '').trim();

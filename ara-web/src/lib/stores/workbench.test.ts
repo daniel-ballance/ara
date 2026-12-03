@@ -403,3 +403,62 @@ it('preserves the interrupted transcript when a project worker restarts', async 
   expect(workbench.items).toContainEqual(expect.objectContaining({ kind: 'notice', level: 'error' }));
   expect(paths.some((path) => path.endsWith('/snapshot'))).toBe(false);
 });
+
+it('opens the project stream and sends the thread overrides for managed surface actions', async () => {
+  const thread = workbench.activeThread;
+  thread.modelLabel = 'test:override';
+  thread.reasoningEffort = 'high';
+  thread.permissionMode = 'read-only';
+  await workbench.triggerSurfaceAction('sf_1', {
+    version: '1.0', action: {
+      name: 'go', surfaceId: 'tile', sourceComponentId: 'button',
+      timestamp: '2026-12-03T12:00:00.000Z', context: {},
+    },
+  });
+  expect(paths.some((p) => p.includes('/threads/events'))).toBe(true);
+  const post = fetchMock.mock.calls.find(([path]) => String(path).endsWith('/surface-action'));
+  expect(JSON.parse(String(post?.[1]?.body))).toMatchObject({
+    instanceId: 'sf_1', surfaceId: 'tile', model: 'test:override',
+    reasoningEffort: 'high', permissionMode: 'read-only',
+  });
+});
+
+it('deduplicates pending Canvas resyncs and retries a stale projection', async () => {
+  const thread = workbench.activeThread;
+  thread.canvasRev = 4;
+  thread.canvasNeedsResync = true;
+  const projections = [3, 4];
+  fetchMock.mockImplementation(async () => Response.json({
+    schemaVersion: 1, threadId: thread.id, canvasRev: projections.shift(), surfaces: [],
+  }));
+  await Promise.all([
+    workbench.resyncThreadSurfaces(thread.projectId, thread.id),
+    workbench.resyncThreadSurfaces(thread.projectId, thread.id),
+  ]);
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  expect(thread.canvasNeedsResync).toBe(false);
+});
+
+it('marks the first auto-revealed Canvas tile unread on the mobile chat tab', () => {
+  const thread = workbench.activeThread;
+  const record = {
+    instanceId: 'sf_1', surfaceId: 'tile', ownerKind: 'model', placement: 'canvas',
+    contentRev: 1, size: 'normal', stale: false, payload: { kind: 'a2ui' },
+    createdAt: '', updatedAt: '',
+  };
+  const receiver = workbench as unknown as {
+    handleProjectEvent(project: string, event: Record<string, unknown>): void;
+  };
+  receiver.handleProjectEvent(workbench.activeProjectId, {
+    type: 'CUSTOM', name: 'ara.canvas.commit', threadId: thread.id,
+    value: {
+      version: 1, threadId: thread.id, canvasRev: 1, op: 'render', actor: 'model',
+      revealHint: 'auto', surface: record, layout: { order: ['sf_1'], layoutRev: 1, userArranged: false },
+    },
+  });
+  expect(workbench.stageOpen).toBe(true);
+  expect(workbench.stageMobileTab).toBe('chat');
+  expect(thread.canvasUnreadCount).toBe(1);
+  workbench.closeStage();
+  expect(thread.canvasUnreadCount).toBe(0);
+});

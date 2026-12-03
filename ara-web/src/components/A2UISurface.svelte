@@ -105,7 +105,7 @@
   {#if lastInteraction}
     <div class="a2ui-interaction-strip" data-status={lastInteraction.status}>
       <Icon
-        name={lastInteraction.status === 'expired' ? 'triangle-alert' : 'check'}
+        name={['failed', 'expired'].includes(lastInteraction.status) ? 'triangle-alert' : 'check'}
         size={12}
       />
       <span>
@@ -113,6 +113,8 @@
           Queued steer: {lastInteraction.label || lastInteraction.actionId}
         {:else if lastInteraction.status === 'completed'}
           Done: {lastInteraction.label || lastInteraction.actionId}
+        {:else if lastInteraction.status === 'failed'}
+          Failed: {lastInteraction.label || lastInteraction.actionId}
         {:else if lastInteraction.status === 'expired'}
           Expired — re-run command to refresh
         {:else}

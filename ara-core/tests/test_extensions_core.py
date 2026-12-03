@@ -1003,3 +1003,96 @@ def test_empty_surface_checkpoint_is_authoritative_and_legacy_files_still_load(t
     store.save(session_id="s1", **common)
     assert store.load_model_surfaces("s1") == []
     assert store.load("s1")[1][0].parts[0].content == "hi"
+
+
+@pytest.mark.anyio
+async def test_scoped_extension_updates_and_button_admission_are_atomic(tmp_path) -> None:
+    from ara.core import CANVAS_COMMIT_EVENT_NAME, AraRuntime, Extension, PluginRegistry, ui
+    from ara.core.canvas import CanvasError
+    from pydantic_ai import Agent
+
+    ext = Extension(name="panel")
+
+    @ext.action("ping")
+    async def ping(host, event):
+        pass
+
+    registry = PluginRegistry(
+        workspace_dir=tmp_path, builtins=[ext], load_entry_points=False, allow_project_code=False,
+    )
+    runtime = AraRuntime(Agent(), workspace_dir=tmp_path, plugins=registry)
+    await runtime.start()
+    host = runtime.plugins.current.get("panel").host
+    assert host is not None
+    components = [
+        {"id": "root", "component": "Column", "children": ["status", "extra"]},
+        {"id": "status", "component": "Text", "text": "Waiting"},
+        {"id": "extra", "component": "Text", "text": "Extra"},
+    ]
+    try:
+        sid = await host.surface("board", components=components, target="canvas")
+        with pytest.raises(LookupError):
+            runtime.verify_action(sid, "ping", source_component_id="root")
+        await host.update_components("board", components=[{"id": "status", "component": "Text", "text": "Ready"}])
+        await host.update_components(
+            "board", components=[{"id": "root", "component": "Column", "children": ["status"]}],
+            remove_component_ids=["extra"],
+        )
+        current = runtime.get_surface_state(runtime.thread_id).get_active(sid)
+        assert len(current.payload.components) == 2
+        assert current.payload.components[1]["text"] == "Ready"
+
+        await host.update_components("board", root=ui.Card(child=ui.Button(
+            child=ui.Text(text="Run"), action=ui.Action(event=ui.ActionEvent(name="ping")),
+        )))
+        updated = runtime.get_surface_state(runtime.thread_id).get_active(sid)
+        button = next(iter(updated.extension_binding.button_actions))
+        assert button.startswith(updated.extension_binding.component_scope_prefix)
+        assert updated.extension_binding.component_scope_prefix != current.extension_binding.component_scope_prefix
+        runtime.verify_action(sid, "ping", source_component_id=button)
+        await host.update_components("board", root=ui.Text(text="Done"))
+        with pytest.raises(LookupError):
+            runtime.verify_action(sid, "ping", source_component_id=button)
+
+        inline = await host.surface("inline", root=ui.Text(text="Inline"))
+        events = []
+        runtime.add_event_listener(events.append)
+        before = runtime.get_surface_state(runtime.thread_id)
+        with pytest.raises(CanvasError):
+            await host.update_components("inline", remove_component_ids=["nonexistent"])
+        assert runtime.get_surface_state(runtime.thread_id) is before
+        assert before.get_active(inline).placement == "inline"
+        assert not any(getattr(ev, "name", None) == CANVAS_COMMIT_EVENT_NAME for ev in events)
+    finally:
+        await runtime.aclose()
+
+
+@pytest.mark.anyio
+async def test_mcp_task_ids_with_special_characters_still_notify_and_wake(tmp_path):
+    from types import SimpleNamespace
+    from ara.core.mcp_plugin import _MCPState
+
+    calls = []
+
+    class Host:
+        async def surface(self, local_id, **kwargs):
+            calls.append(("surface", local_id))
+            assert len(local_id) <= 96
+            assert local_id.isascii() and ":" not in local_id and "\n" not in local_id
+
+        async def notify(self, text, **kwargs):
+            calls.append(("notify", text))
+
+        async def refresh_status(self):
+            pass
+
+        async def send_prompt(self, text, **kwargs):
+            calls.append(("wake", text))
+
+    mcp = _MCPState(Host(), [], untrusted_project_file=False)
+    mcp.connections["service"] = SimpleNamespace(config=SimpleNamespace(auto_wake=True))
+    await mcp._deliver_task_completion(
+        server_name="service", corr="job:1\nfoo", status="completed",
+        summary="Done", data={}, origin_thread="thread",
+    )
+    assert [kind for kind, _ in calls] == ["surface", "notify", "wake"]

@@ -198,6 +198,9 @@ class SurfaceActionRequest(BaseModel):
     payload: dict[str, Any] = Field(default_factory=dict)
     action: dict[str, Any] | None = None
     start_run: bool = Field(default=True, alias="startRun")
+    model: str | None = None
+    reasoning_effort: str | None = Field(default=None, alias="reasoningEffort")
+    permission_mode: Literal["auto", "full", "read-only"] | None = Field(default=None, alias="permissionMode")
 
     model_config = {"populate_by_name": True}
 
@@ -669,6 +672,10 @@ def create_agui_app(
                 pass
 
         def _push_event(ev: BaseEvent) -> None:
+            if want_thread and isinstance(ev, CustomEvent) and isinstance(ev.value, dict):
+                ev_tid = ev.value.get("threadId") or ev.value.get("thread_id")
+                if isinstance(ev_tid, str) and ev_tid and ev_tid != want_thread:
+                    return
             _enqueue(ev)
 
         def _push_wakeup(prompt: str, target_thread_id: str | None = None) -> bool:
@@ -1247,7 +1254,7 @@ def create_agui_app(
         except CanvasError as exc:
             status = 404 if exc.code == "not_found" else 409
             return JSONResponse(exc.to_dict(), status_code=status)
-        return JSONResponse({"ok": True, "commit": commit.to_wire_value()})
+        return JSONResponse({"ok": True, "commit": commit.to_wire_value() if commit is not None else None})
 
     async def reset_thread_surfaces_layout_endpoint(request: Request) -> JSONResponse:
         ct_err = _require_json_content_type(request)
@@ -1257,7 +1264,12 @@ def create_agui_app(
         if err is not None:
             return err
         assert thread_id is not None
-        commit = await runtime.user_reset_layout(thread_id)
+        from ara.core.canvas import CanvasError
+
+        try:
+            commit = await runtime.user_reset_layout(thread_id)
+        except CanvasError as exc:
+            return JSONResponse(exc.to_dict(), status_code=404)
         return JSONResponse({"ok": True, "commit": commit.to_wire_value()})
 
     async def dismiss_thread_surface_endpoint(request: Request) -> JSONResponse:
@@ -1342,6 +1354,8 @@ def create_agui_app(
                 validated_act = A2uiRendererAction.model_validate(req.action)
             except ValidationError as exc:
                 return JSONResponse({"detail": exc.errors()}, status_code=422)
+            if req.surface_id is not None and req.surface_id != validated_act.surface_id:
+                return JSONResponse({"detail": "Conflicting surface IDs."}, status_code=400)
             action_name = validated_act.name
             req_surface_id = req_surface_id or validated_act.surface_id
             source_component_id = validated_act.source_component_id
@@ -1363,6 +1377,8 @@ def create_agui_app(
                 {"ok": False, "code": "not_found", "detail": f"Surface {surface_ref!r} is no longer active."},
                 status_code=404,
             )
+        if (req.surface_id is not None or req.action is not None) and req_surface_id != rec.surface_id:
+            return JSONResponse({"detail": "Surface ID does not match the active surface."}, status_code=400)
         if rec.owner_kind == "extension":
             await runtime.start()
             try:
@@ -1408,6 +1424,11 @@ def create_agui_app(
                 label=user_message or action_name,
                 payload=context,
                 start_run=req.start_run,
+                source_component_id=source_component_id,
+                timestamp=timestamp,
+                model=req.model,
+                reasoning_effort=req.reasoning_effort,
+                permission_mode=req.permission_mode,
             )
         except LookupError as exc:
             return JSONResponse({"ok": False, "detail": str(exc)}, status_code=404)

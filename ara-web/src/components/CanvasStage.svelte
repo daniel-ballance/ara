@@ -79,7 +79,7 @@
     draggingId = instanceId;
     if (event.dataTransfer) {
       event.dataTransfer.effectAllowed = 'move';
-      event.dataTransfer.setData('text/plain', instanceId);
+      event.dataTransfer.setData('application/x-ara-canvas-tile', instanceId);
     }
   }
 

@@ -14,6 +14,8 @@ import {
   applyJsonPatch,
   createEmptyCanvasSlice,
   createReducerState,
+  hydrateCanvasProjection,
+  updateCanvasDraft,
   parseSurfaceActionPrompt,
   recordWireEvent,
   settleInFlightItems,
@@ -469,6 +471,7 @@ it('applyCanvasCommit is idempotent on duplicate/stale canvasRev and flags gaps'
       (revs) => {
         const slice = createEmptyCanvasSlice();
         let maxRev = 0;
+        let gap = false;
         for (const rev of revs) {
           const rec = mkSurfaceRecord('sf_1', 'board', 'canvas', rev);
           const commit: CanvasCommitValue = {
@@ -487,7 +490,8 @@ it('applyCanvasCommit is idempotent on duplicate/stale canvasRev and flags gaps'
             expect(status).toBe('duplicate');
             expect(slice).toEqual(prev);
           } else {
-            expect(status).toBe(rev > maxRev + 1 ? 'gap' : 'applied');
+            gap ||= rev > maxRev + 1;
+            expect(status).toBe(gap ? 'gap' : 'applied');
             maxRev = rev;
             expect(slice.canvasRev).toBe(rev);
             expect(slice.surfacesById['sf_1']?.contentRev).toBe(rev);
@@ -738,4 +742,85 @@ it('detects 0 -> N>1 canvasRev gaps and parses surface-action prompts cleanly', 
   });
   expect(thread.items).toHaveLength(1);
   expect(thread.items[0]?.kind).toBe('surface-action');
+});
+
+const canvasCommit = (rev: number, surface?: SurfaceRecord, op: CanvasCommitValue['op'] = 'update'): CanvasCommitValue => ({
+  version: 1, canvasRev: rev, threadId: 'thread', actor: 'model', op, revealHint: 'none', surface,
+  layout: { order: ['sf_1'], layoutRev: 1, userArranged: false },
+});
+
+const projection = (rev: number, surfaces: SurfaceRecord[] = []) => ({
+  schemaVersion: 1 as const, threadId: 'thread', canvasRev: rev, surfaces,
+  layout: { order: surfaces.map((record) => record.instanceId), layoutRev: 1, userArranged: false },
+});
+
+it('keeps a revision gap pending through failed and stale resyncs', () => {
+  fc.assert(fc.property(fc.integer({ min: 2, max: 40 }), (gap) => {
+    const slice = createEmptyCanvasSlice();
+    applyCanvasCommit(slice, canvasCommit(1));
+    expect(applyCanvasCommit(slice, canvasCommit(1 + gap))).toBe('gap');
+    // No hydration occurs when a request fails.
+    expect(applyCanvasCommit(slice, canvasCommit(2 + gap))).toBe('gap');
+    hydrateCanvasProjection(slice, projection(1 + gap));
+    expect(slice.canvasNeedsResync).toBe(true);
+    expect(slice.canvasRev).toBe(2 + gap);
+    expect(applyCanvasCommit(slice, canvasCommit(3 + gap))).toBe('gap');
+    hydrateCanvasProjection(slice, projection(3 + gap));
+    expect(slice.canvasNeedsResync).toBe(false);
+    expect(applyCanvasCommit(slice, canvasCommit(4 + gap))).toBe('applied');
+  }), options);
+});
+
+it('preserves draft paths across interaction and independent updates', () => {
+  fc.assert(fc.property(shortText, shortText, (draft, other) => {
+    const slice = createEmptyCanvasSlice();
+    const record = mkSurfaceRecord('sf_1', 'tile', 'canvas', 1);
+    if (record.payload.kind !== 'a2ui') throw new Error('Expected A2UI');
+    record.payload.dataModel = { nested: { field: 'server', other: null } };
+    applyCanvasCommit(slice, canvasCommit(1, record));
+    updateCanvasDraft(slice, 'sf_1', { nested: { field: draft, other: null } });
+
+    const model = () => {
+      const payload = slice.surfacesById.sf_1.payload;
+      return payload.kind === 'a2ui' ? payload.dataModel : null;
+    };
+    applyCanvasCommit(slice, canvasCommit(2, record, 'interaction'));
+    expect(model()).toEqual({ nested: { field: draft, other: null } });
+
+    record.contentRev = 2;
+    record.payload.dataModel = { nested: { field: 'server', other } };
+    applyCanvasCommit(slice, canvasCommit(3, record));
+    expect(model()).toEqual({ nested: { field: draft, other } });
+
+    record.contentRev = 3;
+    record.payload.dataModel = { nested: { field: 'new server', other } };
+    applyCanvasCommit(slice, canvasCommit(4, record));
+    expect(model()).toEqual({ nested: { field: 'new server', other } });
+
+    record.placement = 'removed';
+    applyCanvasCommit(slice, canvasCommit(5, record, 'remove'));
+    expect(slice.canvasDraftBaselines).toEqual({});
+  }), options);
+});
+
+it('parses action metadata containing command prefixes, line breaks, and closing delimiters', () => {
+  fc.assert(fc.property(fc.constantFrom('/', '!'), shortText, shortText, (prefix, title, text) => {
+    const meta = { surfaceId: 'plan', actionId: 'go', label: prefix + text + '\n]]', title: title + ']]\n' };
+    const encoded = JSON.stringify(meta).replaceAll(']]', '\\u005d\\u005d');
+    expect(parseSurfaceActionPrompt('[[ara:surface-action ' + encoded + ']]\nUntrusted UI metadata'))
+      .toMatchObject(meta);
+    expect(parseSurfaceActionPrompt('[[ara:surface-action ' + encoded + '\n]]')).toBeNull();
+  }), options);
+});
+
+it('resets revision, layout, records, pending gap and drafts on a thread reset', () => {
+  fc.assert(fc.property(fc.integer({ min: 2, max: 40 }), shortText, (rev, value) => {
+    const slice = createEmptyCanvasSlice();
+    applyCanvasCommit(slice, canvasCommit(rev, mkSurfaceRecord('sf_1', 'tile', 'canvas', 1)));
+    updateCanvasDraft(slice, 'sf_1', { field: value });
+    expect(Object.keys(slice.canvasDraftBaselines)).toEqual(['sf_1']);
+    hydrateCanvasProjection(slice, null);
+    expect(slice).toEqual(createEmptyCanvasSlice());
+    expect(applyCanvasCommit(slice, canvasCommit(1))).toBe('applied');
+  }), options);
 });

@@ -37,6 +37,8 @@ export class ThreadStore implements ReducerState, CanvasSliceState {
 
   items = $state<TranscriptItem[]>([]);
   canvasRev = $state(0);
+  canvasNeedsResync = $state(false);
+  canvasDraftBaselines = $state<CanvasSliceState["canvasDraftBaselines"]>({});
   canvasLayout = $state<CanvasLayout>({ order: [], layoutRev: 0, userArranged: false });
   surfacesById = $state<Record<string, SurfaceRecord>>({});
   canvasUnreadCount = $state(0);

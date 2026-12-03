@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import hashlib
+import re
 import logging
 from collections import deque
 from collections.abc import AsyncIterator, Sequence
@@ -618,6 +619,15 @@ def _md_escape_inline(text: str) -> str:
     return cleaned
 
 
+def _task_surface_id(server_name: str, correlation_id: str) -> str:
+    raw = f"{server_name}-{correlation_id}"
+    slug = re.sub(r"[^A-Za-z0-9_.-]", "-", raw)[:64]
+    if slug != raw:
+        digest = hashlib.sha256(to_json([server_name, correlation_id])).hexdigest()[:12]
+        slug = f"{slug}-{digest}"
+    return f"task-{slug}"
+
+
 class _MCPState:
     """Runtime-scoped state held inside the MCP extension's `@ext.lifespan`."""
 
@@ -695,7 +705,7 @@ class _MCPState:
         await self._prune_completed_task_tiles(thread_id, keep=7)
         try:
             await self.host.surface(
-                f"task-{server_name}-{corr}",
+                _task_surface_id(server_name, corr),
                 title=f"MCP Task · {server_name}/{tool_name}",
                 root=ui.Card(
                     child=ui.Column(
@@ -721,8 +731,8 @@ class _MCPState:
                 reveal_hint="auto",
                 thread_id=thread_id,
             )
-        except CanvasError as exc:
-            logger.warning("Skipping MCP task start tile (%s): %s", exc.code, exc.message)
+        except (CanvasError, ValueError) as exc:
+            logger.warning("Skipping MCP task start tile: %s", exc)
         await self.host.refresh_status()
 
     def on_push_event(self, server_name: str, event_name: str, occ: Any) -> None:
@@ -788,7 +798,7 @@ class _MCPState:
         ]
         if detail_lines:
             children.append(ui.Text(text="\n".join(detail_lines), variant="caption"))
-        local_id = f"task-{server_name}-{corr}"
+        local_id = _task_surface_id(server_name, corr)
         try:
             await self.host.surface(
                 local_id,
@@ -813,8 +823,8 @@ class _MCPState:
                 self._completed_task_surface_ids = completed_list
             completed_list.append((local_id, origin_thread))
             await self._prune_completed_task_tiles(origin_thread, keep=8)
-        except CanvasError as exc:
-            logger.warning("Skipping MCP task completion tile (%s): %s", exc.code, exc.message)
+        except (CanvasError, ValueError) as exc:
+            logger.warning("Skipping MCP task completion tile: %s", exc)
         await self.host.notify(
             f"[mcp:{server_name}] {corr} {status}: {summary}",
             level="error" if status == "failed" else "info",

@@ -32,7 +32,7 @@ from textual.containers import VerticalScroll
 from textual.events import Click, MouseDown
 from textual.theme import Theme
 from textual.widget import Widget
-from textual.widgets import Input, Markdown, TextArea
+from textual.widgets import Input, Markdown, Static, TextArea
 
 from ara.settings import get_settings, load_dotenv_into_environ
 from ara.telemetry import (
@@ -375,6 +375,8 @@ class AraTuiApp(App[None]):
         self._thinking_expanded = show_thinking
         self._canvas_open = False
         self._canvas_refresh_lock = asyncio.Lock()
+        self._canvas_tile_widgets: dict[str, A2UISurfaceBlock] = {}
+        self._canvas_tile_items: dict[str, A2UISurfaceItem] = {}
         self._base_status_chips: tuple[StatusChip, ...] = ()
         self._permission_mode: PermissionMode = permission_mode
         self._theme_name = theme_name
@@ -416,7 +418,7 @@ class AraTuiApp(App[None]):
                 cwd_label=short_project_name(self.workspace_dir),
             )
             yield self._welcome
-        yield VerticalScroll(id="canvas-pane", classes="hidden")
+        yield VerticalScroll(Static(classes="canvas-header"), id="canvas-pane", classes="hidden")
         yield InlinePickerPanel()
         yield SuggestionPopup()
         yield ActivityBar()
@@ -450,6 +452,7 @@ class AraTuiApp(App[None]):
         return None
 
     async def on_mount(self) -> None:
+        self.state.active_thread_id = self.transport.thread_id
         self.customizations.apply_to_app(self)
         resolved_theme = self._resolve_theme_name(self._theme_name)
         if resolved_theme is not None:
@@ -1527,10 +1530,11 @@ class AraTuiApp(App[None]):
 
         for action in actions:
             match action:
-                case AppendItemAction(item=item):
+                case AppendItemAction(item=item, before_item_id=before_item_id):
                     widget = self._make_widget(item)
                     self._widgets_by_id[item.id] = widget
-                    await transcript.mount(widget)
+                    before = self._widgets_by_id.get(before_item_id) if before_item_id else None
+                    await transcript.mount(widget, before=before)
 
                 case UpdateItemAction(
                     item_id=item_id,
@@ -1596,7 +1600,7 @@ class AraTuiApp(App[None]):
                         self._set_canvas_open(False)
                     elif reveal_hint == "user" and tile_count > 0:
                         self._set_canvas_open(True)
-                    if self._canvas_open:
+                    if self._canvas_open or self._canvas_tile_widgets:
                         await self._refresh_canvas_pane()
 
                 case InterruptRequestedAction(interrupts=interrupts):
@@ -1806,7 +1810,7 @@ class AraTuiApp(App[None]):
                 return
             target = footers.first()
         chips = list(self._base_status_chips)
-        tile_count = len(self.state.canvas_tiles())
+        tile_count = self.state.canvas_tile_count()
         if tile_count > 0:
             chips.append(
                 StatusChip(
@@ -1830,28 +1834,31 @@ class AraTuiApp(App[None]):
         self._sync_footer_chips()
 
     async def _refresh_canvas_pane(self) -> None:
-        from textual.widgets import Static as _Static
-
         async with self._canvas_refresh_lock:
             canvas_pane = self.query_one("#canvas-pane", VerticalScroll)
-            await canvas_pane.remove_children()
+            header = canvas_pane.query_one(".canvas-header", Static)
             tiles = self.state.canvas_tiles()
-            await canvas_pane.mount(
-                _Static(
-                    f"Canvas ({len(tiles)} tile{'s' if len(tiles) != 1 else ''}) — Esc or Ctrl+G to return to chat",
-                    classes="canvas-header",
-                )
-            )
-            if not tiles:
-                await canvas_pane.mount(_Static("No live tiles on Canvas.", classes="a2ui-text"))
-                return
+            noun = "tile" if len(tiles) == 1 else "tiles"
+            header.update(f"Canvas ({len(tiles)} {noun}) — Esc or Ctrl+G to return to chat")
+            live = {tile.id for tile in tiles}
+            for iid in self._canvas_tile_widgets.keys() - live:
+                await self._canvas_tile_widgets.pop(iid).remove()
+                self._canvas_tile_items.pop(iid, None)
             for tile in tiles:
-                await canvas_pane.mount(
-                    A2UISurfaceBlock(
-                        tile,
-                        custom_renderers=self.customizations.a2ui_components,
-                    )
-                )
+                widget = self._canvas_tile_widgets.get(tile.id)
+                if widget is None:
+                    widget = A2UISurfaceBlock(tile, custom_renderers=self.customizations.a2ui_components)
+                    await canvas_pane.mount(widget)
+                    self._canvas_tile_widgets[tile.id] = widget
+                elif self._canvas_tile_items[tile.id] != tile:
+                    await widget.refresh_from_item(tile, custom_renderers=self.customizations.a2ui_components)
+                self._canvas_tile_items[tile.id] = tile
+            previous = header
+            for tile in tiles:
+                widget = self._canvas_tile_widgets[tile.id]
+                if canvas_pane.children[canvas_pane.children.index(previous) + 1] is not widget:
+                    canvas_pane.move_child(widget, after=previous)
+                previous = widget
 
     async def action_toggle_canvas(self) -> None:
         next_open = not self._canvas_open
@@ -1953,6 +1960,11 @@ class AraTuiApp(App[None]):
         # (supports both idle turn and mid-run steer without routing through `/` or `!` parsing).
         trigger_fn = getattr(self.transport, "trigger_surface_action", None)
         if message.instance_id and callable(trigger_fn):
+            if self._active_interrupt_card is not None or (
+                self._inline_shell_task is not None and not self._inline_shell_task.done()
+            ):
+                await self._apply_actions(self.state.add_notice("Finish the pending interaction before clicking this button.", level="warning"))
+                return
             try:
                 res = await trigger_fn(
                     message.instance_id,
@@ -1970,8 +1982,12 @@ class AraTuiApp(App[None]):
                 )
                 return
             if isinstance(res, dict) and res.get("mode") == "turn" and isinstance(res.get("prompt"), str):
+                if self._is_busy:
+                    await self._apply_actions(self.state.add_notice("Another operation is already running.", level="warning"))
+                    return
                 await self._dismiss_welcome()
-                await self._start_run(prompt=res["prompt"])
+                if not self._is_busy:
+                    await self._start_run(prompt=res["prompt"])
             return
 
         action_envelope: dict[str, Any] = {
@@ -2110,8 +2126,10 @@ class AraTuiApp(App[None]):
             self.query_one(Composer).set_queue_count(0)
             await self._cancel_active_run()
             self.transport.reset()
+            self.state.active_thread_id = self.transport.thread_id
             self._reset_usage()
-            await self._apply_actions(self.state.clear(keep_pending=False))
+            await self._apply_actions(self.state.clear(keep_pending=False, reset_canvas=True))
+            await self._restart_remote_background_events()
             await self._apply_actions(self.state.add_notice("Conversation cleared"))
             return
 
@@ -2284,6 +2302,8 @@ class AraTuiApp(App[None]):
                     self.state.add_notice(f"Could not fork session: {exc}", level="error")
                 )
                 return
+            self.state.active_thread_id = self.transport.thread_id
+            await self._apply_actions(self.state.hydrate_surfaces(None))
             await self._restart_remote_background_events()
             get_surfaces_fn = getattr(self.transport, "get_surfaces", None)
             if callable(get_surfaces_fn):
@@ -2328,6 +2348,18 @@ class AraTuiApp(App[None]):
             self._reset_usage()
             actions = self.state.apply(snapshot)
             await self._apply_actions(actions)
+            projection = self.state.cached_surface_projection()
+            authoritative = False
+            get_surfaces = getattr(self.transport, "get_surfaces", None)
+            if callable(get_surfaces):
+                try:
+                    latest = await get_surfaces()
+                    if isinstance(latest, dict) and latest.get("canvasRev", -1) >= self.state.canvas_rev:
+                        projection = latest
+                        authoritative = True
+                except Exception:
+                    pass
+            await self._apply_actions(self.state.hydrate_surfaces(projection, authoritative=authoritative))
             msg = (
                 f"Compacted {result.before_messages} → {result.after_messages} msgs "
                 f"(~{result.before_tokens:,} → ~{result.after_tokens:,} tokens)"
@@ -2692,6 +2724,8 @@ class AraTuiApp(App[None]):
         self.query_one(StatusFooter).usage = self.state.usage.model_copy()
 
     async def _apply_resumed_snapshot(self, summary: Any, snapshot: Any) -> None:
+        self.state.active_thread_id = self.transport.thread_id
+        await self._apply_actions(self.state.hydrate_surfaces(None))
         await self._dismiss_welcome()
         self._reset_usage()
         actions = self.state.apply(snapshot)

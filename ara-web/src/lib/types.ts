@@ -264,7 +264,7 @@ export interface TranscriptAnchor {
 export interface SurfaceInteraction {
   actionId: string;
   label: string;
-  status: 'pending' | 'sent' | 'queued' | 'completed' | 'expired';
+  status: 'pending' | 'sent' | 'queued' | 'completed' | 'failed' | 'expired';
   at: string;
 }
 

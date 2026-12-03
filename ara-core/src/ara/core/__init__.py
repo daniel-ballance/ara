@@ -45,7 +45,6 @@ lazy from ara.core.a2ui import (
 )
 lazy from ara.core.canvas import (
     CANVAS_COMMIT_EVENT_NAME,
-    SURFACE_ACTION_EVENT_NAME,
     A2UIPayload,
     CanvasCommit,
     CanvasError,

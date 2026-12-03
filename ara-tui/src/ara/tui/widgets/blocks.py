@@ -618,9 +618,22 @@ def _render_unified_diff(diff_text: str) -> Text:
     return rendered
 
 
+_CANVAS_TOOL_VERBS = {
+    "render_surface": "Render",
+    "update_surface": "Update",
+    "promote_surface": "Promote",
+    "arrange_canvas": "Arrange",
+    "remove_surface": "Remove",
+    "read_canvas": "Read",
+}
+
+
 def _tool_arg_preview(item: ToolCallItem) -> str:
     parsed = item.parsed_args if item.args_complete else None
     if parsed is not None:
+        if verb := _CANVAS_TOOL_VERBS.get(item.name):
+            target = parsed.get("surface_id") or ("Canvas" if item.name.endswith("_canvas") else "surface")
+            return _truncate(f"{verb} {target}", 56)
         if item.name == "a2ui_create_surface" and isinstance(parsed.get("surface_id"), str):
             comps = parsed.get("components")
             n = len(comps) if isinstance(comps, list) else 0

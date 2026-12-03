@@ -61,3 +61,28 @@ it('indexes every edited file across multi-edit run_code calls and skips comment
     expect(work.diffRemoved).toBe(3);
   }
 });
+
+it('places Turn 0 and Turn 1 command cards before the subsequent user messages', () => {
+  const cards = Object.fromEntries([0, 1].map((i) => ['sf_' + i, {
+    instanceId: 'sf_' + i, surfaceId: 'ext:card' + i, ownerKind: 'extension' as const,
+    placement: 'inline' as const, contentRev: 1, size: 'normal' as const, stale: false,
+    anchor: { toolCallId: null, ordinal: 0, turnIndex: i },
+    payload: { kind: 'a2ui' as const, title: 'Card', components: [], catalogId: 'basic' },
+    createdAt: '', updatedAt: '',
+  }]));
+  const rows = groupTimelineRows([
+    { kind: 'user', id: 'u1', text: 'first' },
+    { kind: 'assistant', id: 'a1', text: 'reply', done: true },
+    { kind: 'user', id: 'u2', text: 'second' },
+  ], false, cards);
+  expect(rows.map((row) => row.id)).toEqual(['sf-sf_0', 'u1', 'a1', 'sf-sf_1', 'u2']);
+});
+
+it.each([
+  ['render_surface', 'Render'], ['update_surface', 'Update'], ['promote_surface', 'Promote'],
+  ['arrange_canvas', 'Arrange'], ['remove_surface', 'Remove'], ['read_canvas', 'Read'],
+])('summarizes the %s Canvas tool with and without Code Mode', (name, verb) => {
+  expect(describeToolIntent(name, '{}')).toMatchObject({ verb, category: 'surface', isCodeMode: false });
+  expect(describeToolIntent('run_code', JSON.stringify({ code: 'await ' + name + '()' })))
+    .toMatchObject({ verb, category: 'surface', isCodeMode: true });
+});

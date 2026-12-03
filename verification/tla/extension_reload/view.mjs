@@ -9,6 +9,8 @@ export function state({
   reloadPhase,
   closePhase,
   closed,
+  surfaceExt,
+  surfaceStale,
 }) {
   const running = Object.keys(extState).filter((e) => extState[e] === "running");
   const starting = Object.keys(extState).filter((e) => extState[e] === "starting");
@@ -28,28 +30,36 @@ export function state({
   if (closePhase === "done") parts.push("runtime closed");
   else if (closed) parts.push("closing runtime");
 
+  if (surfaceStale) parts.push("stale Canvas tile");
+  else if (surfaceExt && surfaceExt !== "none") parts.push("Canvas tile: " + surfaceExt);
+
   return parts.join(" · ");
 }
 
 // Reference map (not exported: /statechart only allows state, step, group, colors, title).
-// Line ranges in ara-core/src/ara/core/session.py and ara-core/src/ara/core/plugins.py:
+// Source functions in ara-core/src/ara/core/session.py:
 const sourceLines = {
-  BeginStart: [[1441, 1456], [1345, 1365]],
-  FinishStart: [[1365, 1375]],
-  CancelStart: [[1376, 1384]],
-  CommitStart: [[1459, 1471]],
-  CleanupStartLoser: [[1472, 1473], [1327, 1343]],
-  AcquireTurn: [[614, 615]],
-  ReleaseTurn: [[617, 620]],
-  PrepareReload: [[1491, 1515], [997, 1051]],
-  BeginReloadStart: [[1345, 1365]],
-  FinishReloadStart: [[1365, 1375]],
-  CancelReloadStart: [[1376, 1384]],
-  CommitReload: [[1523, 1555]],
-  CleanupReloadLoser: [[1557, 1558], [1327, 1343]],
-  RunRetire: [[1420, 1428]],
-  BeginClose: [[3290, 3319]],
-  FinishClose: [[3325, 3344]],
+  BeginStart: 2291,
+  FinishStart: 1582,
+  CancelStart: 1582,
+  CommitStart: 2291,
+  CleanupStartLoser: 1562,
+  AcquireTurn: 4141,
+  ReleaseTurn: 4141,
+  PrepareReload: 2329,
+  BeginReloadStart: 1582,
+  FinishReloadStart: 1582,
+  CancelReloadStart: 1582,
+  CommitReload: 2329,
+  CleanupReloadLoser: 1562,
+  RunRetire: 1653,
+  BeginClose: 4583,
+  FinishClose: 4583,
+  IssueOrUpdateSurface: 1759,
+  RemoveSurface: 1884,
+  ForkSurface: 2885,
+  ReconcileSurface: 1907,
+  DispatchAction: 3753,
 };
 
 const steps = {
@@ -67,6 +77,11 @@ const steps = {
   CommitReload: "commit the reload generation or schedule loser cleanup",
   CleanupReloadLoser: "stop unreferenced lifespans from a superseded reload",
   RunRetire: "drain a retired generation and stop only unreferenced lifespans",
+  IssueOrUpdateSurface: "issue or update a tile through the current extension",
+  RemoveSurface: "remove a tile through the current extension",
+  ForkSurface: "copy the tile without its action binding",
+  ReconcileSurface: "reconcile the tile against the live generation",
+  DispatchAction: "check whether the tile can dispatch its action",
   BeginClose: "close admission and cancel active turns and retire tasks",
   FinishClose: "sweep all remaining lifespans after in-flight tasks drain",
   TerminalStutter: "runtime shutdown remains complete",

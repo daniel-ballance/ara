@@ -352,7 +352,7 @@ class InProcessAGUITransport:
 
     async def arrange_canvas(self, order: list[str]) -> dict[str, Any] | None:
         commit = await self.runtime.user_arrange_canvas(self.runtime.thread_id, order=order)
-        return commit.to_wire_value()
+        return commit.to_wire_value() if commit is not None else None
 
     async def dismiss_surface(self, instance_id: str) -> dict[str, Any] | None:
         commit, _undo = await self.runtime.user_dismiss_surface(self.runtime.thread_id, instance_id)
@@ -377,6 +377,9 @@ class InProcessAGUITransport:
             label=label or user_message or action_id,
             payload=payload,
             start_run=False,
+            surface_id=surface_id,
+            source_component_id=source_component_id,
+            timestamp=timestamp,
         )
 
     async def aclose(self) -> None:

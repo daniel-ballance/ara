@@ -905,3 +905,156 @@ def test_sanitize_terminal_strips_c1_st_dcs_and_split_chunk_escapes():
     assert "\x1b" not in joined and "\x07" not in joined
     # JSON fallbacks dump C1 controls raw with ensure_ascii=False; they must be stripped too.
     assert "\x9b" not in sanitize_terminal(json.dumps({"x": "\x9b2J"}, ensure_ascii=False))
+
+
+def test_canvas_keeps_other_tile_focus_and_clear_resets_thread(tmp_path: Path) -> None:
+    from textual.widgets import Input
+    from ara.tui.widgets import StatusFooter
+
+    class Transport(FakeAGUITransport):
+        tid = "first"
+
+        @property
+        def thread_id(self) -> str:
+            return self.tid
+
+        def reset(self) -> None:
+            super().reset()
+            self.tid = "second"
+
+    def tile(iid, rev=1):
+        return {
+            "instanceId": iid, "surfaceId": iid, "placement": "canvas", "contentRev": rev,
+            "payload": {
+                "components": [{
+                    "id": "root", "component": "TextField", "label": "Edit", "value": {"@path": "/value"},
+                }],
+                "dataModel": {"value": str(rev)},
+            },
+        }
+
+    async def run():
+        app = AraTuiApp(Transport([]), workspace_dir=tmp_path)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await app._apply_actions(app.state.hydrate_surfaces({
+                "canvasRev": 2, "layout": {"order": ["one", "two"]}, "surfaces": [tile("one"), tile("two")],
+            }))
+            await app.action_toggle_canvas()
+            widget = app._canvas_tile_widgets["one"]
+            editor = widget.query_one(Input)
+            editor.focus()
+            editor.value = "local draft"
+            await pilot.pause()
+            event = CustomEvent(name="ara.canvas.commit", value={
+                "threadId": "first", "canvasRev": 3, "op": "update", "surface": tile("two", 2),
+            })
+            await app._apply_actions(app.state.apply(event))
+            assert app._canvas_tile_widgets["one"] is widget
+            assert editor.value == "local draft"
+            assert app.focused is editor
+
+            await app.execute_slash_command("/clear")
+            assert app.state.active_thread_id == "second"
+            assert app.state.canvas_rev == 0
+            assert app.state.surfaces_by_id == {}
+            assert not app._canvas_open
+            assert not any(chip.id == "ara-canvas" for chip in app.query_one(StatusFooter).status_chips)
+            event = CustomEvent(name="ara.canvas.commit", value={
+                "threadId": "second", "canvasRev": 1, "op": "render", "surface": tile("fresh"),
+                "layout": {"order": ["fresh"], "layoutRev": 1},
+            })
+            await app._apply_actions(app.state.apply(event))
+            assert app.state.canvas_rev == 1
+            assert app.state.canvas_tile_count() == 1
+
+    asyncio.run(run())
+
+
+def test_managed_surface_action_respects_interrupt_and_shell_but_can_steer(tmp_path: Path) -> None:
+    from ara.tui.widgets.a2ui import A2UIActionTriggered
+
+    class Transport(FakeAGUITransport):
+        clicks = 0
+
+        async def trigger_surface_action(self, *args, **kwargs):
+            self.clicks += 1
+            return {"mode": "steer"}
+
+    async def run():
+        transport = Transport([])
+        app = AraTuiApp(transport, workspace_dir=tmp_path)
+        async with app.run_test():
+            message = A2UIActionTriggered(name="go", surface_id="model", instance_id="sf_1")
+            app._active_interrupt_card = ApprovalCard([])
+            await app._handle_a2ui_action(message)
+            app._active_interrupt_card = None
+            task = asyncio.create_task(asyncio.Event().wait())
+            try:
+                app._inline_shell_task = task
+                await app._handle_a2ui_action(message)
+                assert transport.clicks == 0
+                app._inline_shell_task = None
+                app._active_run_task = task
+                await app._handle_a2ui_action(message)
+                assert transport.clicks == 1
+                assert transport.received_prompts == []
+            finally:
+                app._active_run_task = None
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_canvas_tool_previews() -> None:
+    from ara.tui.models import ToolCallItem
+    from ara.tui.widgets.blocks import _tool_arg_preview
+
+    for name, preview in {
+        "render_surface": "Render tile",
+        "update_surface": "Update tile",
+        "promote_surface": "Promote tile",
+        "arrange_canvas": "Arrange Canvas",
+        "remove_surface": "Remove tile",
+        "read_canvas": "Read tile",
+    }.items():
+        args = '{}' if name == "arrange_canvas" else '{"surface_id":"tile"}'
+        assert _tool_arg_preview(ToolCallItem(id=name, name=name, args_raw=args, args_complete=True)) == preview
+
+
+def test_compaction_reprojects_inline_cards_and_footer_uses_tile_count(tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from ag_ui.core import MessagesSnapshotEvent, UserMessage
+
+    class Transport(FakeAGUITransport):
+        async def compact(self, *, focus=None):
+            return SimpleNamespace(compacted=False), MessagesSnapshotEvent(
+                messages=[UserMessage(id="u1", content="First"), UserMessage(id="u2", content="Second")],
+            )
+
+    async def run():
+        app = AraTuiApp(Transport([]), workspace_dir=tmp_path)
+        async with app.run_test():
+            await app._dismiss_welcome()
+            await app._apply_actions(app.state.hydrate_surfaces({
+                "canvasRev": 2,
+                "layout": {"order": ["sf_tile"]},
+                "surfaces": [
+                    {"instanceId": iid, "surfaceId": iid, "placement": placement,
+                     "anchor": {"turnIndex": turn},
+                     "payload": {"components": [{"id": "root", "component": "Text", "text": iid}]}}
+                    for iid, placement, turn in [("sf_card", "inline", 0), ("sf_tile", "canvas", 1)]
+                ],
+            }))
+            await app.execute_slash_command("/compact")
+            assert [item.id for item in app.state.items[:4]] == ["sf_card", "u1", "sf_tile", "u2"]
+            mounted = [widget._item for widget in app.query("#transcript A2UISurfaceBlock")]
+            assert [(item.id, item.promoted) for item in mounted] == [("sf_card", False), ("sf_tile", True)]
+
+            def unexpected(*args, **kwargs):
+                raise AssertionError("Footer converted a tile")
+
+            monkeypatch.setattr(app.state, "canvas_tiles", unexpected)
+            app._sync_footer_chips()
+
+    asyncio.run(run())

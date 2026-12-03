@@ -410,6 +410,7 @@ def scope_component_ids(
     components: Sequence[Mapping[str, Any]],
     *,
     prefix: str,
+    partial: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
     """Prefix non-`root` component IDs for generation-scoped button provenance.
 
@@ -423,8 +424,10 @@ def scope_component_ids(
             id_map[cid] = "root" if cid == "root" else f"{prefix}{cid}"
 
     def _map_id(val: Any) -> Any:
-        if isinstance(val, str) and val in id_map:
-            return id_map[val]
+        if isinstance(val, str) and val != "root":
+            if partial:
+                return val if val.startswith(prefix) else prefix + val
+            return id_map.get(val, val)
         return val
 
     rewritten: list[dict[str, Any]] = []

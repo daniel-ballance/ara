@@ -299,10 +299,107 @@ def test_losing_concurrent_reload_never_clobbers_reused_host_generation(
 
         from ara.core.a2ui import ui
 
-        sid = await shared_loaded.host.surface("panel", root=ui.Card(child=ui.Text(text="Test")))
-        events = [ev async for ev in rt.dispatch_action(sid, "ping")]
+        sid = await shared_loaded.host.surface("panel", root=ui.Card(child=ui.Button(
+            child=ui.Text(text="Test"), action=ui.Action(event=ui.ActionEvent(name="ping")),
+        )))
+        record = rt.get_surface_state(rt.thread_id).get_active(sid)
+        button_id = next(iter(record.extension_binding.button_actions))
+        events = [ev async for ev in rt.dispatch_action(sid, "ping", source_component_id=button_id)]
         assert pings == ["shared:panel"]
         assert events
         await rt.aclose()
 
     asyncio.run(_run())
+
+
+@pytest.mark.anyio
+async def test_canvas_reload_admission_fork_and_cancelled_reconciliation(tmp_path, monkeypatch) -> None:
+    from ara.core import ui
+    from ara.core.canvas import CanvasError
+
+    monkeypatch.setenv("ARA_CONFIG_DIR", str(tmp_path / "config"))
+    plugin_dir = tmp_path / ".ara" / "plugins"
+    plugin_dir.mkdir(parents=True)
+    trust_workspace(tmp_path)
+    plugin = plugin_dir / "replaced.py"
+    source = """
+from ara.core import Extension
+
+ext = Extension(description="first")
+
+@ext.action("ping")
+async def ping(host, event):
+    pass
+"""
+    plugin.write_text(source)
+    warm = Extension(name="warm")
+    seen = []
+
+    @warm.action("ping")
+    async def ping(host, event):
+        seen.append(event.surface_id)
+
+    registry = PluginRegistry(workspace_dir=tmp_path, builtins=[warm], load_entry_points=False)
+    runtime = _make_runtime(tmp_path, plugins=registry)
+    await runtime.start()
+    tid = runtime.thread_id
+    warm_host = runtime.plugins.current.get("warm").host
+    retired_host = runtime.plugins.current.get("replaced").host
+    root = ui.Card(child=ui.Button(
+        child=ui.Text(text="Ping"), action=ui.Action(event=ui.ActionEvent(name="ping")),
+    ))
+    entered, resume, reconciled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    original = runtime._reconcile_surfaces_after_reload
+
+    async def gate():
+        entered.set()
+        await resume.wait()
+        await original()
+        reconciled.set()
+
+    monkeypatch.setattr(runtime, "_reconcile_surfaces_after_reload", gate)
+    try:
+        await warm_host.surface("tile", root=root, target="canvas")
+        await retired_host.surface("tile", root=root, target="canvas")
+        await retired_host.surface("stale", root=root, target="canvas")
+        before = runtime.get_surface_state(tid)
+        warm_button = next(iter(before.get_active("warm:tile").extension_binding.button_actions))
+        retired_button = next(iter(before.get_active("replaced:tile").extension_binding.button_actions))
+        fork = before.fork_for_thread("child")
+        runtime._thread_surfaces["child"] = fork
+
+        plugin.write_text(source.replace("first", "second"))
+        reload_task = asyncio.create_task(runtime.request_reload())
+        await asyncio.wait_for(entered.wait(), 5)
+        assert runtime.get_surface_state(tid).get_active("warm:tile").extension_binding.generation_id < runtime.plugins.current.generation_id
+        assert [event async for event in runtime.dispatch_action(
+            "warm:tile", "ping", source_component_id=warm_button,
+        )]
+        assert seen == ["warm:tile"]
+        with pytest.raises(LookupError):
+            runtime.verify_action("replaced:tile", "ping", source_component_id=retired_button)
+        with pytest.raises(LookupError):
+            runtime.verify_action("warm:tile", "ping", source_component_id=warm_button, thread_id="child")
+
+        reload_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reload_task
+        resume.set()
+        await asyncio.wait_for(reconciled.wait(), 5)
+        assert runtime.get_surface_state(tid).get_active("replaced:tile").stale
+        assert runtime.get_surface_state("child").get_active("warm:tile").stale
+        assert runtime.get_surface_state("child").get_active("warm:tile").extension_binding is None
+
+        replacement = runtime.plugins.current.get("replaced").host
+        await replacement.surface("tile", root=root, target="canvas")
+        with pytest.raises(CanvasError) as rejected:
+            await retired_host.delete_surface("tile")
+        assert rejected.value.code == "retired_extension"
+        assert not runtime.get_surface_state(tid).get_active("replaced:tile").stale
+        await replacement.delete_surface("stale")
+        assert runtime.get_surface_state(tid).get_active("replaced:stale") is None
+        await warm_host.surface("tile", root=root, target="canvas", thread_id="child")
+        assert not runtime.get_surface_state("child").get_active("warm:tile").stale
+    finally:
+        resume.set()
+        await runtime.aclose()

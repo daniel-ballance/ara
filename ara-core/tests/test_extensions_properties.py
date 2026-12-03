@@ -200,3 +200,37 @@ def test_workspace_dotenv_never_injects_protected_host_keys(key: str, value: str
                 os.environ["ARA_SAFE_TEST_VAR"] = prev_safe
             if prev_val is not None:
                 os.environ[key] = prev_val
+
+
+@bounded
+@given(
+    st.one_of(st.sampled_from(["", " ", "valid\nid", "ext:board"]), st.integers(65, 200).map(lambda n: "a" * n)),
+    st.sampled_from(["__proto__", "constructor", "prototype"]),
+    st.integers(),
+)
+def test_mounted_canvas_tools_reject_unsafe_ids_and_nested_keys(surface_id, key, value) -> None:
+    from pydantic_ai import Agent
+    from ara.core import AraRuntime
+
+    async def run(workspace):
+        runtime = AraRuntime(Agent(), workspace_dir=workspace, allow_extensions=False)
+        tools = runtime._build_canvas_capability(runtime.thread_id).get_toolset().tools
+        render = tools["render_surface"].function
+        update = tools["update_surface"].function
+        components = [{"id": "root", "component": "Text", "text": "Safe"}]
+        assert (await render(None, surface_id, "canvas", components)).code in {
+            "invalid_surface_id", "reserved_namespace",
+        }
+        bad = {"items": [{key: value}]}
+        assert (await render(None, "board", "canvas", components, data_model=bad)).code == "invalid_payload"
+
+        class Context:
+            async def emit(self, event):
+                pass
+
+        assert (await render(Context(), "board", "canvas", components)).ok
+        assert (await update(None, "board", 1, data_model=bad)).code == "invalid_payload"
+        await runtime.aclose()
+
+    with TemporaryDirectory() as directory:
+        asyncio.run(run(Path(directory)))

@@ -843,7 +843,7 @@
                 <Icon name="layout-dashboard" size={13} />
                 <span class="promoted-pill-title">{row.surface.payload.title || row.surface.surfaceId}</span>
                 <span class="promoted-pill-sep">·</span>
-                <span class="promoted-pill-meta">Removed from Canvas</span>
+                <span class="promoted-pill-meta">Removed</span>
               </div>
             {/if}
           {:else if row.rowKind === 'earlier-surfaces'}

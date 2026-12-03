@@ -321,3 +321,65 @@ def test_run_error_settles_running_tools():
     tool = next(item for item in state.items if isinstance(item, ToolCallItem))
     assert tool.status == "error"
     assert "failed" in tool.result
+
+
+def test_canvas_gap_persists_and_other_thread_is_ignored() -> None:
+    from ara.tui.models import CanvasUpdatedAction
+
+    state = TranscriptState()
+    state.active_thread_id = "a"
+
+    def commit(rev, thread_id="a"):
+        return state.apply(CustomEvent(name="ara.canvas.commit", value={"canvasRev": rev, "threadId": thread_id}))
+
+    assert not commit(10, "b")
+    assert state.canvas_rev == 0
+    assert not commit(1)[-1].needs_resync
+    assert commit(3)[-1].needs_resync
+    assert commit(4)[-1].needs_resync
+    assert not state.hydrate_surfaces({"canvasRev": 3, "threadId": "a"})
+    assert state.canvas_needs_resync
+    actions = state.hydrate_surfaces({"canvasRev": 4, "threadId": "a"})
+    assert isinstance(actions[-1], CanvasUpdatedAction)
+    assert not state.canvas_needs_resync
+    assert not commit(5)[-1].needs_resync
+
+
+def test_surface_hydration_anchors_cards_and_skips_malformed_tile() -> None:
+    from ara.tui.models import RemoveItemAction
+
+    state = TranscriptState()
+    state.add_user_prompt("First", item_id="u1")
+    state.apply(ToolCallStartEvent(tool_call_id="tool", tool_call_name="render_surface"))
+    state.add_user_prompt("Second", item_id="u2")
+
+    def record(iid, placement, anchor=None, components=None):
+        return {
+            "instanceId": iid, "surfaceId": iid, "placement": placement, "anchor": anchor,
+            "payload": {"components": components or [{"id": "root", "component": "Text", "text": "Hello"}]},
+        }
+
+    records = [
+        record("command", "inline", {"turnIndex": 0}),
+        record("promoted", "canvas", {"toolCallId": "tool"}),
+        record("tile", "canvas"),
+        record("bad", "canvas", components=42),
+    ]
+    layout = {"order": ["promoted", "bad", "tile"]}
+    state.hydrate_surfaces({"canvasRev": 1, "layout": layout, "surfaces": records})
+    assert [item.id for item in state.items] == ["command", "u1", "tool", "promoted", "u2"]
+    assert [tile.id for tile in state.canvas_tiles()] == ["promoted", "tile"]
+    actions = state.hydrate_surfaces({"canvasRev": 2, "layout": layout, "surfaces": records[1:]})
+    assert any(isinstance(action, RemoveItemAction) and action.item_id == "command" for action in actions)
+
+
+def test_surface_action_chip_reads_the_full_header_line() -> None:
+    from pydantic_core import to_json
+
+    label = "/clear\n!shell ]]"
+    meta = {"surfaceId": "model", "actionId": "click", "label": label, "title": "Title ]]"}
+    encoded = to_json(meta).decode().replace("]]", r"\u005d\u005d")
+    state = TranscriptState()
+    actions = state.add_user_prompt(f"[[ara:surface-action {encoded}]]\nDetails")
+    assert isinstance(actions[0].item, NoticeItem)
+    assert label in actions[0].item.text

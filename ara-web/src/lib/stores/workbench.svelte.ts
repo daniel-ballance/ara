@@ -74,7 +74,7 @@ import type {
   UserAttachmentPreview,
   UserContentPart,
 } from '../types';
-import { defaultMakeId as makeId } from './reducer';
+import { updateCanvasDraft, defaultMakeId as makeId } from './reducer';
 import { ThreadStore } from './thread.svelte';
 
 export type { PresetChoice, ThemeChoice };
@@ -2307,7 +2307,7 @@ export class WorkbenchStore {
       const hasDraft = Boolean(this.composerDraft.trim());
       if (!this.stageOpen && !this.stageUserCollapsed && !hasDraft) {
         this.stageOpen = true;
-        thread.canvasUnreadCount = 0;
+        if (this.stageMobileTab !== 'canvas') thread.canvasUnreadCount += 1;
       } else if (!this.stageOpen || this.stageMobileTab !== 'canvas') {
         thread.canvasUnreadCount += 1;
       }
@@ -2319,16 +2319,32 @@ export class WorkbenchStore {
     }
   }
 
+  private canvasResyncs = new Map<string, Promise<void>>();
+
   async resyncThreadSurfaces(projectId: string, threadId: string) {
-    try {
-      const proj = await fetchThreadSurfaces(this.reqOptsFor(projectId), threadId);
-      const thread = this.ensureThread(projectId, threadId);
-      if (typeof proj.canvasRev === 'number' && proj.canvasRev < thread.canvasRev) {
-        return;
+    const key = threadKey(projectId, threadId);
+    const inflight = this.canvasResyncs.get(key);
+    if (inflight) return inflight;
+    const thread = this.ensureThread(projectId, threadId);
+    const resync = (async () => {
+      try {
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const proj = await fetchThreadSurfaces(this.reqOptsFor(projectId), threadId);
+          if (this.threadMap.get(key) !== thread) return;
+          if (proj.canvasRev >= thread.canvasRev) {
+            thread.applySurfacesProjection(proj);
+            return;
+          }
+        }
+      } catch {
+        // Keep the gap pending so the next commit retries the fetch.
       }
-      thread.applySurfacesProjection(proj);
-    } catch {
-      // ignore transient resync errors
+    })();
+    this.canvasResyncs.set(key, resync);
+    try {
+      await resync;
+    } finally {
+      this.canvasResyncs.delete(key);
     }
   }
 
@@ -2347,6 +2363,7 @@ export class WorkbenchStore {
     this.stageUserCollapsed = true;
     this.stageFocusedId = null;
     this.stageMobileTab = 'chat';
+    this.activeThread.canvasUnreadCount = 0;
   }
 
   toggleStage() {
@@ -2534,19 +2551,7 @@ export class WorkbenchStore {
   }
 
   updateManagedSurfaceDataModel(instanceId: string, nextDataModel: Record<string, unknown>) {
-    const thread = this.activeThread;
-    const rec = thread.surfacesById[instanceId];
-    if (!rec || rec.payload.kind !== 'a2ui') return;
-    thread.surfacesById = {
-      ...thread.surfacesById,
-      [instanceId]: {
-        ...rec,
-        payload: {
-          ...rec.payload,
-          dataModel: nextDataModel,
-        },
-      },
-    };
+    updateCanvasDraft(this.activeThread, instanceId, nextDataModel);
   }
 
   async triggerSurfaceAction(
@@ -2569,11 +2574,16 @@ export class WorkbenchStore {
     }
     const thread = this.activeThread;
     const { action } = actionMsg;
+    const projectId = thread.projectId;
+    this.startMultiplexedStream(projectId);
     try {
-      await triggerThreadSurfaceAction(this.reqOpts, thread.id, {
+      await triggerThreadSurfaceAction(this.reqOptsFor(projectId), thread.id, {
         instanceId,
         surfaceId: action.surfaceId,
         action,
+        model: thread.modelLabel ?? undefined,
+        reasoningEffort: thread.reasoningEffort ?? undefined,
+        permissionMode: thread.permissionMode ?? undefined,
       });
     } catch (err) {
       if (err instanceof UnauthorizedError) {

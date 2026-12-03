@@ -79,6 +79,7 @@ def test_a2ui_capability_emits_snapshot_and_patch_through_agui(
     )
     transport = InProcessAGUITransport(runtime=runtime)
     state = TranscriptState()
+    state.active_thread_id = transport.thread_id
 
     async def _run() -> None:
         async for ev in transport.stream_run("Run pipeline"):

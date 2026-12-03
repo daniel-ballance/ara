@@ -6,6 +6,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import httpx2
@@ -20,7 +21,6 @@ from pydantic_core import to_json
 
 from ara.core import (
     CANVAS_COMMIT_EVENT_NAME,
-    SURFACE_ACTION_EVENT_NAME,
     AraRuntime,
     Extension,
     Host,
@@ -34,7 +34,6 @@ from ara.core.canvas import (
     ExtensionBinding,
     ThreadSurfaceState,
     TranscriptAnchor,
-    apply_rfc6902_patch,
 )
 from ara.core.server import create_agui_app
 
@@ -235,17 +234,76 @@ def test_property_model_cannot_touch_extension_surfaces(prefix: str, local: str)
     assert exc3.value.code == "not_owner"
 
 
-@settings(max_examples=100, derandomize=True)
-@given(
-    bad_seg=st.sampled_from(["__proto__", "constructor", "prototype"]),
-    val=_text_vals,
-)
-def test_property_rfc6902_blocks_prototype_segments(bad_seg: str, val: str) -> None:
-    doc = {"title": "Safe", "components": []}
-    with pytest.raises(CanvasError) as exc_info:
-        apply_rfc6902_patch(doc, [{"op": "add", "path": f"/{bad_seg}", "value": val}])
-    assert exc_info.value.code == "invalid_patch"
-    assert doc == {"title": "Safe", "components": []}
+def _render_model(state: ThreadSurfaceState, sid: str, **kwargs: Any):
+    return state.render_surface(
+        surface_id=sid, owner_kind="model", actor="model",
+        components=[_v1_text("Safe")], **kwargs,
+    )
+
+
+@settings(max_examples=100, derandomize=True, deadline=None)
+@given(st.sampled_from(["__proto__", "constructor", "prototype"]), st.integers(0, 4), _text_vals)
+def test_canvas_data_model_accepts_only_safe_json(key: str, depth: int, value: str) -> None:
+    state, _, _, _ = _render_model(ThreadSurfaceState(thread_id="data"), "safe", target="canvas")
+    for invalid in ({key: value}, {"object": object()}):
+        model = invalid
+        for _ in range(depth):
+            model = {"nested": [model]}
+        with pytest.raises(CanvasError) as render_error:
+            _render_model(state, "invalid", target="canvas", data_model=model)
+        assert render_error.value.code == "invalid_payload"
+        for update in ({"data_model": model}, {"data_model_path": "/field", "data_model_value": model}):
+            with pytest.raises(CanvasError) as update_error:
+                state.update_surface(surface_ref="safe", actor="model", **update)
+            assert update_error.value.code == "invalid_payload"
+    for replacement in (value, None):
+        with pytest.raises(CanvasError) as path_error:
+            state.update_surface(
+                surface_ref="safe", actor="model", data_model_path=f"/nested/{key}",
+                data_model_value=replacement,
+            )
+        assert path_error.value.code == "invalid_payload"
+
+
+@settings(max_examples=100, derandomize=True, deadline=None)
+@given(st.integers(1, 4), st.lists(_text_vals, min_size=3, max_size=7), st.data())
+def test_turn_fork_preserves_all_retained_checkpoint_payloads(start: int, titles: list[str], data) -> None:
+    state = ThreadSurfaceState(thread_id="source")
+    state, _, _, _ = _render_model(state, "live", target="canvas", title="Title " + titles[0])
+    state, _, _, _ = _render_model(state, "removed", target="canvas")
+    state = state.record_turn_checkpoint(start)
+    for turn, title in enumerate(titles[1:], start + 1):
+        state, _, _ = state.update_surface(surface_ref="live", actor="model", title="Title " + title)
+        if turn == start + 1:
+            state, _, _, _ = state.remove_surface(surface_ref="removed", actor="model")
+        state = state.record_turn_checkpoint(turn)
+    assert state.fork_for_thread("empty", turn_index=start - 1).to_client_projection()["surfaces"] == []
+    k2 = data.draw(st.integers(start + 1, start + len(titles) - 1))
+    k1 = data.draw(st.integers(start, k2))
+    child = state.fork_for_thread("child", turn_index=k2)
+    grandchild = child.fork_for_thread("grandchild", turn_index=k1)
+    assert grandchild.get_active("live").payload.title == ("Title " + titles[k1 - start]).strip()
+    assert (grandchild.get_active("removed") is not None) == (k1 == start)
+    rebased = state.clear_turn_checkpoints(rebase_turn_index=3)
+    assert rebased.fork_for_thread("rebased", turn_index=0).get_active("live").payload == state.get_active("live").payload
+
+
+@settings(max_examples=100, derandomize=True, deadline=None)
+@given(_surface_names, st.text(alphabet="aβ'\n\r\t\v\u2028\x1b", min_size=1, max_size=180))
+def test_manifest_lines_are_bounded_and_surface_ids_cannot_add_lines(sid: str, text: str) -> None:
+    token = "long" * 200 + text
+    state, _, record, _ = _render_model(
+        ThreadSurfaceState(thread_id="manifest"), sid, target="canvas", title=token, data_model={token: 1},
+    )
+    # Persisted legacy records may have component IDs outside the current authoring contract.
+    record.payload.components[0]["id"] = token
+    lines = state.format_agent_manifest().splitlines()
+    assert len(lines) == 3
+    assert len(lines[1]) <= 512
+    for invalid in (sid + "\n" + text, "a" * 100_000):
+        with pytest.raises(CanvasError) as err:
+            _render_model(state, invalid, target="canvas")
+        assert err.value.code == "invalid_surface_id"
 
 
 # ── Persistence & Turn-N Fork Reconstruction ─────────────────────────────────
@@ -652,6 +710,8 @@ async def _fail(host: Host, event) -> None:
     )
 
     seen_prompts: list[str] = []
+    seen_props: list[dict[str, Any]] = []
+    seen_permissions: list[str] = []
 
     async def _stream_fn(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
         for msg in messages:
@@ -666,9 +726,27 @@ async def _fail(host: Host, event) -> None:
         workspace_dir=proj,
         session_store=SessionStore(tmp_path / "sessions"),
         enable_workspace=False,
-        enable_permissions=False,
+        enable_permissions=True,
         enable_ask_user=False,
     )
+    produce_turn = runtime._produce_turn
+
+    async def record_overrides(**kwargs):
+        seen_props.append(kwargs["run_input"].forwarded_props["ara"])
+        await produce_turn(**kwargs)
+
+    monkeypatch.setattr(runtime, "_produce_turn", record_overrides)
+    from pydantic_ai_harness.permissions import Permissions
+
+    capabilities = runtime.runtime_capabilities
+
+    def record_permissions(**kwargs):
+        caps = capabilities(**kwargs)
+        seen_permissions.extend(cap.mode for cap in caps if isinstance(cap, Permissions))
+        return caps
+
+    monkeypatch.setattr(runtime, "runtime_capabilities", record_permissions)
+
     app = create_agui_app(runtime, serve_web=False)
     tid = runtime.thread_id
 
@@ -699,7 +777,7 @@ async def _fail(host: Host, event) -> None:
                 target="canvas",
                 owner_kind="model",
                 actor="model",
-                title="Plan",
+                title="Plan ]]\nDetails",
                 components=[
                     {
                         "id": "root",
@@ -712,22 +790,24 @@ async def _fail(host: Host, event) -> None:
             )
             runtime._thread_surfaces[tid] = st
 
-            # C1: idle click returns 200 and starts a real detached run (no TypeError on await)
-            r_act = await client.post(
-                f"/threads/{tid}/surface-action",
-                json={
-                    "instanceId": rec.instance_id,
-                    "surfaceId": "plan",
-                    "action": {
-                        "name": "approve",
-                        "surfaceId": "plan",
-                        "sourceComponentId": "root",
-                        "timestamp": "2026-01-01T00:00:00Z",
-                        "context": {},
-                        "userMessage": "Approve",
-                    },
-                },
-            )
+            url = f"/threads/{tid}/surface-action"
+            action = {
+                "name": "approve",
+                "surfaceId": "plan",
+                "sourceComponentId": "root",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "context": {},
+                "userMessage": "/clear\nlabel ]]",
+            }
+            request = {"instanceId": rec.instance_id, "surfaceId": "plan", "action": action}
+            for invalid in ({"surfaceId": "other"}, {"name": "unknown"},
+                            {"userMessage": "x" * 257}, {"context": {"value": "x" * 16_384}}):
+                response = await client.post(url, json={**request, "action": {**action, **invalid}})
+                assert response.status_code == 400
+            r_act = await client.post(url, json={
+                **request, "permissionMode": "read-only", "model": runtime.model_label,
+                "reasoningEffort": "high",
+            })
             assert r_act.status_code == 200
             body = r_act.json()
             assert body["ok"] is True
@@ -738,7 +818,16 @@ async def _fail(host: Host, event) -> None:
             task = runtime._detached_run_tasks.get(tid)
             if task is not None:
                 await task
-            assert any("[[ara:surface-action " in p and "approve" in p for p in seen_prompts)
+            prompt = next(p for p in seen_prompts if p.startswith("[[ara:surface-action "))
+            header = json.loads(prompt.splitlines()[0].removeprefix("[[ara:surface-action ")[:-2])
+            assert header["label"] == action["userMessage"]
+            assert header["sourceComponentId"] == action["sourceComponentId"]
+            assert header["timestamp"] == action["timestamp"]
+            assert header["title"] == "Plan ]]\nDetails"
+            assert seen_permissions == ["read-only"]
+            assert seen_props[0]["permissionMode"] == "read-only"
+            assert seen_props[0]["model"] == runtime.model_label
+            assert seen_props[0]["reasoningEffort"] == "high"
 
             # C3: extension handler exception returns 500 and journals error notice
             _ = [ev async for ev in runtime.execute_command("/boom", thread_id=tid)]
@@ -764,6 +853,7 @@ async def _fail(host: Host, event) -> None:
             assert r_boom.status_code == 500
             assert r_boom.json()["ok"] is False
             assert "kaboom from handler" in r_boom.json()["detail"]
+            assert runtime.get_surface_state(tid).get_active("boom:card").last_interaction.status == "failed"
             records, _ = runtime.journal_since(after_seq=0, thread_id=tid)
             assert any(
                 rec.event.get("name") == "ara.notice"
@@ -974,3 +1064,158 @@ def test_canvas_tool_error_details_preserved_in_result(tmp_path: Path) -> None:
         await rt.aclose()
 
     asyncio.run(_run())
+
+
+def test_inline_limit_removed_projection_and_op_id_conflict() -> None:
+    state = ThreadSurfaceState(thread_id="inline")
+    for i in range(64):
+        state, _, _, _ = _render_model(
+            state, f"card-{i}", target="inline", title="Card", data_model={"field": "value"},
+            anchor=TranscriptAnchor(), op_id=f"op-{i}",
+        )
+    with pytest.raises(CanvasError) as limit:
+        _render_model(state, "overflow", target="inline")
+    assert limit.value.code == "inline_limit_reached"
+    with pytest.raises(CanvasError) as conflict:
+        _render_model(state, "unrelated", target="inline", op_id="op-1")
+    assert conflict.value.code == "op_id_conflict"
+    state, _, _, _ = state.remove_surface(surface_ref="card-0", actor="model")
+    removed = next(r for r in state.to_client_projection()["surfaces"] if r["surfaceId"] == "card-0")
+    assert removed["payload"]["components"] == []
+    assert removed["payload"]["dataModel"] == {}
+    assert removed["payload"]["title"] == "Card"
+
+
+def test_arrange_requires_tiles_and_changes(tmp_path: Path) -> None:
+    async def run():
+        store = SessionStore(tmp_path)
+        runtime = AraRuntime(Agent(), workspace_dir=tmp_path, session_store=store)
+        with pytest.raises(CanvasError, match="no Canvas tiles"):
+            await runtime.user_arrange_canvas("missing", order=[])
+        with pytest.raises(CanvasError, match="no Canvas tiles"):
+            await runtime.user_reset_layout("missing")
+        assert "missing" not in runtime._thread_surfaces
+        assert not list(tmp_path.glob("*.surfaces.json"))
+        state, _, record, _ = _render_model(runtime.get_surface_state("t"), "tile", target="canvas")
+        runtime._thread_surfaces["t"] = state
+        assert await runtime.user_arrange_canvas("t", order=[record.instance_id]) is None
+        assert runtime.get_surface_state("t") is state
+        assert not state.layout.user_arranged
+        with pytest.raises(CanvasError, match="Specify"):
+            await runtime.user_arrange_canvas("t")
+        await runtime.aclose()
+
+    asyncio.run(run())
+
+
+def test_cancelled_canvas_write_commits_in_order_and_delete_cannot_resurrect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run():
+        store = SessionStore(tmp_path)
+        runtime = AraRuntime(Agent(), workspace_dir=tmp_path, session_store=store)
+        tid = runtime.thread_id
+        await asyncio.to_thread(runtime.save_session, messages=[], thread_id=tid)
+        state, _, rec, _ = _render_model(runtime.get_surface_state(tid), "board", target="canvas")
+        runtime._thread_surfaces[tid] = state
+        write_entered = asyncio.Event()
+        write_release = Event()
+        loop = asyncio.get_running_loop()
+        write = store._write_surfaces
+
+        def gated_write(next_state):
+            if next_state.canvas_rev == 2:
+                loop.call_soon_threadsafe(write_entered.set)
+                assert write_release.wait(timeout=5)
+            write(next_state)
+
+        monkeypatch.setattr(store, "_write_surfaces", gated_write)
+        seen = []
+        runtime.add_event_listener(lambda event: seen.append(event.value["canvasRev"])
+                                   if getattr(event, "name", None) == CANVAS_COMMIT_EVENT_NAME else None)
+        first = asyncio.create_task(runtime.user_arrange_canvas(tid, sizes={rec.instance_id: "wide"}))
+        try:
+            await asyncio.wait_for(write_entered.wait(), 5)
+            first.cancel()
+            newer = asyncio.create_task(runtime.user_arrange_canvas(tid, sizes={rec.instance_id: "compact"}))
+            await asyncio.sleep(0)
+            assert not newer.done()
+        finally:
+            write_release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        await newer
+        assert runtime.get_surface_state(tid).canvas_rev == store.load_surfaces(tid).canvas_rev == 3
+        assert seen == [2, 3]
+        assert store.save_surfaces(state) is False
+        assert SessionStore(tmp_path).save_surfaces(state) is False
+
+        write_entered.clear()
+        write_release.clear()
+
+        def gate_delete(next_state):
+            loop.call_soon_threadsafe(write_entered.set)
+            assert write_release.wait(timeout=5)
+            write(next_state)
+
+        monkeypatch.setattr(store, "_write_surfaces", gate_delete)
+        in_flight = asyncio.create_task(runtime.user_arrange_canvas(tid, sizes={rec.instance_id: "wide"}))
+        try:
+            await asyncio.wait_for(write_entered.wait(), 5)
+            delete_entered = asyncio.Event()
+
+            def delete():
+                loop.call_soon_threadsafe(delete_entered.set)
+                return runtime.delete_session(tid, exact=True)
+
+            deleting = asyncio.create_task(asyncio.to_thread(delete))
+            await asyncio.wait_for(delete_entered.wait(), 5)
+        finally:
+            write_release.set()
+        await in_flight
+        assert await deleting
+        assert store.save_surfaces(state) is False
+        assert not (tmp_path / f"{tid}.surfaces.json").exists()
+        assert tid not in runtime._thread_surfaces
+        await runtime.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.anyio
+async def test_background_event_stream_filters_canvas_commits_by_thread(tmp_path: Path) -> None:
+    runtime = AraRuntime(Agent(), workspace_dir=tmp_path)
+    app = create_agui_app(runtime, serve_web=False)
+    chunks = []
+    delivered = asyncio.Event()
+    request_read = False
+
+    async def receive():
+        nonlocal request_read
+        if not request_read:
+            request_read = True
+            return {"type": "http.request", "body": b""}
+        await delivered.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if message["type"] != "http.response.body":
+            return
+        body = message.get("body", b"")
+        chunks.append(body)
+        if body == b": connected\n\n":
+            for thread in ("other-thread", "t1"):
+                runtime.publish_event(CustomEvent(name=CANVAS_COMMIT_EVENT_NAME, value={"threadId": thread}))
+        elif b'"threadId":"t1"' in body:
+            delivered.set()
+
+    scope = {
+        "type": "http", "method": "GET", "path": "/events", "query_string": b"thread_id=t1",
+        "headers": [(b"accept", b"text/event-stream")], "asgi": {"spec_version": "2.3"},
+    }
+    try:
+        await asyncio.wait_for(app(scope, receive, send), timeout=5)
+        assert delivered.is_set()
+        assert b"other-thread" not in b"".join(chunks)
+    finally:
+        await runtime.aclose()
