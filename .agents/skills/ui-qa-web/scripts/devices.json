@@ -1,0 +1,33 @@
+{
+  "_about": "Current-generation Apple device matrix for ara-web QA (researched 2026-12-02). Sizes are CSS px / points in PORTRAIT; landscape swaps w/h. 'safari' = Safari's visible viewport with browser UI shown (from Playwright's device descriptors) where known; otherwise only the full-screen layout size is known. 'confidence': apple-official (HIG device table, last published 2026-07-02), derived (Apple spec-page pixels / scale), unverified (no official source). Keyboard heights are approximations used to simulate the on-screen keyboard. Update this file when Apple ships new hardware (base iPhone 18 is expected spring 2027).",
+  "keyboard": {
+    "phone":   { "portrait": 336, "landscape": 209 },
+    "foldable-folded":   { "portrait": 336, "landscape": 209 },
+    "foldable-unfolded": { "portrait": 320, "landscape": 360 },
+    "tablet":  { "portrait": 370, "landscape": 450 }
+  },
+  "userAgents": {
+    "iphone": "Mozilla/5.0 (iPhone; CPU iPhone OS 27_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.1 Mobile/15E148 Safari/604.1",
+    "ipad":   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.1 Safari/605.1.15",
+    "desktop": null
+  },
+  "devices": [
+    { "id": "iphone-17",          "name": "iPhone 17",            "group": "iphone",     "kind": "phone",   "ua": "iphone", "screen": { "w": 402, "h": 874 },  "safari": { "portrait": { "w": 402, "h": 681 }, "landscape": { "w": 756, "h": 352 } }, "dpr": 3, "confidence": "apple-official", "released": "2025-09-19" },
+    { "id": "iphone-air",         "name": "iPhone Air",           "group": "iphone",     "kind": "phone",   "ua": "iphone", "screen": { "w": 420, "h": 912 },  "safari": { "portrait": { "w": 420, "h": 719 }, "landscape": { "w": 794, "h": 370 } }, "dpr": 3, "confidence": "apple-official", "released": "2025-09-19" },
+    { "id": "iphone-17e",         "name": "iPhone 17e",           "group": "iphone",     "kind": "phone",   "ua": "iphone", "screen": { "w": 390, "h": 844 },  "safari": { "portrait": { "w": 390, "h": 651 }, "landscape": { "w": 726, "h": 340 } }, "dpr": 3, "confidence": "derived",        "released": "2026-03-11" },
+    { "id": "iphone-18-pro",      "name": "iPhone 18 Pro",        "group": "iphone-pro", "kind": "phone",   "ua": "iphone", "screen": { "w": 402, "h": 874 },  "safari": { "portrait": { "w": 402, "h": 681 }, "landscape": { "w": 756, "h": 352 } }, "dpr": 3, "confidence": "derived",        "released": "2026-09-18" },
+    { "id": "iphone-18-pro-max",  "name": "iPhone 18 Pro Max",    "group": "iphone-pro", "kind": "phone",   "ua": "iphone", "screen": { "w": 440, "h": 956 },  "safari": { "portrait": { "w": 440, "h": 763 }, "landscape": { "w": 838, "h": 390 } }, "dpr": 3, "confidence": "derived",        "released": "2026-09-18" },
+    { "id": "iphone-duo-folded",  "name": "iPhone Duo (folded)",  "group": "iphone-duo", "kind": "foldable-folded",   "ua": "iphone", "screen": { "w": 466, "h": 678 },  "safari": null, "dpr": 3, "confidence": "derived",    "released": "2026-10-23", "foldPair": "iphone-duo-unfolded" },
+    { "id": "iphone-duo-unfolded","name": "iPhone Duo (unfolded)","group": "iphone-duo", "kind": "foldable-unfolded", "ua": "iphone", "screen": { "w": 669, "h": 951 },  "safari": null, "dpr": 3, "confidence": "unverified", "released": "2026-10-23", "note": "Best estimate from App Store Connect render size 2007x2853 @3x; Apple publishes no point size. Safari toolbars sit at the side on the outer screen and in inner landscape." },
+    { "id": "iphone-duo-unfolded-alt","name": "iPhone Duo (unfolded, alt 626x890)","group": "iphone-duo", "kind": "foldable-unfolded", "ua": "iphone", "screen": { "w": 626, "h": 890 }, "safari": null, "dpr": 3, "confidence": "unverified", "released": "2026-10-23", "note": "Alternative reading (panel pixels / 3) used by some third-party simulators; kept so both candidate sizes are covered." },
+    { "id": "ipad-mini",          "name": "iPad mini (A20 Pro)",  "group": "ipad-mini",  "kind": "tablet",  "ua": "ipad",   "screen": { "w": 756, "h": 1158 }, "safari": null, "dpr": 2, "confidence": "derived",        "released": "2026-11-06" },
+    { "id": "ipad-11",            "name": "iPad 11-inch (A16)",   "group": "ipad",       "kind": "tablet",  "ua": "ipad",   "screen": { "w": 820, "h": 1180 }, "safari": null, "dpr": 2, "confidence": "apple-official", "released": "2025-03-12", "note": "Same size as iPad Air 11-inch (M4)." },
+    { "id": "ipad-air-13",        "name": "iPad Air 13-inch (M4)","group": "ipad",       "kind": "tablet",  "ua": "ipad",   "screen": { "w": 1024, "h": 1366 },"safari": null, "dpr": 2, "confidence": "derived",        "released": "2026-03-11" },
+    { "id": "ipad-pro-11",        "name": "iPad Pro 11-inch (M5)","group": "ipad-pro",   "kind": "tablet",  "ua": "ipad",   "screen": { "w": 834, "h": 1210 }, "safari": null, "dpr": 2, "confidence": "apple-official", "released": "2025-10-22" },
+    { "id": "ipad-pro-13",        "name": "iPad Pro 13-inch (M5)","group": "ipad-pro",   "kind": "tablet",  "ua": "ipad",   "screen": { "w": 1032, "h": 1376 },"safari": null, "dpr": 2, "confidence": "apple-official", "released": "2025-10-22" },
+    { "id": "desktop-1280",       "name": "Desktop 1280x800",     "group": "desktop",    "kind": "desktop", "ua": "desktop","screen": { "w": 1280, "h": 800 },  "safari": null, "dpr": 2, "confidence": "baseline", "landscapeOnly": true },
+    { "id": "desktop-1440",       "name": "Desktop 1440x900",     "group": "desktop",    "kind": "desktop", "ua": "desktop","screen": { "w": 1440, "h": 900 },  "safari": null, "dpr": 2, "confidence": "baseline", "landscapeOnly": true },
+    { "id": "desktop-1920",       "name": "Desktop 1920x1080",    "group": "desktop",    "kind": "desktop", "ua": "desktop","screen": { "w": 1920, "h": 1080 }, "safari": null, "dpr": 1, "confidence": "baseline", "landscapeOnly": true },
+    { "id": "desktop-2560",       "name": "Desktop 2560x1440",    "group": "desktop",    "kind": "desktop", "ua": "desktop","screen": { "w": 2560, "h": 1440 }, "safari": null, "dpr": 1, "confidence": "baseline", "landscapeOnly": true }
+  ]
+}

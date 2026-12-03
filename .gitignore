@@ -19,3 +19,6 @@ wheels/
 # Svelte 5 / Vite web frontend (`ara-web/`)
 ara-web/node_modules/
 ara-web/dist/
+
+# UI QA skill run dirs (`.agents/skills/ui-qa-web`, `ui-qa-tui`)
+.qa-runs/
