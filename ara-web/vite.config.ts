@@ -9,6 +9,7 @@ export default defineConfig({
     port: 5173,
     proxy: {
       '/health': backend,
+      '/telemetry/client': backend,
       '/ag-ui': backend,
       '/events': backend,
       '/ask-user': backend,

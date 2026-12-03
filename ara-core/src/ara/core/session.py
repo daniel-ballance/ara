@@ -15,8 +15,9 @@ import inspect
 import logging
 import os
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import ExitStack, aclosing, nullcontext
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -34,6 +35,11 @@ from ag_ui.core import (
     RunFinishedCancelledOutcome,
     RunFinishedEvent,
     RunFinishedInterruptOutcome,
+    RunStartedEvent,
+    StateSnapshotEvent,
+    TextMessageStartEvent,
+    ToolCallChunkEvent,
+    ToolCallStartEvent,
     TextMessageChunkEvent,
     TextMessageContentEvent,
     UserMessage,
@@ -41,7 +47,6 @@ from ag_ui.core import (
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent, CancellationToken, DeferredToolRequests
 from pydantic_ai.capabilities import Hooks
-from pydantic_ai.exceptions import RunCancelled
 from pydantic_ai.messages import CapabilityEvent, ModelMessage
 from pydantic_ai.models import Model, infer_model, infer_model_profile
 from pydantic_ai.settings import ModelSettings, ThinkingLevel
@@ -71,7 +76,9 @@ from ara.core.a2ui import (
     A2UICapability,
     StatusChip,
 )
-from ara.core.plugins import CommandSpec, PluginRegistry, PluginSummary, ReloadResult
+from ara.core.plugins import (
+    CommandSpec, PluginContext, PluginRegistry, PluginSummary, ReloadResult, SlashCommand,
+)
 from ara.core.sessions import (
     SessionStore,
     SessionSummary,
@@ -81,7 +88,12 @@ from ara.core.sessions import (
     messages_to_agui_snapshot,
     slice_messages_through_turn,
 )
+from ara.perf import Outcome, RuntimePerf, TurnTiming, should_measure_op
 from ara.telemetry import (
+    client_perf_enabled,
+    content_enabled,
+    current_trace_id,
+    root_trace_context,
     log_event,
     record_span_cancelled,
     record_span_error,
@@ -96,7 +108,7 @@ from ara.telemetry import (
 
 
 def _is_content_enabled() -> bool:
-    return bool(telemetry_status().get("include_content"))
+    return content_enabled()
 lazy from ara.core.mcp_plugin import (
     AraMCPPlugin,
     MCPServerConfig,
@@ -506,7 +518,10 @@ class AraRuntime:
         self._init_model(model)
         self._reasoning_effort: str | None = self._detect_default_reasoning_effort()
 
+        self._perf = RuntimePerf()
+        self._thread_lock_users: dict[str, int] = {}
         self._active_tokens: dict[str, CancellationToken] = {}
+        self._producer_tasks: set[asyncio.Task[None]] = set()
         self._active_queues: dict[str, asyncio.Queue[BaseEvent | None]] = {}
         self._pending_ask_futures: dict[str, tuple[str | None, asyncio.Future[AskUserResponse]]] = {}
         self._permissions_cap = Permissions(mode=permission_mode) if enable_permissions else None
@@ -519,8 +534,11 @@ class AraRuntime:
         self._thread_queues: dict[str, list[QueuedPrompt]] = {}
         self._thread_status: dict[str, ThreadStatus] = {}
         self._thread_active_runs: dict[str, str] = {}
+        self._client_perf_runs: OrderedDict[str, tuple[str, str | None]] = OrderedDict()
+        self._detached_run_responses: dict[str, dict[str, Any]] = {}
         self._thread_live_events: dict[str, list[dict[str, Any]]] = {}
         self._thread_pending_interrupts: dict[str, list[dict[str, Any]]] = {}
+        self._thread_interrupt_ended_at: dict[str, tuple[set[str], float]] = {}
         self._thread_pending_ask: dict[str, dict[str, Any]] = {}
         self._thread_worktrees: dict[str, tuple[Path, str]] = {}
         self._detached_run_tasks: dict[str, asyncio.Task[Any]] = {}
@@ -530,6 +548,10 @@ class AraRuntime:
         self._journal: deque[JournalRecord] = deque(maxlen=4000)
         self._next_seq: int = 0
         self._journal_subscribers: set[tuple[str | None, asyncio.Queue[JournalRecord]]] = set()
+
+    @property
+    def perf(self) -> RuntimePerf:
+        return self._perf
 
     @property
     def last_seq(self) -> int:
@@ -1040,15 +1062,16 @@ class AraRuntime:
             worktree_path=str(wt[0]) if wt else None,
             branch=wt[1] if wt else None,
         )
-        log_event(
-            logger,
-            logging.DEBUG,
-            "Saved session",
-            event="session.save",
-            session_id=summary.session_id,
-            count=summary.message_count,
-            model=summary.model,
-        )
+        if not should_measure_op():
+            log_event(
+                logger,
+                logging.DEBUG,
+                "Saved session",
+                event="session.save",
+                session_id=summary.session_id,
+                count=summary.message_count,
+                model=summary.model,
+            )
         return summary
 
     def list_sessions(
@@ -1116,6 +1139,7 @@ class AraRuntime:
         self._thread_status.pop(cleaned, None)
         self._thread_live_events.pop(cleaned, None)
         self._thread_pending_interrupts.pop(cleaned, None)
+        self._thread_interrupt_ended_at.pop(cleaned, None)
         self._thread_pending_ask.pop(cleaned, None)
         self._thread_worktrees.pop(cleaned, None)
         if deleted and cleaned == self._thread_id:
@@ -1477,11 +1501,21 @@ class AraRuntime:
             "branch": wt[1] if wt else (summary.branch if summary else None),
         }
 
+    def verify_and_consume_client_run(self, run_id: str, thread_id: str, trace_id: str) -> bool:
+        recorded = self._client_perf_runs.get(run_id)
+        if recorded is None or recorded[0] != thread_id:
+            return False
+        if recorded[1] is not None and recorded[1] != trace_id:
+            return False
+        del self._client_perf_runs[run_id]
+        return True
+
     def start_thread_run(
         self,
         thread_id: str,
         *,
         prompt: str | None = None,
+        run_id: str | None = None,
         message_id: str | None = None,
         resume: Sequence[ResumeEntry] | None = None,
         run_input: RunAgentInput | None = None,
@@ -1491,6 +1525,15 @@ class AraRuntime:
         queue_mode: Literal["steer", "followUp"] | None = None,
     ) -> dict[str, Any]:
         """Launch a server-owned detached run for `thread_id` (survives client disconnect)."""
+        if run_id is not None:
+            response = self._detached_run_responses.get(thread_id)
+            if response is not None and response["runId"] == run_id:
+                return dict(response)
+            if self._thread_active_runs.get(thread_id) == run_id:
+                return {
+                    "threadId": thread_id, "runId": run_id, "seq": self._next_seq,
+                    "status": "running", "queued": False,
+                }
         if self._is_thread_running(thread_id) or (
             thread_id in self._detached_run_tasks
             and not self._detached_run_tasks[thread_id].done()
@@ -1505,7 +1548,7 @@ class AraRuntime:
                 }
             raise RuntimeError(f"Thread {thread_id} already has an active run.")
 
-        run_id = run_input.run_id if run_input is not None else str(uuid4())
+        run_id = run_input.run_id if run_input is not None else (run_id or str(uuid4()))
         ara_props: dict[str, Any] = {}
         if model:
             ara_props["model"] = model
@@ -1547,14 +1590,17 @@ class AraRuntime:
                     saw_error = False
                     saw_cancelled = False
                     saw_interrupt = False
-                    async for ev in self.stream_run(run_input=current_input):
-                        if isinstance(ev, RunErrorEvent):
-                            saw_error = True
-                        elif isinstance(ev, RunFinishedEvent):
-                            if isinstance(ev.outcome, RunFinishedCancelledOutcome):
-                                saw_cancelled = True
-                            elif isinstance(ev.outcome, RunFinishedInterruptOutcome):
-                                saw_interrupt = True
+                    trace_context = nullcontext() if current_input is initial_input else root_trace_context()
+                    with trace_context:
+                        async with aclosing(self.stream_run(run_input=current_input)) as events:
+                            async for ev in events:
+                                if isinstance(ev, RunErrorEvent):
+                                    saw_error = True
+                                elif isinstance(ev, RunFinishedEvent):
+                                    if isinstance(ev.outcome, RunFinishedCancelledOutcome):
+                                        saw_cancelled = True
+                                    elif isinstance(ev.outcome, RunFinishedInterruptOutcome):
+                                        saw_interrupt = True
                     if saw_error or saw_cancelled or saw_interrupt:
                         break
                     next_item = self._pop_next_queued_prompt(thread_id)
@@ -1581,16 +1627,19 @@ class AraRuntime:
             finally:
                 if self._detached_run_tasks.get(thread_id) is asyncio.current_task():
                     self._detached_run_tasks.pop(thread_id, None)
+                    self._detached_run_responses.pop(thread_id, None)
 
         task = asyncio.create_task(_driver(), name=f"ara-detached-{thread_id[:8]}")
         self._detached_run_tasks[thread_id] = task
-        return {
+        response = {
             "threadId": thread_id,
             "runId": run_id,
             "seq": self._next_seq,
             "status": "running",
             "queued": False,
         }
+        self._detached_run_responses[thread_id] = response
+        return dict(response)
 
     def resume_latest(
         self, *, all_workspaces: bool = False, restore_model: bool = True
@@ -1617,13 +1666,72 @@ class AraRuntime:
             replace=True,
         )
 
+    @staticmethod
+    def resolve_command(raw: str) -> tuple[str, str]:
+        parts = raw.strip().split(maxsplit=1)
+        if not parts or parts[0] == "/":
+            return "", ""
+        return "/" + parts[0].removeprefix("/").lower(), parts[1] if len(parts) > 1 else ""
+
+    def commands(self) -> dict[str, SlashCommand]:
+        return {
+            **self.plugins.commands(),
+            "/perf": SlashCommand("/perf", "Show recent runtime performance", self._perf_command),
+        }
+
     def list_commands(self) -> list[CommandSpec]:
-        return self.plugins.command_specs()
+        sources = {spec.name: spec.source for spec in self.plugins.command_specs()}
+        sources["/perf"] = "core"
+        return [
+            CommandSpec(name=name, description=command.description, source=sources.get(name, ""))
+            for name, command in self.commands().items()
+        ]
+
+    async def _perf_command(self, ctx: PluginContext, arg: str) -> None:
+        from ara.perf_summary import PerfQuery, from_sample, summarize
+
+        sub = arg.strip().lower()
+        if sub not in ("", "slow"):
+            await ctx.notify("Usage: /perf [slow]")
+            return
+
+        snapshot = self.perf.snapshot()
+        status = telemetry_status()
+        summary = summarize(
+            (from_sample(sample, service=status["service_name"]) for sample in self.perf.recent()),
+            (), query=PerfQuery(), viewer_url=status["viewer_url"],
+        )
+        lines = [f"Recent measured turns: {summary.turns.count} · Active turns: {snapshot.active_turns}"]
+        if not summary.turns.count:
+            lines.append("No measured turns yet." if snapshot.enabled else "Local performance collection is disabled.")
+        elif sub == "slow":
+            for turn in summary.slowest:
+                target = " / ".join(part for part in (turn.service, turn.agent, turn.model) if part)
+                lines.append(
+                    f"{turn.duration_ms:.1f} ms · {target} · run {turn.run_id or '—'} · thread {turn.thread_id or '—'}"
+                )
+                if turn.trace_url:
+                    lines.append(turn.trace_url)
+        else:
+            lines.append("Outcomes: " + ", ".join(f"{key} {n}" for key, n in summary.turns.outcomes.items()))
+            for key, label in (("duration_ms", "Duration"), ("ttft_ms", "TTFT")):
+                data = summary.turns.metrics[key]
+                p50 = "—" if data.p50 is None else f"{data.p50:.1f} ms"
+                p95 = "—" if data.p95 is None else f"{data.p95:.1f} ms"
+                lines.append(f"{label}: P50 {p50} · P95 {p95} (n={data.n})")
+        if not snapshot.enabled:
+            lines.append(
+                "Set ARA_OTEL_PERF_LOCAL=true or [telemetry] perf_local=true and restart Ara "
+                "to collect subsequent turns."
+            )
+        await ctx.notify("\n".join(lines))
 
     def describe_plugins(self) -> list[PluginSummary]:
         return self.plugins.summaries()
 
     def reset(self) -> None:
+        self._thread_pending_interrupts.pop(self._thread_id, None)
+        self._thread_interrupt_ended_at.pop(self._thread_id, None)
         self.message_history.clear()
         self._thread_id = str(uuid4())
 
@@ -1701,21 +1809,25 @@ class AraRuntime:
             ],
         )
         prompt_payload = prompt.model_dump(mode="json")
-        if thread_id is not None:
-            self._thread_pending_ask[thread_id] = prompt_payload
-            self._set_thread_status(thread_id, "needs_answer")
-        ask_event = CustomEvent(
-            name=ASK_USER_EVENT_NAME,
-            value=prompt_payload,
-        )
-        if thread_id is not None:
-            self._record_journal_event(thread_id, ask_event)
-        self.publish_event(ask_event, thread_id=thread_id)
+        turn = self._perf.turn_for_thread(thread_id) if thread_id is not None else None
+        end_wait = turn.begin_human_wait() if turn is not None else None
         try:
+            if thread_id is not None:
+                self._thread_pending_ask[thread_id] = prompt_payload
+                self._set_thread_status(thread_id, "needs_answer")
+            ask_event = CustomEvent(
+                name=ASK_USER_EVENT_NAME,
+                value=prompt_payload,
+            )
+            if thread_id is not None:
+                self._record_journal_event(thread_id, ask_event)
+            self.publish_event(ask_event, thread_id=thread_id)
             return await asyncio.wait_for(fut, timeout=300.0)
         except TimeoutError:
             return AskUserResponse(cancelled=True)
         finally:
+            if end_wait is not None:
+                end_wait()
             self._pending_ask_futures.pop(request.id, None)
             if thread_id is not None:
                 self._thread_pending_ask.pop(thread_id, None)
@@ -1726,11 +1838,8 @@ class AraRuntime:
         self, raw: str, *, thread_id: str | None = None
     ) -> AsyncIterator[BaseEvent]:
         """Execute a core plugin command or prompt template, yielding pure AG-UI events."""
-        parts = raw.strip().split(maxsplit=1)
-        cmd_name = parts[0].lower()
-        arg = parts[1].strip() if len(parts) > 1 else ""
-
-        cmds = self.plugins.commands()
+        cmd_name, arg = self.resolve_command(raw)
+        cmds = self.commands()
         if cmd_name not in cmds:
             raise KeyError(cmd_name)
 
@@ -1846,131 +1955,216 @@ class AraRuntime:
         run_id = run_input.run_id if run_input is not None else str(uuid4())
         thread_id = run_input.thread_id if run_input is not None else self._thread_id
         thread_lock = self._lock_for_thread(thread_id)
+        self._thread_lock_users[thread_id] = self._thread_lock_users.get(thread_id, 0) + 1
+        measure = self._perf.enabled
+        waiting_since = time.monotonic() if measure else 0.0
         try:
-          async with thread_lock:
-            token = CancellationToken()
-            queue: asyncio.Queue[BaseEvent | None] = asyncio.Queue()
-            self._active_tokens[thread_id] = token
-            self._active_queues[thread_id] = queue
-            self._thread_active_runs[thread_id] = run_id
-            self._thread_live_events[thread_id] = []
-            self._thread_pending_interrupts.pop(thread_id, None)
-            self._set_thread_status(thread_id, "running", run_id=run_id)
+            async with thread_lock:
+                lock_wait_ms = (time.monotonic() - waiting_since) * 1000 if measure else 0.0
+                token = CancellationToken()
+                queue: asyncio.Queue[BaseEvent | None] = asyncio.Queue()
 
-            # Parse optional per-run overrides (`forwardedProps.ara`).
-            ara_props: dict[str, Any] = {}
-            if run_input is not None and isinstance(run_input.forwarded_props, dict):
-                maybe_ara = run_input.forwarded_props.get("ara")
-                if isinstance(maybe_ara, dict):
-                    ara_props = maybe_ara
-
-            raw_model_override = ara_props.get("model")
-            run_model, run_model_label = self._resolve_run_model(
-                str(raw_model_override).strip()
-                if isinstance(raw_model_override, str) and raw_model_override.strip()
-                else None
-            )
-            has_effort_override = "reasoningEffort" in ara_props
-            if has_effort_override:
-                run_effort = normalize_reasoning_effort(ara_props.get("reasoningEffort"))
-            else:
-                run_effort = self._reasoning_effort
-            raw_perm = ara_props.get("permissionMode")
-            run_permission_mode: PermissionMode = (
-                cast(PermissionMode, raw_perm)
-                if raw_perm in ("auto", "full", "read-only")
-                else self._permission_mode
-            )
-            explicit_stateless = bool(ara_props.get("stateless"))
-
-            if run_input is None:
-                input_messages = (
-                    [UserMessage(id=f"user-{uuid4().hex[:10]}", role="user", content=prompt)]
-                    if prompt is not None
-                    else []
+                producer_task = asyncio.create_task(
+                    self._produce_turn(
+                        thread_id=thread_id, run_id=run_id, prompt=prompt, resume=resume,
+                        run_input=run_input, token=token, queue=queue, lock_wait_ms=lock_wait_ms,
+                    ),
+                    name=f"ara-core-run-{run_id[:8]}",
                 )
-                effective_input = RunAgentInput(
-                    thread_id=thread_id,
-                    run_id=run_id,
-                    protocol_version="1.0",
-                    state={},
-                    messages=input_messages,
-                    tools=[],
-                    context=[],
-                    forwarded_props={},
-                    resume=build_resume_entries(resume) if resume else None,
-                )
-                history_arg: Sequence[ModelMessage] | None = self.message_history
-                manage_history: Literal["client", "server"] = "client"
+                self._producer_tasks.add(producer_task)
+
+                def producer_done(task: asyncio.Task[None]) -> None:
+                    self._producer_tasks.discard(task)
+                    queue.put_nowait(None)
+
+                producer_task.add_done_callback(producer_done)
+                try:
+                    while (item := await queue.get()) is not None:
+                        yield item
+                finally:
+                    if not producer_task.done():
+                        token.cancel()
+                        producer_task.cancel()
+                    try:
+                        await producer_task
+                    except asyncio.CancelledError:
+                        if self._thread_status.get(thread_id) == "running":
+                            self._set_thread_status(thread_id, "idle", run_id=run_id)
+        finally:
+            users = self._thread_lock_users[thread_id] - 1
+            if users:
+                self._thread_lock_users[thread_id] = users
             else:
-                effective_input = run_input
-                if explicit_stateless:
-                    history_arg = None
-                    manage_history = "client"
+                del self._thread_lock_users[thread_id]
+                self._thread_locks.pop(thread_id, None)
+
+    async def _produce_turn(
+        self, *, thread_id: str, run_id: str, prompt: str | None,
+        resume: list[InterruptDecision] | None, run_input: RunAgentInput | None,
+        token: CancellationToken, queue: asyncio.Queue[BaseEvent | None], lock_wait_ms: float,
+    ) -> None:
+        with ExitStack() as contexts:
+            thread_ctx_token = set_thread_id_context(thread_id)
+            contexts.callback(reset_thread_id_context, thread_ctx_token)
+            started_at = time.monotonic()
+            agent_name = self._agent.name or "ara"
+            run_model_label = self._model_label
+            span = contexts.enter_context(start_active_span(
+                "ara.core.turn",
+                tracer_name="ara.core.session",
+                kind="internal",
+                openinference_kind="CHAIN",
+                attributes={
+                    "ara.thread_id": thread_id,
+                    "ara.run_id": run_id,
+                    "ara.agent": agent_name,
+                    "ara.model": run_model_label,
+                    "session.id": thread_id,
+                    "gen_ai.conversation.id": thread_id,
+                },
+            ))
+            timing = self._perf.start_turn(
+                thread_id, run_id, agent_name, run_model_label, lock_wait_ms=lock_wait_ms,
+            ) if self._perf.enabled else None
+            error = cancelled = interrupted = False
+            interrupts = []
+            output_chunks: list[str] | None = [] if _is_content_enabled() else None
+            text_roles: dict[str, str] | None = {} if timing is not None or output_chunks is not None else None
+            text_role = "assistant"
+            if timing is not None:
+                contexts.enter_context(timing.activate())
+
+            try:
+                self._active_tokens[thread_id] = token
+                self._active_queues[thread_id] = queue
+                self._thread_active_runs[thread_id] = run_id
+                if client_perf_enabled():
+                    self._client_perf_runs[run_id] = (thread_id, current_trace_id())
+                    self._client_perf_runs.move_to_end(run_id)
+                    if len(self._client_perf_runs) > 256:
+                        self._client_perf_runs.popitem(last=False)
+                self._thread_live_events[thread_id] = []
+                self._set_thread_status(thread_id, "running", run_id=run_id)
+                resume_entries = (
+                    run_input.resume if run_input is not None
+                    else build_resume_entries(resume) if resume else None
+                )
+                pending = self._thread_interrupt_ended_at.pop(thread_id, None)
+                if timing is not None and pending is not None:
+                    ids, ended_at = pending
+                    if any(entry.interrupt_id in ids for entry in resume_entries or ()):
+                        timing.deferred_approval_wait_ms = max(0.0, started_at - ended_at) * 1000
+                self._thread_pending_interrupts.pop(thread_id, None)
+
+                # Parse optional per-run overrides (`forwardedProps.ara`).
+                ara_props: dict[str, Any] = {}
+                if run_input is not None and isinstance(run_input.forwarded_props, dict):
+                    maybe_ara = run_input.forwarded_props.get("ara")
+                    if isinstance(maybe_ara, dict):
+                        ara_props = maybe_ara
+
+                raw_model_override = ara_props.get("model")
+                run_model, run_model_label = self._resolve_run_model(
+                    str(raw_model_override).strip()
+                    if isinstance(raw_model_override, str) and raw_model_override.strip()
+                    else None
+                )
+                has_effort_override = "reasoningEffort" in ara_props
+                if has_effort_override:
+                    run_effort = normalize_reasoning_effort(ara_props.get("reasoningEffort"))
                 else:
-                    canonical = self._get_canonical_history(
-                        thread_id,
-                        include_pending_calls=bool(effective_input.resume),
+                    run_effort = self._reasoning_effort
+                raw_perm = ara_props.get("permissionMode")
+                run_permission_mode: PermissionMode = (
+                    cast(PermissionMode, raw_perm)
+                    if raw_perm in ("auto", "full", "read-only")
+                    else self._permission_mode
+                )
+                explicit_stateless = bool(ara_props.get("stateless"))
+
+                if timing is not None:
+                    timing.model = run_model_label
+                if span is not None:
+                    span.set_attributes({
+                        "ara.model": run_model_label,
+                        "ara.permission_mode": run_permission_mode,
+                    })
+
+                if run_input is None:
+                    input_messages = (
+                        [UserMessage(id=f"user-{uuid4().hex[:10]}", role="user", content=prompt)]
+                        if prompt is not None
+                        else []
                     )
-                    if canonical:
-                        history_arg = canonical
-                        manage_history = "server"
-                    elif len(effective_input.messages) <= 1:
-                        history_arg = []
-                        manage_history = "server"
-                    else:
-                        # Brand-new thread carrying a pre-built multi-turn transcript
-                        # from a stateless external AG-UI caller.
+                    effective_input = RunAgentInput(
+                        thread_id=thread_id,
+                        run_id=run_id,
+                        protocol_version="1.0",
+                        state={},
+                        messages=input_messages,
+                        tools=[],
+                        context=[],
+                        forwarded_props={},
+                        resume=resume_entries,
+                    )
+                    history_arg: Sequence[ModelMessage] | None = self.message_history
+                    manage_history: Literal["client", "server"] = "client"
+                else:
+                    effective_input = run_input
+                    if explicit_stateless:
                         history_arg = None
                         manage_history = "client"
+                    else:
+                        canonical = self._get_canonical_history(
+                            thread_id,
+                            include_pending_calls=bool(effective_input.resume),
+                        )
+                        if canonical:
+                            history_arg = canonical
+                            manage_history = "server"
+                        elif len(effective_input.messages) <= 1:
+                            history_arg = []
+                            manage_history = "server"
+                        else:
+                            # Brand-new thread carrying a pre-built multi-turn transcript
+                            # from a stateless external AG-UI caller.
+                            history_arg = None
+                            manage_history = "client"
 
-            adapter = AraAGUIAdapter(
-                agent=self._agent,
-                run_input=effective_input,
-                include_usage=True,
-                ag_ui_version="1.0",
-                manage_message_history=manage_history,
-            )
-            capabilities = self.runtime_capabilities(
-                thread_id=thread_id,
-                permission_mode=run_permission_mode,
-            )
-            wt_entry = self._thread_worktrees.get(thread_id)
-            run_workspace_dir = (
-                wt_entry[0] if (wt_entry is not None and wt_entry[0].is_dir()) else self.workspace_dir
-            )
-            workspace = LocalWorkspaceBackend(run_workspace_dir) if self._enable_workspace else None
-
-            def _on_complete(result: Any) -> None:
-                msgs = list(result.all_messages())
-                self._thread_histories[thread_id] = msgs
-                if run_input is None and self._thread_id == thread_id:
-                    self.message_history = msgs
-                self.save_session(
-                    messages=msgs,
-                    thread_id=thread_id,
-                    model=run_model_label,
-                    reasoning_effort=run_effort,
-                    use_default_effort=not has_effort_override,
+                if timing is not None and history_arg is not None:
+                    timing.set_session_messages_count(len(history_arg))
+                adapter = AraAGUIAdapter(
+                    agent=self._agent,
+                    run_input=effective_input,
+                    include_usage=True,
+                    ag_ui_version="1.0",
+                    manage_message_history=manage_history,
                 )
-
-            def _on_cancel(cancelled: RunCancelled) -> None:
-                msgs = list(cancelled.all_messages())
-                self._thread_histories[thread_id] = msgs
-                if run_input is None and self._thread_id == thread_id:
-                    self.message_history = msgs
-                self.save_session(
-                    messages=msgs,
+                capabilities = self.runtime_capabilities(
                     thread_id=thread_id,
-                    model=run_model_label,
-                    reasoning_effort=run_effort,
-                    use_default_effort=not has_effort_override,
+                    permission_mode=run_permission_mode,
                 )
+                wt_entry = self._thread_worktrees.get(thread_id)
+                run_workspace_dir = (
+                    wt_entry[0] if (wt_entry is not None and wt_entry[0].is_dir()) else self.workspace_dir
+                )
+                workspace = LocalWorkspaceBackend(run_workspace_dir) if self._enable_workspace else None
 
-            async def _producer() -> None:
-                thread_ctx_token = set_thread_id_context(thread_id)
-                started_at = time.monotonic()
-                output_chunks: list[str] = []
+                def _on_complete(result: Any) -> None:
+                    msgs = list(result.all_messages())
+                    if timing is not None:
+                        timing.set_session_messages_count(len(msgs))
+                    self._thread_histories[thread_id] = msgs
+                    if run_input is None and self._thread_id == thread_id:
+                        self.message_history = msgs
+                    self.save_session(
+                        messages=msgs,
+                        thread_id=thread_id,
+                        model=run_model_label,
+                        reasoning_effort=run_effort,
+                        use_default_effort=not has_effort_override,
+                    )
+
                 input_prompt = prompt
                 input_msg_id: str | None = None
                 if effective_input.messages:
@@ -1997,188 +2191,141 @@ class AraRuntime:
                         run_id=run_id,
                     )
 
-                with start_active_span(
-                    "ara.core.turn",
-                    tracer_name="ara.core.session",
-                    kind="internal",
-                    openinference_kind="CHAIN",
-                    attributes={
-                        "ara.thread_id": thread_id,
-                        "ara.run_id": run_id,
-                        "ara.agent": self._agent.name or "ara",
-                        "ara.model": run_model_label,
-                        "ara.permission_mode": run_permission_mode,
-                        "session.id": thread_id,
-                        "gen_ai.conversation.id": thread_id,
-                    },
-                ) as span:
-                    record_span_input(span, input_prompt)
-                    log_event(
-                        logger,
-                        logging.INFO,
-                        "Core turn started",
-                        event="turn.start",
-                        agent=self._agent.name or "ara",
-                        model=run_model_label,
-                        permission_mode=run_permission_mode,
-                    )
-                    outcome = "ok"
-                    final_status: ThreadStatus = "idle"
-                    try:
-                        async for agui_event in adapter.run_stream(
-                            output_type=[str, DeferredToolRequests],
-                            message_history=history_arg,
-                            conversation_id=thread_id,
-                            model=run_model,
-                            model_settings=self._build_run_model_settings(
-                                run_effort, use_default=not has_effort_override
-                            ),
-                            cancellation_token=token,
-                            capabilities=capabilities or None,
-                            workspace=workspace,
-                            on_complete=_on_complete,
-                            on_cancel=_on_cancel,
-                        ):
-                            if isinstance(
-                                agui_event, (TextMessageContentEvent, TextMessageChunkEvent)
-                            ) and agui_event.delta:
-                                output_chunks.append(agui_event.delta)
-                            if isinstance(agui_event, RunErrorEvent):
-                                outcome = "error"
-                                final_status = "error"
-                                record_span_error(span, agui_event.message, error_type="RunError")
-                                log_event(
-                                    logger,
-                                    logging.ERROR,
-                                    "Core turn error"
-                                    if not _is_content_enabled()
-                                    else f"Core turn error: {agui_event.message}",
-                                    event="turn.error",
-                                    model=run_model_label,
-                                    outcome="error",
-                                )
-                            elif isinstance(agui_event, RunFinishedEvent):
-                                if isinstance(agui_event.outcome, RunFinishedCancelledOutcome):
-                                    outcome = "cancelled"
-                                    final_status = "idle"
-                                    record_span_cancelled(span)
-                                    log_event(
-                                        logger,
-                                        logging.INFO,
-                                        "Core turn cancelled",
-                                        event="turn.cancelled",
-                                        model=run_model_label,
-                                        outcome="cancelled",
-                                    )
-                                elif isinstance(agui_event.outcome, RunFinishedInterruptOutcome):
-                                    outcome = "interrupt"
-                                    final_status = "needs_approval"
-                                    interrupts = getattr(agui_event.outcome, "interrupts", None) or []
-                                    self._thread_pending_interrupts[thread_id] = [
-                                        i.model_dump(mode="json", by_alias=True)
-                                        if hasattr(i, "model_dump")
-                                        else dict(i)
-                                        for i in interrupts
-                                    ]
-                            self._record_journal_event(thread_id, agui_event, run_id=run_id)
-                            await queue.put(agui_event)
-                        if output_chunks:
-                            record_span_output(span, "".join(output_chunks))
-                        if outcome == "ok":
-                            record_span_ok(span)
-                        if self.status_chips():
-                            chip_ev = self.status_snapshot_event()
-                            self._record_journal_event(thread_id, chip_ev, run_id=run_id)
-                            await queue.put(chip_ev)
-                        duration_ms = int((time.monotonic() - started_at) * 1000)
-                        elapsed_label = (
-                            f"{duration_ms / 1000:.1f}s"
-                            if duration_ms >= 1000
-                            else f"{duration_ms}ms"
-                        )
-                        log_event(
-                            logger,
-                            logging.INFO,
-                            f"Core turn finished ({outcome}, {run_model_label}, {elapsed_label})",
-                            event="turn.finish",
-                            model=run_model_label,
-                            duration_ms=duration_ms,
-                            outcome=outcome,
-                        )
-                    except asyncio.CancelledError:
-                        final_status = "idle"
-                        record_span_cancelled(span)
-                        duration_ms = int((time.monotonic() - started_at) * 1000)
-                        log_event(
-                            logger,
-                            logging.INFO,
-                            "Core turn cancelled",
-                            event="turn.cancelled",
-                            model=run_model_label,
-                            duration_ms=duration_ms,
-                            outcome="cancelled",
-                        )
-                        cancel_ev = RunFinishedEvent(
-                            thread_id=thread_id,
-                            run_id=run_id,
-                            outcome=RunFinishedCancelledOutcome(),
-                        )
-                        self._record_journal_event(thread_id, cancel_ev, run_id=run_id)
-                        await queue.put(cancel_ev)
-                    except Exception as exc:
-                        final_status = "error"
-                        record_span_error(span, str(exc), error_type=type(exc).__name__)
-                        duration_ms = int((time.monotonic() - started_at) * 1000)
-                        err_detail = (
-                            f"Core turn raised {type(exc).__name__}: {exc}"
-                            if _is_content_enabled()
-                            else f"Core turn raised {type(exc).__name__}"
-                        )
+                record_span_input(span, input_prompt)
+                log_event(
+                    logger, logging.INFO, "Core turn started", event="turn.start",
+                    agent=agent_name, model=run_model_label,
+                    permission_mode=run_permission_mode,
+                )
+                async for agui_event in adapter.run_stream(
+                    output_type=[str, DeferredToolRequests],
+                    message_history=history_arg,
+                    conversation_id=thread_id,
+                    model=run_model,
+                    model_settings=self._build_run_model_settings(
+                        run_effort, use_default=not has_effort_override
+                    ),
+                    cancellation_token=token,
+                    capabilities=capabilities or None,
+                    workspace=workspace,
+                    on_complete=_on_complete,
+                    on_cancel=_on_complete,
+                ):
+                    if timing is not None and timing.first_event_ms is None and not isinstance(
+                        agui_event, _TURN_NON_PROGRESS_EVENTS
+                    ):
+                        elapsed = timing.mark_first_event()
+                        if span is not None:
+                            span.add_event("first_event", {"ara.elapsed_ms": elapsed})
+                    if text_roles is not None:
+                        if isinstance(agui_event, TextMessageStartEvent):
+                            text_role = agui_event.role or "assistant"
+                            text_roles[agui_event.message_id] = text_role
+                        elif isinstance(agui_event, TextMessageChunkEvent):
+                            if agui_event.message_id is not None:
+                                text_role = agui_event.role or text_roles.get(agui_event.message_id, "assistant")
+                                text_roles[agui_event.message_id] = text_role
+                            elif agui_event.role is not None:
+                                text_role = agui_event.role
+                        if isinstance(agui_event, (TextMessageContentEvent, TextMessageChunkEvent)):
+                            role = (
+                                text_roles.get(agui_event.message_id, "assistant")
+                                if isinstance(agui_event, TextMessageContentEvent)
+                                else text_role
+                            )
+                            if (
+                                agui_event.delta
+                                and role == "assistant"
+                                and getattr(agui_event, "subagent_run_id", None) is None
+                            ):
+                                if timing is not None and timing.ttft_ms is None:
+                                    elapsed = timing.mark_first_token()
+                                    if span is not None:
+                                        span.add_event("first_token", {"ara.elapsed_ms": elapsed})
+                                if output_chunks is not None:
+                                    output_chunks.append(agui_event.delta)
+                    if timing is not None and isinstance(agui_event, (ToolCallStartEvent, ToolCallChunkEvent)):
+                        if agui_event.subagent_run_id is None:
+                            timing.record_tool_call(agui_event.tool_call_id)
+                    if isinstance(agui_event, RunErrorEvent):
+                        error = True
+                        record_span_error(span, agui_event.message, error_type="RunError")
                         log_event(
                             logger,
                             logging.ERROR,
-                            err_detail,
-                            event="turn.exception",
+                            "Core turn error"
+                            if not _is_content_enabled()
+                            else f"Core turn error: {agui_event.message}",
+                            event="turn.error",
                             model=run_model_label,
-                            duration_ms=duration_ms,
-                            error_type=type(exc).__name__,
                             outcome="error",
                         )
-                        err_ev = RunErrorEvent(message=str(exc))
-                        self._record_journal_event(thread_id, err_ev, run_id=run_id)
-                        await queue.put(err_ev)
-                    finally:
-                        reset_thread_id_context(thread_ctx_token)
-                        if self._active_queues.get(thread_id) is queue:
-                            self._active_queues.pop(thread_id, None)
-                        if self._thread_active_runs.get(thread_id) == run_id:
-                            self._thread_active_runs.pop(thread_id, None)
-                        self._thread_live_events.pop(thread_id, None)
-                        self._set_thread_status(thread_id, final_status, run_id=run_id)
-                        await queue.put(None)
-
-            producer_task = asyncio.create_task(_producer(), name=f"ara-core-run-{run_id[:8]}")
-            try:
-                while True:
-                    item = await queue.get()
-                    if item is None:
-                        break
-                    yield item
+                    elif isinstance(agui_event, RunFinishedEvent):
+                        if isinstance(agui_event.outcome, RunFinishedCancelledOutcome):
+                            cancelled = True
+                        elif isinstance(agui_event.outcome, RunFinishedInterruptOutcome):
+                            interrupted = True
+                            interrupts = agui_event.outcome.interrupts
+                    self._record_journal_event(thread_id, agui_event, run_id=run_id)
+                    queue.put_nowait(agui_event)
+                if output_chunks:
+                    record_span_output(span, "".join(output_chunks))
+                if self.status_chips():
+                    chip_ev = self.status_snapshot_event()
+                    self._record_journal_event(thread_id, chip_ev, run_id=run_id)
+                    queue.put_nowait(chip_ev)
+            except asyncio.CancelledError:
+                cancelled = True
+                cancel_ev = RunFinishedEvent(
+                    thread_id=thread_id, run_id=run_id,
+                    outcome=RunFinishedCancelledOutcome(),
+                )
+                self._record_journal_event(thread_id, cancel_ev, run_id=run_id)
+                queue.put_nowait(cancel_ev)
+            except Exception as exc:
+                error = True
+                record_span_error(span, str(exc), error_type=type(exc).__name__)
+                err_detail = f"Core turn raised {type(exc).__name__}"
+                if _is_content_enabled():
+                    err_detail += f": {exc}"
+                log_event(
+                    logger, logging.ERROR, err_detail, event="turn.exception",
+                    model=run_model_label, error_type=type(exc).__name__, outcome="error",
+                )
+                err_ev = RunErrorEvent(message=str(exc))
+                self._record_journal_event(thread_id, err_ev, run_id=run_id)
+                queue.put_nowait(err_ev)
             finally:
-                if not producer_task.done():
-                    token.cancel()
-                    producer_task.cancel()
-                try:
-                    await producer_task
-                except asyncio.CancelledError:
-                    pass
+                outcome: Outcome = (
+                    "error" if error else "cancelled" if cancelled
+                    else "interrupt" if interrupted else "ok"
+                )
+                final_status: ThreadStatus = "idle"
+                if outcome == "error":
+                    final_status = "error"
+                elif outcome == "interrupt":
+                    final_status = "needs_approval"
+                    self._thread_pending_interrupts[thread_id] = [
+                        item.model_dump(mode="json", by_alias=True)
+                        if hasattr(item, "model_dump")
+                        else dict(item)
+                        for item in interrupts
+                    ]
+                    self._thread_interrupt_ended_at[thread_id] = (
+                        {item.id for item in interrupts}, time.monotonic(),
+                    )
                 if self._active_tokens.get(thread_id) is token:
                     self._active_tokens.pop(thread_id, None)
                 if self._active_queues.get(thread_id) is queue:
                     self._active_queues.pop(thread_id, None)
-        finally:
-            if not thread_lock.locked() and self._thread_locks.get(thread_id) is thread_lock:
-                self._thread_locks.pop(thread_id, None)
+                if self._thread_active_runs.get(thread_id) == run_id:
+                    self._thread_active_runs.pop(thread_id, None)
+                    self._thread_live_events.pop(thread_id, None)
+                    self._set_thread_status(thread_id, final_status, run_id=run_id)
+                _finish_turn(
+                    self._perf, timing, span, outcome,
+                    started_at=started_at, run_id=run_id, model=run_model_label,
+                )
 
     async def aclose(self) -> None:
         self.cancel()
@@ -2188,6 +2335,17 @@ class AraRuntime:
         if self._detached_run_tasks:
             await asyncio.gather(*self._detached_run_tasks.values(), return_exceptions=True)
             self._detached_run_tasks.clear()
+            self._detached_run_responses.clear()
+        producers = self._producer_tasks - {asyncio.current_task()}
+        for task in producers:
+            if not task.done():
+                task.cancel()
+        if producers:
+            await asyncio.gather(*producers, return_exceptions=True)
+        self._perf.close()
+        self._client_perf_runs.clear()
+        self._thread_pending_interrupts.clear()
+        self._thread_interrupt_ended_at.clear()
         for plugin in self.plugins.plugins:
             close_fn = getattr(plugin, "aclose", None)
             if callable(close_fn):
@@ -2215,6 +2373,56 @@ class AraRuntime:
                     await aexit(None, None, None)
                 except Exception:
                     pass
+
+
+_TURN_NON_PROGRESS_EVENTS = (
+    RunStartedEvent, StateSnapshotEvent, MessagesSnapshotEvent,
+    ActivitySnapshotEvent, ActivityDeltaEvent, CustomEvent,
+)
+
+_TURN_SPAN_FIELDS = {
+    "rss_mb": "process.rss_mb",
+    "peak_rss_mb": "process.peak_rss_mb",
+    "session_messages_count": "session.messages_count",
+    "session_bytes": "session.bytes",
+    "session_load_ms": "session.load_ms",
+    "session_save_ms": "session.save_ms",
+}
+
+
+def _finish_turn(
+    perf: RuntimePerf, timing: TurnTiming | None, span: Any, outcome: Outcome, *,
+    started_at: float, run_id: str, model: str,
+) -> None:
+    if outcome == "ok":
+        record_span_ok(span)
+    elif outcome == "cancelled":
+        record_span_cancelled(span)
+    elif span is not None:
+        span.set_attribute("ara.outcome", outcome)
+
+    fields: dict[str, Any] = {}
+    if timing is not None:
+        sample = perf.finish_turn(timing, outcome)
+        fields = sample.model_dump(
+            exclude={"schema_version", "ended_at", "thread_id", "run_id", "model", "agent", "outcome", "trace_id"},
+            exclude_none=True,
+        )
+        if span is not None:
+            span.set_attributes({
+                f"ara.{_TURN_SPAN_FIELDS.get(key, key)}": value for key, value in fields.items()
+            })
+        fields.update(perf_schema_version=sample.schema_version, run_id=run_id, agent=sample.agent)
+    else:
+        fields["duration_ms"] = int((time.monotonic() - started_at) * 1000)
+    if outcome == "cancelled":
+        log_event(logger, logging.INFO, "Core turn cancelled", event="turn.cancelled", model=model, outcome=outcome)
+    duration_ms = fields["duration_ms"]
+    elapsed = f"{duration_ms / 1000:.1f}s" if duration_ms >= 1000 else f"{int(duration_ms)}ms"
+    log_event(
+        logger, logging.INFO, f"Core turn finished ({outcome}, {model}, {elapsed})",
+        event="turn.finish", model=model, outcome=outcome, **fields,
+    )
 
 
 def _resolve_context_window(model: Model | None, model_ref: str) -> int | None:

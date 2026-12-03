@@ -329,3 +329,180 @@ async def test_thread_git_worktree_isolation(tmp_path: Path, monkeypatch: pytest
         assert (wt_path / "hello.txt").is_file()
 
     await runtime.aclose()
+
+
+@pytest.mark.anyio
+async def test_prep_error_then_recovery_cleans_active_thread_state(tmp_path, monkeypatch) -> None:
+    from ag_ui.core import RunAgentInput, RunErrorEvent
+
+    async def reply(messages, info):
+        yield "ok"
+
+    runtime = AraRuntime(
+        Agent(FunctionModel(stream_function=reply)), workspace_dir=tmp_path, enable_workspace=False,
+    )
+    runtime.perf.subscribe(lambda sample: None)
+    original = runtime._resolve_run_model
+
+    def fail(model_ref):
+        raise ValueError("invalid model during preparation")
+
+    request = RunAgentInput(thread_id="prep", run_id="broken", messages=[])
+    monkeypatch.setattr(runtime, "_resolve_run_model", fail)
+    events = [event async for event in runtime.stream_run(run_input=request)]
+    assert len(events) == 1 and isinstance(events[0], RunErrorEvent)
+    assert events[0].message == "invalid model during preparation"
+    assert runtime.thread_status("prep") == "error"
+    assert runtime.perf.snapshot().last_turn.outcome == "error"
+    assert not (
+        runtime._active_tokens or runtime._active_queues
+        or runtime._thread_active_runs or runtime._thread_live_events or runtime._thread_locks
+    )
+    monkeypatch.setattr(runtime, "_resolve_run_model", original)
+    runtime.start_thread_run("prep", prompt="retry")
+    await asyncio.wait_for(runtime._detached_run_tasks["prep"], timeout=5)
+    assert runtime.thread_status("prep") == "idle"
+    assert runtime.perf.snapshot().last_turn.outcome == "ok"
+    await runtime.aclose()
+
+
+@pytest.mark.anyio
+async def test_concurrent_turns_serialize_only_on_matching_threads(tmp_path, monkeypatch) -> None:
+    from ag_ui.core import RunAgentInput, TextMessageChunkEvent
+    from pydantic_ai.models.test import TestModel
+
+    from ara.core.session import AraAGUIAdapter
+    from ara.perf import current_turn
+
+    runtime = AraRuntime(
+        Agent(TestModel()), workspace_dir=tmp_path, enable_workspace=False, enable_a2ui=False,
+    )
+    runtime.perf.subscribe(lambda sample: None)
+    entered: asyncio.Queue[str] = asyncio.Queue()
+    release = {rid: asyncio.Event() for rid in ("a1", "a2", "a3", "b1")}
+    turns = {}
+
+    async def stream(adapter, **kwargs):
+        rid = adapter.run_input.run_id
+        turns[rid] = current_turn()
+        entered.put_nowait(rid)
+        await release[rid].wait()
+        yield TextMessageChunkEvent(delta=rid)
+
+    async def run(tid, rid):
+        request = RunAgentInput(thread_id=tid, run_id=rid, messages=[])
+        return [event async for event in runtime.stream_run(run_input=request)]
+
+    monkeypatch.setattr(AraAGUIAdapter, "run_stream", stream)
+    first = asyncio.create_task(run("a", "a1"))
+    other = asyncio.create_task(run("b", "b1"))
+    assert {await asyncio.wait_for(entered.get(), 5) for _ in range(2)} == {"a1", "b1"}
+    assert runtime.perf.snapshot().active_turns == 2
+    assert turns["a1"] is runtime.perf.turn_for_thread("a")
+    assert turns["b1"] is runtime.perf.turn_for_thread("b")
+
+    second = asyncio.create_task(run("a", "a2"))
+    await asyncio.sleep(0)
+    assert entered.empty()
+    release["a1"].set()
+    await first
+    third = asyncio.create_task(run("a", "a3"))
+    assert await asyncio.wait_for(entered.get(), 5) == "a2"
+    assert entered.empty()
+    release["a2"].set()
+    assert await asyncio.wait_for(entered.get(), 5) == "a3"
+    release["a3"].set()
+    release["b1"].set()
+    await asyncio.gather(second, third, other)
+    assert runtime.perf.snapshot().active_turns == 0
+    assert all(turn.closed for turn in turns.values())
+    assert {sample.run_id for sample in runtime.perf.recent()} == set(release)
+    assert next(sample for sample in runtime.perf.recent() if sample.run_id == "a2").lock_wait_ms > 0
+    assert not runtime._thread_locks
+    await runtime.aclose()
+
+
+@pytest.mark.anyio
+async def test_queued_follow_up_starts_a_new_trace_root(tmp_path) -> None:
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from ara.settings import TelemetrySettings
+    from ara.telemetry import configure_telemetry, shutdown_telemetry, start_active_span
+
+    exporter = InMemorySpanExporter()
+    configure_telemetry(
+        settings=TelemetrySettings(enabled=False, log_file=tmp_path / "ara.jsonl"),
+        span_processor=SimpleSpanProcessor(exporter),
+    )
+    async def reply(messages, info):
+        yield "ok"
+
+    runtime = AraRuntime(
+        Agent(FunctionModel(stream_function=reply)), workspace_dir=tmp_path, enable_workspace=False,
+    )
+    try:
+        runtime.enqueue_prompt("follow-up", "queued message", kind="followUp")
+        with start_active_span("launch request") as launch:
+            result = runtime.start_thread_run("follow-up", prompt="first message")
+        await asyncio.wait_for(runtime._detached_run_tasks["follow-up"], timeout=5)
+        turns = [span for span in exporter.get_finished_spans() if span.name == "ara.core.turn"]
+        first, queued = turns
+        assert first.attributes["ara.run_id"] == result["runId"]
+        assert first.parent.span_id == launch.get_span_context().span_id
+        assert queued.parent is None
+        assert queued.context.trace_id != first.context.trace_id
+    finally:
+        await runtime.aclose()
+        shutdown_telemetry()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("auth_token", [None, "private-server-token"])
+async def test_debug_perf_read_only_and_auth(tmp_path, monkeypatch, auth_token) -> None:
+    from pydantic_ai.models.test import TestModel as LocalTestModel
+
+    from ara import telemetry
+    from ara.core.plugins import PluginRegistry
+    from ara.perf_summary import PerfReport
+
+    runtime = AraRuntime(
+        Agent(LocalTestModel()), workspace_dir=tmp_path,
+        plugins=PluginRegistry(load_entry_points=False), enable_persistence=False,
+    )
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("A passive read tried to subscribe or start an HTTP span")
+
+    monkeypatch.setattr(runtime.perf, "subscribe", forbidden)
+    monkeypatch.setattr(telemetry, "perf_enabled", lambda: False)
+    monkeypatch.setattr(telemetry, "perf_metrics_enabled", lambda: False)
+    monkeypatch.setattr(telemetry._STATE, "otel_active", True)
+    monkeypatch.setattr(telemetry, "start_active_span", forbidden)
+    assert telemetry._skip_http_route(telemetry._normalize_http_route("/p/project/debug/perf"))
+
+    try:
+        async with _asgi_client(create_agui_app(runtime, auth_token=auth_token, serve_web=False)) as client:
+            headers = {"Authorization": f"Bearer {auth_token}"} if auth_token else {}
+            if auth_token:
+                for unauthorized in ({}, {"Authorization": "Bearer wrong"}):
+                    resp = await client.get("/debug/perf", headers=unauthorized)
+                    assert resp.status_code == 401
+                    assert resp.headers["WWW-Authenticate"] == "Bearer"
+            for _ in range(2):
+                resp = await client.get("/debug/perf?limit=10000", headers=headers)
+                assert resp.status_code == 200 and resp.headers["Cache-Control"] == "no-store"
+                report = PerfReport.model_validate_json(resp.content)
+                assert report.source == "runtime"
+                assert report.query.limit == 256
+                assert report.memory is not None and report.snapshot is not None
+                assert not report.snapshot.enabled and report.snapshot.active_turns == 0
+                assert report.summary.turns.count == 0
+            for query in [
+                "since=2026-12-02", "since=123456", "since=0001-01-01T00:00%2B01:00",
+                "limit=10001", "slow=-1",
+            ]:
+                assert (await client.get(f"/debug/perf?{query}", headers=headers)).status_code == 422
+    finally:
+        await runtime.aclose()

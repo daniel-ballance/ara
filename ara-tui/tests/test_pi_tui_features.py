@@ -81,7 +81,7 @@ async def test_shift_tab_cycles_effort_and_alt_up_recalls_queue(tmp_path: Path) 
         assert app.transport.reasoning_effort == "low"  # type: ignore[attr-defined]
 
         # Test Alt+Up recalls queued prompt into composer
-        app._queued_prompts.append("queued follow-up prompt")
+        app._queued_prompts.append(("queued follow-up prompt", None))
         app.query_one(Composer).set_queue_count(1)
         await pilot.press("alt+up")
         await pilot.pause()

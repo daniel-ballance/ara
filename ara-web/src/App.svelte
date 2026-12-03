@@ -7,6 +7,7 @@
   import ComposerHost from './components/ComposerHost.svelte';
   import FilesDrawer from './components/FilesDrawer.svelte';
   import Icon from './components/Icon.svelte';
+  import { recordRender, renderStart } from './lib/client-perf';
   import MessageRow from './components/MessageRow.svelte';
   import ModelDialog from './components/ModelDialog.svelte';
   import SettingsDialog from './components/SettingsDialog.svelte';
@@ -49,7 +50,12 @@
     'Show me a live A2UI status card of this workspace.',
   ];
 
-  const timelineRows = $derived.by(() => groupTimelineRows(store.items, store.isRunning));
+  const timelineRows = $derived.by(() => {
+    const start = renderStart();
+    const rows = groupTimelineRows(store.items, store.isRunning);
+    recordRender('timeline', start);
+    return rows;
+  });
   const cumulativeEdits = $derived.by((): EditIndexEntry[] => {
     const out: EditIndexEntry[] = [];
     for (const row of timelineRows) {
@@ -549,6 +555,7 @@
               role={row.item.kind}
               text={row.item.text}
               done={row.item.kind === 'assistant' ? row.item.done : true}
+              perfRunId={row.item.kind === 'assistant' ? row.item.perfRunId : undefined}
               onReusePrompt={row.item.kind === 'user' ? handleReusePrompt : undefined}
               onCopied={(msg) => store.announce(msg)}
             />
@@ -604,7 +611,7 @@
                   size={14}
                 />
               </span>
-              <span>{row.item.text}</span>
+              <span class="notice-text">{row.item.text}</span>
             </div>
           {/if}
         {/each}

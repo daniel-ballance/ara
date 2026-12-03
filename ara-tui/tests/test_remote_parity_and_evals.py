@@ -400,6 +400,7 @@ def test_eval_suite_and_phoenix_publisher_end_to_end(
 ) -> None:
     """Verify `run_eval_suite` runs isolated fixtures, scores checks, and publishes to Phoenix REST."""
     monkeypatch.setenv("ARA_CONFIG_DIR", str(tmp_path / "cfg"))
+    monkeypatch.setattr("ara.core.evals.current_trace_id", lambda: "ab" * 16)
 
     recorded_calls: list[tuple[str, str, dict[str, Any]]] = []
 
@@ -469,7 +470,7 @@ def test_eval_suite_and_phoenix_publisher_end_to_end(
                     yield DeltaToolCalls({0: DeltaToolCall(name="fake_fix", json_args='{}')})
                     return
             if "pyproject.toml" in prompt_text:
-                yield "Package is sample-pkg version 2.4.1."
+                yield "Package is sample-pkg version 2.4.1. token=unit-test-secret"
             else:
                 yield "Updated greet.py cleanly."
 
@@ -529,6 +530,28 @@ def test_eval_suite_and_phoenix_publisher_end_to_end(
             assert "/v1/datasets/ds-1/experiments" in paths
             assert "/v1/experiments/exp-1/runs" in paths
             assert "/v1/experiment_evaluations" in paths
+            assert "/v1/trace_annotations" in paths
+            for summary, result in zip(report.summaries, report.results, strict=True):
+                assert result.tool_calls == ["fake_read"]
+                assert result.tool_calls_count == 1
+                assert result.input_tokens > 0 and result.output_tokens > 0
+                assert result.total_tokens == result.input_tokens + result.output_tokens
+                assert result.active_duration_ms > 0 and result.ttft_ms is not None
+                assert result.tokens_per_sec == pytest.approx(1000 * result.output_tokens / result.active_duration_ms)
+                assert "unit-test-secret" in result.output
+                assert summary.latency_p50_ms == summary.latency_p95_ms == result.duration_ms
+                assert summary.ttft_p50_ms == summary.ttft_p95_ms == result.ttft_ms
+                assert summary.perf_cases == summary.ttft_cases == summary.rate_cases == 1
+            experiments = [body for _, path, body in recorded_calls if path.endswith("/experiments")]
+            assert all(body["metadata"]["perf"]["ttft_cases"] == 1 for body in experiments)
+            run_payloads = [body for _, path, body in recorded_calls if path.endswith("/runs")]
+            assert all(body["output"].startswith("Package is sample-pkg version 2.4.1.") for body in run_payloads)
+            assert all("unit-test-secret" not in body["output"] for body in run_payloads)
+            trace_payload, = [body for _, path, body in recorded_calls if path.endswith("/trace_annotations")]
+            for annotation in trace_payload["data"]:
+                assert annotation["name"] == "eval.overall"
+                assert annotation["metadata"]["perf"]["tool_calls_count"] == 1
+                assert annotation["metadata"]["perf"]["tokens_per_sec"] > 0
 
     asyncio.run(_run())
 

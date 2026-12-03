@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
 from ag_ui.core import ActivitySnapshotEvent, BaseEvent, CustomEvent
 from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -319,3 +320,40 @@ def test_mcp_core_plugin_isolates_broken_server_and_prefixes_multi_server_tools(
             await rt_multi.aclose()
 
     asyncio.run(_run())
+
+
+@pytest.mark.anyio
+async def test_mcp_connect_and_active_tool_span_annotations(tmp_path: Path) -> None:
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from ara.settings import TelemetrySettings
+    from ara.telemetry import configure_telemetry, shutdown_telemetry
+
+    exporter = InMemorySpanExporter()
+    configure_telemetry(
+        settings=TelemetrySettings(enabled=False, log_file=tmp_path / "ara.jsonl"),
+        span_processor=SimpleSpanProcessor(exporter),
+    )
+    workbench = build_workbench_server(WorkbenchSettings(database=":memory:"))
+    runtime = AraRuntime(
+        Agent(_single_tool_model("list_notes", {})), workspace_dir=tmp_path,
+        enable_workspace=False, enable_a2ui=False, enable_permissions=False,
+        mcp_servers=[MCPServerConfig(name="workbench", server=workbench)],
+    )
+    try:
+        for _ in range(2):
+            runtime.reset()
+            async for event in runtime.stream_run("list notes"):
+                assert event.type != "RUN_ERROR", event
+        spans = exporter.get_finished_spans()
+        connect, = [span for span in spans if span.name == "ara.mcp.connect"]
+        assert connect.attributes["ara.mcp.transport"] == "in_process"
+        tools = [span for span in spans if span.attributes.get("ara.mcp.task_mode") == "direct"]
+        assert len(tools) == 2
+        assert all(span.attributes["ara.mcp.transport"] == "in_process" for span in tools)
+        assert not any(span.name == "ara.mcp.call" for span in spans)
+    finally:
+        await runtime.aclose()
+        shutdown_telemetry()

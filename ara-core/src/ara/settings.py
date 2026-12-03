@@ -270,7 +270,8 @@ class TelemetrySettings(_AraBaseSettings):
     `ARA_OTEL_VIEWER_URL`, `ARA_OTEL_HEADERS` / `OTEL_EXPORTER_OTLP_HEADERS`,
     `ARA_OTEL_SERVICE_NAME` / `OTEL_SERVICE_NAME`, `ARA_OTEL_PROJECT_NAME` / `PHOENIX_PROJECT_NAME`,
     `ARA_OTEL_GENAI_VERSION`, `ARA_OTEL_INCLUDE_CONTENT`, `ARA_OTEL_INCLUDE_BINARY_CONTENT`,
-    `ARA_OTEL_EXPORT_LOGS`, `ARA_OTEL_EXPORT_METRICS`, `ARA_LOG_LEVEL`, `ARA_LOG_FILE`.
+    `ARA_OTEL_EXPORT_LOGS`, `ARA_OTEL_EXPORT_METRICS`, `ARA_OTEL_PERF_LOCAL`,
+    `ARA_OTEL_LOOP_LAG_INTERVAL_MS`, `ARA_OTEL_CLIENT_PERF`, `ARA_LOG_LEVEL`, `ARA_LOG_FILE`.
     TOML section: `[telemetry]`.
     """
 
@@ -307,6 +308,9 @@ class TelemetrySettings(_AraBaseSettings):
     include_binary_content: bool = False
     export_logs: bool = False
     export_metrics: bool = False
+    perf_local: bool = False
+    client_perf: bool = False
+    loop_lag_interval_ms: int = Field(default=100, ge=10, le=10_000)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = Field(
         default="INFO",
         validation_alias=AliasChoices("ARA_LOG_LEVEL", "ARA_OTEL_LOG_LEVEL", "log_level"),
@@ -315,6 +319,28 @@ class TelemetrySettings(_AraBaseSettings):
         default=None,
         validation_alias=AliasChoices("ARA_LOG_FILE", "ARA_OTEL_LOG_FILE", "log_file"),
     )
+
+    def worker_env(self, *, log_file: Path) -> dict[str, str]:
+        """Project the hub's effective telemetry settings into a worker process."""
+        enabled = self.resolved_enabled
+        return {
+            "ARA_OTEL_ENABLED": str(enabled).lower(),
+            "ARA_OTEL_ENDPOINT": self.resolved_endpoint,
+            "ARA_OTEL_VIEWER_URL": self.viewer_url or "",
+            "ARA_OTEL_HEADERS": self.headers.get_secret_value() if enabled and self.headers else "",
+            "ARA_OTEL_SERVICE_NAME": self.service_name or "",
+            "ARA_OTEL_PROJECT_NAME": self.project_name,
+            "ARA_OTEL_GENAI_VERSION": str(self.genai_version),
+            "ARA_OTEL_INCLUDE_CONTENT": str(self.include_content).lower(),
+            "ARA_OTEL_INCLUDE_BINARY_CONTENT": str(self.include_binary_content).lower(),
+            "ARA_OTEL_EXPORT_LOGS": str(self.export_logs).lower(),
+            "ARA_OTEL_EXPORT_METRICS": str(self.export_metrics).lower(),
+            "ARA_OTEL_PERF_LOCAL": str(self.perf_local).lower(),
+            "ARA_OTEL_CLIENT_PERF": str(self.client_perf).lower(),
+            "ARA_OTEL_LOOP_LAG_INTERVAL_MS": str(self.loop_lag_interval_ms),
+            "ARA_LOG_LEVEL": self.log_level,
+            "ARA_LOG_FILE": str(log_file),
+        }
 
     @field_validator("genai_version", mode="before")
     @classmethod
@@ -342,8 +368,7 @@ class TelemetrySettings(_AraBaseSettings):
     @property
     def resolved_endpoint(self) -> str:
         """Base OTLP HTTP endpoint (defaults to local Arize Phoenix `http://127.0.0.1:6006`)."""
-        raw = (self.endpoint or "http://127.0.0.1:6006").strip().rstrip("/")
-        return raw
+        return (self.endpoint or "").strip().rstrip("/") or "http://127.0.0.1:6006"
 
     @property
     def resolved_traces_endpoint(self) -> str:

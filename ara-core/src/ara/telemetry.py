@@ -24,12 +24,15 @@ from contextvars import ContextVar, Token
 from datetime import UTC, datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote
 
 from pydantic import BaseModel, Field, SecretStr
 
 from ara.settings import TelemetrySettings, get_settings
+
+if TYPE_CHECKING:
+    from ara.client_perf import ClientPerfSample
 
 _THREAD_ID_VAR: ContextVar[str | None] = ContextVar("ara_thread_id", default=None)
 
@@ -77,6 +80,61 @@ _ALLOWED_LOG_EXTRA_KEYS: frozenset[str] = frozenset(
         "server",
         "session_id",
         "tool",
+        "perf_schema_version",
+        "run_id",
+        "active_duration_ms",
+        "approval_wait_ms",
+        "lock_wait_ms",
+        "first_event_ms",
+        "ttft_ms",
+        "deferred_approval_wait_ms",
+        "loop_lag_max_ms",
+        "rss_mb",
+        "peak_rss_mb",
+        "session_messages_count",
+        "session_bytes",
+        "session_load_ms",
+        "session_save_ms",
+        "agent_load_ms",
+        "tool_calls_count",
+        "launch_ms",
+        "ready_ms",
+        "health_attempts",
+        "worker_kind",
+        "upstream_headers_ms",
+        "ttfb_ms",
+        "streaming",
+        "provider",
+        "restart",
+        "transport",
+        "task_mode",
+        "parse_ms",
+        "build_ms",
+        "browser_span_id",
+        "event_count",
+        "sse_first_event_ms",
+        "first_token_paint_ms",
+        "jank_count",
+        "jank_max_ms",
+        "markdown_count",
+        "markdown_total_us",
+        "markdown_max_us",
+        "highlight_count",
+        "highlight_total_us",
+        "highlight_max_us",
+        "timeline_count",
+        "timeline_total_us",
+        "timeline_max_us",
+        "first_visible_text_ms",
+        "queue_wait_ms",
+        "stream_elapsed_ms",
+        "events_per_s",
+        "markdown_update_count",
+        "markdown_update_total_ms",
+        "markdown_update_max_ms",
+        "action_batch_max_ms",
+        "refresh_wait_max_ms",
+        "refresh_stall_count",
     }
 )
 
@@ -85,10 +143,43 @@ _OTEL_DIAGNOSTIC_LOGGERS: tuple[str, ...] = (
     "urllib3",
 )
 
-_SESSION_RESUME_PATH_RE = re.compile(r"^/sessions/[^/]+/resume$")
-_SESSION_ID_PATH_RE = re.compile(r"^/sessions/[^/]+$")
-_ASK_USER_PATH_RE = re.compile(r"^/ask-user/[^/]+$")
-_SKIP_HTTP_PATHS: frozenset[str] = frozenset({"/health", "/events"})
+_STATIC_HTTP_PATHS = frozenset({
+    "/", "/index.html", "/health", "/events", "/ag-ui", "/commands", "/reload",
+    "/sessions", "/sessions/fork", "/threads/events", "/models", "/model",
+    "/reasoning", "/permission-mode", "/files", "/projects", "/fs/dirs", "/debug/perf", "/telemetry/client",
+})
+_DYNAMIC_HTTP_ROUTES = (
+    "/sessions/{session_id}",
+    "/sessions/{session_id}/resume",
+    "/threads/{thread_id}",
+    *(f"/threads/{{thread_id}}/{suffix}" for suffix in (
+        "events", "snapshot", "runs", "cancel", "queue", "turns", "compact", "export", "worktree",
+    )),
+    "/threads/{thread_id}/queue/{entry_id}",
+    "/ask-user/{request_id}",
+    "/projects/{project_id}",
+    "/projects/{project_id}/wake",
+)
+_HTTP_ROUTE_PATTERNS = tuple(
+    (re.compile(re.sub(r"\{[^}]+\}", "[^/]+", route)), route)
+    for route in _DYNAMIC_HTTP_ROUTES
+)
+_PROJECT_PREFIX = re.compile(r"/p/[^/]+(?=/|$)")
+_SKIP_HTTP_PATHS = frozenset({
+    "/health", "/events", "/threads/events", "/threads/{thread_id}/events", "/debug/perf", "/telemetry/client",
+})
+_HTTP_METHODS = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "CONNECT", "TRACE"})
+
+_PERF_BUCKETS = (1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 15000, 60000, 300000)
+_TURN_HISTOGRAMS = {
+    "duration_ms": "duration",
+    "active_duration_ms": "active.duration",
+    "approval_wait_ms": "approval.wait",
+    "deferred_approval_wait_ms": "deferred_approval.wait",
+    "first_event_ms": "first_event",
+    "ttft_ms": "ttft",
+    "lock_wait_ms": "lock.wait",
+}
 
 
 class LogEntry(BaseModel):
@@ -106,12 +197,12 @@ class LogEntry(BaseModel):
     fields: dict[str, Any] = Field(default_factory=dict)
 
 
-def sanitize_text(text: str, *, max_chars: int = 1000) -> str:
-    """Redact common credential/token patterns and clamp length before logging."""
+def sanitize_text(text: str, *, max_chars: int | None = 1000) -> str:
+    """Redact common credential patterns and optionally limit the resulting text."""
     cleaned = text
     for pattern, repl in _SECRET_PATTERNS:
         cleaned = pattern.sub(repl, cleaned)
-    if len(cleaned) > max_chars:
+    if max_chars is not None and len(cleaned) > max_chars:
         cleaned = cleaned[: max_chars - 1] + "…"
     return cleaned
 
@@ -164,14 +255,28 @@ def _parse_otlp_headers(raw: str | SecretStr | None) -> dict[str, str] | None:
 
 
 def _normalize_http_route(path: str) -> str:
-    """Collapse dynamic path segments so OTel server span names stay low-cardinality."""
-    if _SESSION_RESUME_PATH_RE.match(path):
-        return "/sessions/{session_id}/resume"
-    if _ASK_USER_PATH_RE.match(path):
-        return "/ask-user/{request_id}"
-    if _SESSION_ID_PATH_RE.match(path) and path != "/sessions/fork":
-        return "/sessions/{session_id}"
-    return path
+    """Match the server's finite route grammar, with at most one project prefix."""
+    prefix = ""
+    if match := _PROJECT_PREFIX.match(path):
+        prefix = "/p/{project_id}"
+        path = path[match.end():] or "/"
+    if path in _STATIC_HTTP_PATHS:
+        return prefix + path
+    if path.startswith("/assets/") or path == "/assets":
+        return prefix + "/assets/*"
+    for pattern, route in _HTTP_ROUTE_PATTERNS:
+        if pattern.fullmatch(path):
+            return prefix + route
+    return prefix + "/*"
+
+
+def _skip_http_route(route: str) -> bool:
+    return route.removeprefix("/p/{project_id}") in _SKIP_HTTP_PATHS
+
+
+def _normalize_http_method(method: str) -> str:
+    method = method.upper()
+    return method if method in _HTTP_METHODS else "_OTHER"
 
 
 class _SecureRotatingFileHandler(RotatingFileHandler):
@@ -275,6 +380,11 @@ class _TelemetryRuntimeState:
     def __init__(self) -> None:
         self.configured: bool = False
         self.otel_active: bool = False
+        self.perf_local = False
+        self.client_perf = False
+        self.span_processor: Any | None = None
+        self.loop_lag_interval_ms = 100
+        self.perf_metrics: dict[str, Any] = {}
         self.include_content: bool = False
         self.service_name: str = "ara"
         self.project_name: str = "ara"
@@ -291,6 +401,135 @@ class _TelemetryRuntimeState:
 
 
 _STATE = _TelemetryRuntimeState()
+
+
+def perf_enabled() -> bool:
+    return _STATE.otel_active or _STATE.perf_local
+
+
+def perf_metrics_enabled() -> bool:
+    return bool(_STATE.perf_metrics)
+
+
+def loop_lag_interval_ms() -> int:
+    return _STATE.loop_lag_interval_ms
+
+
+def otel_active() -> bool:
+    return _STATE.otel_active
+
+
+def client_perf_enabled() -> bool:
+    return _STATE.client_perf
+
+
+def emit_client_turn_span(sample: ClientPerfSample) -> bool:
+    processor, provider = _STATE.span_processor, _STATE.tracer_provider
+    if not _STATE.otel_active or processor is None or provider is None:
+        return False
+    now_ms = time.time() * 1000
+    end_epoch_ms = sample.request_epoch_ms + sample.duration_ms
+    if abs(now_ms - end_epoch_ms) > 300_000 or sample.request_epoch_ms > now_ms + 300_000:
+        return False
+
+    from opentelemetry.sdk.trace import ReadableSpan
+    from opentelemetry.sdk.util.instrumentation import InstrumentationScope
+    from opentelemetry.trace import SpanContext, SpanKind, Status, StatusCode, TraceFlags
+
+    start = sample.request_epoch_ms * 1_000_000
+    span = ReadableSpan(
+        name="ara.web.turn",
+        kind=SpanKind.CLIENT,
+        parent=None,
+        context=SpanContext(
+            trace_id=int(sample.trace_id, 16),
+            span_id=int(sample.browser_span_id, 16),
+            is_remote=False,
+            trace_flags=TraceFlags(TraceFlags.SAMPLED),
+        ),
+        resource=provider.resource,
+        instrumentation_scope=InstrumentationScope("ara.web.perf"),
+        start_time=start,
+        end_time=start + sample.duration_ms * 1_000_000,
+        status=Status(StatusCode.OK),
+        attributes={
+            "openinference.span.kind": "CHAIN",
+            "ara.thread_id": sample.thread_id,
+            "ara.run_id": sample.run_id,
+            "session.id": sample.thread_id,
+            "gen_ai.conversation.id": sample.thread_id,
+            **{f"ara.web.{key}": value for key, value in sample.numeric_fields().items()},
+        },
+    )
+    processor.on_end(span)
+    return True
+
+
+def content_enabled() -> bool:
+    return _STATE.include_content
+
+
+def _perf_instruments(meter: Any) -> dict[str, Any]:
+    instruments = {
+        "count": meter.create_counter("ara.turn.count", unit="{turn}"),
+        "active": meter.create_up_down_counter("ara.turn.active", unit="{turn}"),
+    }
+    names = {field: f"ara.turn.{name}" for field, name in _TURN_HISTOGRAMS.items()}
+    names["loop_lag"] = "ara.runtime.loop.lag"
+    for field, name in names.items():
+        instruments[field] = meter.create_histogram(
+            name, unit="ms", explicit_bucket_boundaries_advisory=_PERF_BUCKETS,
+        )
+    return instruments
+
+
+def record_turn_metrics(sample: Any) -> None:
+    instruments = _STATE.perf_metrics
+    if not instruments:
+        return
+    attrs = {"outcome": sample.outcome}
+    instruments["count"].add(1, attrs)
+    for field in _TURN_HISTOGRAMS:
+        value = getattr(sample, field)
+        if value is not None:
+            instruments[field].record(value, attrs)
+
+
+def record_turn_active_delta(delta: int, *, instrument: Any | None = None) -> Any | None:
+    active = instrument if instrument is not None else (
+        _STATE.perf_metrics["active"] if _STATE.perf_metrics else None
+    )
+    if active is not None:
+        active.add(delta)
+    return active
+
+
+def record_loop_lag_ms(ms: float) -> None:
+    if instruments := _STATE.perf_metrics:
+        instruments["loop_lag"].record(ms)
+
+
+@contextmanager
+def root_trace_context() -> Iterator[None]:
+    if not _STATE.otel_active:
+        yield
+        return
+    from opentelemetry.context import Context, attach, detach
+
+    token = attach(Context())
+    try:
+        yield
+    finally:
+        detach(token)
+
+
+def set_current_span_attributes(attributes: Mapping[str, Any]) -> None:
+    if _STATE.otel_active:
+        from opentelemetry.trace import get_current_span
+
+        span = get_current_span()
+        if span.is_recording():
+            span.set_attributes({key: value for key, value in attributes.items() if value is not None})
 
 
 def telemetry_status() -> dict[str, Any]:
@@ -359,9 +598,9 @@ def inject_trace_headers(headers: MutableMapping[str, str]) -> None:
     if not _STATE.otel_active:
         return
     try:
-        from opentelemetry.propagate import inject
+        from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
-        inject(headers)
+        TraceContextTextMapPropagator().inject(headers)
     except Exception:
         pass
 
@@ -371,9 +610,9 @@ def extract_trace_context(headers: Mapping[str, str]) -> Any | None:
     if not _STATE.otel_active:
         return None
     try:
-        from opentelemetry.propagate import extract
+        from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
-        return extract({k.lower(): v for k, v in headers.items()})
+        return TraceContextTextMapPropagator().extract({k.lower(): v for k, v in headers.items()})
     except Exception:
         pass
 
@@ -463,10 +702,14 @@ def log_event(
     logger.log(level, message, extra={"ara_fields": fields})
 
 
+def safe_log_name(value: str) -> str:
+    return "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in value)
+
+
 def _resolve_log_path(service_name: str, settings: TelemetrySettings) -> Path:
     if settings.log_file is not None:
         return settings.log_file.expanduser()
-    safe_svc = "".join(ch if (ch.isalnum() or ch in ("-", "_")) else "-" for ch in service_name)
+    safe_svc = safe_log_name(service_name)
     return get_settings().resolved_config_dir / "logs" / f"{safe_svc or 'ara'}.jsonl"
 
 
@@ -484,6 +727,7 @@ def configure_telemetry(
     settings: TelemetrySettings | None = None,
     span_processor: Any | None = None,
     log_record_processor: Any | None = None,
+    metric_reader: Any | None = None,
     silence_otel_stderr: bool = True,
 ) -> dict[str, Any]:
     """Bootstrap unified JSONL logging and (when enabled) OTel + Pydantic AI GenAI tracing.
@@ -529,6 +773,9 @@ def configure_telemetry(
 
     _STATE.configured = True
     _STATE.include_content = cfg.include_content
+    _STATE.perf_local = cfg.perf_local
+    _STATE.client_perf = cfg.client_perf
+    _STATE.loop_lag_interval_ms = cfg.loop_lag_interval_ms
     _STATE.service_name = resolved_service
     _STATE.project_name = cfg.project_name
     _STATE.log_file = log_path
@@ -550,123 +797,105 @@ def configure_telemetry(
             dl.propagate = False
             dl.setLevel(logging.WARNING)
 
-    if not cfg.resolved_enabled and span_processor is None and log_record_processor is None:
-        _STATE.otel_active = False
+    network = cfg.resolved_enabled
+    traces = network or span_processor is not None
+    metrics = metric_reader is not None or (network and cfg.export_metrics)
+    logs = log_record_processor is not None or (network and cfg.export_logs)
+    if not (traces or metrics or logs):
         return telemetry_status()
 
     try:
         from opentelemetry.sdk.resources import Resource
-        from opentelemetry.sdk.trace import TracerProvider
-        from opentelemetry.sdk.trace.export import BatchSpanProcessor
-        from pydantic_ai import Agent
-        from pydantic_ai.models.instrumented import InstrumentationSettings
-
-        if span_processor is None:
-            from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
-                OTLPSpanExporter,
-            )
     except ImportError:
         ara_logger.warning(
             "OpenTelemetry requested but `[telemetry]` extra is not installed (`uv sync --extra telemetry`)."
         )
-        _STATE.otel_active = False
         return telemetry_status()
 
-    resource = Resource.create(
-        {
-            "service.name": resolved_service,
-            "openinference.project.name": cfg.project_name,
-        }
-    )
+    resource = Resource.create({
+        "service.name": resolved_service,
+        "openinference.project.name": cfg.project_name,
+    })
+    headers = _parse_otlp_headers(cfg.headers) if network else None
 
-    tracer_provider = TracerProvider(resource=resource)
-    headers = _parse_otlp_headers(cfg.headers)
-
-    if span_processor is not None:
-        tracer_provider.add_span_processor(span_processor)
-    else:
-        exporter = OTLPSpanExporter(
-            endpoint=cfg.resolved_traces_endpoint,
-            headers=headers,
-            timeout=2,
-        )
-        tracer_provider.add_span_processor(
-            BatchSpanProcessor(exporter, schedule_delay_millis=1000)
-        )
-
-    _set_global_tracer_provider_if_unset(tracer_provider)
-    _STATE.tracer_provider = tracer_provider
-
-    meter_provider: Any | None = None
-    if cfg.export_metrics and span_processor is None:
+    if metrics:
+        reader_owned = metric_reader is None
         try:
-            from opentelemetry import metrics
-            from opentelemetry.exporter.otlp.proto.http.metric_exporter import (
-                OTLPMetricExporter,
-            )
             from opentelemetry.sdk.metrics import MeterProvider
-            from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
 
-            reader = PeriodicExportingMetricReader(
-                OTLPMetricExporter(
-                    endpoint=cfg.resolved_metrics_endpoint,
-                    headers=headers,
-                    timeout=2,
+            if reader_owned:
+                from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
+                from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
+
+                metric_reader = PeriodicExportingMetricReader(
+                    OTLPMetricExporter(endpoint=cfg.resolved_metrics_endpoint, headers=headers, timeout=2)
+                )
+            _STATE.meter_provider = MeterProvider(resource=resource, metric_readers=[metric_reader])
+            _STATE.perf_metrics = _perf_instruments(_STATE.meter_provider.get_meter("ara.core.perf"))
+        except Exception as exc:
+            if _STATE.meter_provider is not None:
+                _shutdown_failed_provider(_STATE.meter_provider)
+            elif reader_owned:
+                _shutdown_failed_provider(metric_reader)
+            _STATE.meter_provider = None
+            ara_logger.warning("Could not initialize OTel metrics: %s", type(exc).__name__)
+
+    if traces:
+        try:
+            from opentelemetry.sdk.trace import TracerProvider
+            from pydantic_ai import Agent
+            from pydantic_ai.models.instrumented import InstrumentationSettings
+
+            _STATE.tracer_provider = tracer_provider = TracerProvider(resource=resource)
+            if span_processor is None:
+                from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+                from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+                span_processor = BatchSpanProcessor(
+                    OTLPSpanExporter(endpoint=cfg.resolved_traces_endpoint, headers=headers, timeout=2),
+                    schedule_delay_millis=1000,
+                )
+            tracer_provider.add_span_processor(span_processor)
+            Agent.instrument_all(
+                InstrumentationSettings(
+                    tracer_provider=tracer_provider,
+                    meter_provider=_STATE.meter_provider,
+                    include_content=cfg.include_content,
+                    include_binary_content=cfg.include_binary_content,
+                    version=cfg.genai_version,
+                    use_aggregated_usage_attribute_names=True,
                 )
             )
-            meter_provider = MeterProvider(resource=resource, metric_readers=[reader])
-            if isinstance(metrics.get_meter_provider(), metrics.ProxyMeterProvider):
-                metrics.set_meter_provider(meter_provider)
-            _STATE.meter_provider = meter_provider
+            _set_global_tracer_provider_if_unset(tracer_provider)
+            _STATE.span_processor = span_processor
+            _STATE.otel_active = True
         except Exception as exc:
-            ara_logger.warning("Could not initialize OTel metrics exporter: %s", type(exc).__name__)
+            _shutdown_failed_provider(_STATE.tracer_provider)
+            _STATE.tracer_provider = None
+            ara_logger.warning("Could not initialize OTel traces: %s", type(exc).__name__)
 
-    if (cfg.export_logs or log_record_processor is not None):
+    if logs:
         try:
             from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
-            from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
 
-            logger_provider = LoggerProvider(resource=resource)
-            if log_record_processor is not None:
-                logger_provider.add_log_record_processor(log_record_processor)
-            else:
-                from opentelemetry.exporter.otlp.proto.http._log_exporter import (
-                    OTLPLogExporter,
-                )
+            _STATE.logger_provider = logger_provider = LoggerProvider(resource=resource)
+            if log_record_processor is None:
+                from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+                from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
 
-                logger_provider.add_log_record_processor(
-                    BatchLogRecordProcessor(
-                        OTLPLogExporter(
-                            endpoint=cfg.resolved_logs_endpoint,
-                            headers=headers,
-                            timeout=2,
-                        )
-                    )
+                log_record_processor = BatchLogRecordProcessor(
+                    OTLPLogExporter(endpoint=cfg.resolved_logs_endpoint, headers=headers, timeout=2)
                 )
-            otel_handler = LoggingHandler(
-                level=getattr(logging, cfg.log_level, logging.INFO),
-                logger_provider=logger_provider,
-            )
+            logger_provider.add_log_record_processor(log_record_processor)
+            otel_handler = LoggingHandler(level=ara_logger.level, logger_provider=logger_provider)
             otel_handler.addFilter(sanitizing_filter)
             ara_logger.addHandler(otel_handler)
-            _STATE.logger_provider = logger_provider
             _STATE.otel_log_handler = otel_handler
         except Exception as exc:
-            ara_logger.warning("Could not initialize OTel log exporter: %s", type(exc).__name__)
+            _shutdown_failed_provider(_STATE.logger_provider)
+            _STATE.logger_provider = None
+            ara_logger.warning("Could not initialize OTel logs: %s", type(exc).__name__)
 
-    # Wire Pydantic AI's native OTel GenAI Semantic Conventions uniformly for all Agents.
-    Agent.instrument_all(
-        InstrumentationSettings(
-            tracer_provider=tracer_provider,
-            meter_provider=meter_provider,
-            include_content=cfg.include_content,
-            include_binary_content=cfg.include_binary_content,
-            version=cfg.genai_version,
-            use_aggregated_usage_attribute_names=True,
-        )
-    )
-
-    _STATE.otel_active = True
     log_event(
         ara_logger,
         logging.DEBUG,
@@ -677,9 +906,17 @@ def configure_telemetry(
     return telemetry_status()
 
 
+def _shutdown_failed_provider(provider: Any | None) -> None:
+    if provider is not None:
+        try:
+            provider.shutdown()
+        except Exception:
+            pass
+
+
 def flush_telemetry(*, timeout_ms: int = 1500) -> None:
     """Force-flush active OTel providers without shutting them down."""
-    if not _STATE.otel_active:
+    if not _STATE.configured:
         return
     deadline = time.monotonic() + (timeout_ms / 1000.0)
     for provider in (_STATE.tracer_provider, _STATE.logger_provider, _STATE.meter_provider):
@@ -757,10 +994,16 @@ def shutdown_telemetry(*, timeout_ms: int = 2000) -> None:
     _STATE.configured = False
     _STATE.otel_active = False
     _STATE.include_content = False
+    _STATE.perf_local = False
+    _STATE.client_perf = False
+    _STATE.span_processor = None
+    _STATE.loop_lag_interval_ms = 100
+    _STATE.perf_metrics.clear()
     _STATE.tracer_provider = None
     _STATE.logger_provider = None
     _STATE.meter_provider = None
     _STATE.file_handler = None
+    _STATE.log_file = None
     _STATE.otel_log_handler = None
     _STATE.log_filter = None
 
@@ -810,13 +1053,16 @@ class OTelASGIMiddleware:
         self.app = app
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-        raw_path = str(scope.get("path") or "/")
-        if scope.get("type") != "http" or not _STATE.otel_active or raw_path in _SKIP_HTTP_PATHS:
+        if scope.get("type") != "http" or not _STATE.otel_active:
             await self.app(scope, receive, send)
             return
 
-        method = str(scope.get("method") or "GET").upper()
-        route_label = _normalize_http_route(raw_path)
+        route_label = _normalize_http_route(str(scope.get("path") or "/"))
+        if _skip_http_route(route_label):
+            await self.app(scope, receive, send)
+            return
+
+        method = _normalize_http_method(str(scope.get("method") or "GET"))
         raw_headers = scope.get("headers") or ()
         headers = {
             k.decode("latin-1").lower(): v.decode("latin-1")
@@ -829,6 +1075,7 @@ class OTelASGIMiddleware:
         disconnected = False
         response_completed = False
         errored = False
+        cancelled = False
 
         async def _receive_wrapper() -> dict[str, Any]:
             nonlocal disconnected
@@ -860,6 +1107,7 @@ class OTelASGIMiddleware:
             try:
                 await self.app(scope, _receive_wrapper, _send_wrapper)
             except asyncio.CancelledError:
+                cancelled = True
                 record_span_cancelled(span)
                 raise
             except Exception as exc:
@@ -869,14 +1117,14 @@ class OTelASGIMiddleware:
             finally:
                 if span is not None:
                     client_aborted = disconnected and not response_completed
-                    if client_aborted:
+                    if client_aborted and not cancelled:
                         record_span_cancelled(span)
                     if status_code is not None:
                         span.set_attribute("http.response.status_code", status_code)
-                        if status_code >= 500:
+                        if status_code >= 500 and not (cancelled or client_aborted):
                             errored = True
                             record_span_error(span, f"HTTP {status_code}", error_type="HTTP5xx")
-                    if not errored and not client_aborted:
+                    if not (errored or client_aborted or cancelled):
                         record_span_ok(span)
 
 
@@ -900,6 +1148,58 @@ def _iter_lines_reverse(path: Path, *, chunk_size: int = 16384) -> Iterator[str]
             yield carry.decode("utf-8", errors="replace")
 
 
+def discover_log_files(
+    *,
+    log_dir: Path | None = None,
+    log_file: Path | None = None,
+    include_rotated: bool = False,
+) -> list[Path]:
+    """Find configured, active, and per-service log files without duplicate paths."""
+    files: dict[Path, None] = {}
+
+    def add(path: Path) -> None:
+        try:
+            if path.is_file():
+                files[path.resolve()] = None
+        except (OSError, RuntimeError):
+            # Rotation or a broken symlink can race with discovery.
+            pass
+
+    def add_with_backups(path: Path) -> None:
+        add(path)
+        if include_rotated:
+            for sibling in path.parent.glob("*.[0-9]*"):
+                base, _, suffix = sibling.name.rpartition(".")
+                if base == path.name and suffix.isascii() and suffix.isdecimal():
+                    add(sibling)
+
+    def add_dir(directory: Path) -> None:
+        if not directory.is_dir():
+            return
+        for path in sorted(directory.glob("*.jsonl")):
+            add(path)
+        if include_rotated:
+            for path in sorted(directory.glob("*.jsonl.[0-9]*")):
+                suffix = path.suffix[1:]
+                if suffix.isascii() and suffix.isdecimal():
+                    add(path)
+
+    if log_file is not None:
+        add_with_backups(log_file.expanduser())
+    else:
+        settings = get_settings()
+        if settings.telemetry.log_file is not None:
+            cfg_log = settings.telemetry.log_file.expanduser()
+            add_with_backups(cfg_log)
+            add_dir(cfg_log.parent)
+        if _STATE.log_file is not None:
+            add_with_backups(_STATE.log_file)
+            add_dir(_STATE.log_file.parent)
+        target_dir = log_dir or (settings.resolved_config_dir / "logs")
+        add_dir(target_dir)
+    return list(files)
+
+
 def read_recent_logs(
     *,
     log_dir: Path | None = None,
@@ -909,31 +1209,7 @@ def read_recent_logs(
     trace_id: str | None = None,
 ) -> list[LogEntry]:
     """Read and merge the most recent unified JSONL log entries across configured log files."""
-    files: list[Path] = []
-    if log_file is not None:
-        if log_file.is_file():
-            files = [log_file]
-    else:
-        seen_paths: set[Path] = set()
-        configured_file = get_settings().telemetry.log_file
-        if configured_file is not None:
-            resolved_cfg = configured_file.expanduser()
-            if resolved_cfg.is_file():
-                files.append(resolved_cfg)
-                seen_paths.add(resolved_cfg.resolve())
-        if _STATE.log_file is not None and _STATE.log_file.is_file():
-            resolved_active = _STATE.log_file.resolve()
-            if resolved_active not in seen_paths:
-                files.append(_STATE.log_file)
-                seen_paths.add(resolved_active)
-        target_dir = log_dir or (get_settings().resolved_config_dir / "logs")
-        if target_dir.is_dir():
-            for p in sorted(target_dir.glob("*.jsonl")):
-                rp = p.resolve()
-                if rp not in seen_paths:
-                    files.append(p)
-                    seen_paths.add(rp)
-
+    files = discover_log_files(log_dir=log_dir, log_file=log_file)
     if not files:
         return []
 

@@ -1,5 +1,6 @@
 import {
   UnauthorizedError,
+  ThreadRunRequestError,
   addProject,
   browseDirectories,
   cancelThreadRun,
@@ -30,6 +31,7 @@ import {
   switchModel,
   type AGUIRequestOptions,
 } from '../agui';
+import * as clientPerf from '../client-perf';
 import { formatEffortLabel, formatPermissionMode, formatPrettyModel } from '../format';
 import type {
   AGUIEvent,
@@ -60,6 +62,9 @@ export type { PresetChoice, ThemeChoice };
 
 export const SCRATCH_PROJECT_ID = 'scratch';
 const DEFAULT_PROJECT_ID = 'default';
+const JOURNAL_BOOKKEEPING = new Set([
+  'ara.user.submitted', 'ara.thread.status', 'ara.queue.updated', 'ara.steer.delivered',
+]);
 
 const TOKEN_STORAGE_KEY = 'ara.web.authToken';
 const THEME_STORAGE_KEY = 'ara.web.theme';
@@ -173,6 +178,7 @@ export class WorkbenchStore {
   // Per-thread store registry
   private threadMap = new Map<string, ThreadStore>();
   private projectInternal = new Map<string, ProjectState>();
+  private pendingRunStarts = new Map<string, boolean>();
   private fallbackRunAborts = new Map<string, AbortController>();
   private toastTimer: number | null = null;
   private toastSeq = 0;
@@ -573,7 +579,9 @@ export class WorkbenchStore {
   }
 
   setAuthToken(token: string) {
-    this.authToken = token.trim();
+    const next = token.trim();
+    if (this.authToken !== next) clientPerf.resetQueueForAuthChange();
+    this.authToken = next;
     try {
       if (this.authToken) sessionStorage.setItem(TOKEN_STORAGE_KEY, this.authToken);
       else sessionStorage.removeItem(TOKEN_STORAGE_KEY);
@@ -614,6 +622,7 @@ export class WorkbenchStore {
   // ── Lifecycle: bootstrap, project connections, multiplexed SSE ────────
 
   async connect(): Promise<boolean> {
+    clientPerf.configure();
     this.applyThemeAttribute();
     this.connectionError = null;
     try {
@@ -776,7 +785,8 @@ export class WorkbenchStore {
             controller.signal,
           )) {
             backoffMs = 800;
-            if (typeof ev.seq === 'number' && ev.seq > st.lastSeq) {
+            if (typeof ev.seq === 'number') {
+              if (ev.seq <= st.lastSeq) continue;
               st.lastSeq = ev.seq;
             }
             this.handleProjectEvent(projectId, ev);
@@ -814,6 +824,15 @@ export class WorkbenchStore {
           : null;
     if (!tid) return;
 
+    if (this.fallbackRunAborts.has(threadKey(projectId, tid))) return;
+    if (ev.runId) {
+      if (this.pendingRunStarts.has(ev.runId)) this.pendingRunStarts.set(ev.runId, true);
+      // Journal bookkeeping shares run IDs but is not part of the AG-UI turn stream.
+      if (type !== 'CUSTOM' || !JOURNAL_BOOKKEEPING.has(String(ev.name))) {
+        clientPerf.recordFirstEvent(ev.runId);
+      }
+    }
+
     const isActive = projectId === this.activeProjectId && tid === this.activeThreadId;
     const thread = this.ensureThread(projectId, tid);
     thread.applyEvent(ev, {
@@ -828,12 +847,14 @@ export class WorkbenchStore {
     }
 
     if (type === 'RUN_FINISHED' || type === 'RUN_ERROR') {
+      if (ev.runId) clientPerf.finishRun(ev.runId);
       void this.refreshSessionsForProject(projectId);
       if (isActive) this.versionCounter++;
     }
   }
 
   disconnect() {
+    clientPerf.resetQueueForAuthChange();
     for (const st of this.projectInternal.values()) {
       st.streamAbort?.abort();
       st.streamAbort = null;
@@ -978,6 +999,7 @@ export class WorkbenchStore {
     }
     this.activeProjectId = projectId;
     this.activeThreadId = threadId;
+    clientPerf.setForeground(this.reqOptsFor(projectId).baseUrl ?? '', threadId);
     const thread = this.ensureThread(projectId, threadId);
     thread.unread = false;
     this.syncThreadUnread(projectId, threadId, false);
@@ -998,6 +1020,7 @@ export class WorkbenchStore {
     const newId = makeId('thread');
     this.activeProjectId = projectId;
     this.activeThreadId = newId;
+    clientPerf.setForeground(this.reqOptsFor(projectId).baseUrl ?? '', newId);
     const ts = this.ensureThread(projectId, newId);
     ts.hydrated = true;
     this.pushLocationHash(projectId, newId);
@@ -1382,75 +1405,157 @@ export class WorkbenchStore {
       return;
     }
 
-    const msgId = thread.appendUserPrompt(text);
+    const messageId = thread.appendUserPrompt(text);
+    await this.dispatchThreadRun(projectId, thread, opts, { prompt: text, messageId, queueMode });
+  }
+
+  private async dispatchThreadRun(
+    projectId: string,
+    thread: ThreadStore,
+    opts: AGUIRequestOptions,
+    payload: {
+      prompt?: string;
+      messageId?: string;
+      queueMode?: 'steer' | 'followUp';
+      resume?: InterruptDecision[];
+    },
+  ): Promise<void> {
+    const pendingInterrupts = thread.pendingInterrupts;
+    if (payload.resume) thread.pendingInterrupts = [];
     thread.isRunning = true;
     thread.status = 'running';
     thread.runStartedAtMs = Date.now();
     this.syncThreadStatus(projectId, thread.id, 'running');
     this.versionCounter++;
-
-    // Ensure multiplexed journal stream is running for this project before firing detached run.
     this.startMultiplexedStream(projectId);
+
+    const runId = clientPerf.newRunId();
+    const health = this.projectHealth[projectId];
+    const upload = health?.clientPerfVersion === 1;
+    const trace = upload || health?.turnTraceContext ? clientPerf.generateTraceContext() : null;
+    const traceparent = health?.turnTraceContext ? trace?.traceparent : undefined;
+    const baseUrl = opts.baseUrl ?? '';
+    this.pendingRunStarts.set(runId, false);
+    clientPerf.setForeground(baseUrl, thread.id);
+    clientPerf.beginRun(runId, thread.id, baseUrl, opts.token ?? null, upload, trace);
 
     try {
       const started = await startThreadRun(opts, thread.id, {
-        prompt: text,
-        messageId: msgId,
+        ...payload,
+        runId,
+        traceparent,
         model: thread.modelLabel ?? undefined,
         reasoningEffort: thread.reasoningEffort,
         permissionMode: thread.permissionMode ?? undefined,
-        queueMode,
       });
-      if (started.runId) thread.activeRunId = started.runId;
-    } catch (err) {
-      if (err instanceof UnauthorizedError) {
-        this.authRequired = true;
-        thread.isRunning = false;
-        thread.status = 'idle';
-        this.syncThreadStatus(projectId, thread.id, 'idle');
+      if (!this.pendingRunStarts.get(runId) && thread.isRunning && started.runId) {
+        thread.activeRunId = started.runId;
+      }
+      if (started.queued) {
+        clientPerf.cancelRun(runId);
+        if (started.entry && !thread.queue.some((q) => q.id === started.entry!.id)) {
+          thread.queue = [...thread.queue, started.entry];
+        }
         return;
       }
-      // Graceful fallback for older servers without `/threads/{id}/runs`
-      await this.runFallbackDirectStream(projectId, thread, { promptId: msgId });
+      if (started.runId !== runId) {
+        clientPerf.cancelRun(runId);
+      }
+    } catch (err) {
+      if (err instanceof ThreadRunRequestError && (err.status === 404 || err.status === 405)) {
+        const accepted = await this.runFallbackDirectStream(projectId, thread, opts, {
+          runId, traceparent, resume: payload.resume,
+        });
+        if (!accepted && payload.resume) this.settleThreadDispatch(projectId, thread, pendingInterrupts);
+        return;
+      }
+
+      // A transport/response failure may happen after the server committed the run.
+      const snapshot = await fetchThreadSnapshot(opts, thread.id).catch(() => null);
+      if (this.pendingRunStarts.get(runId) || snapshot?.activeRunId === runId) {
+        if (snapshot?.activeRunId === runId && !this.pendingRunStarts.get(runId)) {
+          thread.activeRunId = runId;
+        }
+        return;
+      }
+
+      clientPerf.cancelRun(runId);
+      if (snapshot?.activeRunId) {
+        thread.activeRunId = snapshot.activeRunId;
+        thread.isRunning = true;
+        thread.status = 'running';
+        this.syncThreadStatus(projectId, thread.id, 'running');
+      } else {
+        this.settleThreadDispatch(projectId, thread, pendingInterrupts);
+      }
+      this.pushRunError(thread, err);
+    } finally {
+      this.pendingRunStarts.delete(runId);
     }
+  }
+
+  private settleThreadDispatch(
+    projectId: string, thread: ThreadStore, pendingInterrupts = thread.pendingInterrupts,
+  ): void {
+    thread.settle();
+    thread.activeRunId = null;
+    thread.isRunning = false;
+    thread.runStartedAtMs = null;
+    thread.pendingInterrupts = pendingInterrupts;
+    thread.status = pendingInterrupts.length ? 'needs_approval' : 'idle';
+    this.syncThreadStatus(projectId, thread.id, thread.status);
+  }
+
+  private pushRunError(thread: ThreadStore, error: unknown): void {
+    if (error instanceof UnauthorizedError) this.authRequired = true;
+    thread.items.push({
+      kind: 'notice',
+      id: makeId('notice'),
+      text: error instanceof Error ? error.message : String(error),
+      level: 'error',
+    });
   }
 
   private async runFallbackDirectStream(
     projectId: string,
     thread: ThreadStore,
-    opts?: { promptId?: string; resume?: InterruptDecision[] },
-  ) {
+    opts: AGUIRequestOptions,
+    run: { runId: string; traceparent?: string; resume?: InterruptDecision[] },
+  ): Promise<boolean> {
     const key = threadKey(projectId, thread.id);
     const controller = new AbortController();
     this.fallbackRunAborts.set(key, controller);
+    let terminal = false;
+    let accepted = false;
     try {
-      for await (const ev of streamAguiRun(this.reqOptsFor(projectId), {
+      for await (const ev of streamAguiRun(opts, {
+        ...run,
         threadId: thread.id,
-        runId: makeId('run'),
         messages: thread.wireMessages,
-        resume: opts?.resume,
         signal: controller.signal,
       })) {
-        thread.applyEvent(ev, {
+        accepted = true;
+        clientPerf.recordFirstEvent(run.runId);
+        thread.applyEvent({ ...ev, runId: run.runId }, {
           isActive: projectId === this.activeProjectId && thread.id === this.activeThreadId,
         });
         this.syncThreadStatus(projectId, thread.id, thread.status);
+        if (ev.type === 'RUN_FINISHED' || ev.type === 'RUN_ERROR') {
+          terminal = true;
+          clientPerf.finishRun(run.runId);
+        }
       }
     } catch (err) {
-      if (!controller.signal.aborted) {
-        thread.items.push({
-          kind: 'notice',
-          id: makeId('notice'),
-          text: err instanceof Error ? err.message : String(err),
-          level: 'error',
-        });
-      }
+      if (!controller.signal.aborted) this.pushRunError(thread, err);
     } finally {
       this.fallbackRunAborts.delete(key);
-      thread.settle();
-      this.syncThreadStatus(projectId, thread.id, thread.status);
+      if (!terminal) {
+        clientPerf.cancelRun(run.runId);
+        this.settleThreadDispatch(projectId, thread);
+      }
       void this.refreshSessionsForProject(projectId);
     }
+    return accepted;
   }
 
   async editQueueItem(entryId: string, text: string, kind?: 'steer' | 'followUp') {
@@ -1506,27 +1611,7 @@ export class WorkbenchStore {
     const projectId = this.activeProjectId;
     const thread = this.activeThread;
     if (thread.isRunning) return;
-    thread.pendingInterrupts = [];
-    thread.isRunning = true;
-    thread.status = 'running';
-    thread.runStartedAtMs = Date.now();
-    this.syncThreadStatus(projectId, thread.id, 'running');
-    this.versionCounter++;
-
-    try {
-      await startThreadRun(this.reqOptsFor(projectId), thread.id, {
-        resume: decisions,
-        model: thread.modelLabel ?? undefined,
-        reasoningEffort: thread.reasoningEffort,
-        permissionMode: thread.permissionMode ?? undefined,
-      });
-    } catch (err) {
-      if (err instanceof UnauthorizedError) {
-        this.authRequired = true;
-        return;
-      }
-      await this.runFallbackDirectStream(projectId, thread, { resume: decisions });
-    }
+    await this.dispatchThreadRun(projectId, thread, this.reqOptsFor(projectId), { resume: decisions });
   }
 
   async submitAskUser(

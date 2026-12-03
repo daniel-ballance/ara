@@ -1,5 +1,6 @@
 import type {
   AGUIEvent,
+  ClientPerfBatch,
   DirectoryListing,
   HealthResponse,
   InterruptDecision,
@@ -22,6 +23,12 @@ export class UnauthorizedError extends Error {
   constructor(message = 'Authentication required') {
     super(message);
     this.name = 'UnauthorizedError';
+  }
+}
+
+export class ThreadRunRequestError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
   }
 }
 
@@ -229,6 +236,8 @@ export async function startThreadRun(
   threadId: string,
   payload: {
     prompt?: string;
+    runId?: string;
+    traceparent?: string;
     messageId?: string;
     model?: string;
     reasoningEffort?: ReasoningEffort | null;
@@ -245,6 +254,7 @@ export async function startThreadRun(
   entry?: QueuedPrompt;
 }> {
   const body: Record<string, unknown> = {};
+  if (payload.runId) body.runId = payload.runId;
   if (payload.prompt !== undefined) body.prompt = payload.prompt;
   if (payload.messageId) body.messageId = payload.messageId;
   if (payload.model) body.model = payload.model;
@@ -273,12 +283,13 @@ export async function startThreadRun(
       headers: buildHeaders(opts.token, {
         'Content-Type': 'application/json',
         Accept: 'application/json',
+        ...(payload.traceparent ? { traceparent: payload.traceparent } : {}),
       }),
       body: JSON.stringify(body),
     },
   );
   if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
-  if (!resp.ok) throw new Error(await readErrorDetail(resp));
+  if (!resp.ok) throw new ThreadRunRequestError(resp.status, await readErrorDetail(resp));
   return (await resp.json()) as {
     threadId: string;
     runId?: string;
@@ -287,6 +298,21 @@ export async function startThreadRun(
     queued?: boolean;
     entry?: QueuedPrompt;
   };
+}
+
+export async function postClientPerf(
+  baseUrl: string,
+  token: string | null,
+  batch: ClientPerfBatch,
+): Promise<void> {
+  await fetch(buildUrl(baseUrl, '/telemetry/client'), {
+    method: 'POST',
+    keepalive: true,
+    redirect: 'error',
+    credentials: 'omit',
+    headers: buildHeaders(token, { 'Content-Type': 'application/json' }),
+    body: JSON.stringify(batch),
+  });
 }
 
 export async function cancelThreadRun(opts: AGUIRequestOptions, threadId: string): Promise<void> {
@@ -723,6 +749,7 @@ export async function* streamAguiRun(
   params: {
     threadId: string;
     runId: string;
+    traceparent?: string;
     messages: WireMessage[];
     resume?: InterruptDecision[];
     signal?: AbortSignal;
@@ -759,6 +786,7 @@ export async function* streamAguiRun(
     headers: buildHeaders(opts.token, {
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
+      ...(params.traceparent ? { traceparent: params.traceparent } : {}),
     }),
     body: JSON.stringify(payload),
     signal: params.signal,

@@ -653,7 +653,9 @@ def run_evals(
         table.add_column("Model", style="magenta")
         table.add_column("Pass", justify="right")
         table.add_column("Score", justify="right")
-        table.add_column("P50", justify="right", style="dim")
+        table.add_column("Latency P50 / P95", justify="right")
+        table.add_column("TTFT P50 / P95", justify="right")
+        table.add_column("Mean tok/s", justify="right")
         table.add_column("Errors", justify="right")
 
         from rich.text import Text
@@ -672,10 +674,30 @@ def run_evals(
                 Text(s.model),
                 pass_cell,
                 score_cell,
-                f"{s.latency_p50_ms}ms",
+                f"{s.latency_p50_ms} / {_perf_value(s.latency_p95_ms)} ms",
+                f"{_perf_value(s.ttft_p50_ms)} / {_perf_value(s.ttft_p95_ms)} ms (n={s.ttft_cases})",
+                f"{_perf_value(s.avg_tokens_per_sec)} (n={s.rate_cases})",
                 f"[{err_style}]{s.errors}[/{err_style}]",
             )
         console.print(table)
+
+        if report.results:
+            cases_table = Table(
+                "Case", "Agent / Model", "Wall ms", "Active ms", "TTFT ms", "First event ms",
+                "Lag ms", "In / Out / Total tokens", "Tok/s", "Tools", title="Eval Case Performance",
+            )
+            for result in report.results:
+                cases_table.add_row(
+                    Text(result.case_id), Text(f"{result.agent} / {result.model}"),
+                    str(result.duration_ms), _perf_value(result.active_duration_ms),
+                    _perf_value(result.ttft_ms), _perf_value(result.first_event_ms),
+                    _perf_value(result.loop_lag_max_ms),
+                    " / ".join(_perf_value(value) for value in (
+                        result.input_tokens, result.output_tokens, result.total_tokens,
+                    )),
+                    _perf_value(result.tokens_per_sec), _perf_value(result.tool_calls_count),
+                )
+            console.print(cases_table)
 
         if report.phoenix_dataset_id and not report.phoenix_error:
             console.print(
@@ -693,6 +715,157 @@ def run_evals(
 
     if any(not r.passed for r in report.results) or (should_publish and bool(report.phoenix_error)):
         raise typer.Exit(code=1)
+
+
+def _perf_value(value: float | int | None) -> str:
+    if value is None:
+        return "—"
+    return str(value) if isinstance(value, int) else f"{value:.1f}"
+
+
+@app.command("perf")
+def show_perf(
+    limit: Annotated[int, typer.Option(help="Maximum number of turns and of worker spawns.")] = 50,
+    since: Annotated[str | None, typer.Option(help="Relative window or offset-aware ISO timestamp.")] = None,
+    model: Annotated[str | None, typer.Option(help="Filter turns by model.")] = None,
+    agent: Annotated[str | None, typer.Option(help="Filter turns by agent.")] = None,
+    service: Annotated[str | None, typer.Option(help="Filter by service.")] = None,
+    slow: Annotated[int, typer.Option(help="Number of slow turns to display.")] = 5,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit the full report as JSON.")] = False,
+    url: Annotated[str | None, typer.Option(help="Read from a running server or project base URL.")] = None,
+    token: Annotated[str | None, typer.Option(help="Bearer token for a live server.")] = None,
+) -> None:
+    """Inspect recent turn performance from local logs or a running Ara server."""
+    import re
+    from datetime import UTC, datetime, timedelta
+
+    from ara.perf_summary import PerfQuery, PerfReport, build_trace_url, http_base_url, read_log_perf
+
+    try:
+        relative = re.fullmatch(r"([0-9]+)([smhd])", since or "")
+        if relative:
+            count, unit = relative.groups()
+            seconds = int(count) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
+            since = (datetime.now(UTC) - timedelta(seconds=seconds)).isoformat()
+        query = PerfQuery(
+            limit=limit, since=since, model=model, agent=agent, service=service, slow=slow,
+        )
+        base = http_base_url(url) if url is not None else None
+    except (ValueError, OverflowError):
+        typer.echo("Invalid performance options. Check --help for accepted values.", err=True)
+        raise typer.Exit(code=2) from None
+
+    if base is None:
+        report = read_log_perf(query)
+    else:
+        from ara.providers._http import managed_async_http_client
+        from ara.settings import get_settings
+
+        async def fetch() -> PerfReport:
+            bearer = token
+            if bearer is None and (configured_token := get_settings().tui.token) is not None:
+                bearer = configured_token.get_secret_value()
+            headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
+            async with asyncio.timeout(10.0), managed_async_http_client(timeout=10.0) as client:
+                response = await client.get(
+                    f"{base}/debug/perf", headers=headers, params=query.params(), follow_redirects=False,
+                )
+                if not 200 <= response.status_code < 300:
+                    typer.echo(f"Performance request failed (HTTP {response.status_code}).", err=True)
+                    raise typer.Exit(code=1)
+                result = PerfReport.model_validate_json(response.content)
+                if result.source != "runtime":
+                    raise ValueError("Unexpected report source")
+                return result
+
+        try:
+            report = asyncio.run(fetch())
+        except typer.Exit:
+            raise
+        except Exception:
+            typer.echo("Could not read a performance report from the server.", err=True)
+            raise typer.Exit(code=1) from None
+
+    if json_output:
+        typer.echo(report.model_dump_json(indent=2))
+        return
+
+    from rich.panel import Panel
+    from rich.style import Style
+    from rich.text import Text
+
+    window = report.query
+    overview = [
+        f"Source: {report.source}",
+        f"Window: newest {window.limit} · Since: {window.since.isoformat() if window.since else '—'}",
+        *(f"{name.title()}: {value}" for name in ("service", "agent", "model")
+          if (value := getattr(window, name)) is not None),
+    ]
+    if report.files_scanned is not None:
+        oldest = report.oldest_ts.isoformat() if report.oldest_ts else "—"
+        overview.append(f"Files scanned: {report.files_scanned} · Oldest observed: {oldest}")
+    if report.snapshot is not None:
+        enabled = "enabled" if report.snapshot.enabled else "disabled"
+        overview.append(f"Collection: {enabled} · Active turns: {report.snapshot.active_turns}")
+    if report.memory is not None:
+        overview.append(
+            f"RSS: {_perf_value(report.memory.rss_mb)} MiB · Peak: {_perf_value(report.memory.peak_rss_mb)} MiB"
+        )
+    turns = report.summary.turns
+    overview.append(f"Turns: {turns.count} · Legacy: {turns.legacy_count}")
+    overview.append("Outcomes: " + ", ".join(f"{name} {n}" for name, n in turns.outcomes.items()))
+    console.print(Panel(Text("\n".join(overview)), title="Ara Performance"))
+
+    def print_metrics(title: str, metrics) -> None:
+        table = Table("Metric", "n", "P50", "P95", "Max", "Mean", title=title)
+        for name, metric in metrics.items():
+            table.add_row(
+                Text(name), str(metric.n), *(_perf_value(v) for v in (metric.p50, metric.p95, metric.max, metric.mean)),
+            )
+        console.print(table)
+
+    print_metrics("Turn Metrics", turns.metrics)
+    if report.summary.by_target:
+        targets = Table("Service", "Agent", "Model", "Turns", "Duration P95 ms", "TTFT P95 ms", title="Targets")
+        for target in report.summary.by_target:
+            duration = target.metrics.get("duration_ms")
+            ttft = target.metrics.get("ttft_ms")
+            targets.add_row(
+                Text(target.service), Text(target.agent if target.agent is not None else "—"),
+                Text(target.model if target.model is not None else "—"), str(target.count),
+                _perf_value(duration.p95 if duration else None), _perf_value(ttft.p95 if ttft else None),
+            )
+        console.print(targets)
+    if report.summary.slowest:
+        slowest = Table("Duration ms", "Service / Agent / Model", "Thread", "Run", "Trace", title="Slowest Turns")
+        for turn in report.summary.slowest:
+            link = Text("—")
+            if turn.trace_url:
+                prefix, separator, _ = turn.trace_url.rpartition("/redirects/traces/")
+                if separator and build_trace_url(prefix, turn.trace_id) == turn.trace_url:
+                    link = Text("Open trace", style=Style(link=turn.trace_url))
+            slowest.add_row(
+                _perf_value(turn.duration_ms), Text(f"{turn.service} / {turn.agent or '—'} / {turn.model or '—'}"),
+                Text(turn.thread_id or "—"), Text(turn.run_id or "—"), link,
+            )
+        console.print(slowest)
+    if (spawns := report.summary.worker_spawns) is not None:
+        console.print(Text(
+            f"Worker spawns: {spawns.count} · "
+            + ", ".join(f"{name} {n}" for counts in (spawns.outcomes, spawns.worker_kinds) for name, n in counts.items())
+        ))
+        print_metrics("Worker Spawn Metrics", {
+            "duration_ms": spawns.duration_ms, "launch_ms": spawns.launch_ms,
+            "ready_ms": spawns.ready_ms, "health_attempts": spawns.health_attempts,
+        })
+    if report.workers is not None:
+        workers = Table("Project", "Status", "Active Turns", "Measured Turns", title="Workers")
+        for worker in report.workers:
+            workers.add_row(
+                Text(worker.project_id), worker.status, _perf_value(worker.active_turns),
+                _perf_value(worker.turns.count if worker.turns is not None else None),
+            )
+        console.print(workers)
 
 
 @app.command("logs")

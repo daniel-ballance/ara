@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import tempfile
 from collections.abc import AsyncIterator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -48,6 +49,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RequestUsage
 
+from ara.perf import measure_startup, measure_step
 from ara.providers._common import (
     extract_instructions,
     extract_latest_tool_returns,
@@ -57,6 +59,8 @@ from ara.providers._common import (
 from ara.providers._mcp_bridge import FastMCPToolBridge
 from ara.providers.google_ai.auth import PROVIDER_NAME, subprocess_env
 from ara.providers.google_ai.provider import GoogleAIProvider
+
+logger = logging.getLogger(__name__)
 
 # Suggested Antigravity / Gemini model slugs shown as offline fallback.
 DEFAULT_MODELS: tuple[str, ...] = (
@@ -360,6 +364,7 @@ class _AntigravityACPSession:
         self._stack: AsyncExitStack | None = None
         self._sandbox_dir: tempfile.TemporaryDirectory[str] | None = None
         self._conn: Any = None
+        self._has_connected = False
         self._acp_session_id: str | None = None
         self._thinking_config_id: str | None = None
         self._client: _AraACPClient | None = None
@@ -466,133 +471,144 @@ class _AntigravityACPSession:
             self.bridge.sync_tools(model_request_parameters.function_tools)
             return False
 
-        await self.reset()
-        self.registered_tool_names = {td.name for td in model_request_parameters.function_tools}
-        self.registered_tool_properties = {
-            td.name: set((td.parameters_json_schema or {}).get("properties", {}).keys())
-            for td in model_request_parameters.function_tools
-        }
-        self.allow_native_web_search = any(
-            isinstance(t, WebSearchTool) for t in model_request_parameters.native_tools
-        )
-        self.bridge.sync_tools(model_request_parameters.function_tools)
-        await self.bridge.start()
+        restart = self._has_connected
+        with measure_startup(
+            "provider.cold_start", logger,
+            attributes={"ara.provider": PROVIDER_NAME, "ara.provider.restart": restart},
+            provider=PROVIDER_NAME, restart=restart,
+        ) as span:
+            await self.reset()
+            self.registered_tool_names = {td.name for td in model_request_parameters.function_tools}
+            self.registered_tool_properties = {
+                td.name: set((td.parameters_json_schema or {}).get("properties", {}).keys())
+                for td in model_request_parameters.function_tools
+            }
+            self.allow_native_web_search = any(
+                isinstance(t, WebSearchTool) for t in model_request_parameters.native_tools
+            )
+            self.bridge.sync_tools(model_request_parameters.function_tools)
+            with measure_step(span, "bridge_start", attribute="ara.bridge.start_ms"):
+                await self.bridge.start()
 
-        binary = self._provider.binary
-        stack = AsyncExitStack()
-        client = _AraACPClient(session=self)
-        # Keep `agy acp` in an empty scratch cwd whenever Ara bridges workspace tools
-        # so Antigravity's built-in file reader cannot silently bypass `FastMCPToolBridge`.
-        sandbox_dir: tempfile.TemporaryDirectory[str] | None = None
-        if self.registered_tool_names:
-            sandbox_dir = tempfile.TemporaryDirectory(prefix="ara-acp-cwd-")
-            acp_cwd = sandbox_dir.name
-        else:
-            acp_cwd = str(Path.cwd())
-        try:
-            conn, _proc = await stack.enter_async_context(
-                acp.spawn_agent_process(
-                    client,
-                    str(binary.path),
-                    *_acp_command_args(self._provider),
-                    env=subprocess_env(),
-                    cwd=acp_cwd,
-                )
-            )
-            await conn.initialize(
-                protocol_version=acp.PROTOCOL_VERSION,
-                client_capabilities=schema.ClientCapabilities(),
-                client_info=schema.Implementation(name="ara", version="0.1.0"),
-            )
-            mcp_server = schema.HttpMcpServer(
-                type="http",
-                name=self.bridge.server_name,
-                url=self.bridge.url,
-                headers=[
-                    schema.HttpHeader(name=k, value=v)
-                    for k, v in self.bridge.headers.items()
-                ],
-            )
-            effective_instructions = instructions
+            binary = self._provider.binary
+            stack = AsyncExitStack()
+            client = _AraACPClient(session=self)
+            # Keep `agy acp` in an empty scratch cwd whenever Ara bridges workspace tools
+            # so Antigravity's built-in file reader cannot silently bypass `FastMCPToolBridge`.
+            sandbox_dir: tempfile.TemporaryDirectory[str] | None = None
             if self.registered_tool_names:
-                server = self.bridge.server_name
-                mcp_names = ", ".join(
-                    f"mcp_{server}_{name}" for name in sorted(self.registered_tool_names)
-                )
-                code_mode_hint = (
-                    f" Inside `mcp_{server}_run_code`, call the async helper functions "
-                    "documented in its description (such as `await read_file(...)`, "
-                    "`await write_file(...)`, `await edit_file(...)`, `await shell(...)`) "
-                    "instead of Python `open()` or `pathlib`."
-                    if "run_code" in self.registered_tool_names
-                    else ""
-                )
-                directive = (
-                    f"\n\nIMPORTANT: Exclusively use Ara's bridged MCP tools ({mcp_names}) "
-                    "for ALL file, search, and shell operations. NEVER call built-in "
-                    "host/IDE tools (`read_file`, `write_file`, `edit_file`, `run_command`, "
-                    "etc.) — they run in an empty blocked sandbox and cannot access the "
-                    f"project workspace.{code_mode_hint}"
-                )
-                effective_instructions = (
-                    f"{instructions}{directive}" if instructions else directive.strip()
-                )
-            sys_prompt = (
-                schema.SystemPrompt(
-                    mode="override",
-                    content=[schema.TextContentBlock(type="text", text=effective_instructions)],
-                )
-                if effective_instructions
-                else None
-            )
-            session_resp = await conn.new_session(
-                cwd=acp_cwd,
-                mcp_servers=[mcp_server],
-                system_prompt=sys_prompt,
-            )
-            model_cfg_id, _ = _extract_model_options(session_resp.config_options)
-            # SHIM(agy-acp): Probe candidate ACP config IDs for thinking/reasoning control.
-            # Remove when: `agy acp` documents a single stable thinking config_id.
-            self._thinking_config_id = next(
-                (
-                    str(getattr(opt, "id", None) or getattr(opt, "config_id", ""))
-                    for opt in (session_resp.config_options or ())
-                    if (getattr(opt, "id", None) or getattr(opt, "config_id", None))
-                    in ("thinking", "thought_level", "reasoning_effort", "effort")
-                ),
-                None,
-            )
-            if model_cfg_id is not None:
-                try:
-                    await conn.set_config_option(
-                        config_id=model_cfg_id,
-                        session_id=session_resp.session_id,
-                        value=self._model_name,
+                sandbox_dir = tempfile.TemporaryDirectory(prefix="ara-acp-cwd-")
+                acp_cwd = sandbox_dir.name
+            else:
+                acp_cwd = str(Path.cwd())
+            try:
+                with measure_step(span, "process_spawn"):
+                    conn, _proc = await stack.enter_async_context(
+                        acp.spawn_agent_process(
+                            client,
+                            str(binary.path),
+                            *_acp_command_args(self._provider),
+                            env=subprocess_env(),
+                            cwd=acp_cwd,
+                        )
                     )
-                except Exception:
-                    # Leave Antigravity on its default if it rejects an alias; surface on prompt if needed.
-                    pass
-        except Exception as exc:
-            await stack.aclose()
-            if sandbox_dir is not None:
-                sandbox_dir.cleanup()
-            await self.bridge.stop()
-            raise UserError(
-                f"Failed to start Google Antigravity ACP ({binary.path}): {exc}\n"
-                "If not signed in, run `uv run ara login google-ai` or `/login google-ai`."
-            ) from exc
+                with measure_step(span, "initialize"):
+                    await conn.initialize(
+                        protocol_version=acp.PROTOCOL_VERSION,
+                        client_capabilities=schema.ClientCapabilities(),
+                        client_info=schema.Implementation(name="ara", version="0.1.0"),
+                    )
+                mcp_server = schema.HttpMcpServer(
+                    type="http",
+                    name=self.bridge.server_name,
+                    url=self.bridge.url,
+                    headers=[
+                        schema.HttpHeader(name=k, value=v)
+                        for k, v in self.bridge.headers.items()
+                    ],
+                )
+                effective_instructions = instructions
+                if self.registered_tool_names:
+                    server = self.bridge.server_name
+                    mcp_names = ", ".join(
+                        f"mcp_{server}_{name}" for name in sorted(self.registered_tool_names)
+                    )
+                    code_mode_hint = (
+                        f" Inside `mcp_{server}_run_code`, call the async helper functions "
+                        "documented in its description (such as `await read_file(...)`, "
+                        "`await write_file(...)`, `await edit_file(...)`, `await shell(...)`) "
+                        "instead of Python `open()` or `pathlib`."
+                        if "run_code" in self.registered_tool_names
+                        else ""
+                    )
+                    directive = (
+                        f"\n\nIMPORTANT: Exclusively use Ara's bridged MCP tools ({mcp_names}) "
+                        "for ALL file, search, and shell operations. NEVER call built-in "
+                        "host/IDE tools (`read_file`, `write_file`, `edit_file`, `run_command`, "
+                        "etc.) — they run in an empty blocked sandbox and cannot access the "
+                        f"project workspace.{code_mode_hint}"
+                    )
+                    effective_instructions = (
+                        f"{instructions}{directive}" if instructions else directive.strip()
+                    )
+                sys_prompt = (
+                    schema.SystemPrompt(
+                        mode="override",
+                        content=[schema.TextContentBlock(type="text", text=effective_instructions)],
+                    )
+                    if effective_instructions
+                    else None
+                )
+                with measure_step(span, "new_session"):
+                    session_resp = await conn.new_session(
+                        cwd=acp_cwd,
+                        mcp_servers=[mcp_server],
+                        system_prompt=sys_prompt,
+                    )
+                model_cfg_id, _ = _extract_model_options(session_resp.config_options)
+                # SHIM(agy-acp): Probe candidate ACP config IDs for thinking/reasoning control.
+                # Remove when: `agy acp` documents a single stable thinking config_id.
+                self._thinking_config_id = next(
+                    (
+                        str(getattr(opt, "id", None) or getattr(opt, "config_id", ""))
+                        for opt in (session_resp.config_options or ())
+                        if (getattr(opt, "id", None) or getattr(opt, "config_id", None))
+                        in ("thinking", "thought_level", "reasoning_effort", "effort")
+                    ),
+                    None,
+                )
+                if model_cfg_id is not None:
+                    try:
+                        await conn.set_config_option(
+                            config_id=model_cfg_id,
+                            session_id=session_resp.session_id,
+                            value=self._model_name,
+                        )
+                    except Exception:
+                        # Leave Antigravity on its default if it rejects an alias; surface on prompt if needed.
+                        pass
+            except Exception as exc:
+                await stack.aclose()
+                if sandbox_dir is not None:
+                    sandbox_dir.cleanup()
+                await self.bridge.stop()
+                raise UserError(
+                    f"Failed to start Google Antigravity ACP ({binary.path}): {exc}\n"
+                    "If not signed in, run `uv run ara login google-ai` or `/login google-ai`."
+                ) from exc
 
-        self._stack = stack
-        self._sandbox_dir = sandbox_dir
-        self._conn = conn
-        self._acp_session_id = session_resp.session_id
-        self._client = client
-        self._instructions = instructions
-        self._effective_instructions = effective_instructions
-        self._conversation_id = next(
-            (m.conversation_id for m in reversed(messages) if m.conversation_id), None
-        )
-        return True
+            self._stack = stack
+            self._sandbox_dir = sandbox_dir
+            self._conn = conn
+            self._acp_session_id = session_resp.session_id
+            self._client = client
+            self._instructions = instructions
+            self._effective_instructions = effective_instructions
+            self._conversation_id = next(
+                (m.conversation_id for m in reversed(messages) if m.conversation_id), None
+            )
+            self._has_connected = True
+            return True
 
     async def start_or_resume_step(
         self,

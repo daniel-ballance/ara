@@ -14,6 +14,8 @@ from __future__ import annotations
 import difflib
 import json
 import re
+import time
+from collections.abc import Callable
 from typing import Any
 
 from pydantic_core import from_json
@@ -22,6 +24,7 @@ from rich.markup import escape
 from rich.syntax import Syntax
 from rich.text import Text
 from textual.app import ComposeResult
+from textual.await_complete import AwaitComplete
 from textual.containers import Horizontal, Vertical
 from textual.events import Click
 from textual.widgets import Markdown, Static
@@ -78,15 +81,54 @@ class UserPromptBlock(Vertical):
         yield Markdown(self._item.text, classes="user-markdown")
 
 
+class _MeasuredMarkdown(Markdown):
+    def __init__(
+        self, markdown: str, *, on_start: Callable[[], None],
+        on_complete: Callable[[Markdown, float, bool, bool], None],
+    ) -> None:
+        super().__init__(markdown, classes="assistant-markdown")
+        self._on_update_start = on_start
+        self._on_update_complete = on_complete
+
+    def append(self, markdown: str) -> AwaitComplete:
+        started = time.monotonic()
+        return self._measure(super().append(markdown), started, bool(markdown.strip()))
+
+    def update(self, markdown: str) -> AwaitComplete:
+        started = time.monotonic()
+        return self._measure(super().update(markdown), started, bool(markdown.strip()))
+
+    def _measure(self, inner: AwaitComplete, started: float, nonempty: bool) -> AwaitComplete:
+        self._on_update_start()
+
+        async def timed() -> None:
+            completed = False
+            try:
+                await inner
+                completed = True
+            finally:
+                self._on_update_complete(self, (time.monotonic() - started) * 1000, nonempty, completed)
+
+        return AwaitComplete(timed())
+
+
 class AssistantMarkdownBlock(Vertical):
     """Streaming assistant markdown block backed directly by Textual's `MarkdownStream`."""
 
     DEFAULT_CLASSES = "block assistant-block"
 
-    def __init__(self, item: AssistantMessageItem, *, widget_id: str | None = None) -> None:
+    def __init__(
+        self, item: AssistantMessageItem, *, widget_id: str | None = None,
+        on_update_start: Callable[[], None] | None = None,
+        on_update_complete: Callable[[Markdown, float, bool, bool], None] | None = None,
+    ) -> None:
         super().__init__(id=widget_id)
         self._item = item
-        self._markdown = Markdown(item.text, classes="assistant-markdown")
+        self._markdown = (
+            _MeasuredMarkdown(item.text, on_start=on_update_start, on_complete=on_update_complete)
+            if on_update_start is not None and on_update_complete is not None
+            else Markdown(item.text, classes="assistant-markdown")
+        )
         self._stream: MarkdownStream | None = None
 
     def compose(self) -> ComposeResult:

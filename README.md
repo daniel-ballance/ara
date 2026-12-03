@@ -109,17 +109,18 @@ uv run ara sessions show <id>                        # inspect session metadata 
 uv run ara sessions fork <id> [--title "..."]        # branch a session into a new ID
 uv run ara sessions delete <id>                      # delete a saved session
 uv run ara logs [-n 30] [--level ERROR] [--trace id] # merged correlated JSONL logs
+uv run ara perf [--since 24h] [--url ...] [--json]   # summarize turn latency, TTFT, loop lag & spawns
 uv run ara eval -a py -m chatgpt:gpt-6.2-sol --phoenix  # run coding evals & publish to Phoenix
 uv run ara list                                      # list YAML agent specs in ara-core/src/ara/agents/
 uv run ara providers [--models]                      # show provider status & live catalogs
 uv run ara login <chatgpt|x|claude|google-ai>        # sign in to a subscription provider
 ```
 
-In-TUI slash commands include `/model`, `/resume`, `/fork`, `/sessions`, `/mcp`, `/trace`, `/logs`, `/mode`, `/theme`, `/tools`, `/thinking`, `/plugins`, `/reload`, `/copy`, `/clear`, and live `/` + `@file` autocomplete.
+In-TUI slash commands include `/model`, `/resume`, `/fork`, `/sessions`, `/mcp`, `/trace`, `/logs`, `/perf`, `/mode`, `/theme`, `/tools`, `/thinking`, `/plugins`, `/reload`, `/copy`, `/clear`, and live `/` + `@file` autocomplete.
 
-## Unified Logging, OpenTelemetry GenAI & Arize Phoenix
+## Unified Logging, OpenTelemetry GenAI, Performance & Arize Phoenix
 
-Ara writes trace-correlated `0600` rotating JSONL logs across `ara-core`, `ara-tui`, and `ara-cli` under `~/.config/ara/logs/` (inspectable via `ara logs` or `/logs`) with pre-fan-out secret redaction.
+Ara writes trace-correlated `0600` rotating JSONL logs across `ara-core`, `ara-tui`, and `ara-cli` under `~/.config/ara/logs/` (inspectable via `ara logs` or `/logs`) with pre-fan-out secret redaction. For deep runtime, browser, TUI, and offline benchmark performance workflows (`ara perf`, `/perf`, `GET /debug/perf`, `ARA_OTEL_PERF_LOCAL`, `ARA_OTEL_CLIENT_PERF`, and `benchmarks/run.py`), see [docs/performance.md](docs/performance.md).
 
 To enable OpenTelemetry + GenAI Semantic Conventions (`version=6`) with a local [Arize Phoenix](https://phoenix.arize.com/) instance:
 
@@ -169,6 +170,9 @@ Managed via `pydantic-settings` with precedence `env > .env > ./.ara.toml > ~/.c
 | `ARA_OTEL_PROJECT_NAME` | `ara` | Phoenix `openinference.project.name` (`PHOENIX_PROJECT_NAME`) |
 | `ARA_OTEL_INCLUDE_CONTENT` | `false` | Opt-in prompt/completion/I-O capture on OTel GenAI spans |
 | `ARA_OTEL_GENAI_VERSION` | `6` | Pydantic AI OTel GenAI semantic convention version (`5` or `6`) |
+| `ARA_OTEL_PERF_LOCAL` | `false` | Collect local runtime/TUI timing, loop-lag & RSS metrics into JSONL + `/debug/perf` without OTel |
+| `ARA_OTEL_LOOP_LAG_INTERVAL_MS` | `100` | Sampling interval (ms) for active-turn asyncio event-loop lag monitoring |
+| `ARA_OTEL_CLIENT_PERF` | `false` | Enable `POST /telemetry/client` browser beacons and `ara.web.turn` root spans in Phoenix |
 | `ARA_LOG_LEVEL` / `ARA_LOG_FILE` | `INFO` / `~/.config/ara/logs/<svc>.jsonl` | Unified JSONL logging level and optional path override |
 | `ARA_TRUST_PROJECT_MCP` | `false` | Auto-connect project `.mcp.json` servers without `/mcp trust` |
 | `ARA_CHATGPT_CODEX_HOME` / `CODEX_HOME` | `~/.codex` | Codex CLI credential directory fallback for `chatgpt:` |

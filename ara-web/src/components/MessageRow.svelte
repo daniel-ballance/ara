@@ -6,11 +6,12 @@
     role: 'user' | 'assistant';
     text: string;
     done?: boolean;
+    perfRunId?: string;
     onReusePrompt?: (text: string) => void;
     onCopied?: (msg: string) => void;
   }
 
-  let { role, text, done = true, onReusePrompt, onCopied }: Props = $props();
+  let { role, text, done = true, perfRunId, onReusePrompt, onCopied }: Props = $props();
 
   let copied = $state(false);
 
@@ -73,7 +74,7 @@
     <span class="visually-hidden">Ara</span>
     <div
       class="markdown-body chat-markdown"
-      use:safeMarkdown={{ text, done, onCopied }}
+      use:safeMarkdown={{ text, done, onCopied, perfRunId }}
     ></div>
     {#if done && text.trim()}
       <div class="msg-actions msg-actions-assistant">

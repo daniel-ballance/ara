@@ -408,8 +408,13 @@ def test_review_regressions_redaction_otlp_logs_cli_markup_rollover_and_env_coer
     monkeypatch.setenv("ARA_CONFIG_DIR", str(tmp_path / "cfg"))
     monkeypatch.setenv("ARA_LOG_FILE", str(custom_log))
 
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+    from ara.telemetry import record_loop_lag_ms
+
     span_exp = InMemorySpanExporter()
     log_exp = InMemoryLogRecordExporter()
+    metric_reader = InMemoryMetricReader()
     ara_logger = logging.getLogger("ara")
     orig_propagate = ara_logger.propagate
 
@@ -423,8 +428,10 @@ def test_review_regressions_redaction_otlp_logs_cli_markup_rollover_and_env_coer
         ),
         span_processor=SimpleSpanProcessor(span_exp),
         log_record_processor=SimpleLogRecordProcessor(log_exp),
+        metric_reader=metric_reader,
     )
     try:
+        record_loop_lag_ms(3)
         log_event(
             logging.getLogger("ara.core.test"),
             logging.ERROR,
@@ -455,6 +462,8 @@ def test_review_regressions_redaction_otlp_logs_cli_markup_rollover_and_env_coer
         # Verify error span suppressed prompt text under include_content=False
         err_sp = next(s for s in span_exp.get_finished_spans() if s.name == "err.span")
         assert "SECRET_PROMPT_999" not in str(err_sp.status.description)
+        assert matching[0].resource is err_sp.resource
+        assert metric_reader.get_metrics_data().resource_metrics[0].resource is err_sp.resource
     finally:
         shutdown_telemetry()
 
@@ -590,3 +599,212 @@ def test_fastmcp_tool_bridge_suppresses_internal_loopback_spans(
         ), f"Unexpected FastMCP bridge spans leaked: {names}"
     finally:
         shutdown_telemetry()
+
+
+@pytest.mark.parametrize(("path", "expected"), [
+    ("/", "/"),
+    ("/index.html", "/index.html"),
+    ("/sessions/fork", "/sessions/fork"),
+    ("/sessions/this-id/resume", "/sessions/{session_id}/resume"),
+    ("/sessions/this-id", "/sessions/{session_id}"),
+    ("/threads/events", "/threads/events"),
+    ("/threads/a/events", "/threads/{thread_id}/events"),
+    ("/threads/a/queue/b", "/threads/{thread_id}/queue/{entry_id}"),
+    ("/threads/a/snapshot", "/threads/{thread_id}/snapshot"),
+    ("/threads/a/worktree", "/threads/{thread_id}/worktree"),
+    ("/p/d/ask-user/private", "/p/{project_id}/ask-user/{request_id}"),
+    ("/p/d/p/n/health", "/p/{project_id}/*"),
+    ("/p/d/other/private", "/p/{project_id}/*"),
+    ("/projects/a/wake", "/projects/{project_id}/wake"),
+    ("/assets/hash/style.css", "/assets/*"),
+    ("/some/path/with/private/data", "/*"),
+])
+def test_http_route_grammar(path, expected) -> None:
+    from ara.telemetry import _normalize_http_route
+
+    assert _normalize_http_route(path) == expected
+
+
+@pytest.mark.anyio
+async def test_passive_routes_and_asgi_cancellation(tmp_path) -> None:
+    from ara.telemetry import OTelASGIMiddleware
+
+    exporter = InMemorySpanExporter()
+    configure_telemetry(
+        settings=TelemetrySettings(enabled=False, log_file=tmp_path / "ara.jsonl"),
+        span_processor=SimpleSpanProcessor(exporter),
+    )
+
+    async def app(scope, receive, send):
+        if scope["path"] == "/ag-ui":
+            raise asyncio.CancelledError
+
+    try:
+        middleware = OTelASGIMiddleware(app)
+        for route in ("/health", "/events", "/threads/events", "/threads/thread/events"):
+            await middleware({"type": "http", "path": route}, None, None)
+            await middleware({"type": "http", "path": f"/p/project{route}"}, None, None)
+        assert not exporter.get_finished_spans()
+        with pytest.raises(asyncio.CancelledError):
+            await middleware({"type": "http", "path": "/ag-ui", "method": "secret"}, None, None)
+        span, = exporter.get_finished_spans()
+        assert span.name == "HTTP _OTHER /ag-ui"
+        assert span.attributes["ara.outcome"] == "cancelled"
+        assert span.status.status_code == StatusCode.UNSET
+    finally:
+        shutdown_telemetry()
+
+
+@pytest.mark.anyio
+async def test_metric_reader_only_and_reconfiguration(tmp_path, monkeypatch) -> None:
+    import builtins
+
+    from opentelemetry import metrics
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+    from ara import telemetry
+    from ara.perf import RuntimePerf
+
+    original_import = builtins.__import__
+
+    def no_otlp_import(name, *args, **kwargs):
+        if name.startswith("opentelemetry.exporter.otlp"):
+            pytest.fail(f"unexpected network exporter import {name}")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_otlp_import)
+    cfg = TelemetrySettings(enabled=False, export_logs=True, export_metrics=True, log_file=tmp_path / "ara.jsonl")
+    global_meter = metrics.get_meter_provider()
+    reader = InMemoryMetricReader()
+    telemetry.configure_telemetry(settings=cfg, metric_reader=reader)
+    try:
+        assert not telemetry.otel_active()
+        runtime = RuntimePerf()
+        turn = runtime.start_turn("private-thread", "private-run", "private-agent", "private-model")
+        turn.mark_first_event()
+        turn.mark_first_token()
+        telemetry.record_loop_lag_ms(3)
+        runtime.finish_turn(turn, "ok")
+        assert metrics.get_meter_provider() is global_meter
+        data = reader.get_metrics_data()
+        scope, = data.resource_metrics[0].scope_metrics
+        assert scope.scope.name == "ara.core.perf"
+        by_name = {metric.name: metric for metric in scope.metrics}
+        assert by_name.keys() == {
+            "ara.turn.count", "ara.turn.active", "ara.turn.duration", "ara.turn.active.duration",
+            "ara.turn.approval.wait", "ara.turn.first_event", "ara.turn.ttft",
+            "ara.turn.lock.wait", "ara.runtime.loop.lag",
+        }
+        count = by_name["ara.turn.count"]
+        assert count.unit == "{turn}"
+        assert count.data.data_points[0].value == 1
+        assert count.data.data_points[0].attributes == {"outcome": "ok"}
+        assert by_name["ara.turn.active"].data.data_points[0].value == 0
+        assert by_name["ara.turn.active"].data.data_points[0].attributes == {}
+        histogram = by_name["ara.turn.duration"]
+        assert histogram.unit == "ms"
+        assert histogram.data.data_points[0].explicit_bounds == (
+            1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 15000, 60000, 300000,
+        )
+        assert histogram.data.data_points[0].count == 1
+        assert histogram.data.data_points[0].attributes == {"outcome": "ok"}
+        assert by_name["ara.runtime.loop.lag"].data.data_points[0].attributes == {}
+        assert "private-" not in repr(data)
+
+        replacement = InMemoryMetricReader()
+        exporter = InMemorySpanExporter()
+        configure_telemetry(settings=cfg, metric_reader=replacement, span_processor=SimpleSpanProcessor(exporter))
+        assert replacement.get_metrics_data() is None
+        with telemetry.start_active_span("test"):
+            other = runtime.start_turn("another", "run", "agent", "model")
+            runtime.finish_turn(other, "error")
+        new_metrics = replacement.get_metrics_data().resource_metrics[0]
+        assert exporter.get_finished_spans()[0].resource is new_metrics.resource
+        assert new_metrics.scope_metrics[0].metrics[0].data.data_points[0].attributes != {"outcome": "ok"}
+        runtime.close()
+    finally:
+        shutdown_telemetry()
+    assert not telemetry.perf_metrics_enabled()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_local_perf_avoids_sdk_imports_and_disabled_turns_avoid_sampling(tmp_path, monkeypatch, enabled) -> None:
+    import builtins
+
+    from ara import perf
+
+    original_import = builtins.__import__
+
+    def no_sdk_import(name, *args, **kwargs):
+        if name.startswith("opentelemetry.sdk"):
+            pytest.fail(f"unexpected SDK import {name}")
+        return original_import(name, *args, **kwargs)
+
+    memory_calls = []
+
+    def memory():
+        memory_calls.append(True)
+        return 42_000_000, 43_000_000
+
+    monkeypatch.setattr(builtins, "__import__", no_sdk_import)
+    monkeypatch.setattr(perf, "read_process_memory", memory)
+    if not enabled:
+        def unexpected_timer(*args):
+            pytest.fail("disabled instrumentation scheduled a timer")
+        monkeypatch.setattr(perf.LoopLagSampler, "start", unexpected_timer)
+    cfg = TelemetrySettings(enabled=False, perf_local=enabled, log_file=tmp_path / "ara.jsonl")
+    configure_telemetry(settings=cfg)
+    runtime = AraRuntime(Agent(_tool_and_reply_model()), workspace_dir=tmp_path, enable_workspace=False)
+
+    @runtime._agent.tool_plain
+    def echo_tool(val: str) -> str:
+        return val
+
+    try:
+        async for _ in runtime.stream_run("secret-prompt-that-must-not-be-logged"):
+            pass
+        turn_finish, = [entry for entry in read_recent_logs(log_file=cfg.log_file) if entry.fields.get("event") == "turn.finish"]
+        assert turn_finish.fields["outcome"] == "ok"
+        assert "secret-prompt-that-must-not-be-logged" not in cfg.log_file.read_text()
+        assert "SECRET_MARKER_XYZ_999" not in cfg.log_file.read_text()
+        if enabled:
+            assert memory_calls == [True]
+            assert turn_finish.fields["rss_mb"] == 42
+            assert turn_finish.fields["perf_schema_version"] == 1
+            assert turn_finish.fields["tool_calls_count"] == 1
+            sample = runtime.perf.snapshot().last_turn
+            assert sample.duration_ms == turn_finish.fields["duration_ms"]
+            assert sample.ttft_ms == turn_finish.fields["ttft_ms"]
+        else:
+            assert "perf_schema_version" not in turn_finish.fields
+            assert not memory_calls
+            assert not runtime.perf.recent()
+    finally:
+        await runtime.aclose()
+        shutdown_telemetry()
+
+
+def test_cli_help_boots_with_heavy_imports_blocked(tmp_path) -> None:
+    import subprocess
+    import sys
+
+    script = """
+import importlib.abc
+import sys
+
+class NoHeavyImports(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        roots = {"opentelemetry", "pydantic_ai", "starlette", "uvicorn", "httpx2",
+                 "fastmcp", "claude_agent_sdk", "acp", "textual"}
+        if fullname.split(".")[0] in roots:
+            raise AssertionError(f"unexpected CLI startup import {fullname}")
+
+sys.meta_path.insert(0, NoHeavyImports())
+sys.argv = ["ara", "--help"]
+from ara.cli import app
+app()
+"""
+    result = subprocess.run([sys.executable, "-c", script], cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "Usage" in result.stdout
