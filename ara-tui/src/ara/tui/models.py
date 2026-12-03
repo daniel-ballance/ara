@@ -46,6 +46,7 @@ __all__ = [
     "UpdateItemAction",
     "UsageTotals",
     "UsageUpdatedAction",
+    "UserAttachmentSummary",
     "UserPromptItem",
 ]
 
@@ -61,12 +62,22 @@ class UsageTotals(BaseModel):
     last_input_tokens: int = 0
 
 
+class UserAttachmentSummary(BaseModel):
+    """Display metadata for one attached screenshot or file on a user turn."""
+
+    kind: Literal["image", "text", "document", "audio", "video"] = "document"
+    name: str
+    mime_type: str = "application/octet-stream"
+    size_bytes: int | None = None
+
+
 class UserPromptItem(BaseModel):
     """One user prompt rendered in the transcript."""
 
     kind: Literal["user"] = "user"
     id: str
     text: str
+    attachments: list[UserAttachmentSummary] = Field(default_factory=list)
 
 
 class ReasoningItem(BaseModel):

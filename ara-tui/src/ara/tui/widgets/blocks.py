@@ -106,7 +106,17 @@ class UserPromptBlock(Vertical):
         self._item = item
 
     def compose(self) -> ComposeResult:
-        yield Markdown(self._item.text, classes="user-markdown")
+        if self._item.attachments:
+            from ara.core.attachments import format_byte_size
+
+            badges: list[str] = []
+            for att in self._item.attachments:
+                icon = "🖼" if att.kind == "image" else "📎"
+                size_part = f" ({format_byte_size(att.size_bytes)})" if att.size_bytes else ""
+                badges.append(f"[bold][$accent]{icon}[/] {escape(att.name)}[dim]{escape(size_part)}[/dim]")
+            yield Static("  ·  ".join(badges), classes="user-attachments")
+        if self._item.text.strip():
+            yield Markdown(self._item.text, classes="user-markdown")
 
 
 class _MeasuredMarkdown(Markdown):

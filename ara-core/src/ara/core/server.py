@@ -18,7 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from ag_ui.core import BaseEvent, CustomEvent, ResumeEntry, RunAgentInput
+from ag_ui.core import BaseEvent, CustomEvent, InputContent, ResumeEntry, RunAgentInput
 from ag_ui.encoder import EventEncoder
 from pydantic import BaseModel, Field, ValidationError, field_validator
 from pydantic_core import to_json
@@ -115,6 +115,7 @@ class SessionMetaPatchRequest(BaseModel):
 class StartThreadRunRequest(BaseModel):
     run_id: str | None = Field(default=None, alias="runId")
     prompt: str | None = None
+    content: list[InputContent] | None = None
     message_id: str | None = Field(default=None, alias="messageId")
     model: str | None = None
     reasoning_effort: str | None = Field(default=None, alias="reasoningEffort")
@@ -133,9 +134,10 @@ class StartThreadRunRequest(BaseModel):
 
 
 class QueueCreateRequest(BaseModel):
-    text: str
+    text: str = ""
     kind: Literal["steer", "followUp"] = "followUp"
     attachments: list[str] = Field(default_factory=list)
+    content: list[InputContent] | None = None
 
 
 class QueuePatchRequest(BaseModel):
@@ -953,12 +955,15 @@ def create_agui_app(
             req = StartThreadRunRequest.model_validate_json(raw)
         except ValidationError as exc:
             return JSONResponse({"detail": exc.errors(include_context=False)}, status_code=422)
-        if req.prompt is None and not req.resume:
-            return JSONResponse({"detail": "Either `prompt` or `resume` is required."}, status_code=400)
+        if req.prompt is None and not req.content and not req.resume:
+            return JSONResponse(
+                {"detail": "Either `prompt`, `content`, or `resume` is required."}, status_code=400
+            )
         try:
             info = runtime.start_thread_run(
                 thread_id,
                 prompt=req.prompt,
+                content=req.content,
                 run_id=req.run_id,
                 message_id=req.message_id,
                 resume=req.resume,
@@ -997,10 +1002,11 @@ def create_agui_app(
                 req.text,
                 kind=req.kind,
                 attachments=req.attachments,
+                content=req.content,
             )
         except ValueError as exc:
             return JSONResponse({"detail": str(exc)}, status_code=400)
-        return JSONResponse({"entry": entry.model_dump(mode="json")}, status_code=201)
+        return JSONResponse({"entry": entry.model_dump(mode="json", by_alias=True)}, status_code=201)
 
     async def patch_thread_queue_endpoint(request: Request) -> JSONResponse:
         thread_id = request.path_params["thread_id"]

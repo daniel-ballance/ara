@@ -22,6 +22,7 @@
     makeMonogram,
     type EditIndexEntry,
   } from './lib/timeline';
+  import type { UserAttachmentPreview, UserContentPart } from './lib/types';
 
   let modelDialogOpen = $state(false);
   let settingsDialogOpen = $state(false);
@@ -237,9 +238,14 @@
     workOverrides = { ...workOverrides, [groupId]: open };
   }
 
-  function handleSubmitPrompt(text: string, queueMode: 'steer' | 'followUp' = 'steer') {
+  function handleSubmitPrompt(
+    text: string,
+    queueMode: 'steer' | 'followUp' = 'steer',
+    contentParts?: UserContentPart[],
+    attachments?: UserAttachmentPreview[],
+  ) {
     isFollowingBottom = true;
-    void store.submitInput(text, queueMode);
+    void store.submitInput(text, queueMode, contentParts, attachments);
   }
 
   function jumpToEditStep(stepId: string) {
@@ -348,9 +354,30 @@
       composerRef?.focusInput();
     }
   }
+
+  function handleWindowPaste(event: ClipboardEvent) {
+    if (!store.connected) return;
+    const anyModalOpen =
+      paletteOpen ||
+      modelDialogOpen ||
+      settingsDialogOpen ||
+      addProjectDialogOpen ||
+      Boolean(mobileDrawerEl?.open);
+    if (anyModalOpen) return;
+
+    const target = event.target;
+    if (
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLTextAreaElement ||
+      (target instanceof HTMLElement && target.isContentEditable)
+    ) {
+      return;
+    }
+    composerRef?.handleExternalPaste(event);
+  }
 </script>
 
-<svelte:window onkeydown={handleWindowKeydown} />
+<svelte:window onkeydown={handleWindowKeydown} onpaste={handleWindowPaste} />
 
 <a href="#main-content" class="skip-link">Skip to conversation</a>
 
@@ -560,6 +587,7 @@
             <MessageRow
               role={row.item.kind}
               text={row.item.text}
+              attachments={row.item.kind === 'user' ? row.item.attachments : undefined}
               done={row.item.kind === 'assistant' ? row.item.done : true}
               perfRunId={row.item.kind === 'assistant' ? row.item.perfRunId : undefined}
               onReusePrompt={row.item.kind === 'user' ? handleReusePrompt : undefined}
@@ -673,6 +701,7 @@
           store.composerDraft = next;
         }}
         onSubmit={handleSubmitPrompt}
+        onNotify={(msg, tone) => store.showToast(msg, tone)}
         onCancel={() => void store.cancelRun()}
         onOpenModelPicker={openModelPicker}
         onSetReasoningEffort={(effort) => store.setReasoningEffort(effort)}

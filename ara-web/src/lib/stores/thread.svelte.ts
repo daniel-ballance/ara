@@ -1,3 +1,4 @@
+import { parseWireUserContent } from '../attachments';
 import {
   applyAguiEvent,
   defaultMakeId,
@@ -17,6 +18,8 @@ import type {
   ThreadStatus,
   TranscriptItem,
   UsageTotals,
+  UserAttachmentPreview,
+  UserContentPart,
   WireMessage,
 } from '../types';
 
@@ -84,17 +87,38 @@ export class ThreadStore implements ReducerState {
     );
   }
 
-  appendUserPrompt(content: string, messageId?: string): string {
+  appendUserPrompt(
+    content: string | UserContentPart[],
+    messageId?: string,
+    explicitAttachments?: UserAttachmentPreview[],
+  ): string {
     const id = messageId || defaultMakeId('user');
+    const parsed = parseWireUserContent(content);
+    const attachments =
+      explicitAttachments && explicitAttachments.length > 0
+        ? explicitAttachments
+        : parsed.attachments;
     if (!this.items.some((it) => it.kind === 'user' && it.id === id)) {
-      this.items.push({ kind: 'user', id, text: content });
+      this.items.push({
+        kind: 'user',
+        id,
+        text: parsed.text,
+        ...(attachments.length > 0 ? { attachments } : {}),
+      });
     }
     if (!this.wireMessages.some((m) => m.id === id)) {
       this.wireMessages.push({ id, role: 'user', content });
     }
     if (!this.title) {
-      const compact = content.trim().replace(/\s+/g, ' ');
-      if (compact) this.title = compact.slice(0, 72);
+      const compact = parsed.text.trim().replace(/\s+/g, ' ');
+      if (compact) {
+        this.title = compact.slice(0, 72);
+      } else if (attachments.length > 0) {
+        this.title =
+          attachments.length === 1
+            ? attachments[0].name.slice(0, 72)
+            : `${attachments.length} attachments`;
+      }
     }
     this.lastActivityAt = Date.now();
     return id;
@@ -119,9 +143,13 @@ export class ThreadStore implements ReducerState {
       const val = (ev.value as Record<string, unknown> | undefined) ?? {};
 
       if (name === 'ara.user.submitted') {
-        const content = typeof val.content === 'string' ? val.content : '';
+        const rawContent = val.content;
         const msgId = typeof val.messageId === 'string' && val.messageId ? val.messageId : undefined;
-        if (content) this.appendUserPrompt(content, msgId);
+        if (typeof rawContent === 'string' && rawContent) {
+          this.appendUserPrompt(rawContent, msgId);
+        } else if (Array.isArray(rawContent) && rawContent.length > 0) {
+          this.appendUserPrompt(rawContent as UserContentPart[], msgId);
+        }
         return;
       }
 
@@ -132,9 +160,12 @@ export class ThreadStore implements ReducerState {
       }
 
       if (name === 'ara.steer.delivered') {
+        const rawContent = val.content;
         const text = typeof val.text === 'string' ? val.text : '';
         const steerId = typeof val.id === 'string' ? `steer-${val.id}` : defaultMakeId('steer');
-        if (text) {
+        if (Array.isArray(rawContent) && rawContent.length > 0) {
+          this.appendUserPrompt(rawContent as UserContentPart[], steerId);
+        } else if (text) {
           this.appendUserPrompt(text, steerId);
         }
         return;

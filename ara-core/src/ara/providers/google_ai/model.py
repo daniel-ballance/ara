@@ -53,6 +53,7 @@ from ara.perf import measure_startup, measure_step
 from ara.providers._common import (
     extract_instructions,
     extract_latest_tool_returns,
+    extract_latest_user_attachments,
     extract_latest_user_prompt,
     serialize_history_seed,
 )
@@ -653,9 +654,10 @@ class _AntigravityACPSession:
             if newly_started
             else extract_latest_user_prompt(messages)
         )
+        attachments = extract_latest_user_attachments(messages)
         # Never send an empty prompt (e.g. when a tool return arrives after ACP
         # already closed the prior prompt turn without triggering a full reset).
-        if not prompt_text.strip():
+        if not prompt_text.strip() and not attachments:
             prompt_text = serialize_history_seed(messages) or "Continue."
         # SHIM(agy-acp): `agy acp` currently ignores `new_session(system_prompt=...)`,
         # dropping Ara's agent/capability instructions (including Code Mode helper
@@ -668,19 +670,52 @@ class _AntigravityACPSession:
                 "</ara_instructions>\n\n"
                 f"{prompt_text}"
             )
+        prompt_blocks: list[Any] = []
+        if prompt_text.strip():
+            prompt_blocks.append(schema.TextContentBlock(type="text", text=prompt_text))
+        for idx, att in enumerate(attachments):
+            if att.media_type.startswith("image/"):
+                prompt_blocks.append(
+                    schema.ImageContentBlock(
+                        type="image",
+                        data=att.base64,
+                        mime_type=att.media_type,
+                    )
+                )
+            elif att.media_type.startswith("audio/"):
+                prompt_blocks.append(
+                    schema.AudioContentBlock(
+                        type="audio",
+                        data=att.base64,
+                        mime_type=att.media_type,
+                    )
+                )
+            else:
+                prompt_blocks.append(
+                    schema.EmbeddedResourceContentBlock(
+                        type="resource",
+                        resource=schema.BlobResourceContents(
+                            blob=att.base64,
+                            mime_type=att.media_type,
+                            uri=f"attachment://item-{idx}",
+                        ),
+                    )
+                )
+        if not prompt_blocks:
+            prompt_blocks.append(schema.TextContentBlock(type="text", text="Continue."))
         self._drain_queue()
         if self._client is not None:
             self._client.reset_turn()
         self.bridge.begin_turn()
         self._turn_in_progress = True
-        self._prompt_task = asyncio.create_task(self._run_prompt(prompt_text))
+        self._prompt_task = asyncio.create_task(self._run_prompt(prompt_blocks))
 
-    async def _run_prompt(self, prompt_text: str) -> None:
+    async def _run_prompt(self, prompt_blocks: list[Any]) -> None:
         assert self._conn is not None and self._acp_session_id is not None
         try:
             resp = await self._conn.prompt(
                 session_id=self._acp_session_id,
-                prompt=[schema.TextContentBlock(type="text", text=prompt_text)],
+                prompt=prompt_blocks,
             )
             if getattr(resp, "usage", None) is not None:
                 await self._queue.put(_UsageEvent(usage=_usage_from_acp(resp.usage)))

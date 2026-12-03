@@ -11,6 +11,7 @@ import type {
   ReasoningEffort,
   SessionSummary,
   ThreadSnapshotResponse,
+  UserContentPart,
   WireMessage,
 } from './types';
 
@@ -264,6 +265,7 @@ export async function startThreadRun(
   threadId: string,
   payload: {
     prompt?: string;
+    content?: UserContentPart[];
     runId?: string;
     traceparent?: string;
     messageId?: string;
@@ -284,6 +286,7 @@ export async function startThreadRun(
   const body: Record<string, unknown> = {};
   if (payload.runId) body.runId = payload.runId;
   if (payload.prompt !== undefined) body.prompt = payload.prompt;
+  if (payload.content && payload.content.length > 0) body.content = payload.content;
   if (payload.messageId) body.messageId = payload.messageId;
   if (payload.model) body.model = payload.model;
   if (payload.reasoningEffort !== undefined) body.reasoningEffort = payload.reasoningEffort;
@@ -360,7 +363,10 @@ export async function enqueueThreadPrompt(
   threadId: string,
   text: string,
   kind: 'steer' | 'followUp' = 'followUp',
+  content?: UserContentPart[],
 ): Promise<QueuedPrompt> {
+  const payload: Record<string, unknown> = { text, kind };
+  if (content && content.length > 0) payload.content = content;
   const resp = await fetch(
     buildUrl(opts.baseUrl ?? '', `/threads/${encodeURIComponent(threadId)}/queue`),
     {
@@ -369,7 +375,7 @@ export async function enqueueThreadPrompt(
         'Content-Type': 'application/json',
         Accept: 'application/json',
       }),
-      body: JSON.stringify({ text, kind }),
+      body: JSON.stringify(payload),
     },
   );
   if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();

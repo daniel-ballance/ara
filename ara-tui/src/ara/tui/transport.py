@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import quote, urlencode, urljoin, urlsplit
@@ -19,6 +19,7 @@ from ag_ui.core import (
     BaseEvent,
     Event,
     FunctionCall,
+    InputContent,
     MessagesSnapshotEvent,
     RunAgentInput,
     RunErrorEvent,
@@ -51,6 +52,7 @@ from ara.telemetry import (
     record_span_ok,
     start_active_span,
 )
+from ara.core.attachments import UserMessageContent
 from ara.core import (
     AraRuntime,
     CommandSpec,
@@ -83,7 +85,7 @@ class AGUITransport(Protocol):
 
     def stream_run(
         self,
-        prompt: str | None = None,
+        prompt: UserMessageContent | None = None,
         *,
         resume: list[InterruptDecision] | None = None,
     ) -> AsyncIterator[BaseEvent]: ...
@@ -203,13 +205,23 @@ class InProcessAGUITransport:
     def set_permission_mode(self, mode: PermissionMode) -> None:
         self.runtime.set_permission_mode(mode)
 
-    async def enqueue_prompt(self, text: str, *, kind: str = "steer") -> Any:
+    async def enqueue_prompt(
+        self,
+        text: str = "",
+        *,
+        kind: str = "steer",
+        content: Sequence[InputContent] | None = None,
+    ) -> Any:
         k = "steer" if kind == "steer" else "followUp"
-        return self.runtime.enqueue_prompt(self.runtime.thread_id, text, kind=k)  # type: ignore[arg-type]
+        return self.runtime.enqueue_prompt(
+            self.runtime.thread_id, text, kind=k, content=content  # type: ignore[arg-type]
+        )
 
-    def pop_next_queued(self) -> str | None:
+    def pop_next_queued(self) -> UserMessageContent | None:
         entry = self.runtime._pop_next_queued_prompt(self.runtime.thread_id)
-        return entry.text if entry is not None else None
+        if entry is None:
+            return None
+        return entry.content if entry.content else entry.text
 
     async def list_turns(self) -> list[Any]:
         return self.runtime.list_turns(self.runtime.thread_id)
@@ -256,7 +268,7 @@ class InProcessAGUITransport:
 
     def stream_run(
         self,
-        prompt: str | None = None,
+        prompt: UserMessageContent | None = None,
         *,
         resume: list[InterruptDecision] | None = None,
     ) -> AsyncIterator[BaseEvent]:
@@ -691,9 +703,22 @@ class HttpAGUITransport:
             return None
         return await self.resume_session(sessions[0].session_id)
 
-    async def enqueue_prompt(self, text: str, *, kind: str = "steer") -> Any:
+    async def enqueue_prompt(
+        self,
+        text: str = "",
+        *,
+        kind: str = "steer",
+        content: Sequence[InputContent] | None = None,
+    ) -> Any:
         encoded = quote(self._thread_id, safe="")
-        payload = {"text": text, "kind": "steer" if kind == "steer" else "followUp"}
+        payload: dict[str, Any] = {
+            "text": text,
+            "kind": "steer" if kind == "steer" else "followUp",
+        }
+        if content:
+            payload["content"] = [
+                p.model_dump(mode="json", by_alias=True, exclude_none=True) for p in content
+            ]
         body = TypeAdapter(dict[str, Any]).dump_json(payload).decode("utf-8")
         headers = {"Content-Type": "application/json", **self._headers}
         inject_trace_headers(headers)
@@ -916,7 +941,7 @@ class HttpAGUITransport:
 
     async def stream_run(
         self,
-        prompt: str | None = None,
+        prompt: UserMessageContent | None = None,
         *,
         resume: list[InterruptDecision] | None = None,
     ) -> AsyncIterator[BaseEvent]:

@@ -129,11 +129,40 @@ export interface SessionSummary {
   branch?: string | null;
 }
 
+export interface InputContentDataSource {
+  type: 'data';
+  value: string;
+  mimeType: string;
+}
+
+export interface InputContentUrlSource {
+  type: 'url';
+  value: string;
+  mimeType?: string | null;
+}
+
+export type UserContentPart =
+  | { type: 'text'; text: string; metadata?: Record<string, unknown> }
+  | {
+      type: 'image' | 'audio' | 'video' | 'document';
+      source: InputContentDataSource | InputContentUrlSource;
+      metadata?: Record<string, unknown>;
+    };
+
+export interface UserAttachmentPreview {
+  kind: 'image' | 'audio' | 'video' | 'document';
+  name: string;
+  mimeType: string;
+  dataUrl?: string;
+  sizeBytes?: number;
+}
+
 export interface QueuedPrompt {
   id: string;
   text: string;
   kind: 'steer' | 'followUp';
   attachments: string[];
+  content?: UserContentPart[] | null;
   created_at: number;
 }
 
@@ -221,7 +250,7 @@ export interface A2UIComponent {
 export type NoticeCategory = 'system' | 'subagent' | 'compaction';
 
 export type TranscriptItem =
-  | { kind: 'user'; id: string; text: string }
+  | { kind: 'user'; id: string; text: string; attachments?: UserAttachmentPreview[] }
   | { kind: 'assistant'; id: string; text: string; done: boolean; perfRunId?: string }
   | {
       kind: 'reasoning';
@@ -280,7 +309,7 @@ export interface WireToolCall {
 export interface WireMessage {
   id: string;
   role: 'user' | 'assistant' | 'tool' | 'system' | 'developer';
-  content?: string | null;
+  content?: string | UserContentPart[] | null;
   toolCalls?: WireToolCall[];
   toolCallId?: string;
 }

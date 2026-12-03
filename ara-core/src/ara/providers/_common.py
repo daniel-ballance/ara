@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from pydantic_ai.messages import (
+    BinaryContent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -82,9 +83,28 @@ def format_user_part(part: UserPromptPart) -> str:
     content = part.content
     if isinstance(content, str):
         return content
-    return "\n".join(
-        item if isinstance(item, str) else f"[{type(item).__name__}]" for item in content
-    )
+    chunks: list[str] = []
+    for item in content:
+        if isinstance(item, str):
+            chunks.append(item)
+        elif isinstance(item, BinaryContent):
+            chunks.append(f"[Attachment: {item.media_type}, {len(item.data)} bytes]")
+        else:
+            chunks.append(f"[{type(item).__name__}]")
+    return "\n".join(chunks)
+
+
+def extract_latest_user_attachments(messages: Sequence[ModelMessage]) -> list[BinaryContent]:
+    """Return any `BinaryContent` attachments from the final `ModelRequest`."""
+    if not messages or not isinstance(messages[-1], ModelRequest):
+        return []
+    attachments: list[BinaryContent] = []
+    for part in messages[-1].parts:
+        if isinstance(part, UserPromptPart) and not isinstance(part.content, str):
+            for item in part.content:
+                if isinstance(item, BinaryContent):
+                    attachments.append(item)
+    return attachments
 
 
 def extract_latest_tool_returns(messages: Sequence[ModelMessage]) -> list[ToolResultPayload]:

@@ -28,7 +28,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.command import DiscoveryHit, Hit, Hits, Provider
 from textual.containers import VerticalScroll
-from textual.events import Click
+from textual.events import Click, MouseDown
 from textual.theme import Theme
 from textual.widget import Widget
 from textual.widgets import Input, Markdown, TextArea
@@ -52,7 +52,14 @@ from ara.telemetry import (
     telemetry_status,
 )
 from ara.core import format_reasoning_effort, normalize_reasoning_effort
+from ara.core.attachments import MAX_ATTACHMENTS_PER_MESSAGE, UserMessageContent, extract_text_from_content
 from ara.providers import format_model_display_name
+from ara.tui.clipboard import (
+    ClipboardAttachment,
+    build_tui_prompt_payload,
+    load_attachment_from_path,
+    read_system_clipboard_async,
+)
 from ara.tui.customizations import TuiCustomizations
 from ara.tui.models import (
     A2UISurfaceItem,
@@ -74,6 +81,7 @@ from ara.tui.models import (
     UIAction,
     UpdateItemAction,
     UsageUpdatedAction,
+    UserAttachmentSummary,
     UserPromptItem,
 )
 from ara.tui.state import TranscriptState
@@ -87,9 +95,14 @@ from ara.tui.widgets import (
     AskUserCard,
     AskUserSubmitted,
     AssistantMarkdownBlock,
+    ClipboardPasteRequested,
     Composer,
+    ComposerContextMenu,
+    ComposerContextMenuRequested,
     ComposerKeyNavigation,
+    ContextMenuActionSelected,
     CycleEffortRequested,
+    FilesPasted,
     InlinePickerPanel,
     McpAppBlock,
     NoticeBlock,
@@ -210,6 +223,7 @@ Shell Escape:
 Keys:
   / or @ in composer           Live autocomplete for slash commands & workspace files
   Enter                        Submit prompt (or steer mid-run while running)
+  Ctrl+V / Cmd+V / Right-click Paste screenshots, files, or text from clipboard
   Alt+Enter                    Queue follow-up prompt after current turn finishes
   Alt+Up                       Recall last queued prompt back into composer
   Shift+Tab                    Cycle reasoning effort level
@@ -355,7 +369,9 @@ class AraTuiApp(App[None]):
         self._resume_session = resume_session
 
         self._widgets_by_id: dict[str, Widget] = {}
-        self._queued_prompts: deque[tuple[str, float | None]] = deque()
+        self._queued_prompts: deque[
+            tuple[str, float | None] | tuple[str, list[ClipboardAttachment], float | None]
+        ] = deque()
         self._turn_render_perf: _TurnRenderPerf | None = None
         self._unmounting = False
         self._pending_shell_context: list[str] = []
@@ -396,6 +412,7 @@ class AraTuiApp(App[None]):
             context_window=self.transport.context_window,
             permission_mode=self._permission_mode,
         )
+        yield ComposerContextMenu()
 
     def _resolve_theme_name(self, raw: str) -> str | None:
         cleaned = raw.strip()
@@ -800,15 +817,153 @@ class AraTuiApp(App[None]):
     async def on_prompt_submitted(self, message: PromptSubmitted) -> None:
         submitted = time.monotonic() if perf_enabled() else None
         self._hide_suggestions()
-        await self._submit_user_input(message.text, mode=message.mode, submitted=submitted)
+        self._close_context_menu()
+        await self._submit_user_input(
+            message.text,
+            mode=message.mode,
+            attachments=message.attachments,
+            submitted=submitted,
+        )
+
+    def _close_context_menu(self) -> bool:
+        menus = self.query(ComposerContextMenu)
+        if menus and menus.first().is_open:
+            menus.first().close_menu()
+            return True
+        return False
+
+    def _open_context_menu(self, screen_x: int, screen_y: int) -> None:
+        menus = self.query(ComposerContextMenu)
+        if not menus:
+            return
+        composer = self.query_one(Composer)
+        has_selection = bool(composer.editor.selected_text)
+        has_attachments = bool(composer.attachments)
+        menus.first().open_menu(
+            x=screen_x,
+            y=screen_y,
+            has_selection=has_selection,
+            has_attachments=has_attachments,
+        )
+
+    def on_mouse_down(self, event: MouseDown) -> None:
+        menus = self.query(ComposerContextMenu)
+        menu = menus.first() if menus else None
+        if menu is not None and menu.is_open:
+            clicked = event.widget
+            if clicked is None or (clicked is not menu and menu not in clicked.ancestors):
+                menu.close_menu()
+                if event.button != 3:
+                    return
+        if event.button == 3:
+            event.prevent_default()
+            event.stop()
+            self._open_context_menu(event.screen_x, event.screen_y)
+
+    @on(ComposerContextMenuRequested)
+    def _on_context_menu_requested(self, message: ComposerContextMenuRequested) -> None:
+        self._open_context_menu(message.screen_x, message.screen_y)
+
+    @on(ContextMenuActionSelected)
+    async def _on_context_menu_action(self, message: ContextMenuActionSelected) -> None:
+        composer = self.query_one(Composer)
+        if message.action == "paste":
+            composer.editor.focus()
+            await self._paste_from_system_clipboard(allow_text_fallback=True)
+        elif message.action == "copy":
+            if composer.editor.selected_text:
+                self.copy_to_clipboard(composer.editor.selected_text)
+            composer.editor.focus()
+        elif message.action == "cut":
+            if composer.editor.selected_text:
+                self.copy_to_clipboard(composer.editor.selected_text)
+                composer.editor.replace("", *composer.editor.selection)
+            composer.editor.focus()
+        elif message.action == "clear_attachments":
+            composer.clear_attachments()
+            composer.editor.focus()
+
+    @on(ClipboardPasteRequested)
+    async def _on_clipboard_paste_requested(self, message: ClipboardPasteRequested) -> None:
+        await self._paste_from_system_clipboard(allow_text_fallback=message.allow_text_fallback)
+
+    @on(FilesPasted)
+    async def _on_files_pasted(self, message: FilesPasted) -> None:
+        loaded: list[ClipboardAttachment] = []
+        errors: list[str] = []
+        for path in message.paths:
+            try:
+                loaded.append(load_attachment_from_path(path))
+            except Exception as exc:
+                errors.append(str(exc))
+        await self._stage_composer_attachments(loaded, error="; ".join(errors) if errors else None)
+
+    async def _stage_composer_attachments(
+        self,
+        items: list[ClipboardAttachment],
+        *,
+        error: str | None = None,
+    ) -> None:
+        composer = self.query_one(Composer)
+        if items:
+            added, skipped = composer.add_attachments(items)
+            if added > 0:
+                names = ", ".join(att.name for att in items[:added])
+                self.notify(f"Attached {names}", timeout=2.0)
+            if skipped > 0:
+                self.notify(
+                    f"Maximum of {MAX_ATTACHMENTS_PER_MESSAGE} attachments per message reached",
+                    severity="warning",
+                    timeout=3.0,
+                )
+        if error:
+            self.notify(error, severity="warning", timeout=3.5)
+        composer.editor.focus()
+
+    async def _paste_from_system_clipboard(self, *, allow_text_fallback: bool = True) -> None:
+        composer = self.query_one(Composer)
+        payload = await read_system_clipboard_async()
+        if payload.attachments:
+            await self._stage_composer_attachments(payload.attachments, error=payload.error)
+            return
+        if payload.text:
+            from ara.tui.clipboard import parse_pasted_file_paths
+
+            paths = parse_pasted_file_paths(payload.text)
+            if paths:
+                await self._on_files_pasted(FilesPasted(paths))
+                return
+            if allow_text_fallback:
+                composer.editor.insert_pasted_text(payload.text)
+                composer.editor.focus()
+            return
+        if allow_text_fallback and self.clipboard:
+            composer.editor.insert_pasted_text(self.clipboard)
+            composer.editor.focus()
+            return
+        if payload.error:
+            self.notify(payload.error, severity="warning", timeout=4.0)
+        elif allow_text_fallback:
+            self.notify("Clipboard is empty", timeout=1.5)
+
+    @staticmethod
+    def _unpack_queued_entry(
+        entry: tuple[str, float | None] | tuple[str, list[ClipboardAttachment], float | None],
+    ) -> tuple[str, list[ClipboardAttachment], float | None]:
+        if len(entry) == 2:
+            text, submitted = entry
+            return text, [], submitted
+        return entry
 
     @on(WithdrawQueuedRequested)
     async def _on_withdraw_queued(self, _message: WithdrawQueuedRequested) -> None:
         if not self._queued_prompts:
             return
-        recalled, _ = self._queued_prompts.pop()
+        recalled, recalled_attachments, _ = self._unpack_queued_entry(self._queued_prompts.pop())
         composer = self.query_one(Composer)
         composer.set_queue_count(len(self._queued_prompts))
+        if recalled_attachments:
+            composer.add_attachments(recalled_attachments)
         existing = composer.editor.text
         combined = f"{recalled}\n{existing}".strip() if existing.strip() else recalled
         composer.editor.load_text(combined)
@@ -914,18 +1069,23 @@ class AraTuiApp(App[None]):
             self._welcome = None
 
     async def _submit_user_input(
-        self, text: str, *, mode: Literal["steer", "followUp"] = "followUp",
+        self,
+        text: str,
+        *,
+        mode: Literal["steer", "followUp"] = "followUp",
+        attachments: list[ClipboardAttachment] | None = None,
         submitted: float | None = None,
     ) -> None:
-        if text.startswith("/"):
+        staged = list(attachments or ())
+        if not staged and text.startswith("/"):
             await self.execute_slash_command(text)
             return
 
-        if text.startswith("!!") and len(text) > 2:
+        if not staged and text.startswith("!!") and len(text) > 2:
             await self._run_inline_shell(text[2:], inject_context=False)
             return
 
-        if text.startswith("!") and len(text) > 1:
+        if not staged and text.startswith("!") and len(text) > 1:
             await self._run_inline_shell(text[1:], inject_context=True)
             return
 
@@ -934,30 +1094,38 @@ class AraTuiApp(App[None]):
         if self._pending_shell_context:
             shell_prefix = "\n\n".join(self._pending_shell_context)
             self._pending_shell_context.clear()
-            text = f"{shell_prefix}\n\n{text}"
+            text = f"{shell_prefix}\n\n{text}".strip()
 
         if self._is_busy:
             if mode == "steer":
                 enqueue_fn = getattr(self.transport, "enqueue_prompt", None)
                 if callable(enqueue_fn):
                     try:
-                        await enqueue_fn(text, kind="steer")
+                        wire_payload, display_text = build_tui_prompt_payload(text, staged)
+                        if isinstance(wire_payload, list):
+                            await enqueue_fn(display_text, kind="steer", content=wire_payload)
+                        else:
+                            await enqueue_fn(wire_payload, kind="steer")
+                        preview = display_text[:120] or (
+                            f"[{len(staged)} attachment{'s' if len(staged) != 1 else ''}]"
+                        )
                         await self._apply_actions(
-                            self.state.add_notice(f"⚡ Steering mid-run: {text[:120]}")
+                            self.state.add_notice(f"⚡ Steering mid-run: {preview}")
                         )
                         return
                     except Exception:
                         pass
-            self._queued_prompts.append((text, submitted))
+            self._queued_prompts.append((text, staged, submitted))
             self.query_one(Composer).set_queue_count(len(self._queued_prompts))
             return
 
-        await self._start_run(prompt=text, submitted=submitted)
+        await self._start_run(prompt=text, attachments=staged, submitted=submitted)
 
     async def _start_run(
         self,
         *,
-        prompt: str | None = None,
+        prompt: UserMessageContent | None = None,
+        attachments: list[ClipboardAttachment] | None = None,
         resume: list[InterruptDecision] | None = None,
         submitted: float | None = None,
         queued: bool = False,
@@ -969,8 +1137,57 @@ class AraTuiApp(App[None]):
             turn_perf = _TurnRenderPerf(
                 submitted=submit_time, queue_wait_ms=(dequeued_at - submit_time) * 1000 if queued else 0.0,
             )
-        if prompt is not None:
-            await self._apply_actions(self.state.add_user_prompt(prompt))
+
+        wire_prompt: UserMessageContent | None = prompt
+        display_text: str | None = None
+        display_attachments: list[UserAttachmentSummary] = []
+
+        if attachments:
+            raw_text = prompt if isinstance(prompt, str) else extract_text_from_content(prompt)
+            wire_prompt, display_text = build_tui_prompt_payload(raw_text, attachments)
+            display_attachments = [
+                UserAttachmentSummary(
+                    kind=att.kind,
+                    name=att.name,
+                    mime_type=att.mime_type,
+                    size_bytes=att.size_bytes,
+                )
+                for att in attachments
+                if att.kind != "text"
+            ]
+        elif isinstance(prompt, str):
+            display_text = prompt
+        elif isinstance(prompt, list):
+            display_text = extract_text_from_content(prompt)
+            for part in prompt:
+                ptype = getattr(part, "type", None)
+                if ptype == "text":
+                    continue
+                meta = getattr(part, "metadata", None)
+                meta_dict = meta if isinstance(meta, dict) else {}
+                src = getattr(part, "source", None)
+                mime = str(getattr(src, "mime_type", None) or "application/octet-stream")
+                kind = ptype if ptype in ("image", "audio", "video", "document") else "document"
+                fname = str(meta_dict.get("filename") or f"{kind} ({mime})")
+                size_val = meta_dict.get("sizeBytes")
+                display_attachments.append(
+                    UserAttachmentSummary(
+                        kind=kind,  # type: ignore[arg-type]
+                        name=fname,
+                        mime_type=mime,
+                        size_bytes=int(size_val) if isinstance(size_val, int) else None,
+                    )
+                )
+
+        if display_text is not None or display_attachments:
+            await self._apply_actions(
+                self.state.add_user_prompt(display_text or "", attachments=display_attachments)
+            )
+        span_input_text = (
+            extract_text_from_content(wire_prompt, include_attachment_fallback=True)
+            if wire_prompt is not None
+            else None
+        )
 
         async def _consume() -> None:
             thread_token = set_thread_id_context(self.transport.thread_id)
@@ -993,7 +1210,7 @@ class AraTuiApp(App[None]):
                         "ara.resume": bool(resume),
                     },
                 ) as span:
-                    record_span_input(span, prompt)
+                    record_span_input(span, span_input_text)
                     trace_id = current_trace_id()
                     if trace_id:
                         self._last_trace_id = trace_id
@@ -1008,7 +1225,7 @@ class AraTuiApp(App[None]):
                     )
                     tui_outcome = "ok"
                     try:
-                        async for event in self.transport.stream_run(prompt, resume=resume):
+                        async for event in self.transport.stream_run(wire_prompt, resume=resume):
                             if turn_perf is not None:
                                 turn_perf.record_event(event)
                             ev_type = getattr(event, "type", None)
@@ -1204,14 +1421,23 @@ class AraTuiApp(App[None]):
         if self._unmounting or self._is_busy or self.state.pending_interrupts:
             return
         if self._queued_prompts:
-            next_prompt, submitted = self._queued_prompts.popleft()
+            next_prompt, next_attachments, submitted = self._unpack_queued_entry(
+                self._queued_prompts.popleft()
+            )
             self.query_one(Composer).set_queue_count(len(self._queued_prompts))
-            await self._start_run(prompt=next_prompt, submitted=submitted, queued=True)
+            await self._start_run(
+                prompt=next_prompt,
+                attachments=next_attachments,
+                submitted=submitted,
+                queued=True,
+            )
             return
         pop_fn = getattr(self.transport, "pop_next_queued", None)
         if callable(pop_fn):
             leftover = pop_fn()
-            if isinstance(leftover, str) and leftover.strip():
+            if (isinstance(leftover, str) and leftover.strip()) or (
+                isinstance(leftover, list) and leftover
+            ):
                 await self._start_run(prompt=leftover)
 
     async def _apply_actions(self, actions: list[UIAction]) -> None:
@@ -1492,6 +1718,10 @@ class AraTuiApp(App[None]):
         await self._apply_actions(self.state.clear(keep_pending=True))
 
     async def action_cancel_run(self) -> None:
+        if self._close_context_menu():
+            self.query_one(Composer).editor.focus()
+            return
+
         picker = self.query_one(InlinePickerPanel)
         if picker.is_open:
             picker.close_picker()
@@ -1534,8 +1764,9 @@ class AraTuiApp(App[None]):
             return
 
         composer = self.query_one(Composer)
-        if composer.editor.text:
+        if composer.editor.text or composer.attachments:
             composer.editor.clear()
+            composer.clear_attachments()
             return
         now = time.monotonic()
         if now - self._last_ctrl_c_at < 1.5:

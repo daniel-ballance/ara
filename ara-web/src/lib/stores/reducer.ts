@@ -1,3 +1,4 @@
+import { parseWireUserContent } from '../attachments';
 import type {
   A2UIComponent,
   AGUIEvent,
@@ -631,7 +632,15 @@ export function applyAguiEvent(
       state.wireMessages = structuredClone(msgs);
       for (const msg of msgs) {
         if (msg.role === 'user' && msg.content) {
-          state.items.push({ kind: 'user', id: msg.id, text: String(msg.content) });
+          const parsed = parseWireUserContent(msg.content);
+          if (parsed.text || parsed.attachments.length > 0) {
+            state.items.push({
+              kind: 'user',
+              id: msg.id,
+              text: parsed.text,
+              ...(parsed.attachments.length > 0 ? { attachments: parsed.attachments } : {}),
+            });
+          }
         } else if (msg.role === 'assistant') {
           for (const tc of msg.toolCalls ?? []) {
             state.items.push({

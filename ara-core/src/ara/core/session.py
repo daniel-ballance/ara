@@ -31,6 +31,7 @@ from ag_ui.core import (
     ActivitySnapshotEvent,
     BaseEvent,
     CustomEvent,
+    InputContent,
     MessagesSnapshotEvent,
     ResumeEntry,
     RunAgentInput,
@@ -75,6 +76,13 @@ from ara.providers import (
     parse_provider_model,
     resolve_model,
     signed_in_providers,
+)
+from ara.core.attachments import (
+    UserMessageContent,
+    agui_content_to_user_content,
+    content_has_payload,
+    extract_text_from_content,
+    materialize_non_native_parts,
 )
 from ara.core.a2ui import (
     STATUS_ACTIVITY_TYPE,
@@ -170,6 +178,7 @@ class QueuedPrompt(BaseModel):
     text: str
     kind: Literal["steer", "followUp"] = "followUp"
     attachments: list[str] = Field(default_factory=list)
+    content: list[InputContent] | None = None
     created_at: float = Field(default_factory=time.time)
 
 
@@ -930,18 +939,23 @@ class AraRuntime:
     def enqueue_prompt(
         self,
         thread_id: str,
-        text: str,
+        text: str = "",
         *,
         kind: Literal["steer", "followUp"] = "followUp",
         attachments: Sequence[str] | None = None,
+        content: Sequence[InputContent] | None = None,
     ) -> QueuedPrompt:
+        content_list = list(content) if content is not None else None
         cleaned = text.strip()
-        if not cleaned:
+        if not cleaned and content_list is not None:
+            cleaned = extract_text_from_content(content_list, include_attachment_fallback=True).strip()
+        if not cleaned and not content_has_payload(content_list):
             raise ValueError("Queued prompt text cannot be empty.")
         entry = QueuedPrompt(
             text=cleaned,
             kind=kind,
             attachments=list(attachments or ()),
+            content=content_list,
         )
         self._thread_queues.setdefault(thread_id, []).append(entry)
         self._emit_queue_updated(thread_id)
@@ -1028,10 +1042,24 @@ class AraRuntime:
         def _drain(ctx: Any) -> None:
             steers = self._pop_steer_prompts(thread_id)
             for item in steers:
-                ctx.enqueue(item.text, priority="asap")
+                ev_value: dict[str, Any] = {"threadId": thread_id, "id": item.id, "text": item.text}
+                if item.content:
+                    resolved = materialize_non_native_parts(item.content, thread_id=thread_id)
+                    user_items = agui_content_to_user_content(resolved)
+                    if user_items:
+                        ctx.enqueue(*user_items, priority="asap")
+                    else:
+                        ctx.enqueue(item.text, priority="asap")
+                    if isinstance(resolved, list):
+                        ev_value["content"] = [
+                            p.model_dump(mode="json", by_alias=True, exclude_none=True)
+                            for p in resolved
+                        ]
+                else:
+                    ctx.enqueue(item.text, priority="asap")
                 ev = CustomEvent(
                     name=STEER_DELIVERED_EVENT_NAME,
-                    value={"threadId": thread_id, "id": item.id, "text": item.text},
+                    value=ev_value,
                 )
                 self._record_journal_event(thread_id, ev)
                 self.publish_event(ev, thread_id=thread_id)
@@ -2396,6 +2424,7 @@ class AraRuntime:
         thread_id: str,
         *,
         prompt: str | None = None,
+        content: Sequence[InputContent] | None = None,
         run_id: str | None = None,
         message_id: str | None = None,
         resume: Sequence[ResumeEntry] | None = None,
@@ -2415,16 +2444,24 @@ class AraRuntime:
                     "threadId": thread_id, "runId": run_id, "seq": self._next_seq,
                     "status": "running", "queued": False,
                 }
+        user_payload: UserMessageContent | None = (
+            list(content) if content is not None else prompt
+        )
         if self._is_thread_running(thread_id) or (
             thread_id in self._detached_run_tasks
             and not self._detached_run_tasks[thread_id].done()
         ):
-            if prompt and prompt.strip() and queue_mode in ("steer", "followUp"):
-                entry = self.enqueue_prompt(thread_id, prompt, kind=queue_mode)
+            if content_has_payload(user_payload) and queue_mode in ("steer", "followUp"):
+                entry = self.enqueue_prompt(
+                    thread_id,
+                    prompt or "",
+                    kind=queue_mode,
+                    content=list(content) if content is not None else None,
+                )
                 return {
                     "threadId": thread_id,
                     "queued": True,
-                    "entry": entry.model_dump(mode="json"),
+                    "entry": entry.model_dump(mode="json", by_alias=True),
                     "status": self.thread_status(thread_id),
                 }
             raise RuntimeError(f"Thread {thread_id} already has an active run.")
@@ -2441,15 +2478,20 @@ class AraRuntime:
         if run_input is not None:
             initial_input = run_input
         else:
+            resolved_payload = (
+                materialize_non_native_parts(user_payload, thread_id=thread_id)
+                if user_payload is not None
+                else None
+            )
             msgs = (
                 [
                     UserMessage(
                         id=message_id or f"user-{uuid4().hex[:10]}",
                         role="user",
-                        content=prompt,
+                        content=resolved_payload,
                     )
                 ]
-                if prompt is not None
+                if resolved_payload is not None
                 else []
             )
             initial_input = RunAgentInput(
@@ -2488,6 +2530,11 @@ class AraRuntime:
                     if next_item is None:
                         break
                     next_run_id = str(uuid4())
+                    next_content: UserMessageContent = (
+                        materialize_non_native_parts(next_item.content, thread_id=thread_id)
+                        if next_item.content
+                        else next_item.text
+                    )
                     current_input = RunAgentInput(
                         thread_id=thread_id,
                         run_id=next_run_id,
@@ -2497,7 +2544,7 @@ class AraRuntime:
                             UserMessage(
                                 id=f"user-{next_item.id}",
                                 role="user",
-                                content=next_item.text,
+                                content=next_content,
                             )
                         ],
                         tools=[],
@@ -2975,7 +3022,7 @@ class AraRuntime:
 
     async def stream_run(
         self,
-        prompt: str | None = None,
+        prompt: UserMessageContent | None = None,
         *,
         resume: list[InterruptDecision] | None = None,
         run_input: RunAgentInput | None = None,
@@ -3039,7 +3086,7 @@ class AraRuntime:
                 self._thread_locks.pop(thread_id, None)
 
     async def _produce_turn(
-        self, *, thread_id: str, run_id: str, prompt: str | None,
+        self, *, thread_id: str, run_id: str, prompt: UserMessageContent | None,
         resume: list[InterruptDecision] | None, run_input: RunAgentInput | None,
         token: CancellationToken, queue: asyncio.Queue[BaseEvent | None], lock_wait_ms: float,
     ) -> None:
@@ -3137,9 +3184,14 @@ class AraRuntime:
                     })
 
                 if run_input is None:
-                    input_messages = (
-                        [UserMessage(id=f"user-{uuid4().hex[:10]}", role="user", content=prompt)]
+                    resolved_prompt = (
+                        materialize_non_native_parts(prompt, thread_id=thread_id)
                         if prompt is not None
+                        else None
+                    )
+                    input_messages = (
+                        [UserMessage(id=f"user-{uuid4().hex[:10]}", role="user", content=resolved_prompt)]
+                        if resolved_prompt is not None
                         else []
                     )
                     effective_input = RunAgentInput(
@@ -3156,7 +3208,24 @@ class AraRuntime:
                     history_arg: Sequence[ModelMessage] | None = self.message_history
                     manage_history: Literal["client", "server"] = "client"
                 else:
+                    # Materialize non-model-native binary attachments on the latest user turn
+                    # (e.g. direct `POST /ag-ui` callers sending `.xlsx` / `.zip`).
                     effective_input = run_input
+                    if run_input.messages:
+                        msgs_copy = list(run_input.messages)
+                        for idx in range(len(msgs_copy) - 1, -1, -1):
+                            msg = msgs_copy[idx]
+                            if isinstance(msg, UserMessage):
+                                if isinstance(msg.content, list):
+                                    resolved = materialize_non_native_parts(
+                                        msg.content, thread_id=thread_id
+                                    )
+                                    if resolved != msg.content:
+                                        msgs_copy[idx] = msg.model_copy(update={"content": resolved})
+                                        effective_input = run_input.model_copy(
+                                            update={"messages": msgs_copy}
+                                        )
+                                break
                     if explicit_stateless:
                         history_arg = None
                         manage_history = "client"
@@ -3219,18 +3288,28 @@ class AraRuntime:
                             use_default_effort=not has_effort_override,
                         )
 
-                input_prompt = prompt
+                input_content: UserMessageContent | None = prompt
                 input_msg_id: str | None = None
                 if effective_input.messages:
                     for msg in reversed(effective_input.messages):
                         if getattr(msg, "role", None) == "user":
-                            content = getattr(msg, "content", None)
-                            if isinstance(content, str) and content.strip():
-                                if input_prompt is None:
-                                    input_prompt = content
+                            msg_content = getattr(msg, "content", None)
+                            if content_has_payload(msg_content):
+                                input_content = msg_content
                                 input_msg_id = str(getattr(msg, "id", "") or "") or None
                                 break
-                if input_prompt and not effective_input.resume:
+                input_prompt_text = extract_text_from_content(
+                    input_content, include_attachment_fallback=True
+                )
+                if content_has_payload(input_content) and not effective_input.resume:
+                    wire_content: Any = (
+                        [
+                            p.model_dump(mode="json", by_alias=True, exclude_none=True)
+                            for p in input_content
+                        ]
+                        if isinstance(input_content, list)
+                        else input_content
+                    )
                     self._record_journal_event(
                         thread_id,
                         CustomEvent(
@@ -3239,7 +3318,7 @@ class AraRuntime:
                                 "threadId": thread_id,
                                 "runId": run_id,
                                 "messageId": input_msg_id,
-                                "content": input_prompt,
+                                "content": wire_content,
                             },
                         ),
                         run_id=run_id,
@@ -3248,7 +3327,7 @@ class AraRuntime:
                         started_summary = await asyncio.to_thread(
                             self._ensure_session_persisted_for_prompt,
                             thread_id,
-                            input_prompt,
+                            input_prompt_text,
                             model=run_model_label,
                             reasoning_effort=run_effort,
                             use_default_effort=not has_effort_override,
@@ -3257,7 +3336,7 @@ class AraRuntime:
                         if started_summary is not None:
                             self._broadcast_session_updated(started_summary)
 
-                record_span_input(span, input_prompt)
+                record_span_input(span, input_prompt_text)
                 log_event(
                     logger, logging.INFO, "Core turn started", event="turn.start",
                     agent=agent_name, model=run_model_label,

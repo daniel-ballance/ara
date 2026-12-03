@@ -60,6 +60,8 @@ import type {
   ThreadStatus,
   TranscriptItem,
   UsageTotals,
+  UserAttachmentPreview,
+  UserContentPart,
 } from '../types';
 import { defaultMakeId as makeId } from './reducer';
 import { ThreadStore } from './thread.svelte';
@@ -1747,8 +1749,13 @@ export class WorkbenchStore {
     return this.refreshModels(projectId);
   }
 
-  submitInput(text: string, queueMode: 'steer' | 'followUp' = 'steer') {
-    return this.sendPrompt(text, queueMode);
+  submitInput(
+    text: string,
+    queueMode: 'steer' | 'followUp' = 'steer',
+    contentParts?: UserContentPart[],
+    attachments?: UserAttachmentPreview[],
+  ) {
+    return this.sendPrompt(text, queueMode, contentParts, attachments);
   }
 
   cancelRun() {
@@ -1819,11 +1826,17 @@ export class WorkbenchStore {
 
   // ── Sending prompts, mid-run steering, queue CRUD, cancelling ─────────
 
-  async sendPrompt(rawText: string, queueMode: 'steer' | 'followUp' = 'steer') {
+  async sendPrompt(
+    rawText: string,
+    queueMode: 'steer' | 'followUp' = 'steer',
+    contentParts?: UserContentPart[],
+    attachments?: UserAttachmentPreview[],
+  ) {
     const text = rawText.trim();
-    if (!text) return;
+    const hasContentParts = Boolean(contentParts && contentParts.length > 0);
+    if (!text && !hasContentParts) return;
 
-    if (text.startsWith('/')) {
+    if (!hasContentParts && text.startsWith('/')) {
       await this.handleSlashCommand(text);
       return;
     }
@@ -1835,7 +1848,7 @@ export class WorkbenchStore {
     // If this thread is ALREADY running, enqueue as mid-run steer (Enter) or follow-up (Alt+Enter)!
     if (thread.isRunning) {
       try {
-        const entry = await enqueueThreadPrompt(opts, thread.id, text, queueMode);
+        const entry = await enqueueThreadPrompt(opts, thread.id, text, queueMode, contentParts);
         if (!thread.queue.some((q) => q.id === entry.id)) {
           thread.queue = [...thread.queue, entry];
         }
@@ -1849,11 +1862,20 @@ export class WorkbenchStore {
       return;
     }
 
-    const messageId = thread.appendUserPrompt(text);
+    const messageId = thread.appendUserPrompt(
+      hasContentParts ? contentParts! : text,
+      undefined,
+      attachments,
+    );
     this.ensureProjectExpanded(projectId);
     this.ensureThreadInProjectSessions(projectId, thread, { touchUpdatedAt: true });
     this.syncDocumentTitle();
-    await this.dispatchThreadRun(projectId, thread, opts, { prompt: text, messageId, queueMode });
+    await this.dispatchThreadRun(projectId, thread, opts, {
+      ...(hasContentParts ? { content: contentParts } : { prompt: text }),
+      ...(hasContentParts && text ? { prompt: text } : {}),
+      messageId,
+      queueMode,
+    });
   }
 
   private async dispatchThreadRun(
@@ -1862,6 +1884,7 @@ export class WorkbenchStore {
     opts: AGUIRequestOptions,
     payload: {
       prompt?: string;
+      content?: UserContentPart[];
       messageId?: string;
       queueMode?: 'steer' | 'followUp';
       resume?: InterruptDecision[];

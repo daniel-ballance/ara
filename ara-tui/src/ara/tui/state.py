@@ -68,6 +68,7 @@ from ara.tui.models import (
     UpdateItemAction,
     UsageTotals,
     UsageUpdatedAction,
+    UserAttachmentSummary,
     UserPromptItem,
 )
 
@@ -98,8 +99,18 @@ class TranscriptState:
                 return item.text
         return None
 
-    def add_user_prompt(self, text: str, *, item_id: str | None = None) -> list[UIAction]:
-        item = UserPromptItem(id=item_id or f"user-{uuid4().hex[:10]}", text=text)
+    def add_user_prompt(
+        self,
+        text: str,
+        *,
+        item_id: str | None = None,
+        attachments: list[UserAttachmentSummary] | None = None,
+    ) -> list[UIAction]:
+        item = UserPromptItem(
+            id=item_id or f"user-{uuid4().hex[:10]}",
+            text=text,
+            attachments=list(attachments or ()),
+        )
         return [self._append(item)]
 
     def add_notice(
@@ -285,9 +296,57 @@ class TranscriptState:
         actions = self.clear(keep_pending=False)
         for msg in event.messages:
             if isinstance(msg, UserMessage):
-                content = msg.content if isinstance(msg.content, str) else str(msg.content)
-                if content:
-                    actions.append(self._append(UserPromptItem(id=msg.id, text=content)))
+                if isinstance(msg.content, str):
+                    if msg.content:
+                        actions.append(self._append(UserPromptItem(id=msg.id, text=msg.content)))
+                elif isinstance(msg.content, list):
+                    texts: list[str] = []
+                    att_summaries: list[UserAttachmentSummary] = []
+                    for part in msg.content:
+                        ptype = getattr(part, "type", None)
+                        if ptype == "text":
+                            t = getattr(part, "text", "")
+                            if isinstance(t, str) and t:
+                                texts.append(t)
+                        else:
+                            meta = getattr(part, "metadata", None)
+                            meta_dict = meta if isinstance(meta, dict) else {}
+                            src = getattr(part, "source", None)
+                            mime = str(
+                                getattr(src, "mime_type", None)
+                                or getattr(part, "mime_type", None)
+                                or "application/octet-stream"
+                            )
+                            kind = ptype if ptype in ("image", "audio", "video", "document") else "document"
+                            fname = (
+                                str(meta_dict.get("filename") or meta_dict.get("name") or "").strip()
+                                or f"{kind} ({mime})"
+                            )
+                            size_val = meta_dict.get("sizeBytes")
+                            size_bytes = int(size_val) if isinstance(size_val, int) else None
+                            if size_bytes is None and getattr(src, "type", None) == "data":
+                                val = getattr(src, "value", "")
+                                if isinstance(val, str) and val:
+                                    size_bytes = max(0, (len(val.strip()) * 3) // 4)
+                            att_summaries.append(
+                                UserAttachmentSummary(
+                                    kind=kind,  # type: ignore[arg-type]
+                                    name=fname,
+                                    mime_type=mime,
+                                    size_bytes=size_bytes,
+                                )
+                            )
+                    joined_text = "\n\n".join(texts)
+                    if joined_text or att_summaries:
+                        actions.append(
+                            self._append(
+                                UserPromptItem(
+                                    id=msg.id,
+                                    text=joined_text,
+                                    attachments=att_summaries,
+                                )
+                            )
+                        )
             elif isinstance(msg, AssistantMessage):
                 for call in msg.tool_calls or ():
                     tool_item = ToolCallItem(

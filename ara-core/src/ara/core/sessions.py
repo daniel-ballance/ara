@@ -500,7 +500,7 @@ def derive_title_from_text(raw: str, *, max_chars: int = 80) -> str:
 
 def _derive_title(messages: Sequence[ModelMessage], *, max_chars: int = 80) -> str:
     """Extract a concise single-line title from the first user prompt."""
-    from pydantic_ai.messages import ModelRequest, UserPromptPart
+    from pydantic_ai.messages import BinaryContent, ModelRequest, UserPromptPart
 
     for msg in messages:
         if isinstance(msg, ModelRequest):
@@ -514,6 +514,16 @@ def _derive_title(messages: Sequence[ModelMessage], *, max_chars: int = 80) -> s
                             " ".join(str(x) for x in raw if isinstance(x, str)),
                             max_chars=max_chars,
                         )
+                        if not text:
+                            media_types = [
+                                getattr(x, "media_type", "")
+                                for x in raw
+                                if isinstance(x, BinaryContent) or hasattr(x, "media_type")
+                            ]
+                            if media_types:
+                                kind = "Image" if any(str(m).startswith("image/") for m in media_types) else "File"
+                                suffix = "attachments" if len(media_types) > 1 else "attachment"
+                                text = f"{kind} {suffix}"
                     if text:
                         return text
     return "(untitled session)"
@@ -525,11 +535,16 @@ def messages_to_agui_snapshot(messages: Sequence[ModelMessage]) -> MessagesSnaps
         AssistantMessage,
         FunctionCall,
         MessagesSnapshotEvent,
+        TextInputContent,
         ToolCall,
         ToolMessage,
         UserMessage,
     )
     from pydantic_ai.messages import (
+        AudioUrl,
+        BinaryContent,
+        DocumentUrl,
+        ImageUrl,
         ModelRequest,
         ModelResponse,
         RetryPromptPart,
@@ -537,20 +552,34 @@ def messages_to_agui_snapshot(messages: Sequence[ModelMessage]) -> MessagesSnaps
         ToolCallPart,
         ToolReturnPart,
         UserPromptPart,
+        VideoUrl,
     )
+    from pydantic_ai.ui.ag_ui._multimodal import media_url_to_multimodal
+
+    from ara.core.attachments import binary_content_to_agui_part
 
     agui_messages: list[Any] = []
     for idx, msg in enumerate(messages):
         if isinstance(msg, ModelRequest):
-            user_chunks: list[str] = []
+            user_text_chunks: list[str] = []
+            user_parts: list[Any] = []
+            has_multimodal = False
             for part in msg.parts:
                 if isinstance(part, UserPromptPart):
                     if isinstance(part.content, str):
-                        user_chunks.append(part.content)
+                        user_text_chunks.append(part.content)
+                        user_parts.append(TextInputContent(text=part.content))
                     else:
-                        user_chunks.extend(
-                            str(item) for item in part.content if isinstance(item, str)
-                        )
+                        for item in part.content:
+                            if isinstance(item, str):
+                                user_text_chunks.append(item)
+                                user_parts.append(TextInputContent(text=item))
+                            elif isinstance(item, BinaryContent):
+                                has_multimodal = True
+                                user_parts.append(binary_content_to_agui_part(item))
+                            elif isinstance(item, (ImageUrl, AudioUrl, VideoUrl, DocumentUrl)):
+                                has_multimodal = True
+                                user_parts.append(media_url_to_multimodal(item))
                 elif isinstance(part, ToolReturnPart):
                     content = (
                         part.content
@@ -579,12 +608,20 @@ def messages_to_agui_snapshot(messages: Sequence[ModelMessage]) -> MessagesSnaps
                             content=f"Error: {content}",
                         )
                     )
-            if user_chunks:
+            if has_multimodal and user_parts:
                 agui_messages.append(
                     UserMessage(
                         id=f"resume-user-{idx}",
                         role="user",
-                        content="\n".join(user_chunks),
+                        content=user_parts,
+                    )
+                )
+            elif user_text_chunks:
+                agui_messages.append(
+                    UserMessage(
+                        id=f"resume-user-{idx}",
+                        role="user",
+                        content="\n".join(user_text_chunks),
                     )
                 )
         elif isinstance(msg, ModelResponse):
@@ -625,20 +662,27 @@ class TurnNode(BaseModel):
 
 def list_user_turns(messages: Sequence[ModelMessage]) -> list[TurnNode]:
     """Enumerate user prompt turns in `messages` for `/tree` navigation & branching."""
-    from pydantic_ai.messages import ModelRequest, UserPromptPart
+    from pydantic_ai.messages import BinaryContent, ModelRequest, UserPromptPart
 
     turns: list[TurnNode] = []
     for msg_idx, msg in enumerate(messages):
         if not isinstance(msg, ModelRequest):
             continue
         texts: list[str] = []
+        media_labels: list[str] = []
         for part in msg.parts:
             if isinstance(part, UserPromptPart):
                 if isinstance(part.content, str):
                     texts.append(part.content)
                 else:
-                    texts.append(" ".join(str(x) for x in part.content if isinstance(x, str)))
+                    for x in part.content:
+                        if isinstance(x, str):
+                            texts.append(x)
+                        elif isinstance(x, BinaryContent):
+                            media_labels.append(x.media_type)
         joined = " ".join(" ".join(texts).split()).strip()
+        if not joined and media_labels:
+            joined = f"[{', '.join(media_labels[:3])} attachment]"
         if joined:
             turns.append(
                 TurnNode(
@@ -685,6 +729,7 @@ def export_session_html(summary: SessionSummary, messages: Sequence[ModelMessage
     import html as _html
 
     from pydantic_ai.messages import (
+        BinaryContent,
         ModelRequest,
         ModelResponse,
         TextPart,
@@ -693,20 +738,37 @@ def export_session_html(summary: SessionSummary, messages: Sequence[ModelMessage
         ToolReturnPart,
         UserPromptPart,
     )
+    from ara.core.attachments import MODEL_NATIVE_IMAGE_MIMES, format_byte_size
 
     blocks: list[str] = []
     for msg in messages:
         if isinstance(msg, ModelRequest):
             for part in msg.parts:
                 if isinstance(part, UserPromptPart):
-                    body = (
-                        part.content
-                        if isinstance(part.content, str)
-                        else "\n".join(str(x) for x in part.content)
-                    )
+                    if isinstance(part.content, str):
+                        body_html_frag = f"<pre>{_html.escape(part.content)}</pre>"
+                    else:
+                        frags: list[str] = []
+                        for item in part.content:
+                            if isinstance(item, str):
+                                if item.strip():
+                                    frags.append(f"<pre>{_html.escape(item)}</pre>")
+                            elif isinstance(item, BinaryContent):
+                                if item.media_type in MODEL_NATIVE_IMAGE_MIMES:
+                                    frags.append(
+                                        f'<img class="attach-img" src="data:{item.media_type};base64,{item.base64}" '
+                                        f'alt="Attached {item.media_type}" loading="lazy" />'
+                                    )
+                                else:
+                                    frags.append(
+                                        f'<span class="attach-badge">{_html.escape(item.media_type)} · '
+                                        f"{_html.escape(format_byte_size(len(item.data)))}</span>"
+                                    )
+                            else:
+                                frags.append(f"<pre>{_html.escape(str(item))}</pre>")
+                        body_html_frag = "".join(frags)
                     blocks.append(
-                        f'<article class="msg user"><header>User</header>'
-                        f"<pre>{_html.escape(body)}</pre></article>"
+                        f'<article class="msg user"><header>User</header>{body_html_frag}</article>'
                     )
                 elif isinstance(part, ToolReturnPart):
                     content = (
@@ -770,6 +832,8 @@ def export_session_html(summary: SessionSummary, messages: Sequence[ModelMessage
   article.msg header {{ font-size: 0.72rem; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin-bottom: .4rem; }}
   summary {{ cursor: pointer; color: var(--muted); font-size: 0.82rem; font-weight: 600; }}
   pre {{ margin: .35rem 0 0; white-space: pre-wrap; word-break: break-word; font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }}
+  img.attach-img {{ display: block; max-width: min(100%, 32rem); max-height: 24rem; border-radius: 8px; margin: .5rem 0; border: 1px solid var(--border); }}
+  .attach-badge {{ display: inline-block; padding: .2rem .55rem; margin: .3rem .3rem .3rem 0; border-radius: 999px; border: 1px solid var(--border); font: 12px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted); }}
 </style>
 </head>
 <body>
