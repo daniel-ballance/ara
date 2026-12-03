@@ -1,0 +1,51 @@
+{
+  "width": 1280,
+  "height": 900,
+  "bar_height": 82,
+  "segments": [
+    {
+      "start": 2.0,
+      "end": 6.0,
+      "speed": 1.0,
+      "hold_end": 1.8,
+      "step_label": "01 / 03",
+      "title": "Feature Overview",
+      "subtitle": "Concise one-line description of what is happening on screen",
+      "accent": "#38bdf8",
+      "right_badge": "890x626 Unfolded"
+    },
+    {
+      "start": 10.0,
+      "end": 30.0,
+      "speed": 5.0,
+      "hold_end": 0.0,
+      "step_label": "02 / 03",
+      "title": "Async Workflow Execution",
+      "subtitle": "Timelapse the wait, then hold at 1x on the payoff reveal so text stays readable",
+      "accent": "#a78bfa",
+      "right_badge": "5x Timelapse"
+    },
+    {
+      "start": 30.0,
+      "end": 34.0,
+      "speed": 1.0,
+      "hold_end": 2.2,
+      "step_label": "02 / 03",
+      "title": "Async Workflow Execution",
+      "subtitle": "Timelapse the wait, then hold at 1x on the payoff reveal so text stays readable",
+      "accent": "#a78bfa",
+      "right_badge": "Result"
+    },
+    {
+      "start": 40.0,
+      "end": 45.0,
+      "speed": 1.0,
+      "hold_end": 2.2,
+      "step_label": "03 / 03",
+      "title": "Foldable Posture Transition",
+      "subtitle": "Unfolded 890x626 split view snaps cleanly to folded outer portrait 466x678",
+      "accent": "#fbbf24",
+      "right_badge": "466x678 Folded"
+    }
+  ]
+}
