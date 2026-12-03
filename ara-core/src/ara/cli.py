@@ -16,7 +16,6 @@ Examples:
 
 from __future__ import annotations
 
-import asyncio
 import sys
 from pathlib import Path
 from typing import Annotated
@@ -27,7 +26,8 @@ from rich.markup import escape
 from rich.table import Table
 
 # PEP 810 (Python 3.15): keep `uv run ara --help`, `list`, `sessions`, and `providers`
-# instant by deferring heavy PyYAML / Textual / Pydantic AI imports until needed.
+# instant by deferring heavy asyncio / PyYAML / Textual / Pydantic AI imports until needed.
+lazy import asyncio
 lazy import yaml
 
 AGENTS_DIR = Path(__file__).parent / "agents"

@@ -63,6 +63,9 @@ class _SessionMetaRecord(BaseModel):
     summary: SessionSummary
 
 
+_MESSAGES_JSON_PREFIX = b'{"type":"messages","messages":'
+
+
 def _validate_session_id(session_id: str) -> str:
     """Strictly validate a session ID or prefix (blocks glob & path traversal)."""
     cleaned = session_id.strip()
@@ -166,18 +169,18 @@ class SessionStore:
                 updated_at=now,
             )
 
-            meta_line = _SessionMetaRecord(summary=summary).model_dump_json()
-            raw_messages = ModelMessagesTypeAdapter.dump_python(list(messages), mode="json")
-            messages_line = to_json({"type": "messages", "messages": raw_messages}).decode("utf-8")
+            meta_bytes = _SessionMetaRecord(summary=summary).model_dump_json().encode("utf-8")
+            messages_bytes = ModelMessagesTypeAdapter.dump_json(list(messages))
 
             tmp_path = target.with_suffix(f".{uuid4().hex[:8]}.tmp")
             fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(meta_line)
-                    fh.write("\n")
-                    fh.write(messages_line)
-                    fh.write("\n")
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(meta_bytes)
+                    fh.write(b"\n")
+                    fh.write(_MESSAGES_JSON_PREFIX)
+                    fh.write(messages_bytes)
+                    fh.write(b"}\n")
                     if timing is not None:
                         fh.flush()
                         size = os.fstat(fh.fileno()).st_size
@@ -195,6 +198,15 @@ class SessionStore:
                     turn.add_session_save(duration, size, len(messages))
             return summary
 
+    def load_meta(self, session_id: str) -> SessionSummary:
+        """Read only the O(1) metadata header line for `session_id` without parsing messages."""
+        target = self._resolve_path(session_id)
+        with target.open("rb") as fh:
+            first_line = fh.readline().strip()
+        if not first_line:
+            raise ValueError(f"Session file is empty: {target}")
+        return _SessionMetaRecord.model_validate_json(first_line).summary
+
     def load(
         self, session_id: str, *, sanitize: bool = True
     ) -> tuple[SessionSummary, list[ModelMessage]]:
@@ -209,7 +221,7 @@ class SessionStore:
             from pydantic_ai.messages import ModelMessagesTypeAdapter
 
             target = self._resolve_path(session_id)
-            with target.open(encoding="utf-8") as fh:
+            with target.open("rb") as fh:
                 lines = fh.read().splitlines()
                 if timing is not None:
                     size = os.fstat(fh.fileno()).st_size
@@ -217,10 +229,17 @@ class SessionStore:
                 raise ValueError(f"Session file is empty: {target}")
             meta = _SessionMetaRecord.model_validate_json(lines[0]).summary
             messages: list[ModelMessage] = []
-            if len(lines) >= 2 and lines[1].strip():
-                payload = from_json(lines[1])
-                if isinstance(payload, dict) and isinstance(payload.get("messages"), list):
-                    messages = list(ModelMessagesTypeAdapter.validate_python(payload["messages"]))
+            if len(lines) >= 2 and (raw_line := lines[1].strip()):
+                if raw_line.startswith(_MESSAGES_JSON_PREFIX) and raw_line.endswith(b"}"):
+                    messages = list(
+                        ModelMessagesTypeAdapter.validate_json(
+                            raw_line[len(_MESSAGES_JSON_PREFIX) : -1]
+                        )
+                    )
+                else:
+                    payload = from_json(raw_line)
+                    if isinstance(payload, dict) and isinstance(payload.get("messages"), list):
+                        messages = list(ModelMessagesTypeAdapter.validate_python(payload["messages"]))
             if sanitize:
                 messages = sanitize_resumed_messages(messages)
             if timing is not None:

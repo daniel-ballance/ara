@@ -31,7 +31,10 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from claude_agent_sdk import (
+# PEP 810 (Python 3.15): defer heavy `claude_agent_sdk` / `fastmcp` imports until a
+# Claude session is actually opened (e.g. `ara.yaml` registers `claude:` in fallback/advisor
+# specs that may never be invoked during a turn).
+lazy from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
     ClaudeSDKClient,
@@ -67,7 +70,7 @@ from ara.providers._common import (
     extract_latest_user_prompt,
     serialize_history_seed,
 )
-from ara.providers._mcp_bridge import FastMCPToolBridge
+lazy from ara.providers._mcp_bridge import FastMCPToolBridge
 from ara.providers.claude.auth import PROVIDER_NAME, sdk_env
 from ara.providers.claude.provider import ClaudeProvider
 
@@ -235,7 +238,7 @@ class _ClaudeSession:
     def __init__(self, *, model_name: str, provider: ClaudeProvider) -> None:
         self._model_name = model_name
         self._provider = provider
-        self.bridge = FastMCPToolBridge(server_name="ara")
+        self._bridge: FastMCPToolBridge | None = None
         self._client: ClaudeSDKClient | None = None
         self._has_connected = False
         self._instructions: str | None = None
@@ -254,6 +257,13 @@ class _ClaudeSession:
         ] = asyncio.Queue()
         self._pump_task: asyncio.Task[None] | None = None
         self._turn_in_progress: bool = False
+
+    @property
+    def bridge(self) -> FastMCPToolBridge:
+        """Lazily construct the FastMCP bridge on first use."""
+        if self._bridge is None:
+            self._bridge = FastMCPToolBridge(server_name="ara")
+        return self._bridge
 
     def needs_reset(
         self,
@@ -283,7 +293,8 @@ class _ClaudeSession:
 
     async def reset(self) -> None:
         """Tear down the active Claude Code subprocess and FastMCP bridge cleanly."""
-        self.bridge.cancel_pending("Session reset.")
+        if self._bridge is not None:
+            self._bridge.cancel_pending("Session reset.")
         if self._pump_task is not None and not self._pump_task.done():
             self._pump_task.cancel()
             try:
@@ -301,7 +312,8 @@ class _ClaudeSession:
                 pass
             self._client = None
 
-        await self.bridge.stop()
+        if self._bridge is not None:
+            await self._bridge.stop()
         self._instructions = None
         self._conversation_id = None
         self._seen_message_count = 0

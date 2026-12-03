@@ -14,10 +14,9 @@ import time
 from pathlib import Path
 
 from pydantic_ai import Agent
-from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.models import Model
 
-from ara._shims.main._spec import AGENTS_DIR, _build_agent_from_spec
+from ara._shims.main._spec import AGENTS_DIR, _build_agent_from_spec, load_agent_spec
 from ara.perf import measure_operation
 
 logger = logging.getLogger(__name__)
@@ -34,7 +33,7 @@ def load_agent(
     with measure_operation("agent.load", logger, root_level=logging.INFO) as timing:
         started = time.monotonic() if timing is not None else 0.0
         try:
-            spec = AgentSpec.from_file(path)
+            spec = load_agent_spec(path)
         finally:
             if timing is not None:
                 timing["parse_ms"] = (time.monotonic() - started) * 1000

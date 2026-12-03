@@ -14,6 +14,7 @@ from typing import Any
 from pydantic_ai import Agent
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import CAPABILITY_TYPES, AbstractCapability
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.models import Model
 
 from ara._shims.main import has_capability_shim, resolve_capability_type
@@ -24,6 +25,26 @@ from ara.providers import is_ara_model, resolve_model
 AGENTS_DIR = Path(__file__).parents[2] / "agents"
 
 logger = logging.getLogger(__name__)
+
+
+def load_agent_spec(path: Path) -> AgentSpec:
+    """Parse an `AgentSpec` file, preferring PyYAML's C `CSafeLoader` when available.
+
+    SHIM(pydantic-ai): `AgentSpec.from_text()` calls pure-Python `yaml.safe_load()`
+    even when `libyaml` (`yaml.CSafeLoader`) is installed (~12x faster on `ara.yaml`).
+    Remove when: `pydantic_ai.agent.spec` uses `yaml.CSafeLoader` when available.
+    """
+    if path.suffix.lower() in {".yaml", ".yml"}:
+        import yaml
+
+        c_loader = getattr(yaml, "CSafeLoader", None)
+        if c_loader is not None:
+            content = path.read_text(encoding="utf-8").removeprefix("\ufeff")
+            data = yaml.load(content, Loader=c_loader)
+            if not isinstance(data, dict) or not all(isinstance(k, str) for k in data):
+                raise UserError(f"Agent spec must parse to an object, got {type(data).__name__}")
+            return AgentSpec.from_dict(data)
+    return AgentSpec.from_file(path)
 
 
 def build_agent_from_spec(

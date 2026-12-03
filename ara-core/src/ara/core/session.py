@@ -1378,7 +1378,7 @@ class AraRuntime:
         self._thread_histories[tid] = list(compacted)
         if tid == self._thread_id:
             self.message_history = list(compacted)
-        self.save_session(messages=compacted, thread_id=tid)
+        await asyncio.to_thread(self.save_session, messages=compacted, thread_id=tid)
         result = CompactResult(
             thread_id=tid,
             before_messages=before_count,
@@ -1517,10 +1517,14 @@ class AraRuntime:
         cached = self._thread_histories.get(thread_id)
         store = self._session_store or SessionStore()
         try:
-            loaded_meta, loaded_msgs = store.load(thread_id)
-            summary = loaded_meta
-            messages = list(cached) if cached is not None else loaded_msgs
-            if thread_id not in self._thread_histories:
+            if cached is not None:
+                loaded_meta = store.load_meta(thread_id)
+                summary = loaded_meta
+                messages = list(cached)
+            else:
+                loaded_meta, loaded_msgs = store.load(thread_id)
+                summary = loaded_meta
+                messages = loaded_msgs
                 self._thread_histories[thread_id] = list(messages)
             if loaded_meta.worktree_path and loaded_meta.branch and Path(loaded_meta.worktree_path).is_dir():
                 self._thread_worktrees.setdefault(
@@ -2274,25 +2278,27 @@ class AraRuntime:
                 )
                 workspace = LocalWorkspaceBackend(run_workspace_dir) if self._enable_workspace else None
 
-                def _on_complete(result: Any) -> None:
-                    _save_history(list(result.all_messages()))
+                async def _on_complete(result: Any) -> None:
+                    await _save_history(list(result.all_messages()))
 
-                def _on_cancel(cancelled: RunCancelled) -> None:
-                    _save_history(close_user_cancelled_tool_calls(cancelled.all_messages()))
+                async def _on_cancel(cancelled: RunCancelled) -> None:
+                    await _save_history(close_user_cancelled_tool_calls(cancelled.all_messages()))
 
-                def _save_history(msgs: list[ModelMessage]) -> None:
+                async def _save_history(msgs: list[ModelMessage]) -> None:
                     if timing is not None:
                         timing.set_session_messages_count(len(msgs))
                     self._thread_histories[thread_id] = msgs
                     if run_input is None and self._thread_id == thread_id:
                         self.message_history = msgs
-                    self.save_session(
-                        messages=msgs,
-                        thread_id=thread_id,
-                        model=run_model_label,
-                        reasoning_effort=run_effort,
-                        use_default_effort=not has_effort_override,
-                    )
+                    if self._session_store is not None:
+                        await asyncio.to_thread(
+                            self.save_session,
+                            messages=msgs,
+                            thread_id=thread_id,
+                            model=run_model_label,
+                            reasoning_effort=run_effort,
+                            use_default_effort=not has_effort_override,
+                        )
 
                 input_prompt = prompt
                 input_msg_id: str | None = None

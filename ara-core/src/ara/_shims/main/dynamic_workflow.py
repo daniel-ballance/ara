@@ -13,8 +13,9 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
+from pydantic_ai import Agent
 from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
 from pydantic_ai.models import Model
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import UsageLimits
@@ -22,7 +23,62 @@ from pydantic_ai.workspaces import ReadOnlyWorkspace
 from pydantic_core import to_jsonable_python
 
 from ara._shims.main._models import resolve_model_spec
-from ara._shims.main._spec import AGENTS_DIR, _build_agent_from_spec
+from ara._shims.main._spec import AGENTS_DIR, _build_agent_from_spec, load_agent_spec
+
+_EMPTY_CAPABILITY: CombinedCapability[Any] = CombinedCapability([])
+
+
+class _LazyWorkflowAgent:
+    """Defer full `Agent` + toolset construction for a workflow sub-agent until first invocation."""
+
+    output_type: Any = str
+
+    def __init__(
+        self,
+        spec: AgentSpec,
+        *,
+        model_spec: Any = None,
+        model_settings: dict[str, Any] | None = None,
+    ) -> None:
+        self._spec = spec
+        self._model_spec = model_spec
+        self._model_settings = model_settings
+        self._agent: Agent[None, str] | None = None
+        self.name: str | None = spec.name
+        self.description: str | None = spec.description
+        self._has_durability = any(
+            cap.name.endswith("Durability") for cap in spec.capabilities
+        )
+
+    def resolve(self) -> Agent[None, str]:
+        """Materialize and cache the underlying `Agent` on first use."""
+        if self._agent is None:
+            resolved_model = (
+                resolve_model_spec(self._model_spec, settings=self._model_settings)
+                if self._model_spec is not None
+                else None
+            )
+            self._agent = _build_agent_from_spec(self._spec, model=resolved_model)
+        return self._agent
+
+    @property
+    def root_capability(self) -> Any:
+        if self._agent is not None:
+            return self._agent.root_capability
+        if self._has_durability:
+            return self.resolve().root_capability
+        return _EMPTY_CAPABILITY
+
+    def output_json_schema(self, *, output_type: Any = None) -> dict[str, Any]:
+        if output_type is None or output_type is str:
+            return {"type": "string"}
+        return self.resolve().output_json_schema(output_type=output_type)
+
+    async def run(self, *args: Any, **kwargs: Any) -> Any:
+        return await self.resolve().run(*args, **kwargs)
+
+    def __getattr__(self, item: str) -> Any:
+        return getattr(self.resolve(), item)
 
 
 def _build_workflow_agent(entry: dict[str, Any]) -> tuple[Any, bool]:
@@ -32,19 +88,17 @@ def _build_workflow_agent(entry: dict[str, Any]) -> tuple[Any, bool]:
     read_only = bool(entry.get("read_only", False))
     name = entry.get("name")
     description = entry.get("description")
-    resolved_model = (
-        resolve_model_spec(entry["model"], settings=entry.get("settings"))
-        if "model" in entry
-        else None
-    )
+    model_spec = entry.get("model") if "model" in entry else None
+    model_settings = entry.get("settings")
 
     spec_ref = entry.get("spec")
     if spec_ref is not None:
         spec_path = Path(spec_ref)
         if not spec_path.is_file():
             spec_path = AGENTS_DIR / f"{spec_ref}.yaml"
-        sub_agent = _build_agent_from_spec(AgentSpec.from_file(spec_path), model=resolved_model)
-        return WorkflowAgent(sub_agent, name=name, description=description), read_only
+        spec = load_agent_spec(spec_path)
+        lazy_agent = _LazyWorkflowAgent(spec, model_spec=model_spec, model_settings=model_settings)
+        return WorkflowAgent(cast(Any, lazy_agent), name=name, description=description), read_only
 
     if not name or not description:
         raise ValueError(
@@ -60,8 +114,9 @@ def _build_workflow_agent(entry: dict[str, Any]) -> tuple[Any, bool]:
     if "instructions" in entry:
         spec_dict["instructions"] = entry["instructions"]
 
-    sub_agent = _build_agent_from_spec(AgentSpec.model_validate(spec_dict), model=resolved_model)
-    return WorkflowAgent(sub_agent, name=name, description=description), read_only
+    spec = AgentSpec.model_validate(spec_dict)
+    lazy_agent = _LazyWorkflowAgent(spec, model_spec=model_spec, model_settings=model_settings)
+    return WorkflowAgent(cast(Any, lazy_agent), name=name, description=description), read_only
 
 
 def build_dynamic_workflow_type() -> type[AbstractCapability[Any]]:

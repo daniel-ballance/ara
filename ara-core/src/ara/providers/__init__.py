@@ -425,6 +425,10 @@ def check_provider_status(prefix: str, *, store: object | None = None) -> Provid
         return ProviderStatus(prefix=prefix, installed=True, signed_in=cred_store.has("x"))
 
     if prefix == "claude":
+        from importlib.util import find_spec
+
+        if find_spec("claude_agent_sdk") is None or find_spec("fastmcp") is None:
+            return ProviderStatus(prefix=prefix, installed=False, signed_in=False)
         try:
             from ara.providers.claude import is_claude_authenticated, resolve_claude_binary
 
