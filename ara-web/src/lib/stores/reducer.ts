@@ -92,27 +92,34 @@ export function looksLikeToolError(content: string): boolean {
 
 export function applyJsonPatch(
   doc: Record<string, unknown>,
-  ops: Array<Record<string, unknown>>,
+  ops: unknown[],
 ): Record<string, unknown> {
   const result = structuredClone(doc);
-  for (const opItem of ops) {
-    const op = typeof opItem.op === 'string' ? opItem.op : '';
-    const path = typeof opItem.path === 'string' ? opItem.path : '';
-    if (!path.startsWith('/')) continue;
+  for (const item of ops) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const { op, path, value } = item as Record<string, unknown>;
+    if (op !== 'add' && op !== 'replace' && op !== 'remove') continue;
+    if (op !== 'remove' && value === undefined) continue;
+    if (typeof path !== 'string' || !path.startsWith('/') || /~(?![01])/.test(path)) continue;
     const tokens = path
       .slice(1)
       .split('/')
       .map((seg) => seg.replaceAll('~1', '/').replaceAll('~0', '~'));
-    if (tokens.length === 0) continue;
+    if (tokens.some((seg) => seg === '__proto__' || seg === 'constructor' || seg === 'prototype')) continue;
 
     let parent: unknown = result;
     for (let i = 0; i < tokens.length - 1; i++) {
       const seg = tokens[i];
-      if (Array.isArray(parent) && /^\d+$/.test(seg)) {
-        parent = parent[Number(seg)];
+      if (Array.isArray(parent)) {
+        const index = arrayIndex(seg);
+        parent = index < parent.length && Object.hasOwn(parent, index) ? parent[index] : null;
       } else if (parent && typeof parent === 'object') {
         const obj = parent as Record<string, unknown>;
-        if (!(seg in obj) || typeof obj[seg] !== 'object' || obj[seg] === null) {
+        if (!Object.hasOwn(obj, seg) || typeof obj[seg] !== 'object' || obj[seg] === null) {
+          if (op === 'remove') {
+            parent = null;
+            break;
+          }
           obj[seg] = {};
         }
         parent = obj[seg];
@@ -123,30 +130,31 @@ export function applyJsonPatch(
     }
     if (!parent || typeof parent !== 'object') continue;
     const leaf = tokens[tokens.length - 1];
-    const value = opItem.value !== undefined ? structuredClone(opItem.value) : undefined;
-
-    if (op === 'add' || op === 'replace') {
-      if (Array.isArray(parent)) {
-        if (leaf === '-') {
-          parent.push(value);
-        } else if (/^\d+$/.test(leaf)) {
-          const idx = Number(leaf);
-          if (op === 'add') parent.splice(idx, 0, value);
-          else if (idx >= 0 && idx < parent.length) parent[idx] = value;
-        }
-      } else {
-        (parent as Record<string, unknown>)[leaf] = value;
-      }
+    if (Array.isArray(parent)) {
+      const index = op === 'add' && leaf === '-' ? parent.length : arrayIndex(leaf);
+      if (op === 'add' && index <= parent.length) parent.splice(index, 0, structuredClone(value));
+      else if (op === 'replace' && index < parent.length) parent[index] = structuredClone(value);
+      else if (op === 'remove' && index < parent.length) parent.splice(index, 1);
     } else if (op === 'remove') {
-      if (Array.isArray(parent) && /^\d+$/.test(leaf)) {
-        const idx = Number(leaf);
-        if (idx >= 0 && idx < parent.length) parent.splice(idx, 1);
-      } else {
-        delete (parent as Record<string, unknown>)[leaf];
-      }
+      delete (parent as Record<string, unknown>)[leaf];
+    } else {
+      (parent as Record<string, unknown>)[leaf] = structuredClone(value);
     }
   }
   return result;
+}
+
+function arrayIndex(token: string): number {
+  return /^(0|[1-9]\d*)$/.test(token) ? Number(token) : Infinity;
+}
+
+function resetStreamState(state: ReducerState): void {
+  state.activeTextId = null;
+  state.activeReasoningId = null;
+  state.activeToolId = null;
+  state.streamAssistantText = '';
+  state.streamAssistantMsgId = null;
+  state.streamToolCalls.clear();
 }
 
 export function flushAssistantWireTurn(
@@ -179,15 +187,15 @@ export function recordWireEvent(
 ): void {
   switch (ev.type) {
     case 'TEXT_MESSAGE_START':
-      state.streamAssistantMsgId = String(ev.messageId ?? makeId('asst'));
+      state.streamAssistantMsgId = String(ev.messageId ?? state.activeTextId ?? makeId('asst'));
       break;
     case 'TEXT_MESSAGE_CONTENT':
     case 'TEXT_MESSAGE_CHUNK':
-      state.streamAssistantMsgId ??= String(ev.messageId ?? makeId('asst'));
+      state.streamAssistantMsgId ??= String(ev.messageId ?? state.activeTextId ?? makeId('asst'));
       state.streamAssistantText += String(ev.delta ?? '');
       break;
     case 'TOOL_CALL_START': {
-      const id = String(ev.toolCallId ?? makeId('tool'));
+      const id = String(ev.toolCallId ?? state.activeToolId ?? makeId('tool'));
       state.streamToolCalls.set(id, {
         id,
         name: String(ev.toolCallName ?? 'tool'),
@@ -195,12 +203,7 @@ export function recordWireEvent(
       });
       break;
     }
-    case 'TOOL_CALL_ARGS': {
-      const id = String(ev.toolCallId ?? '');
-      const entry = state.streamToolCalls.get(id);
-      if (entry) entry.args += String(ev.delta ?? '');
-      break;
-    }
+    case 'TOOL_CALL_ARGS':
     case 'TOOL_CALL_CHUNK': {
       const id = String(ev.toolCallId ?? state.activeToolId ?? makeId('tool'));
       let entry = state.streamToolCalls.get(id);
@@ -208,7 +211,8 @@ export function recordWireEvent(
         entry = { id, name: String(ev.toolCallName ?? 'tool'), args: '' };
         state.streamToolCalls.set(id, entry);
       }
-      if (typeof ev.delta === 'string') entry.args += ev.delta;
+      const delta = ev.type === 'TOOL_CALL_ARGS' ? String(ev.delta ?? '') : ev.delta;
+      if (typeof delta === 'string') entry.args += delta;
       break;
     }
     case 'TOOL_CALL_RESULT': {
@@ -227,17 +231,22 @@ export function recordWireEvent(
 export function accumulateUsage(state: ReducerState, raw: unknown): void {
   if (!raw || typeof raw !== 'object') return;
   const u = raw as Record<string, unknown>;
-  const inTok = Number(u.inputTokens ?? u.input_tokens ?? 0) || 0;
-  const outTok = Number(u.outputTokens ?? u.output_tokens ?? 0) || 0;
-  const totTok = Number(u.totalTokens ?? u.total_tokens ?? inTok + outTok) || 0;
-  const reasonTok = Number(u.reasoningTokens ?? u.reasoning_tokens ?? 0) || 0;
-  const cacheTok = Number(u.cachedInputTokens ?? u.cached_input_tokens ?? 0) || 0;
+  const tokens = (value: unknown): number => {
+    const count = typeof value === 'number' || typeof value === 'string' ? Number(value) : 0;
+    return Number.isSafeInteger(count) && count >= 0 ? count : 0;
+  };
+  const add = (a: number, b: number) => Math.min(Number.MAX_SAFE_INTEGER, a + b);
+  const inTok = tokens(u.inputTokens ?? u.input_tokens);
+  const outTok = tokens(u.outputTokens ?? u.output_tokens);
+  const totTok = tokens(u.totalTokens ?? u.total_tokens ?? add(inTok, outTok));
+  const reasonTok = tokens(u.reasoningTokens ?? u.reasoning_tokens);
+  const cacheTok = tokens(u.cachedInputTokens ?? u.cached_input_tokens);
   state.usage = {
-    inputTokens: state.usage.inputTokens + inTok,
-    outputTokens: state.usage.outputTokens + outTok,
-    totalTokens: state.usage.totalTokens + totTok,
-    reasoningTokens: state.usage.reasoningTokens + reasonTok,
-    cachedInputTokens: state.usage.cachedInputTokens + cacheTok,
+    inputTokens: add(state.usage.inputTokens, inTok),
+    outputTokens: add(state.usage.outputTokens, outTok),
+    totalTokens: add(state.usage.totalTokens, totTok),
+    reasoningTokens: add(state.usage.reasoningTokens, reasonTok),
+    cachedInputTokens: add(state.usage.cachedInputTokens, cacheTok),
     lastInputTokens: inTok > 0 ? inTok : state.usage.lastInputTokens,
   };
 }
@@ -289,6 +298,7 @@ export function applyAguiEvent(
       state.isRunning = false;
       state.runStartedAtMs = null;
       flushAssistantWireTurn(state, makeId);
+      resetStreamState(state);
       settleInFlightItems(state, now);
       accumulateUsage(state, ev.usage);
       const outcome = ev.outcome as Record<string, unknown> | undefined;
@@ -320,6 +330,7 @@ export function applyAguiEvent(
       state.hasError = true;
       state.runStartedAtMs = null;
       flushAssistantWireTurn(state, makeId);
+      resetStreamState(state);
       settleInFlightItems(state, now);
       accumulateUsage(state, ev.usage);
       const code = typeof ev.code === 'string' && ev.code ? ` (${ev.code})` : '';
@@ -438,6 +449,7 @@ export function applyAguiEvent(
 
     case 'TOOL_CALL_ARGS': {
       const id = String(ev.toolCallId ?? state.activeToolId ?? makeId('tool'));
+      state.activeToolId = id;
       const delta = String(ev.delta ?? '');
       let item = state.items.find((it) => it.id === id && it.kind === 'tool');
       if (!item) {
@@ -485,6 +497,7 @@ export function applyAguiEvent(
 
     case 'TOOL_CALL_END': {
       const id = String(ev.toolCallId ?? state.activeToolId ?? '');
+      if (state.activeToolId === id) state.activeToolId = null;
       const item = state.items.find((it) => it.id === id && it.kind === 'tool');
       if (item && item.kind === 'tool') item.argsComplete = true;
       return;
@@ -594,10 +607,7 @@ export function applyAguiEvent(
       const existing = state.items.find((it) => it.id === msgId && it.kind === 'a2ui');
       if (existing && existing.kind === 'a2ui' && Array.isArray(ev.patch)) {
         const plainRaw = snapshotPlain(existing.raw) as Record<string, unknown>;
-        const patched = applyJsonPatch(
-          plainRaw,
-          ev.patch as Array<Record<string, unknown>>,
-        );
+        const patched = applyJsonPatch(plainRaw, ev.patch);
         existing.raw = patched;
         existing.title = typeof patched.title === 'string' ? patched.title : null;
         existing.components = Array.isArray(patched.components)
@@ -613,6 +623,7 @@ export function applyAguiEvent(
     }
 
     case 'MESSAGES_SNAPSHOT': {
+      resetStreamState(state);
       state.items = [];
       state.pendingInterrupts = [];
       state.pendingAskUser = null;

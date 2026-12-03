@@ -366,10 +366,15 @@ def close_user_cancelled_tool_calls(messages: Sequence[ModelMessage]) -> list[Mo
     """
     from dataclasses import replace
 
-    from pydantic_ai.messages import ModelRequest, ToolReturnPart, repair_messages
+    from pydantic_ai.messages import (
+        SYNTHESIZED_TOOL_RETURN_METADATA_KEY,
+        ModelRequest,
+        ToolReturnPart,
+        repair_messages,
+    )
 
-    answered = {
-        part.tool_call_id
+    original_returns = {
+        id(part)
         for msg in messages
         if isinstance(msg, ModelRequest)
         for part in msg.parts
@@ -379,8 +384,8 @@ def close_user_cancelled_tool_calls(messages: Sequence[ModelMessage]) -> list[Mo
     def _relabel(part: Any) -> Any:
         if (
             isinstance(part, ToolReturnPart)
-            and part.tool_call_id not in answered
-            and (part.metadata or {}).get("pydantic_ai_synthesized_tool_return")
+            and id(part) not in original_returns
+            and (part.metadata or {}).get(SYNTHESIZED_TOOL_RETURN_METADATA_KEY)
         ):
             return replace(part, content=USER_CANCELLED_TOOL_RETURN_CONTENT)
         return part

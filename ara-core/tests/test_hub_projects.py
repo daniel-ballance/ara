@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx2 as httpx
@@ -35,6 +36,244 @@ def _make_runtime(workspace: Path, tag: str) -> AraRuntime:
         enable_ask_user=False,
         enable_a2ui=False,
     )
+
+
+class _ControlledProcess:
+    stderr = None
+
+    def __init__(self) -> None:
+        self.returncode = None
+        self.signals = []
+        self.term_wait = asyncio.Event()
+        self.term_timeout: asyncio.Event | None = None
+        self.kill_wait = asyncio.Event()
+        self.exited = asyncio.Event()
+
+    def terminate(self) -> None:
+        self.signals.append("TERM")
+
+    def kill(self) -> None:
+        self.signals.append("KILL")
+
+    async def wait(self) -> int:
+        if self.returncode is None:
+            if self.signals == ["TERM"]:
+                self.term_wait.set()
+                if self.term_timeout is not None:
+                    await self.term_timeout.wait()
+                    raise TimeoutError
+            else:
+                self.kill_wait.set()
+            await self.exited.wait()
+        assert self.returncode is not None
+        return self.returncode
+
+    def exit(self) -> None:
+        self.returncode = -9 if "KILL" in self.signals else -15
+        self.exited.set()
+        if self.term_timeout is not None:
+            self.term_timeout.set()
+
+
+@pytest.fixture
+async def controlled_hub(tmp_path, monkeypatch):
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    registry = ProjectRegistry(registry_path=tmp_path / "projects.json", scratch_dir=tmp_path / "scratch")
+    hub = ProjectHub(primary_workspace=primary, registry=registry)
+    processes = []
+    tasks = []
+    spawn_started = asyncio.Event()
+    spawn_release = asyncio.Event()
+    spawn_release.set()
+    health_started = asyncio.Event()
+    health_release = asyncio.Event()
+    health_release.set()
+    finishing = False
+
+    async def spawn(*args, **kwargs):
+        proc = _ControlledProcess()
+        processes.append(proc)
+        if finishing:
+            proc.exit()
+        spawn_started.set()
+        await spawn_release.wait()
+        return proc
+
+    async def health(*args, **kwargs):
+        health_started.set()
+        await health_release.wait()
+        return SimpleNamespace(status_code=200)
+
+    def start(coro):
+        task = asyncio.create_task(coro)
+        tasks.append(task)
+        return task
+
+    monkeypatch.setattr("ara.core.hub.asyncio.create_subprocess_exec", spawn)
+    monkeypatch.setattr(hub._http, "get", health)
+    try:
+        yield SimpleNamespace(
+            hub=hub, spawn_started=spawn_started, spawn_release=spawn_release,
+            health_started=health_started, health_release=health_release,
+            processes=processes, start=start,
+        )
+    finally:
+        finishing = True
+        spawn_release.set()
+        health_release.set()
+        for proc in processes:
+            proc.exit()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await hub.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("boundary", ["spawn", "health"])
+async def test_stop_waits_for_in_flight_startup(controlled_hub, boundary) -> None:
+    env = controlled_hub
+    getattr(env, f"{boundary}_release").clear()
+    async with asyncio.timeout(5):
+        ensure = env.start(env.hub.ensure_worker(SCRATCH_PROJECT_ID))
+        await getattr(env, f"{boundary}_started").wait()
+        stop = env.start(env.hub.stop_worker(SCRATCH_PROJECT_ID))
+        await asyncio.sleep(0)  # Let stop enter the lock queue.
+        assert not stop.done()
+        getattr(env, f"{boundary}_release").set()
+        worker = await ensure
+        proc, = env.processes
+        await proc.term_wait.wait()
+        assert SCRATCH_PROJECT_ID not in env.hub._workers
+        assert not stop.done()
+        proc.exit()
+        await stop
+        assert not worker.is_alive
+        assert SCRATCH_PROJECT_ID not in env.hub._workers
+
+
+@pytest.mark.anyio
+async def test_stop_reaps_before_replacement_can_spawn(controlled_hub) -> None:
+    env = controlled_hub
+    async with asyncio.timeout(5):
+        first = await env.hub.ensure_worker(SCRATCH_PROJECT_ID)
+        proc, = env.processes
+        stop = env.start(env.hub.stop_worker(SCRATCH_PROJECT_ID))
+        await proc.term_wait.wait()
+        replacement = env.start(env.hub.ensure_worker(SCRATCH_PROJECT_ID))
+        await asyncio.sleep(0)  # Let the replacement reach the project lock.
+        assert not replacement.done()
+        assert env.processes == [proc] and proc.returncode is None
+        scratch = next(p for p in env.hub.list_projects() if p["id"] == SCRATCH_PROJECT_ID)
+        assert scratch["workerStatus"] == "stopped"
+        proc.exit()
+        await stop
+        second = await replacement
+        assert first.process is not second.process
+        assert len(env.processes) == 2
+
+
+@pytest.mark.anyio
+async def test_close_waits_for_startup_and_concurrent_stop(controlled_hub, tmp_path) -> None:
+    env = controlled_hub
+    workspace = tmp_path / "other"
+    workspace.mkdir()
+    project = env.hub.registry.add(str(workspace))
+    async with asyncio.timeout(5):
+        worker = await env.hub.ensure_worker(project.id)
+        stopping, = env.processes
+        stop = env.start(env.hub.stop_worker(project.id))
+        await stopping.term_wait.wait()
+
+        env.spawn_started.clear()
+        env.spawn_release.clear()
+        starting = env.start(env.hub.ensure_worker(SCRATCH_PROJECT_ID))
+        await env.spawn_started.wait()
+        unpublished = env.processes[1]
+        queued = env.start(env.hub.ensure_worker(SCRATCH_PROJECT_ID))
+        close = env.start(env.hub.aclose())
+        await asyncio.sleep(0)
+        with pytest.raises(RuntimeError, match="ProjectHub is closed"):
+            await env.hub.ensure_worker(project.id)
+        assert not close.done() and not env.hub._http.is_closed
+        env.spawn_release.set()
+        await unpublished.term_wait.wait()
+        assert not close.done() and not env.hub._http.is_closed
+        unpublished.exit()
+        with pytest.raises(asyncio.CancelledError):
+            await starting
+        with pytest.raises(RuntimeError, match="ProjectHub is closed"):
+            await queued
+        assert not close.done() and not env.hub._http.is_closed
+        stopping.exit()
+        await stop
+        await close
+        assert not worker.is_alive
+        assert all(proc.returncode is not None for proc in env.processes)
+        assert not env.hub._workers and env.hub._http.is_closed
+
+
+@pytest.mark.anyio
+async def test_close_reaps_worker_if_health_returns_during_shutdown(controlled_hub, monkeypatch) -> None:
+    env = controlled_hub
+    env.health_release.clear()
+
+    async def health(*args, **kwargs):
+        env.health_started.set()
+        try:
+            await env.health_release.wait()
+        except asyncio.CancelledError:
+            pass
+        return SimpleNamespace(status_code=200)
+
+    monkeypatch.setattr(env.hub._http, "get", health)
+    async with asyncio.timeout(5):
+        ensure = env.start(env.hub.ensure_worker(SCRATCH_PROJECT_ID))
+        await env.health_started.wait()
+        proc, = env.processes
+        close = env.start(env.hub.aclose())
+        await proc.term_wait.wait()
+        assert not env.hub._workers
+        assert not close.done() and not env.hub._http.is_closed
+        proc.exit()
+        with pytest.raises(RuntimeError, match="ProjectHub is closed"):
+            await ensure
+        await close
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("boundary", ["spawn", "health"])
+async def test_repeated_cancellation_drains_spawn_and_reaps_after_sigkill(controlled_hub, boundary) -> None:
+    env = controlled_hub
+    getattr(env, f"{boundary}_release").clear()
+    term_timeout = asyncio.Event()
+    async with asyncio.timeout(5):
+        ensure = env.start(env.hub.ensure_worker(SCRATCH_PROJECT_ID))
+        await getattr(env, f"{boundary}_started").wait()
+        proc, = env.processes
+        proc.term_timeout = term_timeout
+        ensure.cancel()
+        await asyncio.sleep(0)
+        if boundary == "spawn":
+            ensure.cancel()
+            await asyncio.sleep(0)
+            assert not ensure.done()
+            env.spawn_release.set()
+        await proc.term_wait.wait()
+        for _ in range(2):
+            ensure.cancel()
+            await asyncio.sleep(0)
+            assert not ensure.done()
+        term_timeout.set()
+        await proc.kill_wait.wait()
+        assert proc.signals == ["TERM", "KILL"]
+        ensure.cancel()
+        await asyncio.sleep(0)
+        assert not ensure.done() and proc.returncode is None
+        proc.exit()
+        with pytest.raises(asyncio.CancelledError):
+            await ensure
+        assert proc.returncode == -9
+        assert SCRATCH_PROJECT_ID not in env.hub._workers
 
 
 def test_project_registry_crud_and_directory_browser(tmp_path: Path) -> None:
@@ -174,8 +413,6 @@ async def test_hub_proxies_primary_secondary_and_scratch_concurrently(tmp_path: 
 async def test_worker_env_masks_child_config_and_reaps_cancelled_startup(tmp_path, monkeypatch) -> None:
     import subprocess
     import sys
-    from types import SimpleNamespace
-
     from pydantic import SecretStr
 
     from ara.settings import TelemetrySettings

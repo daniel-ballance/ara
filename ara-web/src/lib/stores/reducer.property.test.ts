@@ -1,0 +1,339 @@
+import fc from 'fast-check';
+import { expect, it } from 'vitest';
+import type { AGUIEvent, ThreadSnapshotResponse } from '../types';
+import {
+  accumulateUsage,
+  applyAguiEvent,
+  applyJsonPatch,
+  createReducerState,
+  recordWireEvent,
+  settleInFlightItems,
+} from './reducer';
+import { ThreadStore } from './thread.svelte';
+
+const options = { numRuns: 100, seed: 42 };
+const shortText = fc.string({ maxLength: 16 });
+const json = fc.jsonValue({ maxDepth: 2 });
+const patchOp = fc.constantFrom('add', 'replace', 'remove');
+const document = fc.record({ array: fc.array(json, { maxLength: 5 }), value: json });
+const token = fc.oneof(shortText, fc.constantFrom('~0', '~1', '-', '0', '-1', '1.5', '99999999999999999999'));
+const pointer = fc.oneof(
+  shortText,
+  fc.tuple(fc.constantFrom('array', 'value', 'missing'), fc.array(token, { maxLength: 3 }))
+    .map(([root, tokens]) => '/' + [root, ...tokens].join('/')),
+);
+
+function prototypeDescriptors(prototype: object) {
+  return Reflect.ownKeys(prototype).map((key) => {
+    const descriptor = Object.getOwnPropertyDescriptor(prototype, key)!;
+    return [key, descriptor.enumerable, descriptor.configurable, descriptor.writable,
+      descriptor.value, descriptor.get, descriptor.set];
+  });
+}
+
+it('patches a clone and decodes escaped property names', () => {
+  fc.assert(fc.property(document, json, (doc, value) => {
+    const before = structuredClone(doc);
+    const patched = applyJsonPatch(doc, [{ op: 'add', path: '/a~1b~0c', value }]);
+    expect(doc).toEqual(before);
+    expect(patched).toEqual({ ...before, 'a/b~c': value });
+  }), options);
+});
+
+it('rejects reserved pointer segments at the root and within containers', () => {
+  fc.assert(fc.property(document, patchOp, json, (doc, op, value) => {
+    const beforeObject = prototypeDescriptors(Object.prototype);
+    const beforeArray = prototypeDescriptors(Array.prototype);
+    for (const key of ['__proto__', 'constructor', 'prototype']) {
+      for (const prefix of ['', '/nested', '/array']) {
+        const input = { ...doc, nested: { [key]: { existing: true } } };
+        for (const path of [`${prefix}/${key}`, `/nested/${key}/existing`]) {
+          const patched = applyJsonPatch(input, [{ op, path, value }]);
+          expect(Object.getPrototypeOf(patched)).toBe(Object.prototype);
+          expect(patched).toEqual(input);
+        }
+      }
+    }
+    for (const [prototype, before] of [[Object.prototype, beforeObject], [Array.prototype, beforeArray]] as const) {
+      const after = prototypeDescriptors(prototype);
+      expect(after).toHaveLength(before.length);
+      after.forEach((descriptor, row) => descriptor.forEach((value, field) => {
+        expect(value).toBe(before[row][field]);
+      }));
+    }
+  }), options);
+});
+
+it('ignores malformed operation entries amid arbitrary JSON patches', () => {
+  const operation = fc.oneof(fc.record({ op: patchOp, path: pointer, value: json }), json);
+  fc.assert(fc.property(document, fc.array(operation, { maxLength: 12 }), (doc, ops) => {
+    const before = structuredClone(doc);
+    expect(() => applyJsonPatch(doc, ops)).not.toThrow();
+    expect(doc).toEqual(before);
+  }), options);
+});
+
+it('handles pointer traversal through array metadata without throwing', () => {
+  fc.assert(fc.property(document, patchOp, json, (doc, op, value) => {
+    for (const path of ['/array/length', '/array/length/child']) {
+      expect(applyJsonPatch(doc, [{ op, path, value }])).toEqual(doc);
+    }
+  }), options);
+});
+
+it('skips unsupported operations before traversing their paths', () => {
+  fc.assert(fc.property(document, shortText, (doc, key) => {
+    expect(applyJsonPatch(doc, [{ op: 'unknown', path: `/missing/${key}` }])).toEqual(doc);
+  }), options);
+});
+
+const ask: AGUIEvent = {
+  type: 'CUSTOM', name: 'ara.ask_user',
+  value: { request_id: 'question', questions: [{ question: 'Continue?' }] },
+};
+const resolved: AGUIEvent = {
+  type: 'CUSTOM', name: 'ara.ask_user_resolved', value: { request_id: 'question' },
+};
+const activity: AGUIEvent = {
+  type: 'ACTIVITY_SNAPSHOT', activityType: 'a2ui', messageId: 'surface',
+  content: { data: { count: 0 } },
+};
+const snapshot: AGUIEvent = {
+  type: 'MESSAGES_SNAPSHOT', messages: [{ role: 'user', id: 'saved', content: 'Saved prompt' }],
+};
+const interrupt: AGUIEvent = {
+  type: 'RUN_FINISHED', outcome: { type: 'interrupt', interrupts: [{ id: 'approval', message: 'Approve?' }] },
+};
+const terminal = fc.constantFrom<AGUIEvent>(
+  { type: 'RUN_FINISHED' }, { type: 'RUN_FINISHED', outcome: { type: 'cancelled' } },
+  interrupt, { type: 'RUN_ERROR', message: 'Failed' },
+);
+
+const streamEvent: fc.Arbitrary<AGUIEvent> = fc.oneof(
+  fc.constantFrom(ask, resolved, snapshot, activity),
+  fc.record({ type: fc.constant('ACTIVITY_DELTA'), messageId: fc.constant('surface'),
+    patch: fc.integer().map((value) => [{ op: 'replace', path: '/data/count', value }]) }),
+  fc.record({
+    type: fc.constantFrom('TEXT_MESSAGE_START', 'TEXT_MESSAGE_CONTENT', 'TEXT_MESSAGE_CHUNK',
+      'TEXT_MESSAGE_END', 'REASONING_START', 'REASONING_MESSAGE_CONTENT',
+      'REASONING_MESSAGE_CHUNK', 'REASONING_END'),
+    messageId: fc.constantFrom('a', 'b', undefined),
+    delta: shortText,
+  }),
+  fc.record({
+    type: fc.constantFrom('TOOL_CALL_START', 'TOOL_CALL_ARGS', 'TOOL_CALL_CHUNK', 'TOOL_CALL_END',
+      'TOOL_CALL_RESULT'),
+    toolCallId: fc.constantFrom('tool-a', 'tool-b', undefined),
+    delta: shortText,
+    content: shortText,
+  }),
+);
+const run = fc.tuple(fc.array(streamEvent, { maxLength: 18 }), terminal);
+
+function replay(events: AGUIEvent[], state = createReducerState()) {
+  let id = 0;
+  const makeId = (prefix: string) => `${prefix}-generated-${++id}`;
+  for (const event of events) {
+    applyAguiEvent(state, event, { makeId, now: () => 42 });
+    recordWireEvent(state, event, makeId);
+  }
+  return state;
+}
+
+function assertSettled(state: ReturnType<typeof createReducerState>) {
+  for (const item of state.items) {
+    if (item.kind === 'assistant' || item.kind === 'reasoning') expect(item.done).toBe(true);
+    if (item.kind === 'tool') {
+      expect(item.status).not.toBe('running');
+      expect(item.argsComplete).toBe(true);
+    }
+  }
+}
+
+it('settles transcript, run state, and approvals across multiple terminal outcomes', () => {
+  fc.assert(fc.property(fc.array(run, { minLength: 1, maxLength: 3 }), (runs) => {
+    const state = createReducerState();
+    for (const [events, end] of runs) {
+      applyAguiEvent(state, { type: 'RUN_STARTED' }, { now: () => 42 });
+      expect(state.hasError).toBe(false);
+      expect(state.pendingInterrupts).toEqual([]);
+      replay([...events, end], state);
+      expect(state).toMatchObject({
+        isRunning: false, runStartedAtMs: null, pendingAskUser: null, streamAssistantText: '',
+        hasError: end.type === 'RUN_ERROR',
+      });
+      expect(state.pendingInterrupts.map(({ id }) => id)).toEqual(end === interrupt ? ['approval'] : []);
+      expect(state.streamToolCalls.size).toBe(0);
+      assertSettled(state);
+      const finished = structuredClone(state.items);
+      settleInFlightItems(state, () => 84);
+      expect(state.items).toEqual(finished);
+    }
+  }), options);
+});
+
+it.each([
+  ['TEXT_MESSAGE_START', 'messageId', 'activeTextId'],
+  ['REASONING_START', 'messageId', 'activeReasoningId'],
+  ['TOOL_CALL_START', 'toolCallId', 'activeToolId'],
+  ['TEXT_MESSAGE_START', 'messageId', 'streamAssistantMsgId'],
+] as const)('clears %s cursor %s (%s) at terminal events', (type, key, cursor) => {
+  fc.assert(fc.property(shortText, terminal, (id, end) => {
+    const state = replay([{ type: 'RUN_STARTED' }, { type, [key]: id }, end]);
+    expect(state[cursor]).toBeNull();
+  }), options);
+});
+
+it('discards pre-snapshot stream buffers and cursors', () => {
+  fc.assert(fc.property(shortText, (delta) => {
+    const state = replay([
+      { type: 'RUN_STARTED' },
+      { type: 'TEXT_MESSAGE_CONTENT', messageId: 'stale', delta: `old:${delta}` },
+      { type: 'REASONING_START', messageId: 'thought' },
+      { type: 'TOOL_CALL_START', toolCallId: 'stale-tool' },
+      snapshot,
+      { type: 'TEXT_MESSAGE_CONTENT', delta: 'fresh' },
+      { type: 'RUN_FINISHED' },
+    ]);
+    expect(state.items.filter(({ kind }) => kind === 'assistant')).toEqual([
+      expect.objectContaining({ id: expect.not.stringMatching(/^stale$/), text: 'fresh', done: true }),
+    ]);
+    expect(state.wireMessages).toEqual([
+      { role: 'user', id: 'saved', content: 'Saved prompt' },
+      expect.objectContaining({ role: 'assistant', content: 'fresh' }),
+    ]);
+    expect(state.wireMessages[1].toolCalls).toBeUndefined();
+  }), options);
+});
+
+it('records implicit tool arguments against the active call', () => {
+  fc.assert(fc.property(shortText, (delta) => {
+    const args = JSON.stringify({ input: delta });
+    const state = replay([
+      { type: 'RUN_STARTED' },
+      { type: 'TOOL_CALL_START', toolCallId: 'call', toolCallName: 'tool' },
+      { type: 'TOOL_CALL_ARGS', delta: args },
+      { type: 'TOOL_CALL_END' },
+      { type: 'TOOL_CALL_RESULT', toolCallId: 'call', content: 'ok' },
+      { type: 'RUN_FINISHED' },
+    ]);
+    expect(state.items).toContainEqual(expect.objectContaining({ id: 'call', argsRaw: args, status: 'done' }));
+    expect(state.wireMessages[0].toolCalls?.[0].function.arguments).toBe(args);
+  }), options);
+});
+
+it('keeps an interleaved tool cursor until that call ends', () => {
+  fc.assert(fc.property(shortText, (delta) => {
+    const state = replay([
+      { type: 'TOOL_CALL_START', toolCallId: 'first' },
+      { type: 'TOOL_CALL_START', toolCallId: 'second' },
+      { type: 'TOOL_CALL_END', toolCallId: 'first' },
+      { type: 'TOOL_CALL_ARGS', delta },
+    ]);
+    expect(state.activeToolId).toBe('second');
+    applyAguiEvent(state, { type: 'TOOL_CALL_END' });
+    expect(state.activeToolId).toBeNull();
+  }), options);
+});
+
+const usageKey = fc.constantFrom(
+  'inputTokens', 'outputTokens', 'totalTokens', 'reasoningTokens', 'cachedInputTokens',
+  'input_tokens', 'output_tokens', 'total_tokens', 'reasoning_tokens', 'cached_input_tokens',
+);
+it.each([
+  ['negative', fc.integer({ max: -1 })],
+  ['non-finite', fc.constantFrom(Infinity, -Infinity, NaN, 'Infinity', '1e400')],
+  ['non-coercible', fc.constant({ toString: 'invalid' })],
+  ['overflowing', fc.constant(Number.MAX_VALUE)],
+  ['JSON', json],
+] as const)('keeps usage counters finite and nonnegative with %s fields', (_, values) => {
+  fc.assert(fc.property(usageKey, values, (key, value) => {
+    const state = createReducerState();
+    accumulateUsage(state, { [key]: value });
+    accumulateUsage(state, { [key]: value });
+    for (const count of Object.values(state.usage)) {
+      expect(Number.isFinite(count) && count >= 0).toBe(true);
+    }
+  }), options);
+});
+
+const notice = (seq: number, text: string): AGUIEvent => ({
+  type: 'CUSTOM', name: 'ara.notice', value: { text }, seq,
+});
+const notices = (thread: ThreadStore) => thread.items.flatMap((i) => i.kind === 'notice' ? [i.text] : []);
+
+it('ignores stale sequence numbers and accepts a restarted journal', () => {
+  fc.assert(fc.property(fc.array(fc.integer({ min: 1, max: 8 }), { minLength: 1, maxLength: 20 }), (seqs) => {
+    const thread = new ThreadStore('project', 'thread');
+    let high = 0;
+    const expected: string[] = [];
+    seqs.forEach((seq, index) => {
+      const label = `event-${index}`;
+      thread.applyEvent(notice(seq, label));
+      if (seq > high) {
+        expected.push(label);
+        high = seq;
+      }
+    });
+    expect(notices(thread)).toEqual(expected);
+    thread.resetSequence();
+    thread.applyEvent(notice(1, 'restarted'));
+    expect(notices(thread)).toEqual([...expected, 'restarted']);
+  }), options);
+});
+
+it('replays buffered events above the snapshot watermark exactly once', async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.integer({ min: 2, max: 8 }), fc.array(fc.integer({ min: 1, max: 16 }), { maxLength: 20 }),
+    async (watermark, seqs) => {
+      const thread = new ThreadStore('project', 'thread');
+      let resolve!: (snapshot: ThreadSnapshotResponse) => void;
+      const promise = new Promise<ThreadSnapshotResponse>((finish) => { resolve = finish; });
+      const pending = thread.hydrate(promise);
+      // Deliberately duplicate the live event and replay shuffled stale/fresh events
+      // while the HTTP snapshot is in flight.
+      thread.applyEvent(notice(watermark, 'duplicate'));
+      const expected = ['snapshot'];
+      let high = watermark;
+      seqs.forEach((seq, index) => {
+        const label = `buffered-${index}`;
+        thread.applyEvent(notice(seq, label));
+        if (seq > high) {
+          expected.push(label);
+          high = seq;
+        }
+      });
+      resolve({
+        threadId: 'thread', lastSeq: watermark, status: 'running', summary: null, snapshot,
+        liveEvents: [notice(watermark, 'snapshot')], pendingAskUser: null, pendingInterrupts: [], queue: [],
+      });
+      await pending;
+      thread.applyEvent(notice(high, 'duplicate-after'));
+      thread.applyEvent(notice(high + 1, 'fresh-after'));
+      expect(thread.hydrated).toBe(true);
+      expect(notices(thread)).toEqual([...expected, 'fresh-after']);
+    },
+  ), options);
+});
+
+it('records streamed messages through ThreadStore for the next request', () => {
+  fc.assert(fc.property(shortText, (text) => {
+    const thread = new ThreadStore('project', 'thread');
+    thread.applyEvent({ type: 'RUN_STARTED' });
+    thread.applyEvent({ type: 'TEXT_MESSAGE_CONTENT', messageId: 'reply', delta: `reply:${text}` });
+    thread.applyEvent({ type: 'RUN_FINISHED' });
+    expect(thread.wireMessages).toEqual([{ id: 'reply', role: 'assistant', content: `reply:${text}` }]);
+  }), options);
+});
+
+it('hydrates the error state from the snapshot status', async () => {
+  await fc.assert(fc.asyncProperty(fc.boolean(), fc.boolean(), async (hadError, hasError) => {
+    const thread = new ThreadStore('project', 'thread');
+    if (hadError) thread.applyEvent({ type: 'RUN_ERROR' });
+    await thread.hydrate(Promise.resolve({
+      threadId: 'thread', lastSeq: 1, status: hasError ? 'error' : 'idle',
+      summary: null, snapshot, liveEvents: [], pendingAskUser: null, pendingInterrupts: [], queue: [],
+    }));
+    expect(thread.hasError).toBe(hasError);
+  }), options);
+});

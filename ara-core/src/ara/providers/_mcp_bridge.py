@@ -21,10 +21,13 @@ FastMCP server**:
 from __future__ import annotations
 
 import asyncio
+import json
 import secrets
 import socket
-from collections import defaultdict, deque
 from collections.abc import Sequence
+from contextlib import nullcontext
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import Any
 
 import uvicorn
@@ -48,17 +51,36 @@ __all__ = (
 )
 
 
+_CallKey = tuple[str, str]
+
+
+@dataclass
+class _PendingCall:
+    call_id: str | None = None
+    waiter: asyncio.Future[ToolResultPayload] | None = None
+    result: ToolResultPayload | None = None
+
+
+@dataclass(eq=False)
+class _BridgeTurn:
+    calls: dict[_CallKey, _PendingCall] = field(default_factory=dict)
+    keys_by_id: dict[str, _CallKey] = field(default_factory=dict)
+    error: str | None = None
+
+
 class _BearerAuthMiddleware:
     """Reject requests lacking the per-session random `Authorization: Bearer <token>`."""
 
-    def __init__(self, app: ASGIApp, *, token: str) -> None:
+    def __init__(self, app: ASGIApp, *, token: str, bridge: FastMCPToolBridge) -> None:
         self._app = app
+        self._token = token
         self._expected = f"Bearer {token}"
+        self._bridge = bridge
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
             request = Request(scope, receive)
-            if not secrets.compare_digest(
+            if self._token != self._bridge._token or not secrets.compare_digest(
                 request.headers.get("authorization", ""), self._expected
             ):
                 response = JSONResponse({"error": "unauthorized"}, status_code=401)
@@ -66,8 +88,14 @@ class _BearerAuthMiddleware:
                 return
         # Keep the internal tool-handoff loopback uniform with direct API providers:
         # suppress FastMCP's internal discovery/call spans while preserving propagation.
-        with suppress_fastmcp_telemetry():
-            await self._app(scope, receive, send)
+        # Capture the turn before FastMCP parses the request or starts its handler.
+        turn_context = self._bridge._http_turn
+        token = turn_context.set(self._bridge._turn)
+        try:
+            with suppress_fastmcp_telemetry():
+                await self._app(scope, receive, send)
+        finally:
+            turn_context.reset(token)
 
 
 class _BridgedTool(Tool):
@@ -79,26 +107,24 @@ class _BridgedTool(Tool):
         payload = await self.bridge._await_tool_result(self.name, arguments)
         return ToolResult(
             content=[TextContent(type="text", text=payload.content)],
-            meta={"is_error": payload.is_error} if payload.is_error else None,
+            meta={"is_error": True} if payload.is_error else None,
+            is_error=payload.is_error,
         )
 
 
 class FastMCPToolBridge:
     """In-process localhost FastMCP HTTP server with queue-suspended tool handoff."""
 
-    def __init__(self, *, server_name: str = "ara") -> None:
+    def __init__(self, *, server_name: str = "ara", ignore_tool_summary: bool = False) -> None:
         self._server_name = server_name
         self._token = secrets.token_urlsafe(32)
         self._mcp = FastMCP(server_name)
         self._registered_tools: set[str] = set()
 
-        # Bidirectional rendezvous queues per tool name so neither order races:
-        # - `_waiters[name]`: Futures created when the MCP client calls `run()` first.
-        # - `_pre_results[name]`: Payloads delivered if Pydantic AI finishes before
-        #   the MCP client's HTTP request reaches `run()`.
-        self._waiters: dict[str, deque[asyncio.Future[ToolResultPayload]]] = defaultdict(deque)
-        self._pre_results: dict[str, deque[ToolResultPayload]] = defaultdict(deque)
-        self._call_seen = asyncio.Event()
+        self._ignore_tool_summary = ignore_tool_summary
+        self._tool_properties: dict[str, set[str]] = {}
+        self._turn: _BridgeTurn | None = None
+        self._http_turn: ContextVar[_BridgeTurn | None] = ContextVar("ara_mcp_turn", default=None)
 
         self._socket: socket.socket | None = None
         self._server: uvicorn.Server | None = None
@@ -166,24 +192,35 @@ class FastMCPToolBridge:
                 )
             )
 
-        self._registered_tools = set(desired.keys())
+        self._registered_tools = set(desired)
+        self._tool_properties = {
+            name: set((td.parameters_json_schema or {}).get("properties", {}))
+            for name, td in desired.items()
+        }
 
     async def start(self) -> None:
         """Bind an ephemeral localhost port and start serving FastMCP in the background."""
         if self._serve_task is not None:
             return
 
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            await self._start_server()
+        except BaseException:
+            await self.stop()
+            raise
+
+    async def _start_server(self) -> None:
+        sock = self._socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("127.0.0.1", 0))
         sock.listen(128)
-        self._socket = sock
         self._port = sock.getsockname()[1]
 
+        self._token = secrets.token_urlsafe(32)
         asgi_app = self._mcp.http_app(
             path="/mcp",
             stateless_http=True,
-            middleware=[Middleware(_BearerAuthMiddleware, token=self._token)],
+            middleware=[Middleware(_BearerAuthMiddleware, token=self._token, bridge=self)],
         )
         config = uvicorn.Config(
             asgi_app,
@@ -191,18 +228,18 @@ class FastMCPToolBridge:
             port=self._port,
             log_level="critical",
             lifespan="on",
+            timeout_graceful_shutdown=2.0,
         )
         self._server = uvicorn.Server(config)
         # SHIM(uvicorn): Prevent uvicorn from installing process-wide SIGINT/SIGTERM
         # handlers that conflict with Ara's terminal signal handling.
         # Remove when: `uvicorn.Config` supports disabling signal handler installation.
-        self._server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+        self._server.capture_signals = nullcontext  # type: ignore[method-assign]
         self._serve_task = asyncio.create_task(self._server.serve(sockets=[sock]))
 
         while not self._server.started:
             if self._serve_task.done():
-                exc = self._serve_task.exception()
-                raise RuntimeError(f"FastMCPToolBridge failed to start: {exc}") from exc
+                raise RuntimeError("FastMCPToolBridge failed to start.")
             await asyncio.sleep(0.01)
 
     async def stop(self) -> None:
@@ -210,17 +247,18 @@ class FastMCPToolBridge:
         self.cancel_pending("Ara session closed.")
         if self._server is not None:
             self._server.should_exit = True
-        if self._serve_task is not None:
-            try:
+        try:
+            if self._serve_task is not None:
                 await asyncio.wait_for(self._serve_task, timeout=3.0)
-            except (TimeoutError, asyncio.CancelledError):
-                self._serve_task.cancel()
+        except TimeoutError:
+            pass
+        finally:
+            if self._socket is not None:
+                self._socket.close()
             self._serve_task = None
-        if self._socket is not None:
-            self._socket.close()
             self._socket = None
-        self._server = None
-        self._port = None
+            self._server = None
+            self._port = None
 
     async def __aenter__(self) -> FastMCPToolBridge:
         await self.start()
@@ -229,43 +267,103 @@ class FastMCPToolBridge:
     async def __aexit__(self, *_: object) -> None:
         await self.stop()
 
+    def begin_turn(self) -> None:
+        self._turn = _BridgeTurn()
+
+    def finish_turn(self) -> bool:
+        """Close a completed prompt and report whether its backend can be reused."""
+        turn = self._turn
+        clean = turn is not None and turn.error is None and not turn.calls
+        self.cancel_pending("Ara prompt ended.")
+        return clean
+
+    def _call_key(self, tool_name: str, arguments: dict[str, Any]) -> _CallKey:
+        if (
+            self._ignore_tool_summary
+            and "toolSummary" in arguments
+            and "toolSummary" not in self._tool_properties.get(tool_name, ())
+        ):
+            arguments = {name: value for name, value in arguments.items() if name != "toolSummary"}
+        return tool_name, json.dumps(arguments, sort_keys=True, ensure_ascii=False)
+
+    def expect_call(self, call_id: str, tool_name: str, arguments: dict[str, Any]) -> None:
+        """Register the provider-side call ID before exposing it to Pydantic AI."""
+        turn = self._turn
+        if turn is None:
+            raise RuntimeError("No active Ara prompt for this call.")
+        key = self._call_key(tool_name, arguments)
+        call = turn.calls.setdefault(key, _PendingCall())
+        if call.call_id is not None or call_id in turn.keys_by_id:
+            reason = "Cannot correlate overlapping MCP calls with identical tools and arguments."
+            self.cancel_pending(reason)
+            raise RuntimeError(reason)
+        call.call_id = call_id
+        turn.keys_by_id[call_id] = key
+
     async def _await_tool_result(
-        self, tool_name: str, _arguments: dict[str, Any]
+        self, tool_name: str, arguments: dict[str, Any]
     ) -> ToolResultPayload:
-        """Called inside FastMCP when the backend invokes `tool_name`."""
-        self._call_seen.set()
-        if self._pre_results[tool_name]:
-            return self._pre_results[tool_name].popleft()
+        """Serve this request using only the prompt that admitted its HTTP connection."""
+        turn = self._http_turn.get()
+        if turn is None or turn is not self._turn:
+            reason = turn.error if turn is not None else None
+            return ToolResultPayload(tool_name, reason or "No active Ara prompt for this call.", True)
 
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[ToolResultPayload] = loop.create_future()
-        self._waiters[tool_name].append(fut)
-        return await fut
+        key = self._call_key(tool_name, arguments)
+        call = turn.calls.setdefault(key, _PendingCall())
+        if call.waiter is not None:
+            reason = "Cannot correlate overlapping MCP calls with identical tools and arguments."
+            self.cancel_pending(reason)
+            return ToolResultPayload(tool_name, reason, True)
 
-    def deliver_tool_results(self, payloads: Sequence[ToolResultPayload]) -> None:
-        """Resume suspended FastMCP tool handlers with Pydantic AI's tool results."""
+        try:
+            if call.result is not None:
+                return call.result
+            call.waiter = asyncio.get_running_loop().create_future()
+            result = await call.waiter
+            if turn.error is not None:
+                return ToolResultPayload(tool_name, turn.error, True)
+            return result
+        except asyncio.CancelledError:
+            # The provider may report a prompt error later. Revoke this turn now so
+            # neither a retried request nor a late Pydantic AI return can reuse it.
+            if turn is self._turn:
+                self.cancel_pending("MCP tool request cancelled.")
+            raise
+        finally:
+            turn.calls.pop(key, None)
+            if call.call_id is not None:
+                turn.keys_by_id.pop(call.call_id, None)
+
+    def deliver_tool_results(self, payloads: Sequence[ToolResultPayload]) -> bool:
+        """Deliver only results for IDs announced in the current prompt."""
+        turn = self._turn
+        if turn is None:
+            return False
+        matched = False
         for payload in payloads:
-            queue = self._waiters[payload.tool_name]
-            while queue:
-                fut = queue.popleft()
-                if not fut.done():
-                    fut.set_result(payload)
-                    break
-            else:
-                self._pre_results[payload.tool_name].append(payload)
+            if payload.tool_call_id is None:
+                continue
+            key = turn.keys_by_id.get(payload.tool_call_id)
+            if key is None or key[0] != payload.tool_name:
+                continue
+            matched = True
+            call = turn.calls[key]
+            if call.result is not None:
+                continue
+            call.result = payload
+            if call.waiter is not None and not call.waiter.done():
+                call.waiter.set_result(payload)
+        return matched
 
     def cancel_pending(self, reason: str = "Turn cancelled.") -> None:
-        """Unblock all suspended MCP handlers so the backend exits without hanging."""
-        for tool_name, queue in list(self._waiters.items()):
-            while queue:
-                fut = queue.popleft()
-                if not fut.done():
-                    fut.set_result(
-                        ToolResultPayload(
-                            tool_name=tool_name,
-                            content=reason,
-                            is_error=True,
-                        )
-                    )
-        self._waiters.clear()
-        self._pre_results.clear()
+        """Revoke admission and release every handler already waiting in this prompt."""
+        turn, self._turn = self._turn, None
+        if turn is None:
+            return
+        turn.error = reason
+        for (tool_name, _), call in turn.calls.items():
+            if call.waiter is not None and not call.waiter.done():
+                call.waiter.set_result(ToolResultPayload(tool_name, reason, True))
+        turn.calls.clear()
+        turn.keys_by_id.clear()

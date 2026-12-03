@@ -1,0 +1,323 @@
+"""Exercise the agentic tool rendezvous at its HTTP and provider entry points."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+from contextvars import copy_context
+from types import SimpleNamespace
+
+import pytest
+from pydantic_ai.messages import ModelRequest, ToolReturnPart, UserPromptPart
+from pydantic_ai.models import ModelProfile, ModelRequestParameters
+from pydantic_ai.tools import ToolDefinition
+
+from ara.providers._common import extract_latest_tool_returns
+
+pytest.importorskip("fastmcp")
+
+from fastmcp import Client
+from fastmcp.client.transports import StreamableHttpTransport
+from fastmcp.exceptions import ToolError
+
+from ara.providers._mcp_bridge import FastMCPToolBridge, ToolResultPayload
+
+pytestmark = pytest.mark.anyio
+
+TOOL = ToolDefinition(name="run", parameters_json_schema={"type": "object"})
+PARAMETERS = ModelRequestParameters(function_tools=[TOOL])
+
+
+def _client(bridge):
+    return Client(StreamableHttpTransport(bridge.url, headers=bridge.headers))
+
+
+@pytest.mark.parametrize("antigravity", [False, True])
+async def test_same_name_results_match_id_and_arguments_in_both_arrival_orders(monkeypatch, antigravity):
+    bridge = FastMCPToolBridge(ignore_tool_summary=antigravity)
+    second_args = {"n": 2, "toolSummary": "synthetic"} if antigravity else {"n": 2}
+    bridge.sync_tools([TOOL])
+    first_waiting = asyncio.Event()
+    original = bridge._await_tool_result
+
+    async def observed(name, arguments):
+        if arguments == second_args:
+            first_waiting.set()
+        return await original(name, arguments)
+
+    monkeypatch.setattr(bridge, "_await_tool_result", observed)
+    async with asyncio.timeout(5), bridge, _client(bridge) as client:
+        bridge.begin_turn()
+        bridge.expect_call("a", "run", {"n": 1, "other": "value"})
+        bridge.expect_call("b", "run", {"n": 2})
+        waiting = asyncio.create_task(client.call_tool("run", second_args))
+        await first_waiting.wait()
+
+        assert not bridge.deliver_tool_results([ToolResultPayload("run", "stale", tool_call_id="old")])
+        returns = ModelRequest(parts=[
+            ToolReturnPart("run", "first", "a"),
+            ToolReturnPart("run", "second", "b", outcome="retried"),
+        ])
+        assert bridge.deliver_tool_results(extract_latest_tool_returns([returns]))
+        assert bridge.deliver_tool_results([ToolResultPayload("run", "duplicate", tool_call_id="a")])
+        # The first HTTP request was for b and the first result was for a.
+        with pytest.raises(ToolError, match="second"):
+            await waiting
+        result = await client.call_tool("run", {"other": "value", "n": 1})
+        assert result.content[0].text == "first"
+        assert bridge.finish_turn()
+
+
+async def test_cancel_overrides_result_before_waiting_http_handler_resumes(monkeypatch):
+    bridge = FastMCPToolBridge()
+    bridge.sync_tools([TOOL])
+    arrived = asyncio.Event()
+    original = bridge._await_tool_result
+
+    async def observed(name, arguments):
+        arrived.set()
+        return await original(name, arguments)
+
+    monkeypatch.setattr(bridge, "_await_tool_result", observed)
+    async with asyncio.timeout(5), bridge, _client(bridge) as client:
+        bridge.begin_turn()
+        bridge.expect_call("a", "run", {})
+        waiting = asyncio.create_task(client.call_tool("run", {}))
+        await arrived.wait()
+        assert bridge.deliver_tool_results([ToolResultPayload("run", "success", tool_call_id="a")])
+        bridge.cancel_pending("Test reset.")
+        with pytest.raises(ToolError, match="Test reset"):
+            await waiting
+
+
+async def test_identical_overlapping_calls_fail_explicitly(monkeypatch):
+    bridge = FastMCPToolBridge()
+    bridge.sync_tools([TOOL])
+    arrived = asyncio.Event()
+    original = bridge._await_tool_result
+
+    async def observed(name, arguments):
+        arrived.set()
+        return await original(name, arguments)
+
+    monkeypatch.setattr(bridge, "_await_tool_result", observed)
+    async with asyncio.timeout(5), bridge, _client(bridge) as client:
+        bridge.begin_turn()
+        bridge.expect_call("a", "run", {})
+        waiting = asyncio.create_task(client.call_tool("run", {}))
+        await arrived.wait()
+        with pytest.raises(RuntimeError, match="Cannot correlate"):
+            bridge.expect_call("b", "run", {})
+        with pytest.raises(ToolError, match="Cannot correlate"):
+            await waiting
+        assert not bridge.finish_turn()
+
+
+@pytest.mark.parametrize("stop", [False, True])
+async def test_late_http_handler_cannot_join_a_retired_prompt(monkeypatch, stop):
+    bridge = FastMCPToolBridge()
+    bridge.sync_tools([TOOL])
+    entered, release = asyncio.Event(), asyncio.Event()
+    admitted = None
+    original = bridge._await_tool_result
+
+    async def delay(name, arguments):
+        nonlocal admitted
+        admitted = copy_context()
+        entered.set()
+        await release.wait()
+        return await original(name, arguments)
+
+    monkeypatch.setattr(bridge, "_await_tool_result", delay)
+    async with asyncio.timeout(5), bridge, _client(bridge) as client:
+        bridge.begin_turn()
+        bridge.expect_call("a", "run", {})
+        late = asyncio.create_task(client.call_tool("run", {}))
+        await entered.wait()
+        if stop:
+            shutdown = asyncio.create_task(bridge.stop())
+            await asyncio.sleep(0)  # stop has revoked admission before awaiting Uvicorn.
+        else:
+            bridge.cancel_pending("Test reset.")
+            bridge.begin_turn()
+            bridge.expect_call("b", "run", {})
+            assert bridge.deliver_tool_results([ToolResultPayload("run", "next", tool_call_id="b")])
+
+        release.set()
+        with pytest.raises(ToolError, match="Ara session closed|Test reset"):
+            await late
+        if stop:
+            await shutdown
+            assert bridge._serve_task is None
+            # If a decoder survives the server's bounded shutdown, it still owns
+            # the old HTTP context and cannot create a new waiter.
+            result = await asyncio.create_task(original("run", {}), context=admitted)
+            assert result.is_error and result.content == "Ara session closed."
+        else:
+            assert (await client.call_tool("run", {})).content[0].text == "next"
+            assert bridge.finish_turn()
+
+
+def _provider(name):
+    return SimpleNamespace(
+        name=name, canonical_system=None, base_url=None, effort=None, disable_telemetry=False,
+        binary=SimpleNamespace(path="/test/backend"),
+        _configured_model_profile=lambda _: {},
+    )
+
+
+def _mock_backend(monkeypatch, name, *, block_start=False):
+    """Replace the subprocess transport while keeping the real session, queue and bridge."""
+    started, closed, prompt, reply, failed = (asyncio.Event() for _ in range(5))
+    callbacks = []
+    if name == "claude":
+        sdk = pytest.importorskip("claude_agent_sdk")
+        from ara.providers.claude import model
+
+        class Backend:
+            def __init__(self, **kwargs):
+                pass
+
+            async def connect(self):
+                started.set()
+                if block_start:
+                    await asyncio.Future()
+
+            async def disconnect(self):
+                closed.set()
+
+            async def query(self, text):
+                prompt.set()
+
+            async def receive_response(self):
+                await reply.wait()
+                yield sdk.AssistantMessage(
+                    [sdk.ToolUseBlock("a", "mcp__ara__run", {"n": 1})], "test"
+                )
+                await failed.wait()
+                raise RuntimeError("backend prompt failed")
+
+        monkeypatch.setattr(model, "ClaudeSDKClient", Backend)
+        instance = model.ClaudeModel("test", provider=_provider(name), profile=ModelProfile(supports_tools=True))
+    else:
+        schema = pytest.importorskip("acp").schema
+        from ara.providers.google_ai import model
+
+        class Backend:
+            async def initialize(self, **kwargs):
+                started.set()
+                if block_start:
+                    await asyncio.Future()
+
+            async def new_session(self, **kwargs):
+                return SimpleNamespace(session_id="session", config_options=[])
+
+            async def prompt(self, **kwargs):
+                prompt.set()
+                await reply.wait()
+                await callbacks[-1].session_update(
+                    "session",
+                    schema.ToolCallStart(
+                        toolCallId="a", title="run", rawInput={"n": 1, "toolSummary": "synthetic"}
+                    ),
+                )
+                await failed.wait()
+                raise RuntimeError("backend prompt failed")
+
+        @asynccontextmanager
+        async def spawn(client, *args, **kwargs):
+            callbacks.append(client)
+            try:
+                yield Backend(), None
+            finally:
+                closed.set()
+
+        monkeypatch.setattr(model.acp, "spawn_agent_process", spawn)
+        instance = model.GoogleAIModel("test", provider=_provider(name), profile=ModelProfile(supports_tools=True))
+    return instance, started, closed, prompt, reply, failed, callbacks
+
+
+@pytest.mark.parametrize("name", ["claude", "google-ai"])
+async def test_failed_provider_prompt_drops_buffered_result_and_reconnects(monkeypatch, name):
+    model, _, closed, _, reply, failed, callbacks = _mock_backend(monkeypatch, name)
+    session = model._session
+    messages = [ModelRequest(parts=[UserPromptPart("first")])]
+    kwargs = dict(model_settings=None, model_request_parameters=PARAMETERS)
+
+    async with asyncio.timeout(5):
+        try:
+            reply.set()
+            result = await model.request(messages, **kwargs)
+            assert result.parts[0].tool_call_id == "a"
+            assert result.parts[0].args_as_dict() == {"n": 1}
+            messages.extend([result, ModelRequest(parts=[ToolReturnPart("run", "old result", "a")])])
+            await session.start_or_resume_step(messages=messages, **kwargs)
+            failed.set()
+            assert isinstance(await session.next_event(), RuntimeError)
+            assert session.bridge._turn is None
+            old_headers = session.bridge.headers
+            messages.append(ModelRequest(parts=[UserPromptPart("next")]))
+            await session.start_or_resume_step(messages=messages, **kwargs)
+            assert closed.is_set()
+            assert old_headers != session.bridge.headers
+            if callbacks:
+                # A callback from the detached connection reuses the same ACP session ID.
+                from acp import schema
+
+                await callbacks[0].session_update(
+                    "session", schema.ToolCallStart(toolCallId="stale", title="run", rawInput={})
+                )
+                assert session._queue.empty()
+        finally:
+            await session.reset()
+
+
+@pytest.mark.parametrize("name", ["claude", "google-ai"])
+async def test_cancelled_provider_connect_cleans_up_bridge_and_connection(monkeypatch, name):
+    model, started, closed, *_ = _mock_backend(monkeypatch, name, block_start=True)
+    session = model._session
+    kwargs = dict(messages=[], instructions="", model_request_parameters=PARAMETERS)
+    if name == "claude":
+        kwargs["model_settings"] = None
+    async with asyncio.timeout(5):
+        starting = asyncio.create_task(session.ensure_connected(**kwargs))
+        await started.wait()
+        starting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await starting
+    assert closed.is_set()
+    assert session.bridge._serve_task is None
+    assert session.bridge._socket is None
+
+
+@pytest.mark.parametrize("name", ["claude", "google-ai"])
+async def test_abandoned_stream_resets_running_provider(monkeypatch, name):
+    model, _, closed, prompt, *_ = _mock_backend(monkeypatch, name)
+    async with asyncio.timeout(5):
+        async with model.request_stream(
+            [ModelRequest(parts=[UserPromptPart("first")])], None, PARAMETERS
+        ):
+            await prompt.wait()
+    assert closed.is_set()
+    assert model._session.bridge._serve_task is None
+
+
+async def test_claude_eof_publishes_error_instead_of_leaving_the_stream_waiting():
+    pytest.importorskip("claude_agent_sdk")
+    from ara.providers.claude.model import _ClaudeSession
+
+    class Backend:
+        async def receive_response(self):
+            for item in ():
+                yield item
+
+    session = _ClaudeSession(model_name="test", provider=_provider("claude"))
+    session._client = Backend()
+    session._turn_in_progress = True
+    session.bridge.begin_turn()
+    async with asyncio.timeout(1):
+        await session._pump_response()
+        error = await session.next_event()
+    assert isinstance(error, RuntimeError)
+    assert "before a result message" in str(error)
+    assert session.bridge._turn is None

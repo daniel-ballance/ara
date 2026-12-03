@@ -75,6 +75,20 @@ def _allocate_loopback_port() -> int:
         return int(sock.getsockname()[1])
 
 
+async def _finish_cleanup(task: asyncio.Task[None]) -> None:
+    """Defer caller cancellation until the separately owned cleanup completes."""
+    cancelled: asyncio.CancelledError | None = None
+    with anyio.CancelScope(shield=True):
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        task.result()
+    if cancelled is not None:
+        raise cancelled
+
+
 @dataclass
 class ChildWorker:
     """One running child `ara serve` process (or ASGI test target) for a project."""
@@ -123,6 +137,9 @@ class ProjectHub:
         self._workers: dict[str, ChildWorker] = {}
         self._spawns: deque[SpawnRow] = deque(maxlen=256)
         self._spawn_locks: dict[str, asyncio.Lock] = {}
+        self._starting: dict[str, asyncio.Task[Any]] = {}
+        self._closed = False
+        self._close_task: asyncio.Task[None] | None = None
         self._http = create_async_http_client(timeout=None)
 
     @property
@@ -201,16 +218,15 @@ class ProjectHub:
 
     async def ensure_worker(self, project_id: str) -> ChildWorker:
         """Return a live `ChildWorker` for `project_id`, spawning it lazily if needed."""
+        if self._closed:
+            raise RuntimeError("ProjectHub is closed.")
         proj = self.registry.get(project_id, primary_id=self.primary_id)
         if proj is None:
             raise FileNotFoundError(f"Unknown project: {project_id}")
 
-        existing = self._workers.get(project_id)
-        if existing is not None and existing.is_alive:
-            existing.last_used_at = time.time()
-            return existing
-
         async with self._lock_for(project_id):
+            if self._closed:
+                raise RuntimeError("ProjectHub is closed.")
             existing = self._workers.get(project_id)
             if existing is not None and existing.is_alive:
                 existing.last_used_at = time.time()
@@ -223,6 +239,9 @@ class ProjectHub:
             started = time.monotonic() if measuring else 0.0
             with start_active_span("ara.hub.worker_spawn", tracer_name=__name__) as span:
                 outcome = "ok"
+                task = asyncio.current_task()
+                assert task is not None
+                self._starting[project_id] = task
                 try:
                     if self._child_factory is not None:
                         worker = await self._child_factory(proj)
@@ -233,6 +252,9 @@ class ProjectHub:
                             )
                     else:
                         worker = await self._spawn_subprocess_worker(proj, stats if measuring else None)
+                    if self._closed:
+                        await self._terminate_worker(worker)
+                        raise RuntimeError("ProjectHub is closed.")
                     self._workers[project_id] = worker
                     record_span_ok(span)
                     return worker
@@ -245,6 +267,7 @@ class ProjectHub:
                     record_span_error(span, str(exc), error_type=type(exc).__name__)
                     raise
                 finally:
+                    del self._starting[project_id]
                     if span is not None:
                         span.set_attributes({f"ara.hub.{key}": value for key, value in stats.items()})
                     if measuring:
@@ -313,13 +336,14 @@ class ProjectHub:
         try:
             proc = await asyncio.shield(spawn)
         except asyncio.CancelledError:
-            with anyio.CancelScope(shield=True):
+            async def reap_spawn() -> None:
                 try:
-                    proc = await spawn
+                    child = await spawn
                 except Exception:
-                    pass
-                else:
-                    await self._terminate_worker(ChildWorker(proj.id, base_url, process=proc))
+                    return
+                await self._reap_process(child)
+
+            await _finish_cleanup(asyncio.create_task(reap_spawn()))
             raise
         worker = ChildWorker(proj.id, base_url, token=token, process=proc)
         ready_started = time.monotonic()
@@ -354,22 +378,24 @@ class ProjectHub:
 
             raise RuntimeError(f"Timed out waiting for project worker {proj.id!r} to become healthy.")
         except (Exception, asyncio.CancelledError):
-            with anyio.CancelScope(shield=True):
-                await self._terminate_worker(worker)
+            await self._terminate_worker(worker)
             raise
         finally:
             if stats is not None:
                 stats.update(ready_ms=(time.monotonic() - ready_started) * 1000, health_attempts=attempts)
 
     async def stop_worker(self, project_id: str) -> None:
-        worker = self._workers.pop(project_id, None)
-        if worker is not None:
-            await self._terminate_worker(worker)
+        async with self._lock_for(project_id):
+            worker = self._workers.pop(project_id, None)
+            if worker is not None:
+                await self._terminate_worker(worker)
 
     async def _terminate_worker(self, worker: ChildWorker) -> None:
-        proc = worker.process
-        if proc is None:
-            return
+        if worker.process is not None:
+            await _finish_cleanup(asyncio.create_task(self._reap_process(worker.process)))
+
+    @staticmethod
+    async def _reap_process(proc: asyncio.subprocess.Process) -> None:
         try:
             if proc.returncode is None:
                 try:
@@ -379,12 +405,19 @@ class ProjectHub:
             await asyncio.wait_for(proc.wait(), timeout=3.0)
         except TimeoutError:
             try:
-                proc.kill()
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-            except Exception:
+                if proc.returncode is None:
+                    proc.kill()
+            except ProcessLookupError:
                 pass
-        except Exception:
-            pass
+            # A pending wait may also be waiting for stderr to disconnect.
+            # Check returncode after each wait so buffered stderr cannot block reaping.
+            while True:
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                    return
+                except TimeoutError:
+                    if proc.returncode is not None:
+                        return
 
     async def proxy_request(
         self,
@@ -580,13 +613,16 @@ class ProjectHub:
                 await stack.aclose()
 
     async def aclose(self) -> None:
-        workers = list(self._workers.values())
-        self._workers.clear()
-        if workers:
-            await asyncio.gather(
-                *(self._terminate_worker(w) for w in workers),
-                return_exceptions=True,
-            )
+        if self._close_task is None:
+            self._closed = True
+            for task in self._starting.values():
+                task.cancel()
+            self._close_task = asyncio.create_task(self._close_workers())
+        await _finish_cleanup(self._close_task)
+
+    async def _close_workers(self) -> None:
+        project_ids = self._spawn_locks.keys() | self._workers.keys()
+        await asyncio.gather(*(self.stop_worker(project_id) for project_id in project_ids))
         await self._http.aclose()
 
 

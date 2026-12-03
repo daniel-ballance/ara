@@ -562,8 +562,10 @@ def test_fastmcp_tool_bridge_suppresses_internal_loopback_spans(
                         )
                     ]
                 )
-                bridge.deliver_tool_results(
-                    [ToolResultPayload(tool_name="ping", content="pong", is_error=False)]
+                bridge.begin_turn()
+                bridge.expect_call("ping-1", "ping", {})
+                assert bridge.deliver_tool_results(
+                    [ToolResultPayload(tool_name="ping", content="pong", tool_call_id="ping-1")]
                 )
                 async with httpx2.AsyncClient() as client:
                     headers = {

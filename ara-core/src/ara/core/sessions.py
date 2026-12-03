@@ -16,7 +16,9 @@ import logging
 import os
 import re
 import time
+from collections import Counter
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -68,12 +70,11 @@ _MESSAGES_JSON_PREFIX = b'{"type":"messages","messages":'
 
 def _validate_session_id(session_id: str) -> str:
     """Strictly validate a session ID or prefix (blocks glob & path traversal)."""
-    cleaned = session_id.strip()
-    if not cleaned or not _VALID_SESSION_ID_RE.fullmatch(cleaned):
+    if not _VALID_SESSION_ID_RE.fullmatch(session_id):
         raise ValueError(
             f"Invalid session id {session_id!r}; expected only letters, digits, '-' or '_'."
         )
-    return cleaned
+    return session_id
 
 
 class SessionStore:
@@ -264,10 +265,12 @@ class SessionStore:
         target = self._path_for(session_id) if exact else self._resolve_path(session_id)
         if not target.is_file():
             raise FileNotFoundError(f"Session not found: {session_id}")
-        lines = target.read_text(encoding="utf-8").splitlines()
-        if not lines:
+        with target.open("rb") as fh:
+            header = fh.readline()
+            body = fh.read()
+        if not header:
             raise ValueError(f"Session file is empty: {target}")
-        meta = _SessionMetaRecord.model_validate_json(lines[0]).summary
+        meta = _SessionMetaRecord.model_validate_json(header).summary
         updates: dict[str, Any] = {}
         if title is not None:
             updates["title"] = title.strip()
@@ -282,12 +285,13 @@ class SessionStore:
         if not updates:
             return meta
         updated = meta.model_copy(update=updates)
-        meta_line = _SessionMetaRecord(summary=updated).model_dump_json()
-        body = "\n".join([meta_line, *lines[1:]]) + "\n"
+        meta_line = _SessionMetaRecord(summary=updated).model_dump_json().encode("utf-8")
         tmp_path = target.with_suffix(f".{uuid4().hex[:8]}.tmp")
         fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(meta_line)
+                fh.write(b"\n")
                 fh.write(body)
             os.replace(tmp_path, target)
         except Exception:
@@ -411,33 +415,62 @@ class SessionStore:
 
 
 def sanitize_resumed_messages(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
-    """Repair trailing unprocessed tool calls so resumed sessions can accept new user prompts.
+    """Close unanswered calls throughout a saved history, preserving user turn boundaries."""
+    from pydantic_ai.messages import (
+        SYNTHESIZED_TOOL_RETURN_METADATA_KEY,
+        ModelRequest,
+        RetryPromptPart,
+        ToolCallPart,
+        ToolReturnPart,
+    )
 
-    When a run was cancelled mid-tool or exited on an unresolved approval
-    (`DeferredToolRequests`), the saved history can end with a `ModelResponse`
-    containing `ToolCallPart`s without matching `ToolReturnPart`s. Appending
-    synthetic cancelled `ToolReturnPart`s satisfies Pydantic AI's history
-    invariant while preserving the visible context of what was interrupted.
-    """
-    from pydantic_ai.messages import ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart
+    # Match later answers to the nearest response with the same ID, as Pydantic AI
+    # does. Its full repair also merges requests, which changes Ara fork indexes.
+    available: Counter[str] = Counter()
+    missing: dict[int, list[ToolReturnPart]] = {}
+    for index in reversed(range(len(messages))):
+        message = messages[index]
+        if isinstance(message, ModelRequest):
+            available.update(
+                part.tool_call_id for part in message.parts
+                if isinstance(part, ToolReturnPart)
+                or (isinstance(part, RetryPromptPart) and part.tool_name is not None)
+            )
+            continue
+        calls = [part for part in message.parts if isinstance(part, ToolCallPart)]
+        for call in calls:
+            if available[call.tool_call_id] > 0:
+                available[call.tool_call_id] -= 1
+                continue
+            missing.setdefault(index, []).append(ToolReturnPart(
+                tool_name=call.tool_name,
+                content="Cancelled: prior session ended before this tool call completed.",
+                tool_call_id=call.tool_call_id,
+                tool_kind=call.tool_kind,
+                ui_visibility=call.ui_visibility,
+                metadata={SYNTHESIZED_TOOL_RETURN_METADATA_KEY: True},
+                timestamp=message.timestamp,
+                outcome="interrupted",
+            ))
+        for call in calls:
+            available.pop(call.tool_call_id, None)
 
-    cleaned = list(messages)
-    if not cleaned:
-        return cleaned
+    if not missing:
+        return list(messages)
 
-    last = cleaned[-1]
-    if isinstance(last, ModelResponse):
-        pending_calls = [p for p in last.parts if isinstance(p, ToolCallPart)]
-        if pending_calls:
-            synthetic_returns = [
-                ToolReturnPart(
-                    tool_name=call.tool_name,
-                    content="Cancelled: prior session ended before this tool call completed.",
-                    tool_call_id=call.tool_call_id,
-                )
-                for call in pending_calls
-            ]
-            cleaned.append(ModelRequest(parts=synthetic_returns))
+    cleaned: list[ModelMessage] = []
+    pending: list[ToolReturnPart] = []
+    for index, message in enumerate(messages):
+        if pending:
+            if isinstance(message, ModelRequest):
+                cleaned.append(replace(message, parts=[*pending, *message.parts]))
+                pending = []
+                continue
+            cleaned.append(ModelRequest(parts=pending))
+        cleaned.append(message)
+        pending = missing.get(index, [])
+    if pending:
+        cleaned.append(ModelRequest(parts=pending))
     return cleaned
 
 
@@ -506,7 +539,7 @@ def messages_to_agui_snapshot(messages: Sequence[ModelMessage]) -> MessagesSnaps
                             content=content,
                         )
                     )
-                elif isinstance(part, RetryPromptPart) and part.tool_call_id:
+                elif isinstance(part, RetryPromptPart) and part.tool_name is not None:
                     content = (
                         part.content
                         if isinstance(part.content, str)
@@ -595,6 +628,8 @@ def slice_messages_through_turn(
     messages: Sequence[ModelMessage], turn_index: int
 ) -> list[ModelMessage]:
     """Return `messages` truncated cleanly through the end of `turn_index` (inclusive)."""
+    from pydantic_ai.messages import ModelRequest, RetryPromptPart, ToolReturnPart
+
     turns = list_user_turns(messages)
     if not turns:
         return list(messages)
@@ -603,6 +638,17 @@ def slice_messages_through_turn(
     if turn_index + 1 < len(turns):
         end_idx = turns[turn_index + 1].message_index
         sliced = list(messages[:end_idx])
+        boundary = messages[end_idx]
+        if isinstance(boundary, ModelRequest):
+            # A request can carry both the previous turn's tool outputs and the
+            # next user prompt. Keep the outputs when cutting at that boundary.
+            results = [
+                part for part in boundary.parts
+                if isinstance(part, ToolReturnPart)
+                or (isinstance(part, RetryPromptPart) and part.tool_name is not None)
+            ]
+            if results:
+                sliced.append(ModelRequest(parts=results, timestamp=boundary.timestamp))
     else:
         sliced = list(messages)
     return sanitize_resumed_messages(sliced)

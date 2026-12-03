@@ -227,7 +227,13 @@ class _AraACPClient(Client):
         )
 
     async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:
-        del session_id, kwargs
+        del kwargs
+        if (
+            self._session._client is not self
+            or session_id != self._session._acp_session_id
+            or not self._session._turn_in_progress
+        ):
+            return
         if isinstance(update, schema.AgentThoughtChunk):
             text = getattr(update.content, "text", None)
             if isinstance(text, str) and text:
@@ -302,6 +308,11 @@ class _AraACPClient(Client):
                 and (allowed_props is None or "toolSummary" not in allowed_props)
             ):
                 args.pop("toolSummary", None)
+            try:
+                self._session.bridge.expect_call(call_id, ara_tool, args)
+            except RuntimeError as exc:
+                await self._session.enqueue(exc)
+                return
             self._emitted_tool_calls.add(call_id)
             await self._session.enqueue(
                 _ToolCallEvent(tool_call_id=call_id, tool_name=ara_tool, args=args)
@@ -356,7 +367,7 @@ class _AntigravityACPSession:
     def __init__(self, *, model_name: str, provider: GoogleAIProvider) -> None:
         self._model_name = model_name
         self._provider = provider
-        self.bridge = FastMCPToolBridge(server_name="ara")
+        self.bridge = FastMCPToolBridge(server_name="ara", ignore_tool_summary=True)
         self.registered_tool_names: set[str] = set()
         self.registered_tool_properties: dict[str, set[str]] = {}
         self.allow_native_web_search: bool = False
@@ -376,12 +387,13 @@ class _AntigravityACPSession:
         self._queue: asyncio.Queue[_QueueItem] = asyncio.Queue()
         self._prompt_task: asyncio.Task[None] | None = None
         self._turn_in_progress: bool = False
+        self._needs_reconnect = False
 
     async def enqueue(self, item: _QueueItem) -> None:
         await self._queue.put(item)
 
     def needs_reset(self, messages: Sequence[ModelMessage], instructions: str) -> bool:
-        if self._conn is None or self._acp_session_id is None:
+        if self._conn is None or self._acp_session_id is None or self._needs_reconnect:
             return True
         conv_id = next(
             (m.conversation_id for m in reversed(messages) if m.conversation_id), None
@@ -403,6 +415,7 @@ class _AntigravityACPSession:
 
     async def reset(self) -> None:
         self.bridge.cancel_pending("Session reset.")
+        self._client = None
         if self._prompt_task is not None and not self._prompt_task.done():
             self._prompt_task.cancel()
             try:
@@ -427,13 +440,13 @@ class _AntigravityACPSession:
             self._sandbox_dir = None
         self._conn = None
         self._acp_session_id = None
-        self._client = None
 
         await self.bridge.stop()
         self._instructions = None
         self._effective_instructions = ""
         self._conversation_id = None
         self._seen_message_count = 0
+        self._needs_reconnect = False
 
     async def _apply_model_settings(self, model_settings: ModelSettings | None) -> None:
         """Forward supported per-turn `ModelSettings` (e.g. `thinking`) via ACP config options."""
@@ -486,22 +499,19 @@ class _AntigravityACPSession:
             self.allow_native_web_search = any(
                 isinstance(t, WebSearchTool) for t in model_request_parameters.native_tools
             )
-            self.bridge.sync_tools(model_request_parameters.function_tools)
-            with measure_step(span, "bridge_start", attribute="ara.bridge.start_ms"):
-                await self.bridge.start()
-
             binary = self._provider.binary
-            stack = AsyncExitStack()
+            stack = self._stack = AsyncExitStack()
             client = _AraACPClient(session=self)
-            # Keep `agy acp` in an empty scratch cwd whenever Ara bridges workspace tools
-            # so Antigravity's built-in file reader cannot silently bypass `FastMCPToolBridge`.
-            sandbox_dir: tempfile.TemporaryDirectory[str] | None = None
-            if self.registered_tool_names:
-                sandbox_dir = tempfile.TemporaryDirectory(prefix="ara-acp-cwd-")
-                acp_cwd = sandbox_dir.name
-            else:
-                acp_cwd = str(Path.cwd())
             try:
+                self.bridge.sync_tools(model_request_parameters.function_tools)
+                with measure_step(span, "bridge_start", attribute="ara.bridge.start_ms"):
+                    await self.bridge.start()
+                # Keep bridged workspace tools under the control of Pydantic AI.
+                if self.registered_tool_names:
+                    self._sandbox_dir = tempfile.TemporaryDirectory(prefix="ara-acp-cwd-")
+                    acp_cwd = self._sandbox_dir.name
+                else:
+                    acp_cwd = str(Path.cwd())
                 with measure_step(span, "process_spawn"):
                     conn, _proc = await stack.enter_async_context(
                         acp.spawn_agent_process(
@@ -587,18 +597,15 @@ class _AntigravityACPSession:
                     except Exception:
                         # Leave Antigravity on its default if it rejects an alias; surface on prompt if needed.
                         pass
-            except Exception as exc:
-                await stack.aclose()
-                if sandbox_dir is not None:
-                    sandbox_dir.cleanup()
-                await self.bridge.stop()
+            except BaseException as exc:
+                await self.reset()
+                if not isinstance(exc, Exception):
+                    raise
                 raise UserError(
                     f"Failed to start Google Antigravity ACP ({binary.path}): {exc}\n"
                     "If not signed in, run `uv run ara login google-ai` or `/login google-ai`."
                 ) from exc
 
-            self._stack = stack
-            self._sandbox_dir = sandbox_dir
             self._conn = conn
             self._acp_session_id = session_resp.session_id
             self._client = client
@@ -628,8 +635,8 @@ class _AntigravityACPSession:
 
         tool_returns = extract_latest_tool_returns(messages)
         if self._turn_in_progress and tool_returns and not newly_started:
-            self.bridge.deliver_tool_results(tool_returns)
-            return
+            if self.bridge.deliver_tool_results(tool_returns):
+                return
 
         if self._turn_in_progress:
             await self.reset()
@@ -664,6 +671,7 @@ class _AntigravityACPSession:
         self._drain_queue()
         if self._client is not None:
             self._client.reset_turn()
+        self.bridge.begin_turn()
         self._turn_in_progress = True
         self._prompt_task = asyncio.create_task(self._run_prompt(prompt_text))
 
@@ -677,12 +685,17 @@ class _AntigravityACPSession:
             if getattr(resp, "usage", None) is not None:
                 await self._queue.put(_UsageEvent(usage=_usage_from_acp(resp.usage)))
             self._turn_in_progress = False
+            self._needs_reconnect = not self.bridge.finish_turn()
             await self._queue.put(_StepBoundary(turn_complete=True, finish_reason="stop"))
         except asyncio.CancelledError:
             self._turn_in_progress = False
+            self._needs_reconnect = True
+            self.bridge.cancel_pending("Antigravity prompt cancelled.")
             raise
         except Exception as exc:
             self._turn_in_progress = False
+            self._needs_reconnect = True
+            self.bridge.cancel_pending("Antigravity prompt failed.")
             await self._queue.put(exc)
 
     async def next_event(self) -> _QueueItem:
@@ -715,6 +728,8 @@ class _GoogleAIStreamedResponse(StreamedResponse):
     def timestamp(self) -> datetime:
         return self._timestamp
 
+    _step_complete: bool = field(default=False, init=False)
+
     async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
         segment = 0
         while True:
@@ -726,6 +741,7 @@ class _GoogleAIStreamedResponse(StreamedResponse):
             if isinstance(item, _StepBoundary):
                 if item.error:
                     raise ModelAPIError(model_name=self._model_name, message=item.error)
+                self._step_complete = True
                 self.finish_reason = item.finish_reason  # type: ignore[assignment]
                 return
 
@@ -854,7 +870,13 @@ class GoogleAIModel(Model):
             _session=self._session,
         )
         response.canonical_system = self._provider.canonical_system
-        yield response
+        completed = False
+        try:
+            yield response
+            completed = response._step_complete
+        finally:
+            if not completed:
+                await self._session.reset()
 
 
 async def discover_models(provider: GoogleAIProvider | None = None) -> list[str]:

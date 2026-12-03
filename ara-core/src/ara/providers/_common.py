@@ -31,6 +31,7 @@ class ToolResultPayload:
     tool_name: str
     content: str
     is_error: bool = False
+    tool_call_id: str | None = None
 
 
 def serialize_tool_return(part: ToolReturnPart | RetryPromptPart) -> ToolResultPayload:
@@ -40,6 +41,7 @@ def serialize_tool_return(part: ToolReturnPart | RetryPromptPart) -> ToolResultP
             tool_name=part.tool_name or "",
             content=f"Tool call retry requested:\n{part.model_response()}",
             is_error=True,
+            tool_call_id=part.tool_call_id,
         )
 
     content = part.content
@@ -50,7 +52,12 @@ def serialize_tool_return(part: ToolReturnPart | RetryPromptPart) -> ToolResultP
     else:
         text = part.model_response_str()
 
-    return ToolResultPayload(tool_name=part.tool_name, content=text, is_error=False)
+    return ToolResultPayload(
+        tool_name=part.tool_name,
+        content=text,
+        is_error=part.outcome != "success",
+        tool_call_id=part.tool_call_id,
+    )
 
 
 def extract_instructions(messages: Sequence[ModelMessage]) -> str:

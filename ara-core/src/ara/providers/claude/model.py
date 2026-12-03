@@ -257,6 +257,7 @@ class _ClaudeSession:
         ] = asyncio.Queue()
         self._pump_task: asyncio.Task[None] | None = None
         self._turn_in_progress: bool = False
+        self._needs_reconnect = False
 
     @property
     def bridge(self) -> FastMCPToolBridge:
@@ -275,7 +276,7 @@ class _ClaudeSession:
         native_tools: tuple[str, ...],
     ) -> bool:
         """Return True if the session cannot continue incrementally from `messages`."""
-        if self._client is None:
+        if self._client is None or self._needs_reconnect:
             return True
         conv_id = next((m.conversation_id for m in reversed(messages) if m.conversation_id), None)
         if conv_id != self._conversation_id:
@@ -317,6 +318,7 @@ class _ClaudeSession:
         self._instructions = None
         self._conversation_id = None
         self._seen_message_count = 0
+        self._needs_reconnect = False
 
     def _drain_queue(self) -> None:
         while not self._queue.empty():
@@ -355,45 +357,46 @@ class _ClaudeSession:
             provider=PROVIDER_NAME, restart=restart,
         ) as span:
             await self.reset()
-            self.bridge.sync_tools(model_request_parameters.function_tools)
-            with measure_step(span, "bridge_start", attribute="ara.bridge.start_ms"):
-                await self.bridge.start()
-
             binary = self._provider.binary
-            options = ClaudeAgentOptions(
-                model=self._model_name,
-                cli_path=binary.path,
-                # Strip Claude Code down to a pure model + Ara MCP tool caller,
-                # selectively re-enabling only explicitly requested native web tools.
-                tools=list(native_tools),
-                setting_sources=[],
-                skills=[],
-                plugins=[],
-                strict_mcp_config=True,
-                verbatim_prompts=True,
-                system_prompt=instructions or "You are a helpful assistant.",
-                # Allow ONLY Ara's FastMCP tools plus explicitly enabled native tools.
-                permission_mode="bypassPermissions",
-                allowed_tools=[f"{self.bridge.mcp_tool_prefix()}*", *native_tools],
-                mcp_servers={self.bridge.server_name: self.bridge.mcp_http_config},  # type: ignore[dict-item]
-                include_partial_messages=True,
-                session_store=InMemorySessionStore(),
-                env=sdk_env(),
-                effort=effort,  # type: ignore[arg-type]
-                thinking=thinking,  # type: ignore[arg-type]
-            )
-            client = ClaudeSDKClient(options=options)
             try:
+                self.bridge.sync_tools(model_request_parameters.function_tools)
+                with measure_step(span, "bridge_start", attribute="ara.bridge.start_ms"):
+                    await self.bridge.start()
+
+                options = ClaudeAgentOptions(
+                    model=self._model_name,
+                    cli_path=binary.path,
+                    # Strip Claude Code down to a pure model + Ara MCP tool caller,
+                    # selectively re-enabling only explicitly requested native web tools.
+                    tools=list(native_tools),
+                    setting_sources=[],
+                    skills=[],
+                    plugins=[],
+                    strict_mcp_config=True,
+                    verbatim_prompts=True,
+                    system_prompt=instructions or "You are a helpful assistant.",
+                    # Allow ONLY Ara's FastMCP tools plus explicitly enabled native tools.
+                    permission_mode="bypassPermissions",
+                    allowed_tools=[f"{self.bridge.mcp_tool_prefix()}*", *native_tools],
+                    mcp_servers={self.bridge.server_name: self.bridge.mcp_http_config},  # type: ignore[dict-item]
+                    include_partial_messages=True,
+                    session_store=InMemorySessionStore(),
+                    env=sdk_env(),
+                    effort=effort,  # type: ignore[arg-type]
+                    thinking=thinking,  # type: ignore[arg-type]
+                )
+                self._client = ClaudeSDKClient(options=options)
                 with measure_step(span, "sdk_connect"):
-                    await client.connect()
-            except Exception as exc:
-                await self.bridge.stop()
+                    await self._client.connect()
+            except BaseException as exc:
+                await self.reset()
+                if not isinstance(exc, Exception):
+                    raise
                 raise UserError(
                     f"Failed to start Claude Code ({binary.path}): {exc}\n"
                     "If not signed in, run `uv run ara login claude` or `/login claude`."
                 ) from exc
 
-            self._client = client
             self._instructions = instructions
             self._active_effort = effort
             self._active_thinking = thinking
@@ -424,8 +427,8 @@ class _ClaudeSession:
         tool_returns = extract_latest_tool_returns(messages)
         if self._turn_in_progress and tool_returns and not newly_started:
             # Resume the suspended FastMCP tool handler(s) inside the active Claude turn.
-            self.bridge.deliver_tool_results(tool_returns)
-            return
+            if self.bridge.deliver_tool_results(tool_returns):
+                return
 
         # Starting a fresh prompt turn: if a prior turn was abandoned mid-tool-call
         # (e.g. Ctrl+C or UsageLimits), cancel it first before sending the new prompt.
@@ -448,8 +451,13 @@ class _ClaudeSession:
         self._drain_queue()
         self.native_call_ids.clear()
         assert self._client is not None
-        await self._client.query(prompt)
+        self.bridge.begin_turn()
         self._turn_in_progress = True
+        try:
+            await self._client.query(prompt)
+        except BaseException:
+            await self.reset()
+            raise
         self._pump_task = asyncio.create_task(self._pump_response())
 
     async def _pump_response(self) -> None:
@@ -461,14 +469,15 @@ class _ClaudeSession:
                 if isinstance(message, StreamEvent):
                     await self._queue.put(message)
                 elif isinstance(message, AssistantMessage):
+                    tool_calls = [
+                        block for block in message.content
+                        if isinstance(block, ToolUseBlock) and block.name.startswith(mcp_prefix)
+                    ]
+                    for call in tool_calls:
+                        self.bridge.expect_call(call.id, self.bridge.strip_prefix(call.name), call.input)
                     await self._queue.put(message)
-                    # Pause this Pydantic AI step only for Ara MCP tool calls (which
-                    # suspend in FastMCPToolBridge). Native tools (`WebSearch`/`WebFetch`)
-                    # execute inside Claude Code and continue in the same turn.
-                    if any(
-                        isinstance(b, ToolUseBlock) and b.name.startswith(mcp_prefix)
-                        for b in message.content
-                    ):
+                    # Native tools execute inside Claude Code and keep the step open.
+                    if tool_calls:
                         await self._queue.put(
                             _StepBoundary(turn_complete=False, finish_reason="tool_call")
                         )
@@ -485,6 +494,11 @@ class _ClaudeSession:
                         if message.is_error and message.errors
                         else (message.result if message.is_error else None)
                     )
+                    if message.is_error:
+                        self.bridge.cancel_pending("Claude prompt failed.")
+                        self._needs_reconnect = True
+                    else:
+                        self._needs_reconnect = not self.bridge.finish_turn()
                     await self._queue.put(
                         _StepBoundary(
                             turn_complete=True,
@@ -493,11 +507,16 @@ class _ClaudeSession:
                         )
                     )
                     return
+            raise RuntimeError("Claude response ended before a result message.")
         except asyncio.CancelledError:
             self._turn_in_progress = False
+            self._needs_reconnect = True
+            self.bridge.cancel_pending("Claude prompt cancelled.")
             raise
         except Exception as exc:
             self._turn_in_progress = False
+            self._needs_reconnect = True
+            self.bridge.cancel_pending("Claude prompt failed.")
             await self._queue.put(exc)
 
     async def next_event(
@@ -532,6 +551,8 @@ class _ClaudeStreamedResponse(StreamedResponse):
     def timestamp(self) -> datetime:
         return self._timestamp
 
+    _step_complete: bool = field(default=False, init=False)
+
     async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
         saw_stream_deltas = False
         step_idx = 0
@@ -548,6 +569,7 @@ class _ClaudeStreamedResponse(StreamedResponse):
             if isinstance(item, _StepBoundary):
                 if item.error:
                     raise ModelAPIError(model_name=self._model_name, message=item.error)
+                self._step_complete = True
                 self.finish_reason = item.finish_reason  # type: ignore[assignment]
                 return
 
@@ -784,4 +806,10 @@ class ClaudeModel(Model):
             _session=self._session,
         )
         response.canonical_system = self._provider.canonical_system
-        yield response
+        completed = False
+        try:
+            yield response
+            completed = response._step_complete
+        finally:
+            if not completed:
+                await self._session.reset()

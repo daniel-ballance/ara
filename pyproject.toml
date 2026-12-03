@@ -19,6 +19,7 @@ ara-mcp = { workspace = true }
 
 [dependency-groups]
 dev = [
+    "hypothesis>=6.170.27",
     "pytest>=9.2.0",
 ]
 

@@ -1,6 +1,7 @@
 import {
   applyAguiEvent,
   defaultMakeId,
+  recordWireEvent,
   settleInFlightItems,
   type ReducerState,
 } from './reducer';
@@ -164,6 +165,7 @@ export class ThreadStore implements ReducerState {
       onAnnounce: opts?.onNotice,
       snapshotPlain: (v) => $state.snapshot(v) as typeof v,
     });
+    recordWireEvent(this, ev);
 
     if (ev.name === 'ara.ask_user_resolved' && previousPrompt && !this.pendingAskUser && this.isRunning) {
       this.status = 'running';
@@ -227,6 +229,7 @@ export class ThreadStore implements ReducerState {
     }
 
     this.status = snap.status || 'idle';
+    this.hasError = this.status === 'error';
     this.isRunning = snap.status === 'running' || snap.status === 'needs_answer' ||
       (snap.status === 'needs_approval' && Boolean(snap.pendingAskUser?.approval_tool));
     this.activeRunId = snap.activeRunId ?? null;
