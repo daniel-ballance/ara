@@ -40,6 +40,10 @@
   // Elapsed timer for the single tail "Working…" indicator
   let elapsedMs = $state(0);
 
+  // Full chat-pane drag-and-drop overlay state
+  let isWorkspaceDragOver = $state(false);
+  let workspaceDragDepth = 0;
+
   // Mobile visualViewport pinning for iOS virtual keyboard clearance
   let vvPinned = $state(false);
   let shellHeight = $state<string | null>(null);
@@ -355,6 +359,62 @@
     }
   }
 
+  function hasFileTransfer(event: DragEvent): boolean {
+    return Boolean(
+      event.dataTransfer?.types && Array.from(event.dataTransfer.types).includes('Files'),
+    );
+  }
+
+  function resetWorkspaceDrag() {
+    workspaceDragDepth = 0;
+    isWorkspaceDragOver = false;
+  }
+
+  function handleWorkspaceDragEnter(event: DragEvent) {
+    if (!store.connected || !hasFileTransfer(event)) return;
+    event.preventDefault();
+    workspaceDragDepth += 1;
+    isWorkspaceDragOver = true;
+  }
+
+  function handleWorkspaceDragOver(event: DragEvent) {
+    if (!store.connected || !hasFileTransfer(event)) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+    isWorkspaceDragOver = true;
+  }
+
+  function handleWorkspaceDragLeave(event: DragEvent) {
+    if (!isWorkspaceDragOver) return;
+    workspaceDragDepth = Math.max(0, workspaceDragDepth - 1);
+    const container = event.currentTarget as HTMLElement | null;
+    if (workspaceDragDepth === 0 || !container?.contains(event.relatedTarget as Node | null)) {
+      resetWorkspaceDrag();
+    }
+  }
+
+  function handleWorkspaceDrop(event: DragEvent) {
+    resetWorkspaceDrag();
+    if (!store.connected || event.defaultPrevented) return;
+    if (event.dataTransfer?.files && event.dataTransfer.files.length > 0) {
+      event.preventDefault();
+      composerRef?.addFiles(event.dataTransfer.files);
+    }
+  }
+
+  function handleWindowDragOver(event: DragEvent) {
+    if (hasFileTransfer(event)) {
+      event.preventDefault();
+    }
+  }
+
+  function handleWindowDrop(event: DragEvent) {
+    resetWorkspaceDrag();
+    if (hasFileTransfer(event)) {
+      event.preventDefault();
+    }
+  }
+
   function handleWindowPaste(event: ClipboardEvent) {
     if (!store.connected) return;
     const anyModalOpen =
@@ -377,7 +437,14 @@
   }
 </script>
 
-<svelte:window onkeydown={handleWindowKeydown} onpaste={handleWindowPaste} />
+<svelte:window
+  onkeydown={handleWindowKeydown}
+  onpaste={handleWindowPaste}
+  ondragover={handleWindowDragOver}
+  ondrop={handleWindowDrop}
+  ondragend={resetWorkspaceDrag}
+  onblur={resetWorkspaceDrag}
+/>
 
 <a href="#main-content" class="skip-link">Skip to conversation</a>
 
@@ -485,7 +552,23 @@
   </aside>
 
   <div class="workspace-body">
-  <div class="workspace-column" data-workspace-area="conversation">
+  <div
+    class="workspace-column"
+    data-workspace-area="conversation"
+    data-drag-over={isWorkspaceDragOver}
+    ondragenter={handleWorkspaceDragEnter}
+    ondragover={handleWorkspaceDragOver}
+    ondragleave={handleWorkspaceDragLeave}
+    ondrop={handleWorkspaceDrop}
+  >
+    {#if isWorkspaceDragOver}
+      <div class="workspace-drop-overlay" aria-hidden="true">
+        <div class="workspace-drop-pill">
+          <Icon name="paperclip" size={18} />
+          <span>Drop files or screenshots to attach</span>
+        </div>
+      </div>
+    {/if}
     <ChatHeader
       title={activeTitle}
       workspaceName={store.workspaceName}
@@ -920,6 +1003,33 @@
 </div>
 
 <style>
+  .workspace-drop-overlay {
+    position: absolute;
+    inset: var(--sp-3);
+    z-index: 30;
+    pointer-events: none;
+    display: grid;
+    place-items: center;
+    border-radius: var(--r-2xl);
+    border: 2px dashed var(--ring);
+    background: color-mix(in oklab, var(--surface-overlay) 78%, transparent);
+    backdrop-filter: blur(3px);
+  }
+
+  .workspace-drop-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-2);
+    padding: var(--sp-2h) var(--sp-4);
+    border-radius: var(--r-full);
+    background: var(--surface-raised);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-pop);
+    color: var(--text);
+    font-size: var(--text-sm);
+    font-weight: 500;
+  }
+
   .status-banner {
     display: flex;
     flex-wrap: wrap;

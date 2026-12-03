@@ -515,6 +515,12 @@
     return handled;
   }
 
+  export function addFiles(files: FileList | File[]) {
+    if (!connected || files.length === 0) return;
+    void ingestFiles(files);
+    textareaEl?.focus();
+  }
+
   function handleFileInputChange(event: Event) {
     const input = event.currentTarget as HTMLInputElement;
     if (input.files && input.files.length > 0) {
@@ -529,14 +535,15 @@
 
   function handleDragOver(event: DragEvent) {
     if (!connected) return;
-    if (event.dataTransfer?.types.includes('Files')) {
+    if (event.dataTransfer?.types && Array.from(event.dataTransfer.types).includes('Files')) {
       event.preventDefault();
+      event.dataTransfer.dropEffect = 'copy';
       isDragOver = true;
     }
   }
 
   function handleDragLeave(event: DragEvent) {
-    if (event.currentTarget === event.target) {
+    if (!formEl?.contains(event.relatedTarget as Node | null)) {
       isDragOver = false;
     }
   }
@@ -547,6 +554,7 @@
     if (event.dataTransfer?.files && event.dataTransfer.files.length > 0) {
       event.preventDefault();
       void ingestFiles(event.dataTransfer.files);
+      textareaEl?.focus();
     }
   }
 
