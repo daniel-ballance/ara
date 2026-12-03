@@ -41,8 +41,13 @@ The reconciled check passes all four safety invariants and TLC deadlock checking
 ## Session and AG-UI property invariants
 
 - **Skill:** [formal-verify-invariants](../.agents/skills/formal-verify-invariants/SKILL.md)
-- **Harnesses:** [test_sessions_properties.py](../ara-core/tests/test_sessions_properties.py) (11 Hypothesis properties, **1.72 s**), [reducer.property.test.ts](../ara-web/src/lib/stores/reducer.property.test.ts) (24 `fast-check` properties, **180 ms** — includes `ara.notice` id deduplication and idle-thread `ara.ask_user` state transitions)
-- **Covered code:** [sessions.py](../ara-core/src/ara/core/sessions.py), [session.py](../ara-core/src/ara/core/session.py), [reducer.ts](../ara-web/src/lib/stores/reducer.ts), [thread.svelte.ts](../ara-web/src/lib/stores/thread.svelte.ts)
+- **Harnesses:** [test_sessions_properties.py](../ara-core/tests/test_sessions_properties.py) (11 Hypothesis properties) and [test_canvas.py](../ara-core/tests/test_canvas.py) (6 Hypothesis properties), with session acceptance tests (37 Python tests, 5.65 s). [reducer.property.test.ts](../ara-web/src/lib/stores/reducer.property.test.ts) runs 26 `fast-check` properties across 34 tests (349 ms).
+- **Covered code:** [sessions.py](../ara-core/src/ara/core/sessions.py), [session.py](../ara-core/src/ara/core/session.py), [canvas.py](../ara-core/src/ara/core/canvas.py), [reducer.ts](../ara-web/src/lib/stores/reducer.ts), [thread.svelte.ts](../ara-web/src/lib/stores/thread.svelte.ts)
+
+| Canvas coverage | Properties |
+| --- | --- |
+| Python state and projections | Frozen inline cards, Canvas layout permutation and one-way promotion, extension ownership, safe JSON data models, bounded manifest lines, and exact content and membership across early forks, forks of forks, and post-compaction rebases. |
+| Web reducer and hydration | Idempotent commits, gaps that survive stale and failed fetches, local draft preservation with server precedence on changed paths, safe metadata decoding with command prefixes and delimiters, and thread reset of revisions, layouts, records, gaps, and drafts. |
 
 **Baseline counterexamples discovered & fixed (11 distinct bugs):**
 1. Response-level retries or reused call IDs across responses left prior tool calls open after `sanitize_resumed_messages` or `slice_messages_through_turn`.
@@ -57,7 +62,7 @@ The reconciled check passes all four safety invariants and TLC deadlock checking
 10. `accumulateUsage` threw or produced negative/non-finite totals on malformed payloads.
 11. `ThreadStore` dropped streamed replies from `wireMessages` and retained a stale `hasError` flag after idle snapshot hydration.
 
-All 8 scratch mutations on initially passing properties failed their targeted invariants as expected.
+The original eight scratch mutations failed their targeted properties. Seven Canvas mutations also failed in isolated copies. Python mutations bypassed nested key validation, restored a future checkpoint fallback, and emitted unsanitized manifest tokens. Web mutations dropped pending gaps, replaced drafts with the server model, rejected escaped prompt delimiters, and leaked draft state through a thread reset.
 
 ## FastMCP tool bridge
 
@@ -83,9 +88,9 @@ The reconciled check passes all four safety invariants and TLC deadlock checking
 
 - **Skill:** [formal-verify-extensions](../.agents/skills/formal-verify-extensions/SKILL.md)
 - **Model & view:** [ExtensionReload.tla](tla/extension_reload/ExtensionReload.tla), [ExtensionReload.cfg](tla/extension_reload/ExtensionReload.cfg), [view.mjs](tla/extension_reload/view.mjs)
-- **Covered code & tests:** [session.py](../ara-core/src/ara/core/session.py), [plugins.py](../ara-core/src/ara/core/plugins.py), [a2ui.py](../ara-core/src/ara/core/a2ui.py), [themes.py](../ara-core/src/ara/themes.py), [settings.py](../ara-core/src/ara/settings.py), [test_extension_reload_verification.py](../ara-core/tests/test_extension_reload_verification.py), [test_extensions_properties.py](../ara-core/tests/test_extensions_properties.py) (4 Hypothesis properties, **0.62 s**)
+- **Covered code & tests:** [session.py](../ara-core/src/ara/core/session.py), [plugins.py](../ara-core/src/ara/core/plugins.py), [canvas.py](../ara-core/src/ara/core/canvas.py), [a2ui.py](../ara-core/src/ara/core/a2ui.py), [themes.py](../ara-core/src/ara/themes.py), [settings.py](../ara-core/src/ara/settings.py), [test_extension_reload_verification.py](../ara-core/tests/test_extension_reload_verification.py), [test_extensions_properties.py](../ara-core/tests/test_extensions_properties.py) (6 Hypothesis properties and 5 gated lifecycle tests, **17.19 s** combined)
 
-The reconciled check passes all five safety invariants and TLC deadlock checking in **<1 s** (**30,132** generated states, **13,876** distinct states, depth **18**). Combined across `hub_workers`, `mcp_bridge`, and `extension_reload`, `./verification/run-tla.sh` completes in **~3 s**.
+The reconciled model at `c1bf059` passes **seven safety invariants and deadlock checking** in **1 s**. TLC generated **346,136** states, found **70,436** distinct states, exhausted the queue, and reached depth **21**. The parent branch revision `c530aac` generated 198,065 states and found 51,277 distinct states at depth 20.
 
 | Check | Baseline (`03bc335`) | Reconciled (`46cb563`) | Baseline live-replay finding |
 | --- | --- | --- | --- |
@@ -94,13 +99,29 @@ The reconciled check passes all five safety invariants and TLC deadlock checking
 | `NoDoubleStartOnSameExtension` | Fails (12) | Passes (0) | Concurrent `start()` and `request_reload()` started lifespans without coordinating `_inflight_generations`, and `_start_generation()` could start a stopped extension after `aclose()` set `_closed`. |
 | `ValidHostGenerationBinding` | Fails (12) | Passes (0) | `_bind_generation_hosts()` mutated `host._generation_id` on warmly reused extensions before commit; a losing concurrent reload overwrote the winner's generation ID, causing `dispatch_action()` to fail with `409` (`LookupError`). |
 | `NoLeakedRetiredLifespan` | — | Passes (0) | Once all retired generations drain and no start/reload is in flight, every non-current extension is stopped. |
+| `ValidSurfaceOwnership` | — | Passes (0) | A retired host may no longer remove the replacement tile. Forks strip action bindings and reconciliation stamps only live tiles. |
+| `ValidActionDispatch` | — | Passes (0) | Matching buttons on reused running extensions remain eligible during pending reconciliation. Replaced and forked tiles reject actions. |
 | TLC deadlock check | Passes (0) | Passes (0) | Bounded lifecycle always reaches an enabled transition or `TerminalStutter`. |
 
 **Additional Hypothesis finding (`test_extensions_properties.py`):** `_validate_model_surface_id()` in `a2ui.py` rejected `:` but allowed blank/whitespace-only `surface_id` strings; now rejected with `ModelRetry`.
 
 **Fixes applied (`46cb563`):** `_schedule_generation_retire()` computes live extension references dynamically across `current`, `_retired_generations`, and `_inflight_generations` under `_reload_lock`; `_bind_generation_hosts()` updates reused hosts' `_generation_id` only upon commit; `_start_generation()` checks `self._closed` and cleans up newly started lifespans on `CancelledError`; `aclose()` sets `_closed = True`, cancels and awaits `_inflight_lifecycle_tasks` and `_bg_tasks`, and shields `LifespanHandle.stop()` against repeated `Task.cancel()`; `_validate_model_surface_id()` rejects blank IDs.
 
-**Mutation checks (reconciled model, isolated temp copies):** checking only `currentGen` on retire (`NoActiveLifespanStopped`, 6,814 distinct states, exit 12), letting `FinishClose` run before in-flight tasks drain (`NoOrphanLifespanAfterClose`, 33 distinct, exit 12), allowing reuse of a starting extension (`NoDoubleStartOnSameExtension`, 53 distinct, exit 12), mutating `hostGen` in `BeginReloadStart` before commit (`ValidHostGenerationBinding`, 4,197 distinct, exit 12), skipping loser cleanup (`NoLeakedRetiredLifespan`, 5,317 distinct, exit 12), and disabling `FinishClose` (deadlock, 16 distinct, exit 11). Both new `reducer.property.test.ts` properties (`ara.notice` id dedup and idle-thread `ara.ask_user`) also failed on targeted scratch mutations in isolated temp copies.
+The Canvas replay uses an `asyncio.Event` gate after commit. It confirms immediate warm and replaced admission decisions, caller cancellation with reconciliation still pending, stale fork controls, retired deletion rejection, and cleanup by the active replacement. The mounted Canvas property also rejects invalid IDs and nested forbidden keys on render and update. Bypassing ID validation in a scratch copy falsified that property.
+
+| Isolated TLC mutation | Detection | Distinct states | Exit |
+| --- | --- | ---: | ---: |
+| Consider only the current generation when retiring | `NoActiveLifespanStopped` | 15,186 | 12 |
+| Shut down only the current extension | `NoOrphanLifespanAfterClose` | 3,606 | 12 |
+| Warmly reuse a starting extension | `NoDoubleStartOnSameExtension` | 40 | 12 |
+| Mutate the host generation before reload commit | `ValidHostGenerationBinding` | 7,885 | 12 |
+| Skip loser cleanup | `NoLeakedRetiredLifespan` | 10,613 | 12 |
+| Allow a retired host to delete a tile | `ValidSurfaceOwnership` | 738 | 12 |
+| Skip post-commit reconciliation | `ValidSurfaceOwnership` | 740 | 12 |
+| Retain an extension binding when forking | `ValidSurfaceOwnership` | 125 | 12 |
+| Require the current generation stamp during warm action admission | `ValidActionDispatch` | 758 | 12 |
+| Accept actions from a replaced but still-running extension | `ValidActionDispatch` | 1,627 | 12 |
+| Disable shutdown completion | Deadlock | 16 | 11 |
 
 ## Lessons learned
 
