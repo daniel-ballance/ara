@@ -337,3 +337,94 @@ it('hydrates the error state from the snapshot status', async () => {
     expect(thread.hasError).toBe(hasError);
   }), options);
 });
+
+it('deduplicates ara.notice events by trimmed non-empty id while keeping unkeyed notices', () => {
+  const noticeSpec = fc.record({
+    id: fc.oneof(
+      fc.constant(undefined),
+      fc.constant(''),
+      fc.constant('   '),
+      fc.constantFrom('n1', ' n1 ', 'n2', 'n3'),
+    ),
+    text: shortText.map((t) => `msg:${t}`),
+    level: fc.constantFrom('info', 'warning', 'error', 'unknown'),
+  });
+  fc.assert(fc.property(fc.array(noticeSpec, { minLength: 1, maxLength: 20 }), (specs) => {
+    const seenIds = new Set<string>();
+    const expectedTexts: string[] = [];
+    const events: AGUIEvent[] = [];
+    for (const spec of specs) {
+      events.push({
+        type: 'CUSTOM',
+        name: 'ara.notice',
+        value: { text: spec.text, level: spec.level, ...(spec.id !== undefined ? { id: spec.id } : {}) },
+      });
+      const trimmedId = typeof spec.id === 'string' && spec.id.trim() ? spec.id.trim() : null;
+      const trimmedText = spec.text.trim();
+      if (trimmedId) {
+        if (!seenIds.has(trimmedId)) {
+          seenIds.add(trimmedId);
+          expectedTexts.push(trimmedText);
+        }
+      } else {
+        expectedTexts.push(trimmedText);
+      }
+    }
+    const state = replay(events);
+    const actual = state.items.filter((i) => i.kind === 'notice');
+    expect(actual.map((i) => i.text)).toEqual(expectedTexts);
+    const keyed = actual.map((i) => i.id).filter((id) => seenIds.has(id));
+    expect(new Set(keyed).size).toBe(keyed.length);
+  }), options);
+});
+
+it('keeps idle-thread ask_user non-running and restores status cleanly on resolve', () => {
+  fc.assert(fc.property(
+    fc.boolean(),
+    fc.boolean(),
+    fc.boolean(),
+    shortText,
+    (hasActiveRun, isApproval, sendLateRunningStatus, reqSuffix) => {
+      const thread = new ThreadStore('project', 'thread');
+      const requestId = `req-${reqSuffix || '1'}`;
+      if (hasActiveRun) {
+        thread.applyEvent({ type: 'RUN_STARTED', runId: 'run-1' });
+      }
+      thread.applyEvent({
+        type: 'CUSTOM',
+        name: 'ara.ask_user',
+        value: {
+          request_id: requestId,
+          ...(isApproval ? { approval_tool: 'shell' } : {}),
+          questions: [{ header: 'Confirm', question: 'Proceed?', options: [{ label: 'Yes' }] }],
+        },
+      });
+      expect(thread.pendingAskUser?.request_id).toBe(requestId);
+      expect(thread.status).toBe(isApproval ? 'needs_approval' : 'needs_answer');
+      expect(thread.isRunning).toBe(hasActiveRun);
+
+      if (sendLateRunningStatus) {
+        thread.applyEvent({
+          type: 'CUSTOM',
+          name: 'ara.thread_status',
+          value: { status: 'running' },
+        });
+        // Late 'running' status must not clobber a pending ask_user prompt.
+        expect(thread.pendingAskUser?.request_id).toBe(requestId);
+        expect(thread.status).toBe(isApproval ? 'needs_approval' : 'needs_answer');
+      }
+
+      thread.applyEvent({
+        type: 'CUSTOM',
+        name: 'ara.ask_user_resolved',
+        value: { request_id: requestId },
+      });
+      expect(thread.pendingAskUser).toBeNull();
+      expect(thread.status).toBe(hasActiveRun ? 'running' : 'idle');
+      expect(thread.isRunning).toBe(hasActiveRun);
+      if (!hasActiveRun) {
+        expect(thread.runStartedAtMs).toBeNull();
+      }
+    },
+  ), options);
+});

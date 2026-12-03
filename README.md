@@ -152,7 +152,7 @@ Ara separates **portable Core Extensions** (`Extension`, `Host`, typed Pydantic 
 
 ## Formal Verification & Testing
 
-Ara pairs TLA+ / TLC model checking for async concurrency protocols (`ProjectHub` worker lifecycle and `FastMCPToolBridge` tool handoff) with Hypothesis (Python) and `fast-check` (TypeScript) property suites. See [verification/README.md](verification/README.md) for details:
+Ara pairs TLA+ / TLC model checking for async concurrency protocols (`ProjectHub` worker lifecycle, `FastMCPToolBridge` tool handoff, and `ExtensionReload` generation refcounting/shutdown) with Hypothesis (Python) and `fast-check` (TypeScript) property suites. See [verification/README.md](verification/README.md) for details:
 
 ```bash
 uv run pytest                                        # Python unit, integration & Hypothesis property suites
@@ -297,6 +297,6 @@ ara/
 │   └── src/ara/mcp/
 │       └── workbench.py            # Pure FastMCP 4 reference server (`ara-mcp-workbench`)
 ├── benchmarks/                     # Offline cold-start, YAML, persistence, SSE, web & gzip regression suite
-├── verification/                   # TLA+ / TLC models (`hub_workers`, `mcp_bridge`) & deterministic runner
+├── verification/                   # TLA+ / TLC models (`hub_workers`, `mcp_bridge`, `extension_reload`) & deterministic runner
 └── docs/                           # Extension authoring (`extensions.md`) & performance (`performance.md`) guides
 ```
