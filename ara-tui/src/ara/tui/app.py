@@ -1786,7 +1786,17 @@ class AraTuiApp(App[None]):
 
         if cmd == "/help":
             await self._dismiss_welcome()
-            await self._apply_actions(self.state.add_notice(_SLASH_HELP))
+            help_text = _SLASH_HELP
+            builtin_cmds = {name.split()[0] for name, _ in _BUILTIN_SLASH_COMMANDS}
+            extra_cmds = [
+                spec for spec in self.core_commands() if spec.name not in builtin_cmds
+            ]
+            if extra_cmds:
+                lines = ["", "Extensions & Core Commands:"]
+                for spec in extra_cmds:
+                    lines.append(f"  {spec.name:<28} {spec.description}")
+                help_text = help_text + "\n" + "\n".join(lines)
+            await self._apply_actions(self.state.add_notice(help_text))
             return
 
         if cmd == "/clear":

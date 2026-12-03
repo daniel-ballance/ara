@@ -17,8 +17,30 @@ runner = CliRunner()
 def test_cli_help_and_list_commands() -> None:
     help_res = runner.invoke(app, ["--help"])
     assert help_res.exit_code == 0
-    for cmd in ("tui", "run", "serve", "sessions", "logs", "list", "providers", "login"):
+    for cmd in (
+        "tui",
+        "run",
+        "serve",
+        "eval",
+        "perf",
+        "logs",
+        "list",
+        "providers",
+        "login",
+        "trust",
+        "sessions",
+        "pkg",
+    ):
         assert cmd in help_res.output
+    assert "Web UI" in help_res.output
+    assert "claude-sonnet-4-6" not in help_res.output
+
+    serve_help = runner.invoke(app, ["serve", "--help"])
+    assert serve_help.exit_code == 0
+    assert "Web UI" in serve_help.output
+    assert "--web" in serve_help.output
+    assert "--hub" in serve_help.output
+    assert "claude-sonnet-4-6" not in serve_help.output
 
     list_res = runner.invoke(app, ["list"])
     assert list_res.exit_code == 0
