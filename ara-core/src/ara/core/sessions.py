@@ -34,6 +34,8 @@ if TYPE_CHECKING:
     from ag_ui.core import MessagesSnapshotEvent
     from pydantic_ai.messages import ModelMessage
 
+    from ara.core.canvas import ThreadSurfaceState
+
 _VALID_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 logger = logging.getLogger(__name__)
@@ -92,6 +94,60 @@ class SessionStore:
     def _path_for(self, session_id: str) -> Path:
         safe_id = _validate_session_id(session_id)
         return self.sessions_dir / f"{safe_id}.jsonl"
+
+    def _surfaces_path_for(self, session_id: str) -> Path:
+        safe_id = _validate_session_id(session_id)
+        return self.sessions_dir / f"{safe_id}.surfaces.json"
+
+    def save_surfaces(self, state: ThreadSurfaceState) -> None:
+        """Atomically persist `ThreadSurfaceState` sidecar (`<id>.surfaces.json`, mode 0600)."""
+        directory = self.sessions_dir
+        directory.mkdir(parents=True, exist_ok=True)
+        target = self._surfaces_path_for(state.thread_id)
+        payload = state.model_dump_json().encode("utf-8")
+        tmp_path = target.with_suffix(f".{uuid4().hex[:8]}.tmp")
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload)
+            os.replace(tmp_path, target)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    def load_surfaces(self, session_id: str) -> ThreadSurfaceState:
+        """Load `<session_id>.surfaces.json` if present, else return an empty state."""
+        from ara.core.canvas import ThreadSurfaceState
+
+        safe_id = _validate_session_id(session_id)
+        target = self.sessions_dir / f"{safe_id}.surfaces.json"
+        if not target.is_file():
+            return ThreadSurfaceState(thread_id=safe_id)
+        try:
+            raw = target.read_bytes()
+            if not raw.strip():
+                return ThreadSurfaceState(thread_id=safe_id)
+            loaded = ThreadSurfaceState.model_validate_json(raw)
+            if loaded.thread_id != safe_id:
+                loaded = loaded.model_copy(update={"thread_id": safe_id})
+            return loaded
+        except Exception:
+            logger.warning("Corrupt or unreadable surfaces sidecar %s; starting empty", target, exc_info=True)
+            return ThreadSurfaceState(thread_id=safe_id)
+
+    def delete_surfaces(self, session_id: str) -> bool:
+        """Delete `<session_id>.surfaces.json` if it exists."""
+        try:
+            target = self._surfaces_path_for(session_id)
+        except ValueError:
+            return False
+        if not target.is_file():
+            return False
+        target.unlink(missing_ok=True)
+        return True
 
     def save(
         self,
@@ -341,9 +397,12 @@ class SessionStore:
         *,
         new_session_id: str | None = None,
         title: str | None = None,
+        turn_index: int | None = None,
     ) -> tuple[SessionSummary, list[ModelMessage]]:
-        """Duplicate an existing persisted session into a brand-new session ID."""
+        """Duplicate an existing persisted session (and its Canvas sidecar) into a new session ID."""
         source_meta, messages = self.load(session_id)
+        if turn_index is not None:
+            messages = slice_messages_through_turn(messages, turn_index)
         fork_id = new_session_id or str(uuid4())
         fork_title = (
             title.strip()
@@ -359,8 +418,15 @@ class SessionStore:
             messages=messages,
             title=fork_title,
             parent_session_id=source_meta.session_id,
+            parent_turn_index=turn_index,
             project_id=source_meta.project_id,
         )
+        src_surfaces_path = self._surfaces_path_for(source_meta.session_id)
+        if src_surfaces_path.is_file():
+            src_surfaces = self.load_surfaces(source_meta.session_id)
+            forked_surfaces = src_surfaces.fork_for_thread(fork_id, turn_index=turn_index)
+            if forked_surfaces.surfaces or forked_surfaces.canvas_rev > 0:
+                self.save_surfaces(forked_surfaces)
         return summary, messages
 
     def latest(self, *, workspace_dir: Path | None = None) -> SessionSummary | None:
@@ -369,7 +435,7 @@ class SessionStore:
         return found[0] if found else None
 
     def delete(self, session_id: str, *, exact: bool = False) -> bool:
-        """Delete a session by exact ID (or unambiguous prefix when `exact=False`)."""
+        """Delete a session (and any `.surfaces.json` sidecar) by exact ID or unambiguous prefix."""
         try:
             target = (
                 self._path_for(session_id)
@@ -377,11 +443,14 @@ class SessionStore:
                 else self._resolve_path(session_id)
             )
         except (FileNotFoundError, ValueError):
+            # Also allow deleting a surfaces-only orphan sidecar if exact ID matches
+            if exact:
+                return self.delete_surfaces(session_id)
             return False
-        if not target.is_file():
-            return False
+        existed = target.is_file()
         target.unlink(missing_ok=True)
-        return True
+        sidecar_existed = self.delete_surfaces(target.stem)
+        return existed or sidecar_existed
 
     def _resolve_path(self, session_id: str) -> Path:
         cleaned = _validate_session_id(session_id)

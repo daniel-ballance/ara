@@ -1,30 +1,42 @@
 import {
   applyAguiEvent,
+  applyCanvasCommit,
   defaultMakeId,
+  hydrateCanvasProjection,
+  parseSurfaceActionPrompt,
   recordWireEvent,
   settleInFlightItems,
+  type CanvasSliceState,
   type ReducerState,
 } from './reducer';
 import type {
   AGUIEvent,
   AskUserPrompt,
+  CanvasCommitValue,
+  CanvasLayout,
   InterruptPrompt,
   PermissionMode,
   QueuedPrompt,
   ReasoningEffort,
   StatusChip,
+  SurfaceRecord,
   ThreadSnapshotResponse,
   ThreadStatus,
+  ThreadSurfacesProjection,
   TranscriptItem,
   UsageTotals,
   WireMessage,
 } from '../types';
 
-export class ThreadStore implements ReducerState {
+export class ThreadStore implements ReducerState, CanvasSliceState {
   readonly id: string;
   readonly projectId: string;
 
   items = $state<TranscriptItem[]>([]);
+  canvasRev = $state(0);
+  canvasLayout = $state<CanvasLayout>({ order: [], layoutRev: 0, userArranged: false });
+  surfacesById = $state<Record<string, SurfaceRecord>>({});
+  canvasUnreadCount = $state(0);
   isRunning = $state(false);
   hasError = $state(false);
   status = $state<ThreadStatus>('idle');
@@ -75,6 +87,15 @@ export class ThreadStore implements ReducerState {
     this.id = threadId;
   }
 
+  get canvasTiles(): SurfaceRecord[] {
+    const out: SurfaceRecord[] = [];
+    for (const iid of this.canvasLayout.order) {
+      const rec = this.surfacesById[iid];
+      if (rec && rec.placement === 'canvas') out.push(rec);
+    }
+    return out;
+  }
+
   get needsAttention(): boolean {
     return (
       this.status === 'needs_approval' ||
@@ -86,14 +107,25 @@ export class ThreadStore implements ReducerState {
 
   appendUserPrompt(content: string, messageId?: string): string {
     const id = messageId || defaultMakeId('user');
-    if (!this.items.some((it) => it.kind === 'user' && it.id === id)) {
+    const parsedAction = parseSurfaceActionPrompt(content);
+    if (parsedAction) {
+      if (!this.items.some((it) => it.kind === 'surface-action' && it.id === id)) {
+        this.items.push({
+          kind: 'surface-action',
+          id,
+          ...parsedAction,
+        });
+      }
+    } else if (!this.items.some((it) => it.kind === 'user' && it.id === id)) {
       this.items.push({ kind: 'user', id, text: content });
     }
     if (!this.wireMessages.some((m) => m.id === id)) {
       this.wireMessages.push({ id, role: 'user', content });
     }
     if (!this.title) {
-      const compact = content.trim().replace(/\s+/g, ' ');
+      const compact = parsedAction
+        ? `${parsedAction.title} · ${parsedAction.label}`.trim()
+        : content.trim().replace(/\s+/g, ' ');
       if (compact) this.title = compact.slice(0, 72);
     }
     this.lastActivityAt = Date.now();
@@ -105,7 +137,18 @@ export class ThreadStore implements ReducerState {
     this.lastAppliedSeq = 0;
   }
 
-  applyEvent(ev: AGUIEvent, opts?: { isActive?: boolean; onNotice?: (text: string) => void }): void {
+  applySurfacesProjection(proj: ThreadSurfacesProjection | null | undefined): void {
+    hydrateCanvasProjection(this, proj);
+  }
+
+  applyEvent(
+    ev: AGUIEvent,
+    opts?: {
+      isActive?: boolean;
+      onNotice?: (text: string) => void;
+      onCanvasCommit?: (commit: CanvasCommitValue, status: 'applied' | 'duplicate' | 'gap') => void;
+    },
+  ): void {
     if (typeof ev.seq === 'number') {
       if (ev.seq <= this.lastAppliedSeq) return;
       this.lastAppliedSeq = ev.seq;
@@ -117,6 +160,15 @@ export class ThreadStore implements ReducerState {
     if (type === 'CUSTOM') {
       const name = String(ev.name || '');
       const val = (ev.value as Record<string, unknown> | undefined) ?? {};
+
+      if (name === 'ara.canvas.commit') {
+        const commit = val as unknown as CanvasCommitValue;
+        const status = applyCanvasCommit(this, commit);
+        if (status !== 'duplicate') {
+          opts?.onCanvasCommit?.(commit, status);
+        }
+        return;
+      }
 
       if (name === 'ara.user.submitted') {
         const content = typeof val.content === 'string' ? val.content : '';
@@ -229,6 +281,9 @@ export class ThreadStore implements ReducerState {
     if (snap.snapshot) {
       applyAguiEvent(this, snap.snapshot);
     }
+    // Hydrate authoritative Canvas & inline surfaces BEFORE replaying liveEvents so
+    // any already-included `ara.canvas.commit` in liveEvents dedupes by `canvasRev`.
+    hydrateCanvasProjection(this, snap.surfaces);
     if (Array.isArray(snap.liveEvents) && snap.liveEvents.length > 0) {
       for (const liveEv of snap.liveEvents) {
         this.applyEvent(liveEv, { isActive: true });

@@ -77,8 +77,8 @@ def status_chips(host: Host[ChecksConfig]) -> list[StatusChip]:
 - `host.thread_id` — invoking turn/command/action thread ID.
 - `host.config` — validated Pydantic model loaded from `[plugins.<name>]` in `~/.config/ara/config.toml` (layered with trusted `<project>/.ara.toml`).
 - `host.state` — value yielded by `@ext.lifespan`.
-- `host.surface(local_id, *, title, components, data, replace, thread_id)` — emits a spoof-proof `<plugin>:<local_id>` A2UI surface (`:` is rejected in `local_id` and in model `render_surface`/`patch_surface`).
-- `host.patch_surface(local_id, patch)`, `host.notify(text, level=...)`, `host.refresh_status()`, `host.ask_user(request)`, `host.send_prompt(text)`, `host.request_reload()`.
+- `host.surface(local_id, *, title, components, data, replace, target="inline"|"canvas", size="compact"|"normal"|"wide", reveal_hint="auto"|"user"|"silent", thread_id)` — emits a spoof-proof `<plugin>:<local_id>` A2UI surface (`:` is rejected in `local_id` and in model surface tools). Pass `target="canvas"` for live updatable dashboards/status panels (inline cards are content-immutable once rendered).
+- `host.update_surface(local_id, *, title, components, set_components, remove_component_ids, thread_id)`, `host.remove_surface(local_id, *, thread_id)`, `host.patch_surface(local_id, patch)`, `host.notify(text, level=...)`, `host.refresh_status()`, `host.ask_user(request)`, `host.send_prompt(text)`, `host.request_reload()`.
 
 ### Refcounted Hot Reload & Direct Actions
 - Active turns, commands, and actions hold a refcount lease on their `PluginGeneration`. Calling `/reload` or `host.request_reload()` starts only new/changed lifespans, atomically swaps the current generation for future turns, and tears down retired lifespans once in-flight work drains. Unchanged extensions (including live MCP connections) are reused warmly.

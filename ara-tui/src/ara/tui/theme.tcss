@@ -13,7 +13,8 @@ Screen {
     layout: vertical;
 }
 
-#transcript {
+#transcript,
+#canvas-pane {
     height: 1fr;
     padding: 1 2 0 2;
     scrollbar-size-vertical: 1;
@@ -24,6 +25,17 @@ Screen {
     scrollbar-background: $background;
     scrollbar-background-hover: $background;
     scrollbar-background-active: $background;
+}
+
+.hidden {
+    display: none;
+}
+
+.canvas-header {
+    height: auto;
+    padding: 0 0 1 0;
+    color: $accent;
+    text-style: bold;
 }
 
 /* Transient empty-state welcome */

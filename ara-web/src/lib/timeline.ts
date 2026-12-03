@@ -1,6 +1,6 @@
 import type { IconName } from './icons';
 import { extractStructuredDiff, type ExtractedDiff } from './markdown';
-import type { SessionSummary, TranscriptItem } from './types';
+import type { SessionSummary, SurfaceRecord, TranscriptItem } from './types';
 
 export type WorkStepItem =
   | Extract<TranscriptItem, { kind: 'reasoning' }>
@@ -55,6 +55,27 @@ export type TimelineRow =
       rowKind: 'surface';
       id: string;
       item: Extract<TranscriptItem, { kind: 'a2ui' | 'mcp-app' }>;
+    }
+  | {
+      rowKind: 'inline-surface';
+      id: string;
+      surface: SurfaceRecord;
+    }
+  | {
+      rowKind: 'promoted-pill';
+      id: string;
+      surface: SurfaceRecord;
+      liveOnCanvas: boolean;
+    }
+  | {
+      rowKind: 'earlier-surfaces';
+      id: string;
+      surfaces: SurfaceRecord[];
+    }
+  | {
+      rowKind: 'surface-action';
+      id: string;
+      item: Extract<TranscriptItem, { kind: 'surface-action' }>;
     }
   | {
       rowKind: 'notice';
@@ -517,15 +538,74 @@ function finalizeWorkGroup(steps: WorkStepItem[], runActive: boolean): WorkGroup
   };
 }
 
-/** Pure projection from flat AG-UI transcript items into T3-style timeline rows. */
-export function groupTimelineRows(items: TranscriptItem[], isRunning: boolean): TimelineRow[] {
+function surfaceToInlineRow(surface: SurfaceRecord): TimelineRow | null {
+  if (surface.placement === 'inline') {
+    return { rowKind: 'inline-surface', id: `sf-${surface.instanceId}`, surface };
+  }
+  if (surface.anchor) {
+    // Born inline, then promoted to Canvas (interactive pill) or removed (muted historical label)
+    return {
+      rowKind: 'promoted-pill',
+      id: `pill-${surface.instanceId}`,
+      surface,
+      liveOnCanvas: surface.placement === 'canvas',
+    };
+  }
+  return null;
+}
+
+/** Pure projection from flat AG-UI transcript items + server-owned surfaces into timeline rows. */
+export function groupTimelineRows(
+  items: TranscriptItem[],
+  isRunning: boolean,
+  surfacesById?: Record<string, SurfaceRecord>,
+): TimelineRow[] {
   const rows: TimelineRow[] = [];
   let pendingWork: WorkStepItem[] = [];
 
+  // Index inline-born surfaces by their stable `anchor.toolCallId`.
+  const byToolCallId = new Map<string, SurfaceRecord[]>();
+  const unanchoredCommandCards: SurfaceRecord[] = [];
+  if (surfacesById) {
+    for (const rec of Object.values(surfacesById)) {
+      if (rec.placement !== 'inline' && !rec.anchor) continue;
+      if (rec.placement === 'removed' && !rec.anchor) continue;
+      const tcid = rec.anchor?.toolCallId ?? null;
+      if (tcid) {
+        const bucket = byToolCallId.get(tcid) ?? [];
+        bucket.push(rec);
+        byToolCallId.set(tcid, bucket);
+      } else if (rec.placement === 'inline' || rec.anchor) {
+        unanchoredCommandCards.push(rec);
+      }
+    }
+    for (const bucket of byToolCallId.values()) {
+      bucket.sort((a, b) => (a.anchor?.ordinal ?? 0) - (b.anchor?.ordinal ?? 0));
+    }
+    unanchoredCommandCards.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+  const emittedSurfaceIds = new Set<string>();
+
+  const emitAnchoredForSteps = (steps: WorkStepItem[]) => {
+    for (const step of steps) {
+      if (step.kind !== 'tool') continue;
+      const anchored = byToolCallId.get(step.id);
+      if (!anchored) continue;
+      for (const rec of anchored) {
+        if (emittedSurfaceIds.has(rec.instanceId)) continue;
+        emittedSurfaceIds.add(rec.instanceId);
+        const row = surfaceToInlineRow(rec);
+        if (row) rows.push(row);
+      }
+    }
+  };
+
   const flushWork = () => {
     if (pendingWork.length === 0) return;
-    rows.push(finalizeWorkGroup(pendingWork, isRunning));
+    const steps = pendingWork;
     pendingWork = [];
+    rows.push(finalizeWorkGroup(steps, isRunning));
+    emitAnchoredForSteps(steps);
   };
 
   for (const item of items) {
@@ -542,6 +622,8 @@ export function groupTimelineRows(items: TranscriptItem[], isRunning: boolean): 
 
     if (item.kind === 'user' || item.kind === 'assistant') {
       rows.push({ rowKind: 'message', id: item.id, item });
+    } else if (item.kind === 'surface-action') {
+      rows.push({ rowKind: 'surface-action', id: item.id, item });
     } else if (item.kind === 'a2ui' || item.kind === 'mcp-app') {
       rows.push({ rowKind: 'surface', id: item.id, item });
     } else if (item.kind === 'notice') {
@@ -550,6 +632,33 @@ export function groupTimelineRows(items: TranscriptItem[], isRunning: boolean): 
   }
 
   flushWork();
+
+  // Any inline-born cards whose anchored toolCallId was compacted away land in a
+  // collapsed "Earlier cards (N)" disclosure at the top of the transcript.
+  const orphanedAfterCompaction: SurfaceRecord[] = [];
+  for (const bucket of byToolCallId.values()) {
+    for (const rec of bucket) {
+      if (!emittedSurfaceIds.has(rec.instanceId) && rec.placement === 'inline') {
+        orphanedAfterCompaction.push(rec);
+      }
+    }
+  }
+  if (orphanedAfterCompaction.length > 0) {
+    orphanedAfterCompaction.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    rows.unshift({
+      rowKind: 'earlier-surfaces',
+      id: 'earlier-surfaces',
+      surfaces: orphanedAfterCompaction,
+    });
+  }
+
+  // Inline cards without a toolCallId (e.g. legacy slash command inline cards) append cleanly.
+  for (const rec of unanchoredCommandCards) {
+    if (emittedSurfaceIds.has(rec.instanceId)) continue;
+    const row = surfaceToInlineRow(rec);
+    if (row) rows.push(row);
+  }
+
   return rows;
 }
 

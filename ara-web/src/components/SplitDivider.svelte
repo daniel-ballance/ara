@@ -1,0 +1,145 @@
+<script lang="ts">
+  import { onDestroy } from 'svelte';
+
+  interface Props {
+    ratio: number;
+    containerEl: HTMLElement | undefined;
+    onChangeRatio: (next: number, persist?: boolean) => void;
+  }
+
+  let { ratio, containerEl, onChangeRatio }: Props = $props();
+  let dragging = $state(false);
+  let activeCleanup: (() => void) | null = null;
+
+  onDestroy(() => {
+    activeCleanup?.();
+    activeCleanup = null;
+  });
+
+  function handlePointerDown(event: PointerEvent) {
+    if (!containerEl) return;
+    event.preventDefault();
+    activeCleanup?.();
+    dragging = true;
+    const target = event.currentTarget as HTMLElement;
+    try {
+      target.setPointerCapture(event.pointerId);
+    } catch {
+      // ignore if capture is unavailable
+    }
+
+    let latestRatio = ratio;
+
+    const onMove = (e: PointerEvent) => {
+      if (!containerEl) return;
+      const rect = containerEl.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      latestRatio = (e.clientX - rect.left) / rect.width;
+      onChangeRatio(latestRatio, false);
+    };
+
+    const cleanup = () => {
+      dragging = false;
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      if (activeCleanup === cleanup) activeCleanup = null;
+    };
+
+    const onUp = () => {
+      cleanup();
+      onChangeRatio(latestRatio, true);
+    };
+
+    activeCleanup = cleanup;
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  }
+
+  function handleKeyDown(event: KeyboardEvent) {
+    if (event.key === 'ArrowLeft') {
+      event.preventDefault();
+      onChangeRatio(ratio - 0.03, true);
+    } else if (event.key === 'ArrowRight') {
+      event.preventDefault();
+      onChangeRatio(ratio + 0.03, true);
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      onChangeRatio(0.32, true);
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      onChangeRatio(0.72, true);
+    } else if (event.key === 'Enter') {
+      event.preventDefault();
+      onChangeRatio(0.56, true);
+    }
+  }
+</script>
+
+<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<div
+  class="stage-divider"
+  class:dragging
+  role="separator"
+  aria-orientation="vertical"
+  aria-label="Resize Canvas and Chat panes"
+  aria-valuemin={32}
+  aria-valuemax={72}
+  aria-valuenow={Math.round(ratio * 100)}
+  tabindex="0"
+  onpointerdown={handlePointerDown}
+  onkeydown={handleKeyDown}
+>
+  <span class="stage-divider-grip" aria-hidden="true"></span>
+</div>
+
+<style>
+  .stage-divider {
+    flex: 0 0 9px;
+    display: grid;
+    place-items: center;
+    cursor: col-resize;
+    touch-action: none;
+    background: transparent;
+    position: relative;
+    user-select: none;
+    outline: none;
+  }
+
+  .stage-divider::before {
+    content: '';
+    position: absolute;
+    inset-block: 0;
+    inset-inline-start: 4px;
+    inline-size: 1px;
+    background: var(--stage-divider, var(--border-faint));
+    transition: background var(--dur-1), inline-size var(--dur-1);
+  }
+
+  .stage-divider:hover::before,
+  .stage-divider:focus-visible::before,
+  .stage-divider.dragging::before {
+    background: var(--accent);
+    inline-size: 2px;
+  }
+
+  .stage-divider-grip {
+    inline-size: 3px;
+    block-size: 28px;
+    border-radius: var(--r-full);
+    background: var(--border);
+    opacity: 0;
+    transition: opacity var(--dur-1);
+    position: relative;
+    z-index: 1;
+  }
+
+  .stage-divider:hover .stage-divider-grip,
+  .stage-divider:focus-visible .stage-divider-grip,
+  .stage-divider.dragging .stage-divider-grip {
+    opacity: 1;
+    background: var(--accent);
+  }
+</style>

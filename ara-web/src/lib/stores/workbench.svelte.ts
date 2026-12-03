@@ -3,6 +3,7 @@ import {
   UnauthorizedError,
   ThreadRunRequestError,
   addProject,
+  arrangeThreadSurfaces,
   browseDirectories,
   cancelThreadRun,
   compactThread,
@@ -10,6 +11,7 @@ import {
   deleteProject,
   deleteSession,
   deleteThreadQueueItem,
+  dismissThreadSurface,
   dispatchA2UIAction,
   enqueueThreadPrompt,
   exportThreadBlob,
@@ -18,11 +20,15 @@ import {
   fetchProjects,
   fetchSessions,
   fetchThreadSnapshot,
+  fetchThreadSurfaces,
   fetchWorkspaceFiles,
   forkSession,
   patchSession,
   patchThreadQueueItem,
+  promoteThreadSurface,
   reloadPlugins,
+  resetThreadSurfacesLayout,
+  restoreThreadSurface,
   setPermissionMode,
   setReasoningEffort,
   startThreadRun,
@@ -31,6 +37,7 @@ import {
   streamMultiplexedThreadEvents,
   submitAskUserAnswer,
   switchModel,
+  triggerThreadSurfaceAction,
   type AGUIRequestOptions,
 } from '../agui';
 import * as clientPerf from '../client-perf';
@@ -39,6 +46,8 @@ import { formatEffortLabel, formatPermissionMode, formatPrettyModel } from '../f
 import type {
   AGUIEvent,
   AskUserPrompt,
+  CanvasCommitValue,
+  CanvasLayout,
   CommandSpec,
   CustomThemeMeta,
   DirectoryListing,
@@ -55,8 +64,10 @@ import type {
   ReasoningEffort,
   SessionSummary,
   StatusChip,
+  SurfaceRecord,
   ThemeChoice,
   ThreadStatus,
+  TileSize,
   TranscriptItem,
   UsageTotals,
 } from '../types';
@@ -77,7 +88,18 @@ const PRESET_STORAGE_KEY = 'ara.web.preset';
 const CUSTOM_SEEDS_STORAGE_KEY = 'ara.web.customThemeSeeds';
 const SIDEBAR_STORAGE_KEY = 'ara.web.sidebarCollapsed';
 const SCRATCH_EXPANDED_KEY = 'ara.web.scratchExpanded';
+const STAGE_SPLIT_STORAGE_KEY = 'ara.web.stageSplitRatio';
 const PRESET_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,47}$/;
+
+function readStoredStageSplitRatio(): number {
+  try {
+    const val = Number(localStorage.getItem(STAGE_SPLIT_STORAGE_KEY));
+    if (Number.isFinite(val) && val >= 0.32 && val <= 0.72) return val;
+  } catch {
+    // ignore
+  }
+  return 0.56;
+}
 
 const EFFORT_CYCLE: Array<ReasoningEffort | null> = [
   null,
@@ -187,6 +209,23 @@ export class WorkbenchStore {
   private projectInternal = new Map<string, ProjectState>();
   private pendingRunStarts = new Map<string, boolean>();
   private fallbackRunAborts = new Map<string, AbortController>();
+  // Dynamic Canvas UI state (client-owned visibility, split ratio, focus & undo)
+  stageOpen = $state(false);
+  stageUserCollapsed = $state(false);
+  stageFocusedId = $state<string | null>(null);
+  stageHighlightedId = $state<string | null>(null);
+  stageMobileTab = $state<'chat' | 'canvas'>('chat');
+  stageSplitRatio = $state<number>(readStoredStageSplitRatio());
+  undoDismiss = $state<{
+    projectId: string;
+    threadId: string;
+    instanceId: string;
+    title: string;
+    undoToken: string;
+  } | null>(null);
+  private undoTimer: number | null = null;
+  private highlightTimer: number | null = null;
+
   private toastTimer: number | null = null;
   private toastSeq = 0;
   private hashListener: (() => void) | null = null;
@@ -280,6 +319,26 @@ export class WorkbenchStore {
 
   get items(): TranscriptItem[] {
     return this.activeThread.items;
+  }
+
+  get surfacesById(): Record<string, SurfaceRecord> {
+    return this.activeThread.surfacesById;
+  }
+
+  get canvasTiles(): SurfaceRecord[] {
+    return this.activeThread.canvasTiles;
+  }
+
+  get canvasLayout(): CanvasLayout {
+    return this.activeThread.canvasLayout;
+  }
+
+  get canvasRev(): number {
+    return this.activeThread.canvasRev;
+  }
+
+  get canvasUnreadCount(): number {
+    return this.activeThread.canvasUnreadCount;
   }
 
   get isRunning(): boolean {
@@ -984,6 +1043,9 @@ export class WorkbenchStore {
       onNotice: (msg) => {
         if (isActive) this.announce(msg);
       },
+      onCanvasCommit: (commit, status) => {
+        this.handleCanvasCommit(projectId, tid, commit, status);
+      },
     });
     this.syncThreadStatus(projectId, tid, thread.status);
     if (!isActive && thread.unread) {
@@ -1167,10 +1229,15 @@ export class WorkbenchStore {
     this.pushLocationHash(projectId, threadId);
     this.versionCounter++;
 
+    this.stageFocusedId = null;
+    this.stageUserCollapsed = false;
+    this.stageMobileTab = 'chat';
     if (!thread.hydrated) {
       await this.hydrateThread(projectId, threadId);
       this.versionCounter++;
     }
+    this.stageOpen = thread.canvasTiles.length > 0;
+    thread.canvasUnreadCount = 0;
     this.syncDocumentTitle();
   }
 
@@ -1188,6 +1255,10 @@ export class WorkbenchStore {
     clientPerf.setForeground(this.reqOptsFor(projectId).baseUrl ?? '', newId);
     const ts = this.ensureThread(projectId, newId);
     ts.hydrated = true;
+    this.stageOpen = false;
+    this.stageUserCollapsed = false;
+    this.stageFocusedId = null;
+    this.stageMobileTab = 'chat';
     this.pushLocationHash(projectId, newId);
     this.versionCounter++;
     this.syncDocumentTitle();
@@ -1862,6 +1933,309 @@ export class WorkbenchStore {
     this.syncThreadStatus(thread.projectId, thread.id, thread.status);
   }
 
+  // ── Dynamic Canvas UI & server actions ────────────────────────────────
+
+  private handleCanvasCommit(
+    projectId: string,
+    threadId: string,
+    commit: CanvasCommitValue,
+    status: 'applied' | 'duplicate' | 'gap',
+  ) {
+    if (status === 'gap') {
+      void this.resyncThreadSurfaces(projectId, threadId);
+    }
+    const isActive = projectId === this.activeProjectId && threadId === this.activeThreadId;
+    if (!isActive) return;
+    const thread = this.activeThread;
+    const tileCount = thread.canvasTiles.length;
+
+    if (tileCount === 0) {
+      this.stageOpen = false;
+      this.stageFocusedId = null;
+      this.stageMobileTab = 'chat';
+      thread.canvasUnreadCount = 0;
+      return;
+    }
+
+    if (this.stageFocusedId && !thread.canvasTiles.some((t) => t.instanceId === this.stageFocusedId)) {
+      this.stageFocusedId = null;
+    }
+
+    if (commit.revealHint === 'user') {
+      this.stageOpen = true;
+      this.stageUserCollapsed = false;
+      this.stageMobileTab = 'canvas';
+      thread.canvasUnreadCount = 0;
+      return;
+    }
+
+    if (commit.revealHint === 'auto') {
+      const hasDraft = Boolean(this.composerDraft.trim());
+      if (!this.stageOpen && !this.stageUserCollapsed && !hasDraft) {
+        this.stageOpen = true;
+        thread.canvasUnreadCount = 0;
+      } else if (!this.stageOpen || this.stageMobileTab !== 'canvas') {
+        thread.canvasUnreadCount += 1;
+      }
+      return;
+    }
+
+    if (commit.op === 'update' && (!this.stageOpen || this.stageMobileTab !== 'canvas')) {
+      thread.canvasUnreadCount += 1;
+    }
+  }
+
+  async resyncThreadSurfaces(projectId: string, threadId: string) {
+    try {
+      const proj = await fetchThreadSurfaces(this.reqOptsFor(projectId), threadId);
+      const thread = this.ensureThread(projectId, threadId);
+      if (typeof proj.canvasRev === 'number' && proj.canvasRev < thread.canvasRev) {
+        return;
+      }
+      thread.applySurfacesProjection(proj);
+    } catch {
+      // ignore transient resync errors
+    }
+  }
+
+  openStage(focusInstanceId?: string | null) {
+    this.stageOpen = true;
+    this.stageUserCollapsed = false;
+    this.stageMobileTab = 'canvas';
+    this.activeThread.canvasUnreadCount = 0;
+    if (focusInstanceId) {
+      this.highlightCanvasTile(focusInstanceId);
+    }
+  }
+
+  closeStage() {
+    this.stageOpen = false;
+    this.stageUserCollapsed = true;
+    this.stageFocusedId = null;
+    this.stageMobileTab = 'chat';
+  }
+
+  toggleStage() {
+    if (this.stageOpen) this.closeStage();
+    else this.openStage();
+  }
+
+  setStageMobileTab(tab: 'chat' | 'canvas') {
+    this.stageMobileTab = tab;
+    if (tab === 'canvas') {
+      this.stageOpen = true;
+      this.stageUserCollapsed = false;
+      this.activeThread.canvasUnreadCount = 0;
+    }
+  }
+
+  setStageSplitRatio(ratio: number, persist = true) {
+    const clamped = Math.max(0.32, Math.min(0.72, ratio));
+    this.stageSplitRatio = clamped;
+    if (!persist) return;
+    try {
+      localStorage.setItem(STAGE_SPLIT_STORAGE_KEY, String(clamped));
+    } catch {
+      // ignore
+    }
+  }
+
+  focusCanvasTile(instanceId: string | null) {
+    this.stageFocusedId = instanceId;
+  }
+
+  highlightCanvasTile(instanceId: string) {
+    this.stageHighlightedId = instanceId;
+    if (this.highlightTimer !== null) window.clearTimeout(this.highlightTimer);
+    this.highlightTimer = window.setTimeout(() => {
+      this.stageHighlightedId = null;
+      this.highlightTimer = null;
+    }, 1800);
+  }
+
+  jumpToCanvasTile(instanceId: string) {
+    this.openStage(instanceId);
+  }
+
+  async promoteSurface(instanceId: string, size?: TileSize) {
+    const thread = this.activeThread;
+    try {
+      const res = await promoteThreadSurface(
+        this.reqOpts,
+        thread.id,
+        instanceId,
+        size ? { size } : {},
+      );
+      if (res.commit) {
+        thread.applyEvent(
+          { type: 'CUSTOM', name: 'ara.canvas.commit', value: res.commit },
+          {
+            isActive: true,
+            onCanvasCommit: (c, st) => this.handleCanvasCommit(thread.projectId, thread.id, c, st),
+          },
+        );
+      }
+      this.openStage(instanceId);
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        return;
+      }
+      if (err instanceof HttpStatusError && err.status === 409) {
+        await this.resyncThreadSurfaces(thread.projectId, thread.id);
+      }
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  async arrangeCanvas(order?: string[], sizes?: Record<string, TileSize>) {
+    const thread = this.activeThread;
+    try {
+      const res = await arrangeThreadSurfaces(this.reqOpts, thread.id, {
+        expectedLayoutRev: thread.canvasLayout.layoutRev,
+        order,
+        sizes,
+      });
+      if (res.commit) {
+        thread.applyEvent(
+          { type: 'CUSTOM', name: 'ara.canvas.commit', value: res.commit },
+          {
+            isActive: true,
+            onCanvasCommit: (c, st) => this.handleCanvasCommit(thread.projectId, thread.id, c, st),
+          },
+        );
+      }
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        return;
+      }
+      if (err instanceof HttpStatusError && err.status === 409) {
+        await this.resyncThreadSurfaces(thread.projectId, thread.id);
+      }
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  async resetCanvasLayout() {
+    const thread = this.activeThread;
+    try {
+      const res = await resetThreadSurfacesLayout(this.reqOpts, thread.id);
+      if (res.commit) {
+        thread.applyEvent(
+          { type: 'CUSTOM', name: 'ara.canvas.commit', value: res.commit },
+          { isActive: true },
+        );
+      }
+      this.showToast('Canvas arrangement handed back to agent.', 'info');
+    } catch (err) {
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  async dismissSurface(instanceId: string) {
+    const thread = this.activeThread;
+    const rec = thread.surfacesById[instanceId];
+    const title = rec?.payload.title || rec?.surfaceId || 'Tile';
+    try {
+      const res = await dismissThreadSurface(this.reqOpts, thread.id, instanceId);
+      if (res.commit) {
+        thread.applyEvent(
+          { type: 'CUSTOM', name: 'ara.canvas.commit', value: res.commit },
+          {
+            isActive: true,
+            onCanvasCommit: (c, st) => this.handleCanvasCommit(thread.projectId, thread.id, c, st),
+          },
+        );
+      }
+      if (res.undoToken) {
+        this.undoDismiss = {
+          projectId: thread.projectId,
+          threadId: thread.id,
+          instanceId,
+          title,
+          undoToken: res.undoToken,
+        };
+        if (this.undoTimer !== null) window.clearTimeout(this.undoTimer);
+        this.undoTimer = window.setTimeout(() => {
+          this.undoDismiss = null;
+          this.undoTimer = null;
+        }, 9500);
+      }
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        return;
+      }
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  async restoreDismissedSurface() {
+    const pending = this.undoDismiss;
+    if (!pending) return;
+    this.undoDismiss = null;
+    if (this.undoTimer !== null) {
+      window.clearTimeout(this.undoTimer);
+      this.undoTimer = null;
+    }
+    try {
+      const res = await restoreThreadSurface(
+        this.reqOptsFor(pending.projectId),
+        pending.threadId,
+        pending.instanceId,
+        pending.undoToken,
+      );
+      const thread = this.ensureThread(pending.projectId, pending.threadId);
+      thread.applyEvent(
+        { type: 'CUSTOM', name: 'ara.canvas.commit', value: res.commit },
+        {
+          isActive: pending.projectId === this.activeProjectId && pending.threadId === this.activeThreadId,
+          onCanvasCommit: (c, st) => this.handleCanvasCommit(pending.projectId, pending.threadId, c, st),
+        },
+      );
+    } catch (err) {
+      this.showToast(err instanceof Error ? err.message : 'Undo window expired.', 'warning');
+    }
+  }
+
+  async triggerSurfaceAction(
+    instanceId: string | null,
+    surfaceId: string,
+    actionId: string,
+    label: string,
+    payload?: unknown,
+  ) {
+    if (!instanceId) {
+      await this.triggerA2UIAction(surfaceId, actionId, label, payload);
+      return;
+    }
+    const thread = this.activeThread;
+    const objPayload =
+      payload && typeof payload === 'object' && !Array.isArray(payload)
+        ? (payload as Record<string, unknown>)
+        : {};
+    try {
+      await triggerThreadSurfaceAction(this.reqOpts, thread.id, {
+        instanceId,
+        surfaceId,
+        actionId,
+        label,
+        payload: objPayload,
+      });
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        return;
+      }
+      if (err instanceof HttpStatusError && err.status === 409) {
+        this.showToast(err.message || 'Surface expired after reload; re-run command.', 'warning');
+        return;
+      }
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
   async triggerA2UIAction(surfaceId: string, actionId: string, label: string, payload?: unknown) {
     // Plugin-owned namespaced surfaces (`<plugin>:<local>`) dispatch directly (0 LLM tokens).
     if (surfaceId.includes(':')) {
@@ -1969,11 +2343,19 @@ export class WorkbenchStore {
       return;
     }
 
+    if (cmd === 'canvas') {
+      this.toggleStage();
+      return;
+    }
+
     // Core plugin command / prompt template
     const thread = this.activeThread;
     try {
       for await (const ev of streamCommand(this.reqOpts, trimmed.slice(1), undefined, thread.id)) {
-        thread.applyEvent(ev, { isActive: true });
+        thread.applyEvent(ev, {
+          isActive: true,
+          onCanvasCommit: (c, st) => this.handleCanvasCommit(thread.projectId, thread.id, c, st),
+        });
         this.syncThreadStatus(thread.projectId, thread.id, thread.status);
       }
       await this.refreshSessions();

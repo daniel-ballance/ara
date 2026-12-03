@@ -37,13 +37,18 @@ VARIABLES
     reloadKeep,       \* [Reloads -> SUBSET Exts] keep_ids for loser cleanup
     turnPhase,        \* {"idle", "active", "done"}
     turnGen,          \* 0..3 leased generation id
-    closePhase        \* {"idle", "draining", "done"}
+    closePhase,       \* {"idle", "draining", "done"}
+    surfaceExt,       \* Exts \cup {"none"}: ExtensionBinding.ext_instance_uid of issued tile
+    surfaceGen,       \* 0..3: ExtensionBinding.generation_id of issued tile
+    surfaceStale,     \* BOOLEAN: SurfaceRecord.stale
+    reconcilePending  \* [Reloads -> BOOLEAN]: pending _reconcile_surfaces_after_reload() per reload
 
 vars == <<
     currentGen, nextGenId, genExt, genRef, genRetired, genInRetiredMap, inflightGens,
     retirePhase, extState, startCount, hostGen, startedFlag, closed,
     startPhase, startKeep, reloadPhase, reloadGen, reloadExt, reloadKeep,
-    turnPhase, turnGen, closePhase
+    turnPhase, turnGen, closePhase,
+    surfaceExt, surfaceGen, surfaceStale, reconcilePending
 >>
 
 \* Exact mirror of AraRuntime._referenced_extension_ids(exclude_gen_id=excludeGid)
@@ -77,6 +82,10 @@ Init ==
     /\ turnPhase = "idle"
     /\ turnGen = 0
     /\ closePhase = "idle"
+    /\ surfaceExt = "none"
+    /\ surfaceGen = 0
+    /\ surfaceStale = FALSE
+    /\ reconcilePending = [r \in Reloads |-> FALSE]
 
 \* --- Initial AraRuntime.start() ---
 BeginStart ==
@@ -92,7 +101,8 @@ BeginStart ==
     /\ UNCHANGED <<
         currentGen, nextGenId, genExt, genRef, genRetired, genInRetiredMap,
         retirePhase, startedFlag, closed, startKeep,
-        reloadPhase, reloadGen, reloadExt, reloadKeep, turnPhase, turnGen, closePhase
+        reloadPhase, reloadGen, reloadExt, reloadKeep, turnPhase, turnGen, closePhase,
+        surfaceExt, surfaceGen, surfaceStale, reconcilePending
        >>
 
 FinishStart ==
@@ -103,7 +113,8 @@ FinishStart ==
     /\ UNCHANGED <<
         currentGen, nextGenId, genExt, genRef, genRetired, genInRetiredMap, inflightGens,
         retirePhase, startCount, hostGen, startedFlag, closed, startKeep,
-        reloadPhase, reloadGen, reloadExt, reloadKeep, turnPhase, turnGen, closePhase
+        reloadPhase, reloadGen, reloadExt, reloadKeep, turnPhase, turnGen, closePhase,
+        surfaceExt, surfaceGen, surfaceStale, reconcilePending
        >>
 
 CancelStart ==
@@ -115,7 +126,8 @@ CancelStart ==
     /\ UNCHANGED <<
         currentGen, nextGenId, genExt, genRef, genRetired, genInRetiredMap,
         retirePhase, startCount, hostGen, startedFlag, closed, startKeep,
-        reloadPhase, reloadGen, reloadExt, reloadKeep, turnPhase, turnGen, closePhase
+        reloadPhase, reloadGen, reloadExt, reloadKeep, turnPhase, turnGen, closePhase,
+        surfaceExt, surfaceGen, surfaceStale, reconcilePending
        >>
 
 CommitStart ==
@@ -133,7 +145,8 @@ CommitStart ==
     /\ UNCHANGED <<
         currentGen, nextGenId, genExt, genRef, genRetired, genInRetiredMap,
         retirePhase, extState, startCount, closed,
-        reloadPhase, reloadGen, reloadExt, reloadKeep, turnPhase, turnGen, closePhase
+        reloadPhase, reloadGen, reloadExt, reloadKeep, turnPhase, turnGen, closePhase,
+        surfaceExt, surfaceGen, surfaceStale, reconcilePending
        >>
 
 CleanupStartLoser ==
@@ -147,7 +160,8 @@ CleanupStartLoser ==
     /\ UNCHANGED <<
         currentGen, nextGenId, genExt, genRef, genRetired, genInRetiredMap, inflightGens,
         retirePhase, startCount, hostGen, startedFlag, closed, startKeep,
-        reloadPhase, reloadGen, reloadExt, reloadKeep, turnPhase, turnGen, closePhase
+        reloadPhase, reloadGen, reloadExt, reloadKeep, turnPhase, turnGen, closePhase,
+        surfaceExt, surfaceGen, surfaceStale, reconcilePending
        >>
 
 \* --- Active turn / command / action leasing current generation ---
@@ -162,7 +176,8 @@ AcquireTurn ==
     /\ UNCHANGED <<
         currentGen, nextGenId, genExt, genRetired, genInRetiredMap, inflightGens,
         retirePhase, extState, startCount, hostGen, startedFlag, closed,
-        startPhase, startKeep, reloadPhase, reloadGen, reloadExt, reloadKeep, closePhase
+        startPhase, startKeep, reloadPhase, reloadGen, reloadExt, reloadKeep, closePhase,
+        surfaceExt, surfaceGen, surfaceStale, reconcilePending
        >>
 
 ReleaseTurn ==
@@ -172,7 +187,52 @@ ReleaseTurn ==
     /\ UNCHANGED <<
         currentGen, nextGenId, genExt, genRetired, genInRetiredMap, inflightGens,
         retirePhase, extState, startCount, hostGen, startedFlag, closed,
-        startPhase, startKeep, reloadPhase, reloadGen, reloadExt, reloadKeep, turnGen, closePhase
+        startPhase, startKeep, reloadPhase, reloadGen, reloadExt, reloadKeep, turnGen, closePhase,
+        surfaceExt, surfaceGen, surfaceStale, reconcilePending
+       >>
+
+\* --- Extension attempts to render/update a Canvas surface ---
+\* Mirrors _commit_extension_render / _commit_extension_update:
+\* checks _is_active_extension_uid(e) under _surface_lock and re-stamps generation_id from plugins.current.
+\* Retired extensions (e # genExt[currentGen]) are rejected and leave surface state unchanged.
+IssueOrUpdateSurface(e) ==
+    /\ startedFlag
+    /\ ~closed
+    /\ extState[e] = "running"
+    /\ IF e = genExt[currentGen] THEN
+         /\ surfaceExt' = e
+         /\ surfaceGen' = currentGen
+         /\ surfaceStale' = FALSE
+       ELSE
+         UNCHANGED <<surfaceExt, surfaceGen, surfaceStale>>
+    /\ UNCHANGED <<
+        currentGen, nextGenId, genExt, genRef, genRetired, genInRetiredMap, inflightGens,
+        retirePhase, extState, startCount, hostGen, startedFlag, closed,
+        startPhase, startKeep, reloadPhase, reloadGen, reloadExt, reloadKeep,
+        turnPhase, turnGen, closePhase, reconcilePending
+       >>
+
+\* --- Per-reload _reconcile_surfaces_after_reload() ---
+\* Runs outside _reload_lock, possibly out-of-order across concurrent reloads r1/r2.
+\* Recomputes active_ext_uids and generation_id from live plugins.current inside _surface_lock.
+ReconcileSurface(r) ==
+    /\ reconcilePending[r]
+    /\ ~closed
+    /\ IF surfaceExt # "none" THEN
+         IF surfaceExt = genExt[currentGen] THEN
+           /\ surfaceGen' = currentGen
+           /\ surfaceStale' = FALSE
+         ELSE
+           /\ surfaceStale' = TRUE
+           /\ UNCHANGED surfaceGen
+       ELSE
+         UNCHANGED <<surfaceGen, surfaceStale>>
+    /\ reconcilePending' = [reconcilePending EXCEPT ![r] = FALSE]
+    /\ UNCHANGED <<
+        currentGen, nextGenId, genExt, genRef, genRetired, genInRetiredMap, inflightGens,
+        retirePhase, extState, startCount, hostGen, startedFlag, closed,
+        startPhase, startKeep, reloadPhase, reloadGen, reloadExt, reloadKeep,
+        turnPhase, turnGen, closePhase, surfaceExt
        >>
 
 \* --- request_reload() prepare + start outside _reload_lock ---
@@ -196,7 +256,8 @@ PrepareReload(r, reuse) ==
     /\ UNCHANGED <<
         currentGen, genRef, genRetired, genInRetiredMap,
         retirePhase, extState, startCount, hostGen, startedFlag, closed,
-        startPhase, startKeep, reloadKeep, turnPhase, turnGen, closePhase
+        startPhase, startKeep, reloadKeep, turnPhase, turnGen, closePhase,
+        surfaceExt, surfaceGen, surfaceStale, reconcilePending
        >>
 
 BeginReloadStart(r) ==
@@ -216,7 +277,8 @@ BeginReloadStart(r) ==
     /\ UNCHANGED <<
         currentGen, nextGenId, genExt, genRef, genRetired, genInRetiredMap, inflightGens,
         retirePhase, startedFlag, closed, startPhase, startKeep,
-        reloadGen, reloadExt, reloadKeep, turnPhase, turnGen, closePhase
+        reloadGen, reloadExt, reloadKeep, turnPhase, turnGen, closePhase,
+        surfaceExt, surfaceGen, surfaceStale, reconcilePending
        >>
 
 FinishReloadStart(r) ==
@@ -227,7 +289,8 @@ FinishReloadStart(r) ==
     /\ UNCHANGED <<
         currentGen, nextGenId, genExt, genRef, genRetired, genInRetiredMap, inflightGens,
         retirePhase, startCount, hostGen, startedFlag, closed, startPhase, startKeep,
-        reloadGen, reloadExt, reloadKeep, turnPhase, turnGen, closePhase
+        reloadGen, reloadExt, reloadKeep, turnPhase, turnGen, closePhase,
+        surfaceExt, surfaceGen, surfaceStale, reconcilePending
        >>
 
 CancelReloadStart(r) ==
@@ -241,7 +304,8 @@ CancelReloadStart(r) ==
     /\ UNCHANGED <<
         currentGen, nextGenId, genExt, genRef, genRetired, genInRetiredMap,
         retirePhase, startCount, hostGen, startedFlag, closed, startPhase, startKeep,
-        reloadGen, reloadExt, reloadKeep, turnPhase, turnGen, closePhase
+        reloadGen, reloadExt, reloadKeep, turnPhase, turnGen, closePhase,
+        surfaceExt, surfaceGen, surfaceStale, reconcilePending
        >>
 
 CommitReload(r) ==
@@ -253,7 +317,7 @@ CommitReload(r) ==
        /\ IF closed \/ currentGen > gid THEN
             /\ reloadKeep' = [reloadKeep EXCEPT ![r] = IF closed THEN {} ELSE ReferencedExts(gid)]
             /\ reloadPhase' = [reloadPhase EXCEPT ![r] = "cleanup"]
-            /\ UNCHANGED <<currentGen, genRetired, genInRetiredMap, retirePhase, hostGen, startedFlag>>
+            /\ UNCHANGED <<currentGen, genRetired, genInRetiredMap, retirePhase, hostGen, startedFlag, reconcilePending>>
           ELSE
             /\ currentGen' = gid
             /\ hostGen' = [hostGen EXCEPT ![candExt] = gid]
@@ -262,10 +326,12 @@ CommitReload(r) ==
             /\ genInRetiredMap' = [genInRetiredMap EXCEPT ![currentGen] = TRUE]
             /\ retirePhase' = [retirePhase EXCEPT ![currentGen] = "waiting"]
             /\ reloadPhase' = [reloadPhase EXCEPT ![r] = "done"]
+            /\ reconcilePending' = [reconcilePending EXCEPT ![r] = TRUE]
             /\ UNCHANGED reloadKeep
     /\ UNCHANGED <<
         nextGenId, genExt, genRef, extState, startCount, closed,
-        startPhase, startKeep, reloadGen, reloadExt, turnPhase, turnGen, closePhase
+        startPhase, startKeep, reloadGen, reloadExt, turnPhase, turnGen, closePhase,
+        surfaceExt, surfaceGen, surfaceStale
        >>
 
 CleanupReloadLoser(r) ==
@@ -279,7 +345,8 @@ CleanupReloadLoser(r) ==
     /\ UNCHANGED <<
         currentGen, nextGenId, genExt, genRef, genRetired, genInRetiredMap, inflightGens,
         retirePhase, startCount, hostGen, startedFlag, closed, startPhase, startKeep,
-        reloadGen, reloadExt, reloadKeep, turnPhase, turnGen, closePhase
+        reloadGen, reloadExt, reloadKeep, turnPhase, turnGen, closePhase,
+        surfaceExt, surfaceGen, surfaceStale, reconcilePending
        >>
 
 \* --- Background _retire() task ---
@@ -301,7 +368,8 @@ RunRetire(g) ==
     /\ UNCHANGED <<
         currentGen, nextGenId, genExt, genRef, genRetired, inflightGens,
         startCount, hostGen, startedFlag, closed, startPhase, startKeep,
-        reloadPhase, reloadGen, reloadExt, reloadKeep, turnPhase, turnGen, closePhase
+        reloadPhase, reloadGen, reloadExt, reloadKeep, turnPhase, turnGen, closePhase,
+        surfaceExt, surfaceGen, surfaceStale, reconcilePending
        >>
 
 \* --- AraRuntime.aclose() ---
@@ -316,10 +384,12 @@ BeginClose ==
        ELSE
          UNCHANGED <<turnPhase, genRef>>
     /\ retirePhase' = [g \in Gens |-> IF retirePhase[g] = "waiting" THEN "done" ELSE retirePhase[g]]
+    /\ reconcilePending' = [r \in Reloads |-> FALSE]
     /\ UNCHANGED <<
         currentGen, nextGenId, genExt, genRetired, genInRetiredMap, inflightGens,
         extState, startCount, hostGen, startedFlag, startPhase, startKeep,
-        reloadPhase, reloadGen, reloadExt, reloadKeep, turnGen
+        reloadPhase, reloadGen, reloadExt, reloadKeep, turnGen,
+        surfaceExt, surfaceGen, surfaceStale
        >>
 
 \* Only executes once every in-flight start()/request_reload() has finished or cancelled.
@@ -336,7 +406,8 @@ FinishClose ==
     /\ UNCHANGED <<
         currentGen, nextGenId, genExt, genRef, genRetired,
         retirePhase, startCount, hostGen, startedFlag, closed, startPhase, startKeep,
-        reloadPhase, reloadGen, reloadExt, reloadKeep, turnPhase, turnGen
+        reloadPhase, reloadGen, reloadExt, reloadKeep, turnPhase, turnGen,
+        surfaceExt, surfaceGen, surfaceStale, reconcilePending
        >>
 
 TerminalStutter ==
@@ -354,6 +425,8 @@ Next ==
     \/ CleanupStartLoser
     \/ AcquireTurn
     \/ ReleaseTurn
+    \/ \E e \in Exts : IssueOrUpdateSurface(e)
+    \/ \E r \in Reloads : ReconcileSurface(r)
     \/ \E r \in Reloads, reuse \in BOOLEAN : PrepareReload(r, reuse)
     \/ \E r \in Reloads : BeginReloadStart(r)
     \/ \E r \in Reloads : FinishReloadStart(r)
@@ -397,5 +470,15 @@ NoLeakedRetiredLifespan ==
      /\ \A r \in Reloads : reloadPhase[r] \in {"idle", "done", "cancelled"}
      /\ \A g \in Gens : ~genInRetiredMap[g])
     => \A e \in Exts : (e # genExt[currentGen]) => extState[e] \in {"unstarted", "stopped"}
+
+\* 6. Once reconciled and idle, every non-stale extension surface is owned by currentGen's running extension.
+ValidSurfaceOwnership ==
+    (~closed
+     /\ startedFlag
+     /\ startPhase \in {"idle", "done", "cancelled"}
+     /\ \A r \in Reloads : ~reconcilePending[r] /\ reloadPhase[r] \in {"idle", "done", "cancelled"}
+     /\ surfaceExt # "none"
+     /\ ~surfaceStale)
+    => (surfaceExt = genExt[currentGen] /\ surfaceGen = currentGen /\ extState[surfaceExt] = "running")
 
 ====

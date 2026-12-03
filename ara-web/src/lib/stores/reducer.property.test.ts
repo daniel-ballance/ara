@@ -1,11 +1,14 @@
 import fc from 'fast-check';
 import { expect, it } from 'vitest';
-import type { AGUIEvent, ThreadSnapshotResponse } from '../types';
+import type { AGUIEvent, CanvasCommitValue, SurfaceRecord, ThreadSnapshotResponse } from '../types';
 import {
   accumulateUsage,
   applyAguiEvent,
+  applyCanvasCommit,
   applyJsonPatch,
+  createEmptyCanvasSlice,
   createReducerState,
+  parseSurfaceActionPrompt,
   recordWireEvent,
   settleInFlightItems,
 } from './reducer';
@@ -427,4 +430,200 @@ it('keeps idle-thread ask_user non-running and restores status cleanly on resolv
       }
     },
   ), options);
+});
+
+const mkSurfaceRecord = (
+  instanceId: string,
+  surfaceId: string,
+  placement: 'inline' | 'canvas' | 'removed',
+  contentRev: number,
+): SurfaceRecord => ({
+  instanceId,
+  surfaceId,
+  ownerKind: 'model',
+  placement,
+  contentRev,
+  size: 'normal',
+  payload: { kind: 'a2ui', title: `${surfaceId} v${contentRev}`, components: [] },
+  stale: false,
+  createdAt: '2026-01-01T00:00:00Z',
+  updatedAt: '2026-01-01T00:00:00Z',
+});
+
+it('applyCanvasCommit is idempotent on duplicate/stale canvasRev and flags gaps', () => {
+  fc.assert(
+    fc.property(
+      fc.array(fc.integer({ min: 1, max: 12 }), { minLength: 1, maxLength: 25 }),
+      (revs) => {
+        const slice = createEmptyCanvasSlice();
+        let maxRev = 0;
+        for (const rev of revs) {
+          const rec = mkSurfaceRecord('sf_1', 'board', 'canvas', rev);
+          const commit: CanvasCommitValue = {
+            version: 1,
+            threadId: 't-1',
+            canvasRev: rev,
+            op: rev === 1 ? 'render' : 'update',
+            actor: 'model',
+            revealHint: 'none',
+            surface: rec,
+            layout: { order: ['sf_1'], layoutRev: 1, userArranged: false },
+          };
+          const prev = structuredClone(slice);
+          const status = applyCanvasCommit(slice, commit);
+          if (rev <= maxRev) {
+            expect(status).toBe('duplicate');
+            expect(slice).toEqual(prev);
+          } else {
+            expect(status).toBe(rev > maxRev + 1 ? 'gap' : 'applied');
+            maxRev = rev;
+            expect(slice.canvasRev).toBe(rev);
+            expect(slice.surfacesById['sf_1']?.contentRev).toBe(rev);
+          }
+        }
+      },
+    ),
+    options,
+  );
+});
+
+it('MESSAGES_SNAPSHOT preserves Canvas and inline surfaces slice', () => {
+  fc.assert(
+    fc.property(fc.integer({ min: 1, max: 5 }), shortText, (tileCount, msgText) => {
+      const thread = new ThreadStore('project', 'thread');
+      const surfaces: SurfaceRecord[] = [];
+      const order: string[] = [];
+      for (let i = 0; i < tileCount; i++) {
+        const iid = `sf_${i}`;
+        surfaces.push(mkSurfaceRecord(iid, `tile-${i}`, 'canvas', 1));
+        order.push(iid);
+      }
+      thread.applySurfacesProjection({
+        schemaVersion: 1,
+        threadId: 'thread',
+        canvasRev: tileCount,
+        layout: { order, layoutRev: tileCount, userArranged: false },
+        surfaces,
+      });
+
+      thread.applyEvent({
+        type: 'MESSAGES_SNAPSHOT',
+        messages: [{ id: 'u1', role: 'user', content: msgText || 'hi' }],
+      });
+
+      expect(thread.canvasRev).toBe(tileCount);
+      expect(thread.canvasTiles.map((t) => t.instanceId)).toEqual(order);
+    }),
+    options,
+  );
+});
+
+it('ThreadStore hydration with snap.surfaces + replayed canvas commits never double-applies', async () => {
+  await fc.assert(
+    fc.asyncProperty(fc.integer({ min: 1, max: 6 }), async (snapRev) => {
+      const thread = new ThreadStore('project', 'thread');
+      const baseRec = mkSurfaceRecord('sf_1', 'status', 'canvas', snapRev);
+      const nextRec = mkSurfaceRecord('sf_1', 'status', 'canvas', snapRev + 1);
+      const dupCommit: AGUIEvent = {
+        type: 'CUSTOM',
+        name: 'ara.canvas.commit',
+        seq: 5,
+        value: {
+          version: 1,
+          threadId: 'thread',
+          canvasRev: snapRev,
+          op: 'update',
+          actor: 'model',
+          revealHint: 'none',
+          surface: baseRec,
+          layout: { order: ['sf_1'], layoutRev: 1, userArranged: false },
+        },
+      };
+      const freshCommit: AGUIEvent = {
+        type: 'CUSTOM',
+        name: 'ara.canvas.commit',
+        seq: 6,
+        value: {
+          version: 1,
+          threadId: 'thread',
+          canvasRev: snapRev + 1,
+          op: 'update',
+          actor: 'model',
+          revealHint: 'none',
+          surface: nextRec,
+          layout: { order: ['sf_1'], layoutRev: 1, userArranged: false },
+        },
+      };
+
+      const pending = thread.hydrate(
+        Promise.resolve({
+          threadId: 'thread',
+          lastSeq: 5,
+          status: 'idle',
+          summary: null,
+          snapshot,
+          surfaces: {
+            schemaVersion: 1,
+            threadId: 'thread',
+            canvasRev: snapRev,
+            layout: { order: ['sf_1'], layoutRev: 1, userArranged: false },
+            surfaces: [baseRec],
+          },
+          liveEvents: [dupCommit],
+          pendingAskUser: null,
+          pendingInterrupts: [],
+          queue: [],
+        }),
+      );
+      // Buffer both a duplicate and a post-snapshot commit during hydration
+      thread.applyEvent(dupCommit);
+      thread.applyEvent(freshCommit);
+      await pending;
+
+      expect(thread.canvasRev).toBe(snapRev + 1);
+      expect(thread.surfacesById['sf_1']?.contentRev).toBe(snapRev + 1);
+      expect(thread.canvasTiles).toHaveLength(1);
+    }),
+    options,
+  );
+});
+
+it('detects 0 -> N>1 canvasRev gaps and parses surface-action prompts cleanly', () => {
+  const slice = createEmptyCanvasSlice();
+  const status = applyCanvasCommit(slice, {
+    version: 1,
+    threadId: 'thread',
+    canvasRev: 3,
+    op: 'update',
+    actor: 'model',
+    revealHint: 'none',
+    surface: mkSurfaceRecord('sf_1', 'dash', 'canvas', 3),
+    layout: { order: ['sf_1'], layoutRev: 1, userArranged: false },
+  });
+  expect(status).toBe('gap');
+
+  const tagged =
+    '[[ara:surface-action {"title":"Plan","label":"Approve","actionId":"approve","surfaceId":"plan","instanceId":"sf_1","mode":"turn"}]]\nUser clicked surface action';
+  const parsed = parseSurfaceActionPrompt(tagged);
+  expect(parsed).toEqual({
+    title: 'Plan',
+    label: 'Approve',
+    actionId: 'approve',
+    surfaceId: 'plan',
+    instanceId: 'sf_1',
+    mode: 'turn',
+  });
+
+  const thread = new ThreadStore('project', 'thread');
+  thread.appendUserPrompt(tagged, 'u-act-1');
+  expect(thread.items).toHaveLength(1);
+  expect(thread.items[0]?.kind).toBe('surface-action');
+
+  // Rehydrating via MESSAGES_SNAPSHOT also renders a surface-action chip, not a raw user bubble.
+  thread.applyEvent({
+    type: 'MESSAGES_SNAPSHOT',
+    messages: [{ id: 'u-act-1', role: 'user', content: tagged }],
+  });
+  expect(thread.items).toHaveLength(1);
+  expect(thread.items[0]?.kind).toBe('surface-action');
 });

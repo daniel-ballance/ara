@@ -1,15 +1,20 @@
 <script lang="ts">
   import type { CustomA2UIRenderer, CustomRendererCleanup } from '../lib/customizations.svelte';
   import { safeMarkdown } from '../lib/markdown';
-  import type { A2UIComponent } from '../lib/types';
+  import type { A2UIComponent, SurfaceInteraction } from '../lib/types';
   import Icon from './Icon.svelte';
 
   interface Props {
     surfaceId: string;
+    instanceId?: string | null;
     title: string | null;
     components: A2UIComponent[];
     raw: Record<string, unknown>;
     disabled?: boolean;
+    stale?: boolean;
+    embedded?: boolean;
+    compact?: boolean;
+    lastInteraction?: SurfaceInteraction | null;
     getCustomRenderer?: (kind: string) => CustomA2UIRenderer | undefined;
     customVersion?: number;
     onAction: (
@@ -18,22 +23,30 @@
       label: string,
       payload: Record<string, unknown>,
     ) => void;
+    onPin?: () => void;
     onCopied?: (msg: string) => void;
   }
 
   let {
     surfaceId,
+    instanceId = null,
     title,
     components,
     raw,
     disabled = false,
+    stale = false,
+    embedded = false,
+    compact = false,
+    lastInteraction = null,
     getCustomRenderer,
     customVersion = 0,
     onAction,
+    onPin,
     onCopied,
   }: Props = $props();
 
-  const buttonsDisabled = $derived(disabled && !surfaceId.includes(':'));
+  // Only disable controls when explicitly stale (expired extension) or legacy non-instance busy lock.
+  const buttonsDisabled = $derived(stale || (!instanceId && disabled && !surfaceId.includes(':')));
 
   function customRendererFor(kind: string): CustomA2UIRenderer | undefined {
     void customVersion;
@@ -331,20 +344,40 @@
 
 <section
   class="a2ui-surface"
-  data-timeline-row-kind="surface"
+  class:embedded
+  class:compact
+  data-timeline-row-kind={embedded ? undefined : 'surface'}
+  data-stale={stale || undefined}
   aria-label={title || 'Interactive panel'}
 >
-  <div class="a2ui-header">
-    <span class="a2ui-header-icon">
-      <Icon name="layout-dashboard" size={14} />
-    </span>
-    <h2 class="a2ui-title">{title || 'Workspace panel'}</h2>
-  </div>
+  {#if !embedded}
+    <div class="a2ui-header">
+      <span class="a2ui-header-icon">
+        <Icon name="layout-dashboard" size={14} />
+      </span>
+      <h2 class="a2ui-title">{title || 'Workspace panel'}</h2>
+      {#if stale}
+        <span class="a2ui-stale-pill">Expired</span>
+      {/if}
+      {#if onPin}
+        <button
+          type="button"
+          class="a2ui-pin-btn"
+          onclick={onPin}
+          title="Pin to Canvas"
+          aria-label="Pin {title || surfaceId} to Canvas"
+        >
+          <Icon name="pin" size={12} />
+          <span>Pin to Canvas</span>
+        </button>
+      {/if}
+    </div>
+  {/if}
 
   <div class="a2ui-body">
     {#if components.length > 0}
       <div class="a2ui-column">
-        {#each components as comp, idx}
+        {#each components as comp, idx (`${comp.id ?? 'i'}-${idx}`)}
           {@render renderComp(comp, idx, idx === 0)}
         {/each}
       </div>
@@ -353,6 +386,26 @@
       <pre class="code-scroll" role="region" aria-label="A2UI surface JSON" tabindex="0"><code>{JSON.stringify(raw, null, 2)}</code></pre>
     {/if}
   </div>
+
+  {#if lastInteraction}
+    <div class="a2ui-interaction-strip" data-status={lastInteraction.status}>
+      <Icon
+        name={lastInteraction.status === 'expired' ? 'triangle-alert' : 'check'}
+        size={12}
+      />
+      <span>
+        {#if lastInteraction.status === 'queued'}
+          Queued steer: {lastInteraction.label || lastInteraction.actionId}
+        {:else if lastInteraction.status === 'completed'}
+          Done: {lastInteraction.label || lastInteraction.actionId}
+        {:else if lastInteraction.status === 'expired'}
+          Expired — re-run command to refresh
+        {:else}
+          Sent: {lastInteraction.label || lastInteraction.actionId}
+        {/if}
+      </span>
+    </div>
+  {/if}
 </section>
 
 <style>
@@ -361,6 +414,16 @@
     border-radius: var(--r-lg);
     background: var(--surface);
     overflow: clip;
+  }
+
+  .a2ui-surface.embedded {
+    border: none;
+    border-radius: 0;
+    background: transparent;
+  }
+
+  .a2ui-surface.compact .a2ui-body {
+    padding: var(--sp-2) var(--sp-3) var(--sp-3);
   }
 
   .a2ui-header {
@@ -382,6 +445,57 @@
     font-size: var(--text-sm);
     font-weight: 600;
     color: var(--text);
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .a2ui-stale-pill {
+    font-size: var(--text-2xs);
+    padding: 0.1rem 0.45rem;
+    border-radius: var(--r-full);
+    background: var(--warning-surface, color-mix(in srgb, var(--warning) 14%, transparent));
+    color: var(--warning);
+    font-weight: 500;
+  }
+
+  .a2ui-pin-btn {
+    margin-inline-start: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    padding: 0.2rem 0.55rem;
+    border-radius: var(--r-md);
+    border: 1px solid var(--border-faint);
+    background: transparent;
+    color: var(--text-muted);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: color var(--dur-1), border-color var(--dur-1), background var(--dur-1);
+  }
+
+  .a2ui-pin-btn:hover {
+    color: var(--text);
+    border-color: var(--border);
+    background: var(--surface-hover, var(--surface-raised));
+  }
+
+  .a2ui-interaction-strip {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.35rem var(--sp-3);
+    border-block-start: 1px solid var(--border-faint);
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+    background: color-mix(in srgb, var(--surface-raised, var(--surface)) 65%, transparent);
+  }
+
+  .a2ui-interaction-strip[data-status='expired'] {
+    color: var(--warning);
   }
 
   .a2ui-body {

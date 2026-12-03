@@ -51,7 +51,8 @@ from ara.telemetry import (
     start_active_span,
     telemetry_status,
 )
-from ara.core import format_reasoning_effort, normalize_reasoning_effort
+from ag_ui.core import CustomEvent
+from ara.core import StatusChip, format_reasoning_effort, normalize_reasoning_effort
 from ara.providers import format_model_display_name
 from ara.tui.customizations import TuiCustomizations
 from ara.tui.models import (
@@ -60,6 +61,7 @@ from ara.tui.models import (
     AskUserRequestedAction,
     AskUserResolvedAction,
     AssistantMessageItem,
+    CanvasUpdatedAction,
     ClearTranscriptAction,
     InterruptDecision,
     InterruptPrompt,
@@ -80,6 +82,8 @@ from ara.tui.state import TranscriptState
 from ara.tui.transport import AGUITransport, HttpAGUITransport, InProcessAGUITransport
 from ara.tui.widgets import (
     A2UIActionTriggered,
+    A2UICanvasControlRequested,
+    A2UIPinRequested,
     A2UISurfaceBlock,
     ActivityBar,
     ApprovalCard,
@@ -315,6 +319,7 @@ class AraTuiApp(App[None]):
     BINDINGS = [
         Binding("ctrl+o", "toggle_tools", "Tools", show=False),
         Binding("ctrl+t", "toggle_thinking", "Thinking", show=False),
+        Binding("ctrl+g", "toggle_canvas", "Canvas", show=False),
         Binding("ctrl+l", "clear_view", "Clear View", show=False),
         Binding("ctrl+c", "smart_interrupt", "Interrupt", show=False),
         Binding("escape", "cancel_run", "Cancel", show=False),
@@ -348,6 +353,9 @@ class AraTuiApp(App[None]):
         self.state = TranscriptState()
         self._tools_expanded = expand_tools
         self._thinking_expanded = show_thinking
+        self._canvas_open = False
+        self._canvas_refresh_lock = asyncio.Lock()
+        self._base_status_chips: tuple[StatusChip, ...] = ()
         self._permission_mode: PermissionMode = permission_mode
         self._theme_name = theme_name
         self._initial_prompt = initial_prompt
@@ -385,6 +393,7 @@ class AraTuiApp(App[None]):
                 cwd_label=short_project_name(self.workspace_dir),
             )
             yield self._welcome
+        yield VerticalScroll(id="canvas-pane", classes="hidden")
         yield InlinePickerPanel()
         yield SuggestionPopup()
         yield ActivityBar()
@@ -1243,7 +1252,35 @@ class AraTuiApp(App[None]):
                     footer.usage = usage
 
                 case StatusChipsUpdatedAction(chips=chips):
-                    footer.status_chips = chips
+                    self._base_status_chips = chips
+                    self._sync_footer_chips(footer)
+
+                case CanvasUpdatedAction(
+                    tile_count=tile_count,
+                    reveal_hint=reveal_hint,
+                    needs_resync=needs_resync,
+                ):
+                    if needs_resync:
+                        get_surfaces_fn = getattr(self.transport, "get_surfaces", None)
+                        if callable(get_surfaces_fn):
+                            try:
+                                proj = await get_surfaces_fn()
+                                if (
+                                    isinstance(proj, dict)
+                                    and isinstance(proj.get("canvasRev"), int)
+                                    and proj["canvasRev"] >= self.state.canvas_rev
+                                ):
+                                    await self._apply_actions(self.state.hydrate_surfaces(proj))
+                                    continue
+                            except Exception:
+                                pass
+                    self._sync_footer_chips(footer)
+                    if tile_count == 0 and self._canvas_open:
+                        self._set_canvas_open(False)
+                    elif reveal_hint == "user" and tile_count > 0:
+                        self._set_canvas_open(True)
+                    if self._canvas_open:
+                        await self._refresh_canvas_pane()
 
                 case InterruptRequestedAction(interrupts=interrupts):
                     await self._mount_interrupt_card(ApprovalCard(interrupts))
@@ -1427,6 +1464,114 @@ class AraTuiApp(App[None]):
 
         self.call_later(_start)
 
+    def _sync_footer_chips(self, footer: StatusFooter | None = None) -> None:
+        target = footer
+        if target is None:
+            footers = self.query(StatusFooter)
+            if not footers:
+                return
+            target = footers.first()
+        chips = list(self._base_status_chips)
+        tile_count = len(self.state.canvas_tiles())
+        if tile_count > 0:
+            chips.append(
+                StatusChip(
+                    id="ara-canvas",
+                    label=f"canvas:{tile_count}" + (" [open]" if self._canvas_open else " (Ctrl+G)"),
+                    tone="accent",
+                )
+            )
+        target.status_chips = tuple(chips)
+
+    def _set_canvas_open(self, open_flag: bool) -> None:
+        self._canvas_open = open_flag
+        transcript = self.query_one("#transcript", VerticalScroll)
+        canvas_pane = self.query_one("#canvas-pane", VerticalScroll)
+        if open_flag:
+            transcript.add_class("hidden")
+            canvas_pane.remove_class("hidden")
+        else:
+            canvas_pane.add_class("hidden")
+            transcript.remove_class("hidden")
+        self._sync_footer_chips()
+
+    async def _refresh_canvas_pane(self) -> None:
+        from textual.widgets import Static as _Static
+
+        async with self._canvas_refresh_lock:
+            canvas_pane = self.query_one("#canvas-pane", VerticalScroll)
+            await canvas_pane.remove_children()
+            tiles = self.state.canvas_tiles()
+            await canvas_pane.mount(
+                _Static(
+                    f"Canvas ({len(tiles)} tile{'s' if len(tiles) != 1 else ''}) — Esc or Ctrl+G to return to chat",
+                    classes="canvas-header",
+                )
+            )
+            if not tiles:
+                await canvas_pane.mount(_Static("No live tiles on Canvas.", classes="a2ui-text"))
+                return
+            for tile in tiles:
+                await canvas_pane.mount(
+                    A2UISurfaceBlock(
+                        tile,
+                        custom_renderers=self.customizations.a2ui_components,
+                    )
+                )
+
+    async def action_toggle_canvas(self) -> None:
+        next_open = not self._canvas_open
+        self._set_canvas_open(next_open)
+        if next_open:
+            await self._refresh_canvas_pane()
+
+    @on(A2UIPinRequested)
+    async def _handle_a2ui_pin(self, message: A2UIPinRequested) -> None:
+        promote_fn = getattr(self.transport, "promote_surface", None)
+        if not callable(promote_fn):
+            return
+        try:
+            commit = await promote_fn(message.instance_id)
+            if isinstance(commit, dict):
+                await self._apply_actions(
+                    self.state.apply(CustomEvent(name="ara.canvas.commit", value=commit))
+                )
+        except Exception as exc:
+            await self._apply_actions(self.state.add_notice(f"Pin failed: {exc}", level="error"))
+
+    @on(A2UICanvasControlRequested)
+    async def _handle_a2ui_canvas_control(self, message: A2UICanvasControlRequested) -> None:
+        if message.op == "jump":
+            self._set_canvas_open(True)
+            await self._refresh_canvas_pane()
+            return
+        if message.op in ("move_up", "move_down"):
+            arrange_fn = getattr(self.transport, "arrange_canvas", None)
+            if not callable(arrange_fn):
+                return
+            ids = [t.instance_id for t in self.state.canvas_tiles() if t.instance_id]
+            if message.instance_id not in ids:
+                return
+            idx = ids.index(message.instance_id)
+            nxt = idx - 1 if message.op == "move_up" else idx + 1
+            if 0 <= nxt < len(ids):
+                ids[idx], ids[nxt] = ids[nxt], ids[idx]
+                commit = await arrange_fn(ids)
+                if isinstance(commit, dict):
+                    await self._apply_actions(
+                        self.state.apply(CustomEvent(name="ara.canvas.commit", value=commit))
+                    )
+            return
+        if message.op == "dismiss":
+            dismiss_fn = getattr(self.transport, "dismiss_surface", None)
+            if not callable(dismiss_fn):
+                return
+            commit = await dismiss_fn(message.instance_id)
+            if isinstance(commit, dict):
+                await self._apply_actions(
+                    self.state.apply(CustomEvent(name="ara.canvas.commit", value=commit))
+                )
+
     @on(A2UIActionTriggered)
     async def _handle_a2ui_action(self, message: A2UIActionTriggered) -> None:
         # Plugin-owned namespaced surfaces (`<plugin>:<local>`) dispatch directly (0 LLM tokens).
@@ -1434,13 +1579,33 @@ class AraTuiApp(App[None]):
         if ":" in message.surface_id and callable(dispatch_fn):
             self._spawn_extension_stream(
                 lambda: dispatch_fn(
-                    message.surface_id,
+                    message.instance_id or message.surface_id,
                     message.action_id,
                     label=message.label,
                     payload=message.payload,
                 ),
                 label=f"Action {message.action_id}",
             )
+            return
+
+        # Model-authored managed surfaces use unified surface-action endpoint (idle or mid-run steer).
+        trigger_fn = getattr(self.transport, "trigger_surface_action", None)
+        if message.instance_id and callable(trigger_fn):
+            try:
+                res = await trigger_fn(
+                    message.instance_id,
+                    message.surface_id,
+                    message.action_id,
+                    label=message.label,
+                    payload=message.payload,
+                )
+            except Exception as exc:
+                await self._apply_actions(
+                    self.state.add_notice(f"Surface action failed: {exc}", level="error")
+                )
+                return
+            if isinstance(res, dict) and res.get("mode") == "turn" and isinstance(res.get("prompt"), str):
+                await self._submit_user_input(res["prompt"])
             return
 
         payload_suffix = (
@@ -1472,6 +1637,11 @@ class AraTuiApp(App[None]):
         await self._apply_actions(self.state.clear(keep_pending=True))
 
     async def action_cancel_run(self) -> None:
+        if self._canvas_open:
+            self._set_canvas_open(False)
+            self.query_one(Composer).editor.focus()
+            return
+
         picker = self.query_one(InlinePickerPanel)
         if picker.is_open:
             picker.close_picker()
@@ -1557,6 +1727,10 @@ class AraTuiApp(App[None]):
             self.action_toggle_thinking()
             label = "expanded" if self._thinking_expanded else "collapsed"
             await self._apply_actions(self.state.add_notice(f"Thinking blocks: {label}"))
+            return
+
+        if cmd == "/canvas":
+            await self.action_toggle_canvas()
             return
 
         if cmd == "/theme":
@@ -1712,6 +1886,13 @@ class AraTuiApp(App[None]):
                 )
                 return
             await self._restart_remote_background_events()
+            get_surfaces_fn = getattr(self.transport, "get_surfaces", None)
+            if callable(get_surfaces_fn):
+                try:
+                    proj = await get_surfaces_fn()
+                    await self._apply_actions(self.state.hydrate_surfaces(proj))
+                except Exception:
+                    pass
             await self._apply_actions(
                 self.state.add_notice(
                     f"Forked into new session {summary.session_id[:8]} "
@@ -2104,6 +2285,13 @@ class AraTuiApp(App[None]):
         await self._dismiss_welcome()
         actions = self.state.apply(snapshot)
         await self._apply_actions(actions)
+        get_surfaces_fn = getattr(self.transport, "get_surfaces", None)
+        if callable(get_surfaces_fn):
+            try:
+                proj = await get_surfaces_fn()
+                await self._apply_actions(self.state.hydrate_surfaces(proj))
+            except Exception:
+                pass
         await self._restart_remote_background_events()
         footers = self.query(StatusFooter)
         if footers:

@@ -42,25 +42,27 @@ def test_a2ui_capability_emits_snapshot_and_patch_through_agui(
             args = json.dumps(
                 {
                     "surface_id": "build-1",
+                    "target": "canvas",
                     "title": "Build Pipeline",
                     "components": [
-                        {"type": "progress", "label": "steps", "value": 1, "total": 2},
+                        {"id": "prog", "type": "progress", "label": "steps", "value": 1, "total": 2},
                     ],
                 }
             )
             yield {0: DeltaToolCall(name="render_surface", json_args=args, tool_call_id="tc1")}
             return
         if len(tool_returns) == 1:
-            patch_args = json.dumps(
+            update_args = json.dumps(
                 {
                     "surface_id": "build-1",
-                    "patch": [
-                        {"op": "replace", "path": "/title", "value": "Build Complete"},
-                        {"op": "replace", "path": "/components/0/value", "value": 2},
-                    ],
+                    "expected_content_rev": 1,
+                    "title": "Build Complete",
+                    "set_components": {
+                        "prog": {"type": "progress", "label": "steps", "value": 2, "total": 2},
+                    },
                 }
             )
-            yield {0: DeltaToolCall(name="patch_surface", json_args=patch_args, tool_call_id="tc2")}
+            yield {0: DeltaToolCall(name="update_surface", json_args=update_args, tool_call_id="tc2")}
             return
         yield "Pipeline finished."
 
@@ -79,8 +81,12 @@ def test_a2ui_capability_emits_snapshot_and_patch_through_agui(
     async def _run() -> None:
         async for ev in transport.stream_run("Run pipeline"):
             state.apply(ev)
-        surf = state.get_item("build-1")
+        tiles = state.canvas_tiles()
+        assert len(tiles) == 1
+        surf = tiles[0]
         assert isinstance(surf, A2UISurfaceItem)
+        assert surf.surface_id == "build-1"
+        assert surf.instance_id == surf.id
         assert surf.title == "Build Complete"
         assert surf.components[0]["value"] == 2
         assert state.last_assistant_text == "Pipeline finished."

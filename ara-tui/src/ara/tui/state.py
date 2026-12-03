@@ -46,7 +46,15 @@ from ag_ui.core import (
     UserMessage,
 )
 
-from ara.core import ASK_USER_EVENT_NAME, ASK_USER_RESOLVED_EVENT_NAME, NOTICE_EVENT_NAME, STATUS_ACTIVITY_TYPE, StatusChip
+from ara.core import (
+    ASK_USER_EVENT_NAME,
+    ASK_USER_RESOLVED_EVENT_NAME,
+    CANVAS_COMMIT_EVENT_NAME,
+    NOTICE_EVENT_NAME,
+    STATUS_ACTIVITY_TYPE,
+    SURFACE_ACTION_EVENT_NAME,
+    StatusChip,
+)
 from ara.tui.models import (
     A2UISurfaceItem,
     AppendItemAction,
@@ -54,6 +62,7 @@ from ara.tui.models import (
     AskUserRequestedAction,
     AskUserResolvedAction,
     AssistantMessageItem,
+    CanvasUpdatedAction,
     ClearTranscriptAction,
     InterruptPrompt,
     InterruptRequestedAction,
@@ -82,6 +91,11 @@ class TranscriptState:
         self.active_run_id: str | None = None
         self.usage: UsageTotals = UsageTotals()
         self.status_chips: tuple[StatusChip, ...] = ()
+        self.canvas_rev: int = 0
+        self.canvas_layout_rev: int = 0
+        self.canvas_order: list[str] = []
+        self.canvas_user_arranged: bool = False
+        self.surfaces_by_id: dict[str, dict[str, Any]] = {}
         self.pending_interrupts: list[InterruptPrompt] = []
         self.pending_ask_user: AskUserPrompt | None = None
         self._active_text_id: str | None = None
@@ -99,6 +113,18 @@ class TranscriptState:
         return None
 
     def add_user_prompt(self, text: str, *, item_id: str | None = None) -> list[UIAction]:
+        parsed = _parse_surface_action_prompt(text)
+        if parsed is not None:
+            suffix = " (steer)" if parsed["mode"] == "steer" else ""
+            return [
+                self._append(
+                    NoticeItem(
+                        id=item_id or f"sact-{uuid4().hex[:10]}",
+                        text=f"↳ {parsed['title']} · {parsed['label']}{suffix}",
+                        level="info",
+                    )
+                )
+            ]
         item = UserPromptItem(id=item_id or f"user-{uuid4().hex[:10]}", text=text)
         return [self._append(item)]
 
@@ -287,7 +313,20 @@ class TranscriptState:
             if isinstance(msg, UserMessage):
                 content = msg.content if isinstance(msg.content, str) else str(msg.content)
                 if content:
-                    actions.append(self._append(UserPromptItem(id=msg.id, text=content)))
+                    parsed = _parse_surface_action_prompt(content)
+                    if parsed is not None:
+                        suffix = " (steer)" if parsed["mode"] == "steer" else ""
+                        actions.append(
+                            self._append(
+                                NoticeItem(
+                                    id=msg.id,
+                                    text=f"↳ {parsed['title']} · {parsed['label']}{suffix}",
+                                    level="info",
+                                )
+                            )
+                        )
+                    else:
+                        actions.append(self._append(UserPromptItem(id=msg.id, text=content)))
             elif isinstance(msg, AssistantMessage):
                 for call in msg.tool_calls or ():
                     tool_item = ToolCallItem(
@@ -483,7 +522,106 @@ class TranscriptState:
             return [UpdateItemAction(item_id=existing.id, item=existing)]
         return []
 
+    def canvas_tiles(self) -> list[A2UISurfaceItem]:
+        """Return ordered live Canvas tiles as `A2UISurfaceItem`s."""
+        out: list[A2UISurfaceItem] = []
+        for iid in self.canvas_order:
+            rec = self.surfaces_by_id.get(iid)
+            if rec and rec.get("placement") == "canvas":
+                out.append(_surface_record_to_item(rec))
+        return out
+
+    def hydrate_surfaces(self, proj: dict[str, Any] | None) -> list[UIAction]:
+        """Hydrate Canvas & inline surfaces from a server snapshot projection."""
+        self.surfaces_by_id = {}
+        self.canvas_order = []
+        self.canvas_rev = 0
+        self.canvas_layout_rev = 0
+        self.canvas_user_arranged = False
+        actions: list[UIAction] = []
+        if not isinstance(proj, dict):
+            return [CanvasUpdatedAction(tile_count=0, reveal_hint="none")]
+
+        self.canvas_rev = int(proj.get("canvasRev") or 0)
+        layout = proj.get("layout") if isinstance(proj.get("layout"), dict) else {}
+        self.canvas_order = [str(x) for x in (layout.get("order") or []) if isinstance(x, str)]
+        self.canvas_layout_rev = int(layout.get("layoutRev") or 0)
+        self.canvas_user_arranged = bool(layout.get("userArranged"))
+
+        raw_surfaces = proj.get("surfaces") if isinstance(proj.get("surfaces"), list) else []
+        for rec in raw_surfaces:
+            if not isinstance(rec, dict) or not rec.get("instanceId"):
+                continue
+            iid = str(rec["instanceId"])
+            self.surfaces_by_id[iid] = deepcopy(rec)
+            placement = rec.get("placement")
+            if placement == "inline":
+                actions.extend(self._upsert_item(_surface_record_to_item(rec), replace=True))
+            elif rec.get("anchor"):
+                item = _surface_record_to_item(rec)
+                item.promoted = True
+                actions.extend(self._upsert_item(item, replace=True))
+
+        actions.append(CanvasUpdatedAction(tile_count=len(self.canvas_tiles()), reveal_hint="none"))
+        return actions
+
+    def _apply_canvas_commit(self, value: dict[str, Any]) -> list[UIAction]:
+        rev = value.get("canvasRev")
+        if not isinstance(rev, int) or rev <= self.canvas_rev:
+            return []
+        has_gap = rev > self.canvas_rev + 1
+        self.canvas_rev = rev
+
+        layout = value.get("layout")
+        if isinstance(layout, dict):
+            self.canvas_order = [str(x) for x in (layout.get("order") or []) if isinstance(x, str)]
+            self.canvas_layout_rev = int(layout.get("layoutRev") or 0)
+            self.canvas_user_arranged = bool(layout.get("userArranged"))
+
+        changed: list[dict[str, Any]] = []
+        if isinstance(value.get("surface"), dict):
+            changed.append(value["surface"])
+        if isinstance(value.get("surfaces"), list):
+            for rec in value["surfaces"]:
+                if isinstance(rec, dict):
+                    changed.append(rec)
+
+        actions: list[UIAction] = []
+        op = str(value.get("op") or "")
+        for rec in changed:
+            iid = str(rec.get("instanceId") or "")
+            if not iid:
+                continue
+            self.surfaces_by_id[iid] = deepcopy(rec)
+            placement = str(rec.get("placement") or "")
+            if placement == "inline":
+                item = _surface_record_to_item(rec)
+                actions.extend(self._upsert_item(item, replace=True))
+            elif op == "promote" or (rec.get("anchor") and (placement == "canvas" or placement == "removed")):
+                item = _surface_record_to_item(rec)
+                item.promoted = True
+                if item.id in self._by_id:
+                    actions.extend(self._upsert_item(item, replace=True))
+
+        reveal_hint = str(value.get("revealHint") or "none")
+        actions.append(
+            CanvasUpdatedAction(
+                tile_count=len(self.canvas_tiles()),
+                reveal_hint=reveal_hint,
+                needs_resync=has_gap,
+            )
+        )
+        return actions
+
     def _handle_custom_event(self, event: CustomEvent) -> list[UIAction]:
+        if event.name == CANVAS_COMMIT_EVENT_NAME and isinstance(event.value, dict):
+            return self._apply_canvas_commit(event.value)
+        if event.name == SURFACE_ACTION_EVENT_NAME and isinstance(event.value, dict):
+            title = str(event.value.get("title") or event.value.get("surfaceId") or "Surface")
+            label = str(event.value.get("label") or event.value.get("actionId") or "action")
+            mode = str(event.value.get("mode") or "turn")
+            suffix = " (steer)" if mode == "steer" else ""
+            return self.add_notice(f"↳ {title} · {label}{suffix}", level="info")
         if event.name == ASK_USER_EVENT_NAME and isinstance(event.value, dict):
             prompt = AskUserPrompt.model_validate(event.value)
             self.pending_ask_user = prompt
@@ -507,6 +645,63 @@ class TranscriptState:
             self._by_id[item.id] = item
             return [UpdateItemAction(item_id=item.id, item=item)]
         return [self._append(item)]
+
+
+_SURFACE_ACTION_PREFIX = "[[ara:surface-action "
+
+
+def _parse_surface_action_prompt(content: str) -> dict[str, str] | None:
+    if not content.startswith(_SURFACE_ACTION_PREFIX):
+        return None
+    end_idx = content.find("]]")
+    if end_idx < 0:
+        return None
+    raw_json = content[len(_SURFACE_ACTION_PREFIX) : end_idx].strip()
+    try:
+        import json
+
+        parsed = json.loads(raw_json)
+    except Exception:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    action_id = str(parsed.get("actionId") or "")
+    surface_id = str(parsed.get("surfaceId") or "")
+    if not action_id and not surface_id:
+        return None
+    return {
+        "title": str(parsed.get("title") or surface_id or "Surface"),
+        "label": str(parsed.get("label") or action_id or "Action"),
+        "mode": "steer" if parsed.get("mode") == "steer" else "turn",
+    }
+
+
+def _surface_record_to_item(rec: dict[str, Any]) -> A2UISurfaceItem:
+    payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
+    components = payload.get("components") if isinstance(payload.get("components"), list) else []
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    title = payload.get("title")
+    placement = str(rec.get("placement") or "inline")
+    if placement not in ("inline", "canvas", "removed"):
+        placement = "inline"
+    size = str(rec.get("size") or "normal")
+    if size not in ("compact", "normal", "wide"):
+        size = "normal"
+    instance_id = str(rec.get("instanceId") or "") or None
+    surface_id = str(rec.get("surfaceId") or "") or None
+    return A2UISurfaceItem(
+        id=instance_id or surface_id or "surface",
+        surface_id=surface_id,
+        instance_id=instance_id,
+        placement=placement,  # type: ignore[arg-type]
+        size=size,  # type: ignore[arg-type]
+        stale=bool(rec.get("stale")),
+        title=str(title) if title is not None else None,
+        components=[c for c in components if isinstance(c, dict)],
+        data=data,
+        raw=deepcopy(payload),
+        last_interaction=rec.get("lastInteraction") if isinstance(rec.get("lastInteraction"), dict) else None,
+    )
 
 
 def _build_a2ui_item(item_id: str, content: dict[str, Any]) -> A2UISurfaceItem:

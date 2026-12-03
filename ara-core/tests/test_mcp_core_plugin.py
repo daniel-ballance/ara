@@ -153,33 +153,45 @@ def test_mcp_core_plugin_fire_and_wake_a2ui_commands_and_elicitation(tmp_path: P
             async for ev in runtime.stream_run("Start index-codebase job"):
                 turn_events.append(ev)
 
-            # Initial live A2UI progress surface emitted when fire-and-wake task starts
-            all_a2ui = [
-                ev
-                for ev in (*turn_events, *bg_events)
-                if isinstance(ev, ActivitySnapshotEvent) and ev.activity_type == "a2ui"
-            ]
-            assert any(ev.message_id == "mcp:task-workbench-core-job-1" for ev in all_a2ui)
+            # Initial live Canvas progress tile emitted when fire-and-wake task starts
+            from ag_ui.core import CustomEvent
+            from ara.core import CANVAS_COMMIT_EVENT_NAME
 
-            # SEP-3415 push completion arrives automatically -> updates A2UI & wakes runtime
+            all_commits = [
+                ev.value
+                for ev in (*turn_events, *bg_events)
+                if isinstance(ev, CustomEvent) and ev.name == CANVAS_COMMIT_EVENT_NAME
+            ]
+            assert any(
+                c.get("surface", {}).get("surfaceId") == "mcp:task-workbench-core-job-1"
+                and c.get("surface", {}).get("placement") == "canvas"
+                for c in all_commits
+            )
+
+            # SEP-3415 push completion arrives automatically -> updates Canvas tile in place & wakes runtime
             await asyncio.wait_for(wake_signal.wait(), timeout=5.0)
             assert len(wakeups) == 1
             assert "core-job-1" in wakeups[0]
             assert "completed" in wakeups[0]
 
             completed_cards = [
-                ev
+                ev.value
                 for ev in bg_events
-                if isinstance(ev, ActivitySnapshotEvent)
-                and ev.message_id == "mcp:task-workbench-core-job-1"
-                and "completed" in str(ev.content.get("title", ""))
+                if isinstance(ev, CustomEvent)
+                and ev.name == CANVAS_COMMIT_EVENT_NAME
+                and ev.value.get("surface", {}).get("surfaceId") == "mcp:task-workbench-core-job-1"
+                and "completed" in str(ev.value.get("surface", {}).get("payload", {}).get("title", ""))
             ]
-            assert completed_cards, "Expected updated A2UI card on push completion"
+            assert completed_cards, "Expected updated Canvas tile on push completion"
 
-            # `/mcp` command emits an A2UI status table
+            # `/mcp` command emits a live Canvas status table (`revealHint="user"`)
             cmd_events = [ev async for ev in runtime.execute_command("/mcp")]
             assert any(
-                isinstance(ev, ActivitySnapshotEvent) and ev.message_id == "mcp:status"
+                isinstance(ev, CustomEvent)
+                and ev.name == CANVAS_COMMIT_EVENT_NAME
+                and ev.value.get("surface", {}).get("surfaceId") == "mcp:status"
+                and ev.value.get("surface", {}).get("placement") == "canvas"
+                and ev.value.get("revealHint") == "user"
                 for ev in cmd_events
             )
         finally:

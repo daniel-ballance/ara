@@ -4,6 +4,7 @@
 
   interface Props {
     open: boolean;
+    overlay?: boolean;
     edits: EditIndexEntry[];
     branch: string | null;
     worktreePath: string | null;
@@ -11,7 +12,7 @@
     onSelectStep: (stepId: string) => void;
   }
 
-  let { open, edits, branch, worktreePath, onClose, onSelectStep }: Props = $props();
+  let { open, overlay = false, edits, branch, worktreePath, onClose, onSelectStep }: Props = $props();
 
   interface AggregatedFile {
     path: string;
@@ -58,7 +59,7 @@
 </script>
 
 {#if open}
-  <aside class="files-drawer" aria-label="Changed files in thread">
+  <aside class="files-drawer" class:overlay aria-label="Changed files in thread">
     <header class="drawer-head">
       <div class="drawer-title">
         <Icon name="file-diff" size={14} />
@@ -132,6 +133,15 @@
     background: var(--sidebar-bg, var(--surface));
     min-block-size: 0;
     overflow: hidden;
+  }
+
+  .files-drawer.overlay {
+    position: fixed;
+    inset-block: 0;
+    inset-inline-end: 0;
+    inline-size: min(21rem, 92vw);
+    z-index: 40;
+    box-shadow: var(--shadow-lg, -8px 0 28px rgba(0, 0, 0, 0.35));
   }
 
   @media (max-width: 72rem) {

@@ -34,12 +34,31 @@ class A2UIActionTriggered(Message):
         action_id: str,
         label: str,
         payload: dict[str, Any] | None = None,
+        instance_id: str | None = None,
     ) -> None:
         super().__init__()
         self.surface_id = surface_id
         self.action_id = action_id
         self.label = label
         self.payload = payload or {}
+        self.instance_id = instance_id
+
+
+class A2UIPinRequested(Message):
+    """Posted when the user pins an inline A2UI card to Canvas."""
+
+    def __init__(self, *, instance_id: str) -> None:
+        super().__init__()
+        self.instance_id = instance_id
+
+
+class A2UICanvasControlRequested(Message):
+    """Posted for Canvas tile controls (`jump`, `move_up`, `move_down`, `dismiss`)."""
+
+    def __init__(self, *, instance_id: str, op: str) -> None:
+        super().__init__()
+        self.instance_id = instance_id
+        self.op = op
 
 
 class A2UISurfaceBlock(Vertical):
@@ -99,8 +118,50 @@ class A2UISurfaceBlock(Vertical):
 
     def _build_children(self) -> list[Widget]:
         widgets: list[Widget] = []
-        if self._item.title:
-            widgets.append(Static(Text(self._item.title, style="bold"), classes="a2ui-title"))
+        safe_key = (self._item.instance_id or self._item.id).replace(":", "-")
+
+        # Promoted inline cards collapse into a compact 1-line pill in the transcript.
+        if self._item.promoted:
+            title = self._item.title or self._item.surface_id or self._item.id
+            if self._item.placement == "canvas":
+                btn = Button(
+                    f"↗ {title} — Live on Canvas (Ctrl+G)",
+                    id=f"a2ui-jump-{safe_key}",
+                    classes="a2ui-button chip-btn",
+                    compact=True,
+                )
+                return [btn]
+            return [Static(Text(f"{title} · Removed from Canvas", style="dim"), classes="a2ui-text")]
+
+        header_bits: list[Widget] = []
+        title_str = self._item.title or (
+            (self._item.surface_id or self._item.id) if self._item.placement == "canvas" else ""
+        )
+        if title_str:
+            title_text = Text(title_str, style="bold")
+            if self._item.stale:
+                title_text.append("  [Expired]", style="yellow")
+            header_bits.append(Static(title_text, classes="a2ui-title"))
+
+        if self._item.placement == "inline" and self._item.instance_id:
+            header_bits.append(
+                Button(
+                    "Pin to Canvas",
+                    id=f"a2ui-pin-{safe_key}",
+                    classes="a2ui-button chip-btn",
+                    compact=True,
+                )
+            )
+        elif self._item.placement == "canvas" and self._item.instance_id:
+            header_bits.extend(
+                [
+                    Button("↑", id=f"a2ui-up-{safe_key}", classes="a2ui-button chip-btn", compact=True),
+                    Button("↓", id=f"a2ui-dn-{safe_key}", classes="a2ui-button chip-btn", compact=True),
+                    Button("✕", id=f"a2ui-rm-{safe_key}", classes="a2ui-button chip-btn", compact=True),
+                ]
+            )
+        if header_bits:
+            widgets.append(Horizontal(*header_bits, classes="a2ui-row"))
 
         if self._item.components:
             for idx, comp in enumerate(self._item.components):
@@ -117,6 +178,11 @@ class A2UISurfaceBlock(Vertical):
                     classes="a2ui-fallback",
                 )
             )
+
+        if self._item.last_interaction:
+            lbl = str(self._item.last_interaction.get("label") or self._item.last_interaction.get("actionId") or "")
+            st = str(self._item.last_interaction.get("status") or "sent")
+            widgets.append(Static(Text(f"↳ {st}: {lbl}", style="dim"), classes="a2ui-text"))
         return widgets
 
     def _render_component(self, comp: dict[str, Any], *, path: str) -> Widget:
@@ -284,15 +350,39 @@ class A2UISurfaceBlock(Vertical):
         )
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        btn_id = event.button.id
+        btn_id = event.button.id or ""
+        if btn_id.startswith("a2ui-pin-") and self._item.instance_id:
+            event.stop()
+            self.post_message(A2UIPinRequested(instance_id=self._item.instance_id))
+            return
+        if btn_id.startswith("a2ui-jump-") and self._item.instance_id:
+            event.stop()
+            self.post_message(A2UICanvasControlRequested(instance_id=self._item.instance_id, op="jump"))
+            return
+        if btn_id.startswith("a2ui-up-") and self._item.instance_id:
+            event.stop()
+            self.post_message(A2UICanvasControlRequested(instance_id=self._item.instance_id, op="move_up"))
+            return
+        if btn_id.startswith("a2ui-dn-") and self._item.instance_id:
+            event.stop()
+            self.post_message(A2UICanvasControlRequested(instance_id=self._item.instance_id, op="move_down"))
+            return
+        if btn_id.startswith("a2ui-rm-") and self._item.instance_id:
+            event.stop()
+            self.post_message(A2UICanvasControlRequested(instance_id=self._item.instance_id, op="dismiss"))
+            return
         if btn_id and btn_id in self._action_meta:
+            if self._item.stale:
+                event.stop()
+                return
             action_id, label, payload = self._action_meta[btn_id]
             event.stop()
             self.post_message(
                 A2UIActionTriggered(
-                    surface_id=self._item.id,
+                    surface_id=self._item.surface_id or self._item.id,
                     action_id=action_id,
                     label=label,
                     payload=payload,
+                    instance_id=self._item.instance_id,
                 )
             )

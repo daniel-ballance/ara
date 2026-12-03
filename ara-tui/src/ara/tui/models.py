@@ -154,14 +154,21 @@ class McpAppItem(BaseModel):
 
 
 class A2UISurfaceItem(BaseModel):
-    """Declarative A2UI surface carried over AG-UI `ACTIVITY_SNAPSHOT`/`ACTIVITY_DELTA`."""
+    """Declarative A2UI surface carried over AG-UI `ACTIVITY_SNAPSHOT`/`ara.canvas.commit`."""
 
     kind: Literal["a2ui"] = "a2ui"
     id: str
+    surface_id: str | None = None
+    instance_id: str | None = None
+    placement: Literal["inline", "canvas", "removed"] = "inline"
+    size: Literal["compact", "normal", "wide"] = "normal"
+    stale: bool = False
+    promoted: bool = False
     title: str | None = None
     components: list[dict[str, Any]] = Field(default_factory=list)
     data: dict[str, Any] = Field(default_factory=dict)
     raw: dict[str, Any] = Field(default_factory=dict)
+    last_interaction: dict[str, Any] | None = None
 
 
 class NoticeItem(BaseModel):
@@ -249,6 +256,13 @@ class ClearTranscriptAction:
     keep_active_card: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class CanvasUpdatedAction:
+    tile_count: int
+    reveal_hint: str = "none"
+    needs_resync: bool = False
+
+
 UIAction = (
     AppendItemAction
     | UpdateItemAction
@@ -259,6 +273,7 @@ UIAction = (
     | AskUserResolvedAction
     | AskUserRequestedAction
     | ClearTranscriptAction
+    | CanvasUpdatedAction
 )
 
 

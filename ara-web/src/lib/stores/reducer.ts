@@ -2,13 +2,129 @@ import type {
   A2UIComponent,
   AGUIEvent,
   AskUserPrompt,
+  CanvasCommitValue,
+  CanvasLayout,
   InterruptPrompt,
   NoticeCategory,
   StatusChip,
+  SurfaceRecord,
+  ThreadSurfacesProjection,
   TranscriptItem,
   UsageTotals,
   WireMessage,
 } from '../types';
+
+export interface CanvasSliceState {
+  canvasRev: number;
+  canvasLayout: CanvasLayout;
+  surfacesById: Record<string, SurfaceRecord>;
+}
+
+export function createEmptyCanvasSlice(): CanvasSliceState {
+  return {
+    canvasRev: 0,
+    canvasLayout: { order: [], layoutRev: 0, userArranged: false },
+    surfacesById: {},
+  };
+}
+
+export function hydrateCanvasProjection(
+  slice: CanvasSliceState,
+  proj: ThreadSurfacesProjection | null | undefined,
+): void {
+  if (!proj) {
+    slice.canvasRev = 0;
+    slice.canvasLayout = { order: [], layoutRev: 0, userArranged: false };
+    slice.surfacesById = {};
+    return;
+  }
+  const map: Record<string, SurfaceRecord> = {};
+  for (const rec of proj.surfaces ?? []) {
+    if (rec && typeof rec.instanceId === 'string') {
+      map[rec.instanceId] = structuredClone(rec);
+    }
+  }
+  slice.canvasRev = typeof proj.canvasRev === 'number' ? proj.canvasRev : 0;
+  slice.canvasLayout = proj.layout
+    ? {
+        order: Array.isArray(proj.layout.order) ? [...proj.layout.order] : [],
+        layoutRev: typeof proj.layout.layoutRev === 'number' ? proj.layout.layoutRev : 0,
+        userArranged: Boolean(proj.layout.userArranged),
+      }
+    : { order: [], layoutRev: 0, userArranged: false };
+  slice.surfacesById = map;
+}
+
+/**
+ * Apply an authoritative `ara.canvas.commit` event idempotently.
+ * Returns `'applied'`, `'duplicate'` (already included in `canvasRev`), or `'gap'`
+ * (caller should resync from `GET /threads/{id}/surfaces`).
+ */
+const SURFACE_ACTION_PREFIX = '[[ara:surface-action ';
+
+export interface ParsedSurfaceActionPrompt {
+  instanceId: string;
+  surfaceId: string;
+  title: string;
+  actionId: string;
+  label: string;
+  mode: 'turn' | 'steer';
+}
+
+export function parseSurfaceActionPrompt(content: string): ParsedSurfaceActionPrompt | null {
+  if (!content.startsWith(SURFACE_ACTION_PREFIX)) return null;
+  const endIdx = content.indexOf(']]');
+  if (endIdx < 0) return null;
+  const jsonPart = content.slice(SURFACE_ACTION_PREFIX.length, endIdx).trim();
+  try {
+    const parsed = JSON.parse(jsonPart) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const actionId = typeof parsed.actionId === 'string' ? parsed.actionId : '';
+    const surfaceId = typeof parsed.surfaceId === 'string' ? parsed.surfaceId : '';
+    if (!actionId && !surfaceId) return null;
+    return {
+      instanceId: typeof parsed.instanceId === 'string' ? parsed.instanceId : '',
+      surfaceId,
+      title: typeof parsed.title === 'string' && parsed.title ? parsed.title : surfaceId || 'Surface',
+      actionId,
+      label: typeof parsed.label === 'string' && parsed.label ? parsed.label : actionId || 'Action',
+      mode: parsed.mode === 'steer' ? 'steer' : 'turn',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function applyCanvasCommit(
+  slice: CanvasSliceState,
+  commit: CanvasCommitValue,
+): 'applied' | 'duplicate' | 'gap' {
+  if (typeof commit.canvasRev !== 'number') return 'duplicate';
+  if (commit.canvasRev <= slice.canvasRev) return 'duplicate';
+  const hasGap = commit.canvasRev > slice.canvasRev + 1;
+
+  const nextMap: Record<string, SurfaceRecord> = { ...slice.surfacesById };
+  if (commit.surface && typeof commit.surface.instanceId === 'string') {
+    nextMap[commit.surface.instanceId] = structuredClone(commit.surface);
+  }
+  if (Array.isArray(commit.surfaces)) {
+    for (const rec of commit.surfaces) {
+      if (rec && typeof rec.instanceId === 'string') {
+        nextMap[rec.instanceId] = structuredClone(rec);
+      }
+    }
+  }
+  slice.surfacesById = nextMap;
+  if (commit.layout) {
+    slice.canvasLayout = {
+      order: Array.isArray(commit.layout.order) ? [...commit.layout.order] : [],
+      layoutRev: typeof commit.layout.layoutRev === 'number' ? commit.layout.layoutRev : 0,
+      userArranged: Boolean(commit.layout.userArranged),
+    };
+  }
+  slice.canvasRev = commit.canvasRev;
+  return hasGap ? 'gap' : 'applied';
+}
 
 export interface StreamToolBuffer {
   id: string;
@@ -631,7 +747,17 @@ export function applyAguiEvent(
       state.wireMessages = structuredClone(msgs);
       for (const msg of msgs) {
         if (msg.role === 'user' && msg.content) {
-          state.items.push({ kind: 'user', id: msg.id, text: String(msg.content) });
+          const text = String(msg.content);
+          const parsedAction = parseSurfaceActionPrompt(text);
+          if (parsedAction) {
+            state.items.push({
+              kind: 'surface-action',
+              id: msg.id,
+              ...parsedAction,
+            });
+          } else {
+            state.items.push({ kind: 'user', id: msg.id, text });
+          }
         } else if (msg.role === 'assistant') {
           for (const tc of msg.toolCalls ?? []) {
             state.items.push({
@@ -673,6 +799,30 @@ export function applyAguiEvent(
       } else if (ev.name === 'ara.ask_user_resolved') {
         const id = (ev.value as { request_id?: string } | null)?.request_id;
         if (id && state.pendingAskUser?.request_id === id) state.pendingAskUser = null;
+      } else if (ev.name === 'ara.surface.action' && ev.value && typeof ev.value === 'object') {
+        const val = ev.value as Record<string, unknown>;
+        const instanceId = String(val.instanceId ?? '');
+        const surfaceId = String(val.surfaceId ?? '');
+        const title = String(val.title ?? surfaceId);
+        const actionId = String(val.actionId ?? '');
+        const label = String(val.label ?? actionId);
+        const mode = val.mode === 'steer' ? 'steer' : 'turn';
+        const chipId =
+          typeof ev.seq === 'number'
+            ? `sact-${ev.seq}`
+            : makeId('sact');
+        if (!state.items.some((it) => it.kind === 'surface-action' && it.id === chipId)) {
+          state.items.push({
+            kind: 'surface-action',
+            id: chipId,
+            instanceId,
+            surfaceId,
+            title,
+            actionId,
+            label,
+            mode,
+          });
+        }
       } else if (ev.name === 'ara.notice' && ev.value && typeof ev.value === 'object') {
         const val = ev.value as Record<string, unknown>;
         const text = String(val.text ?? '').trim();

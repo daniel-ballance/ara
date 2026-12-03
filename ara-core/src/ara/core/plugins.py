@@ -32,6 +32,7 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Generic, Literal, Protocol, TypeVar, overload
+from uuid import uuid4
 
 from pydantic import BaseModel, Field, ValidationError
 from pydantic_ai.capabilities import AbstractCapability, Capability, Hooks
@@ -108,14 +109,35 @@ class Host(Protocol[ConfigT]):
         title: str | None = None,
         components: Sequence[ComponentLike] | None = None,
         data: dict[str, Any] | None = None,
+        target: Literal["inline", "canvas"] = "inline",
+        size: Literal["compact", "normal", "wide"] = "normal",
         replace: bool = True,
+        reveal_hint: Literal["none", "auto", "user"] | None = None,
         thread_id: str | None = None,
     ) -> str: ...
+
+    async def update_surface(
+        self,
+        local_id: str,
+        *,
+        title: str | None = None,
+        components: Sequence[ComponentLike] | None = None,
+        set_components: dict[str, ComponentLike] | None = None,
+        remove_component_ids: Sequence[str] | None = None,
+        thread_id: str | None = None,
+    ) -> None: ...
 
     async def patch_surface(
         self,
         local_id: str,
         patch: list[dict[str, Any]],
+        *,
+        thread_id: str | None = None,
+    ) -> None: ...
+
+    async def remove_surface(
+        self,
+        local_id: str,
         *,
         thread_id: str | None = None,
     ) -> None: ...
@@ -524,6 +546,7 @@ class LoadedExtension:
     lifespan: LifespanHandle | None = None
     host: Any = None
     started: bool = False
+    instance_uid: str = field(default_factory=lambda: uuid4().hex[:16])
 
     def all_capabilities(self) -> list[AbstractCapability[Any]]:
         caps: list[AbstractCapability[Any]] = []

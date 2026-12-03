@@ -143,6 +143,7 @@ export interface ThreadSnapshotResponse {
   lastSeq: number;
   summary: SessionSummary | null;
   snapshot: AGUIEvent;
+  surfaces?: ThreadSurfacesProjection | null;
   liveEvents: AGUIEvent[];
   pendingInterrupts: Array<Record<string, unknown>>;
   pendingAskUser: AskUserPrompt | null;
@@ -212,15 +213,114 @@ export interface AskUserPrompt {
 }
 
 export interface A2UIComponent {
+  id?: string;
   type?: string;
   component?: string;
   [key: string]: unknown;
+}
+
+export type SurfacePlacement = 'inline' | 'canvas' | 'removed';
+export type TileSize = 'compact' | 'normal' | 'wide';
+export type OwnerKind = 'model' | 'extension';
+export type RevealHint = 'none' | 'auto' | 'user';
+
+export interface TranscriptAnchor {
+  toolCallId?: string | null;
+  ordinal: number;
+  turnIndex: number;
+}
+
+export interface SurfaceInteraction {
+  actionId: string;
+  label: string;
+  status: 'pending' | 'sent' | 'queued' | 'completed' | 'expired';
+  at: string;
+}
+
+export interface A2UISurfacePayload {
+  kind: 'a2ui';
+  title?: string | null;
+  components: A2UIComponent[];
+  data?: Record<string, unknown> | null;
+}
+
+export interface McpAppSurfacePayload {
+  kind: 'mcp-app';
+  title?: string | null;
+  server_name: string;
+  resource_uri: string;
+  summary_components?: A2UIComponent[];
+  descriptor?: Record<string, unknown>;
+}
+
+export type SurfacePayload = A2UISurfacePayload | McpAppSurfacePayload;
+
+export interface SurfaceRecord {
+  instanceId: string;
+  surfaceId: string;
+  ownerKind: OwnerKind;
+  placement: SurfacePlacement;
+  contentRev: number;
+  size: TileSize;
+  payload: SurfacePayload;
+  anchor?: TranscriptAnchor | null;
+  extensionName?: string | null;
+  stale: boolean;
+  lastInteraction?: SurfaceInteraction | null;
+  createdAt: string;
+  updatedAt: string;
+  removedAt?: string | null;
+}
+
+export interface CanvasLayout {
+  order: string[];
+  layoutRev: number;
+  userArranged: boolean;
+}
+
+export interface ThreadSurfacesProjection {
+  schemaVersion: number;
+  threadId: string;
+  canvasRev: number;
+  layout: CanvasLayout;
+  surfaces: SurfaceRecord[];
+}
+
+export interface CanvasCommitValue {
+  version: number;
+  threadId: string;
+  canvasRev: number;
+  op:
+    | 'render'
+    | 'update'
+    | 'promote'
+    | 'arrange'
+    | 'reset_layout'
+    | 'remove'
+    | 'restore'
+    | 'stale'
+    | 'interaction';
+  actor: 'model' | 'extension' | 'user' | 'system';
+  revealHint: RevealHint;
+  surface?: SurfaceRecord | null;
+  surfaces?: SurfaceRecord[] | null;
+  layout: CanvasLayout;
 }
 
 export type NoticeCategory = 'system' | 'subagent' | 'compaction';
 
 export type TranscriptItem =
   | { kind: 'user'; id: string; text: string }
+  | {
+      kind: 'surface-action';
+      id: string;
+      instanceId: string;
+      surfaceId: string;
+      title: string;
+      actionId: string;
+      label: string;
+      mode: 'steer' | 'turn';
+    }
   | { kind: 'assistant'; id: string; text: string; done: boolean; perfRunId?: string }
   | {
       kind: 'reasoning';

@@ -484,9 +484,13 @@ def test_a2ui_spoofing_rejection_and_direct_action_endpoint(
             assert r_missing.status_code == 409
 
             # Issue surface via `/demo`, then click `go` -> 200 SSE with notice!
+            from ara.core import CANVAS_COMMIT_EVENT_NAME
+
             evs = [ev async for ev in rt.execute_command("/demo")]
             assert any(
-                isinstance(ev, ActivitySnapshotEvent) and ev.message_id == "demo:card"
+                isinstance(ev, CustomEvent)
+                and ev.name == CANVAS_COMMIT_EVENT_NAME
+                and ev.value.get("surface", {}).get("surfaceId") == "demo:card"
                 for ev in evs
             )
             r_ok = await client.post(
@@ -504,7 +508,16 @@ def test_a2ui_spoofing_rejection_and_direct_action_endpoint(
             )
             assert r_no_act.status_code == 409
 
-            # After reload, old generation's surface becomes stale -> 409!
+            # Untouched reused extension stays live across warm reload!
+            await rt.request_reload()
+            r_warm = await client.post(
+                "/a2ui/action",
+                json={"surfaceId": "demo:card", "actionId": "go", "payload": {"k": 7}},
+            )
+            assert r_warm.status_code == 200
+
+            # If the extension is replaced/removed on reload, old surface becomes stale -> 409!
+            rt.plugins.set_builtins([rt._core_extension])
             await rt.request_reload()
             r_stale = await client.post(
                 "/a2ui/action",

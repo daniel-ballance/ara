@@ -1,5 +1,6 @@
 import type {
   AGUIEvent,
+  CanvasCommitValue,
   ClientPerfBatch,
   DirectoryListing,
   HealthResponse,
@@ -11,6 +12,8 @@ import type {
   ReasoningEffort,
   SessionSummary,
   ThreadSnapshotResponse,
+  ThreadSurfacesProjection,
+  TileSize,
   WireMessage,
 } from './types';
 
@@ -893,4 +896,167 @@ export async function* streamBackgroundEvents(
   if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
   if (!resp.ok) throw new Error(await readErrorDetail(resp));
   yield* parseSseStream(resp, signal);
+}
+
+// ── Dynamic Canvas APIs ───────────────────────────────────────────────────
+
+export async function fetchThreadSurfaces(
+  opts: AGUIRequestOptions,
+  threadId: string,
+): Promise<ThreadSurfacesProjection> {
+  const resp = await fetch(
+    buildUrl(opts.baseUrl ?? '', `/threads/${encodeURIComponent(threadId)}/surfaces`),
+    { headers: buildHeaders(opts.token, { Accept: 'application/json' }) },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
+  return (await resp.json()) as ThreadSurfacesProjection;
+}
+
+export async function promoteThreadSurface(
+  opts: AGUIRequestOptions,
+  threadId: string,
+  instanceId: string,
+  body?: { expectedLayoutRev?: number; size?: TileSize },
+): Promise<{ ok: boolean; instanceId: string; commit: CanvasCommitValue | null }> {
+  const resp = await fetch(
+    buildUrl(
+      opts.baseUrl ?? '',
+      `/threads/${encodeURIComponent(threadId)}/surfaces/${encodeURIComponent(instanceId)}/promote`,
+    ),
+    {
+      method: 'POST',
+      headers: buildHeaders(opts.token, {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      }),
+      body: JSON.stringify(body ?? {}),
+    },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
+  return (await resp.json()) as { ok: boolean; instanceId: string; commit: CanvasCommitValue | null };
+}
+
+export async function arrangeThreadSurfaces(
+  opts: AGUIRequestOptions,
+  threadId: string,
+  body: { expectedLayoutRev?: number; order?: string[]; sizes?: Record<string, TileSize> },
+): Promise<{ ok: boolean; commit: CanvasCommitValue }> {
+  const resp = await fetch(
+    buildUrl(opts.baseUrl ?? '', `/threads/${encodeURIComponent(threadId)}/surfaces/arrange`),
+    {
+      method: 'POST',
+      headers: buildHeaders(opts.token, {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      }),
+      body: JSON.stringify(body),
+    },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
+  return (await resp.json()) as { ok: boolean; commit: CanvasCommitValue };
+}
+
+export async function resetThreadSurfacesLayout(
+  opts: AGUIRequestOptions,
+  threadId: string,
+): Promise<{ ok: boolean; commit: CanvasCommitValue }> {
+  const resp = await fetch(
+    buildUrl(opts.baseUrl ?? '', `/threads/${encodeURIComponent(threadId)}/surfaces/reset-layout`),
+    {
+      method: 'POST',
+      headers: buildHeaders(opts.token, {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      }),
+      body: '{}',
+    },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
+  return (await resp.json()) as { ok: boolean; commit: CanvasCommitValue };
+}
+
+export async function dismissThreadSurface(
+  opts: AGUIRequestOptions,
+  threadId: string,
+  instanceId: string,
+): Promise<{ ok: boolean; undoToken: string | null; commit: CanvasCommitValue | null }> {
+  const resp = await fetch(
+    buildUrl(
+      opts.baseUrl ?? '',
+      `/threads/${encodeURIComponent(threadId)}/surfaces/${encodeURIComponent(instanceId)}`,
+    ),
+    {
+      method: 'DELETE',
+      headers: buildHeaders(opts.token, { Accept: 'application/json' }),
+    },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
+  return (await resp.json()) as {
+    ok: boolean;
+    undoToken: string | null;
+    commit: CanvasCommitValue | null;
+  };
+}
+
+export async function restoreThreadSurface(
+  opts: AGUIRequestOptions,
+  threadId: string,
+  instanceId: string,
+  undoToken: string,
+): Promise<{ ok: boolean; instanceId: string; commit: CanvasCommitValue }> {
+  const resp = await fetch(
+    buildUrl(
+      opts.baseUrl ?? '',
+      `/threads/${encodeURIComponent(threadId)}/surfaces/${encodeURIComponent(instanceId)}/restore`,
+    ),
+    {
+      method: 'POST',
+      headers: buildHeaders(opts.token, {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      }),
+      body: JSON.stringify({ undoToken }),
+    },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
+  return (await resp.json()) as { ok: boolean; instanceId: string; commit: CanvasCommitValue };
+}
+
+export async function triggerThreadSurfaceAction(
+  opts: AGUIRequestOptions,
+  threadId: string,
+  body: {
+    instanceId?: string;
+    surfaceId?: string;
+    actionId: string;
+    label?: string;
+    payload?: Record<string, unknown>;
+  },
+): Promise<{ ok: boolean; mode: 'extension' | 'steer' | 'turn'; instanceId: string; runId?: string | null; entryId?: string | null }> {
+  const resp = await fetch(
+    buildUrl(opts.baseUrl ?? '', `/threads/${encodeURIComponent(threadId)}/surface-action`),
+    {
+      method: 'POST',
+      headers: buildHeaders(opts.token, {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      }),
+      body: JSON.stringify(body),
+    },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
+  return (await resp.json()) as {
+    ok: boolean;
+    mode: 'extension' | 'steer' | 'turn';
+    instanceId: string;
+    runId?: string | null;
+    entryId?: string | null;
+  };
 }

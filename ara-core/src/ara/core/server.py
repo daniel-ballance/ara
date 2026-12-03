@@ -33,10 +33,12 @@ from starlette.types import ASGIApp
 from ara.client_perf import ClientPerfBatch, canonical_run_id
 from ara.core.session import (
     JOURNAL_GAP_EVENT_NAME,
+    NOTICE_EVENT_NAME,
     WAKEUP_EVENT_NAME,
     AraRuntime,
     JournalRecord,
 )
+from ara.core.sessions import _validate_session_id
 from ara.perf import read_process_memory
 from ara.perf_summary import PerfQuery, PerfReport, ProcessMemory, from_sample, summarize
 from ara.telemetry import (
@@ -154,6 +156,56 @@ class PatchProjectRequest(BaseModel):
     name: str | None = None
     agent: str | None = None
     color: str | None = None
+
+
+class SurfacePromoteRequest(BaseModel):
+    expected_layout_rev: int | None = Field(default=None, alias="expectedLayoutRev")
+    size: Literal["compact", "normal", "wide"] | None = None
+
+    model_config = {"populate_by_name": True}
+
+
+class SurfaceArrangeRequest(BaseModel):
+    expected_layout_rev: int | None = Field(default=None, alias="expectedLayoutRev")
+    order: list[str] | None = None
+    sizes: dict[str, Literal["compact", "normal", "wide"]] | None = None
+
+    model_config = {"populate_by_name": True}
+
+
+class SurfaceRestoreRequest(BaseModel):
+    undo_token: str = Field(alias="undoToken")
+
+    model_config = {"populate_by_name": True}
+
+
+class SurfaceActionRequest(BaseModel):
+    instance_id: str | None = Field(default=None, alias="instanceId")
+    surface_id: str | None = Field(default=None, alias="surfaceId")
+    action_id: str = Field(alias="actionId")
+    label: str = ""
+    payload: dict[str, Any] = Field(default_factory=dict)
+    start_run: bool = Field(default=True, alias="startRun")
+
+    model_config = {"populate_by_name": True}
+
+
+def _require_json_content_type(request: Request) -> JSONResponse | None:
+    ct = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    if ct != "application/json":
+        return JSONResponse(
+            {"detail": "Content-Type must be application/json."},
+            status_code=415,
+        )
+    return None
+
+
+def _validate_thread_id_param(request: Request) -> tuple[str | None, JSONResponse | None]:
+    raw_id = request.path_params.get("thread_id", "")
+    try:
+        return _validate_session_id(raw_id), None
+    except ValueError as exc:
+        return None, JSONResponse({"detail": str(exc)}, status_code=400)
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -444,6 +496,7 @@ def create_agui_app(
             {
                 "summary": summary.model_dump(mode="json"),
                 "snapshot": snapshot.model_dump(mode="json", by_alias=True),
+                "surfaces": runtime.get_surface_state(summary.session_id).to_client_projection(),
                 "status": runtime.thread_status(summary.session_id),
                 "queue": [q.model_dump(mode="json") for q in runtime.list_queue(summary.session_id)],
                 "model": summary.model or runtime.model_label,
@@ -510,6 +563,7 @@ def create_agui_app(
             {
                 "summary": summary.model_dump(mode="json"),
                 "snapshot": snapshot.model_dump(mode="json", by_alias=True),
+                "surfaces": runtime.get_surface_state(summary.session_id).to_client_projection(),
                 "model": runtime.model_label,
                 "modelDisplayName": runtime.model_display_name,
                 "reasoningEffort": runtime.reasoning_effort,
@@ -539,6 +593,7 @@ def create_agui_app(
             {
                 "summary": summary.model_dump(mode="json"),
                 "snapshot": snapshot.model_dump(mode="json", by_alias=True),
+                "surfaces": runtime.get_surface_state(summary.session_id).to_client_projection(),
                 "model": runtime.model_label,
                 "modelDisplayName": runtime.model_display_name,
                 "reasoningEffort": runtime.reasoning_effort,
@@ -767,19 +822,16 @@ def create_agui_app(
             )
 
         await runtime.start()
-        plugin_name, _local = action_req.surface_id.split(":", 1)
-        gen = runtime.plugins.current
-        issued = runtime._issued_surfaces.get(action_req.surface_id)
-        if issued is None or issued != (plugin_name, gen.generation_id):
-            return JSONResponse(
-                {"detail": f"Surface {action_req.surface_id!r} is stale or unknown."},
-                status_code=409,
+        try:
+            runtime.validate_extension_action(
+                action_req.surface_id,
+                action_req.action_id,
+                thread_id=action_req.thread_id,
             )
-        if gen.resolve_action(plugin_name, action_req.action_id) is None:
-            return JSONResponse(
-                {"detail": f"Action {action_req.action_id!r} not found on {plugin_name!r}."},
-                status_code=409,
-            )
+        except ValueError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
+        except LookupError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=409)
 
         accept = request.headers.get("accept", "text/event-stream")
         encoder = EventEncoder(accept=accept)
@@ -1078,6 +1130,218 @@ def create_agui_app(
             await runtime.aclose()
             flush_telemetry()
 
+    async def get_thread_surfaces_endpoint(request: Request) -> JSONResponse:
+        thread_id, err = _validate_thread_id_param(request)
+        if err is not None:
+            return err
+        assert thread_id is not None
+        return JSONResponse(
+            runtime.get_surface_state(thread_id, create_cache=False).to_client_projection()
+        )
+
+    async def promote_thread_surface_endpoint(request: Request) -> JSONResponse:
+        from ara.core.canvas import CanvasError
+
+        ct_err = _require_json_content_type(request)
+        if ct_err is not None:
+            return ct_err
+        thread_id, err = _validate_thread_id_param(request)
+        if err is not None:
+            return err
+        assert thread_id is not None
+        instance_id = request.path_params["instance_id"]
+        raw = await request.body()
+        req = SurfacePromoteRequest()
+        if raw.strip():
+            try:
+                req = SurfacePromoteRequest.model_validate_json(raw)
+            except ValidationError as exc:
+                return JSONResponse({"detail": exc.errors()}, status_code=422)
+        try:
+            commit, rec = await runtime.user_promote_surface(
+                thread_id,
+                instance_id,
+                expected_layout_rev=req.expected_layout_rev,
+                size=req.size,
+            )
+        except CanvasError as exc:
+            status = 404 if exc.code == "not_found" else 409
+            return JSONResponse(exc.to_dict(), status_code=status)
+        return JSONResponse(
+            {
+                "ok": True,
+                "instanceId": rec.instance_id,
+                "commit": commit.to_wire_value() if commit is not None else None,
+            }
+        )
+
+    async def arrange_thread_surfaces_endpoint(request: Request) -> JSONResponse:
+        from ara.core.canvas import CanvasError
+
+        ct_err = _require_json_content_type(request)
+        if ct_err is not None:
+            return ct_err
+        thread_id, err = _validate_thread_id_param(request)
+        if err is not None:
+            return err
+        assert thread_id is not None
+        raw = await request.body()
+        try:
+            req = SurfaceArrangeRequest.model_validate_json(raw)
+        except ValidationError as exc:
+            return JSONResponse({"detail": exc.errors()}, status_code=422)
+        try:
+            commit = await runtime.user_arrange_canvas(
+                thread_id,
+                expected_layout_rev=req.expected_layout_rev,
+                order=req.order,
+                sizes=req.sizes,
+            )
+        except CanvasError as exc:
+            status = 404 if exc.code == "not_found" else 409
+            return JSONResponse(exc.to_dict(), status_code=status)
+        return JSONResponse({"ok": True, "commit": commit.to_wire_value()})
+
+    async def reset_thread_surfaces_layout_endpoint(request: Request) -> JSONResponse:
+        ct_err = _require_json_content_type(request)
+        if ct_err is not None:
+            return ct_err
+        thread_id, err = _validate_thread_id_param(request)
+        if err is not None:
+            return err
+        assert thread_id is not None
+        commit = await runtime.user_reset_layout(thread_id)
+        return JSONResponse({"ok": True, "commit": commit.to_wire_value()})
+
+    async def dismiss_thread_surface_endpoint(request: Request) -> JSONResponse:
+        from ara.core.canvas import CanvasError
+
+        thread_id, err = _validate_thread_id_param(request)
+        if err is not None:
+            return err
+        assert thread_id is not None
+        instance_id = request.path_params["instance_id"]
+        try:
+            commit, undo_token = await runtime.user_dismiss_surface(thread_id, instance_id)
+        except CanvasError as exc:
+            status = 404 if exc.code == "not_found" else 409
+            return JSONResponse(exc.to_dict(), status_code=status)
+        return JSONResponse(
+            {
+                "ok": True,
+                "undoToken": undo_token,
+                "commit": commit.to_wire_value() if commit is not None else None,
+            }
+        )
+
+    async def restore_thread_surface_endpoint(request: Request) -> JSONResponse:
+        from ara.core.canvas import CanvasError
+
+        ct_err = _require_json_content_type(request)
+        if ct_err is not None:
+            return ct_err
+        thread_id, err = _validate_thread_id_param(request)
+        if err is not None:
+            return err
+        assert thread_id is not None
+        instance_id = request.path_params["instance_id"]
+        raw = await request.body()
+        try:
+            req = SurfaceRestoreRequest.model_validate_json(raw)
+        except ValidationError as exc:
+            return JSONResponse({"detail": exc.errors()}, status_code=422)
+        try:
+            commit, rec = await runtime.user_restore_surface(
+                thread_id,
+                instance_id,
+                req.undo_token,
+            )
+        except CanvasError as exc:
+            status = 404 if exc.code == "not_found" else 409
+            return JSONResponse(exc.to_dict(), status_code=status)
+        return JSONResponse(
+            {
+                "ok": True,
+                "instanceId": rec.instance_id,
+                "commit": commit.to_wire_value(),
+            }
+        )
+
+    async def thread_surface_action_endpoint(request: Request) -> JSONResponse:
+        ct_err = _require_json_content_type(request)
+        if ct_err is not None:
+            return ct_err
+        thread_id, err = _validate_thread_id_param(request)
+        if err is not None:
+            return err
+        assert thread_id is not None
+        raw = await request.body()
+        try:
+            req = SurfaceActionRequest.model_validate_json(raw)
+        except ValidationError as exc:
+            return JSONResponse({"detail": exc.errors()}, status_code=422)
+        surface_ref = req.instance_id or req.surface_id or ""
+        if not surface_ref:
+            return JSONResponse({"detail": "instanceId or surfaceId is required."}, status_code=422)
+
+        state = runtime.get_surface_state(thread_id, create_cache=False)
+        rec = state.get_active(surface_ref)
+        if rec is None:
+            return JSONResponse(
+                {"ok": False, "code": "not_found", "detail": f"Surface {surface_ref!r} is no longer active."},
+                status_code=404,
+            )
+        if rec.owner_kind == "extension":
+            await runtime.start()
+            try:
+                runtime.validate_extension_action(
+                    rec.instance_id,
+                    req.action_id,
+                    thread_id=thread_id,
+                )
+            except ValueError as exc:
+                return JSONResponse({"ok": False, "detail": str(exc)}, status_code=400)
+            except LookupError as exc:
+                return JSONResponse({"ok": False, "code": "stale", "detail": str(exc)}, status_code=409)
+            handler_error: str | None = None
+            async for ev in runtime.dispatch_action(
+                rec.instance_id,
+                req.action_id,
+                label=req.label,
+                payload=req.payload,
+                thread_id=thread_id,
+            ):
+                if (
+                    isinstance(ev, CustomEvent)
+                    and ev.name == NOTICE_EVENT_NAME
+                    and isinstance(ev.value, dict)
+                    and ev.value.get("level") == "error"
+                ):
+                    handler_error = str(ev.value.get("text") or "Extension action failed.")
+            if handler_error is not None:
+                return JSONResponse(
+                    {"ok": False, "mode": "extension", "instanceId": rec.instance_id, "detail": handler_error},
+                    status_code=500,
+                )
+            return JSONResponse({"ok": True, "mode": "extension", "instanceId": rec.instance_id})
+
+        try:
+            result = await runtime.dispatch_model_surface_action(
+                thread_id,
+                rec.instance_id,
+                req.action_id,
+                label=req.label,
+                payload=req.payload,
+                start_run=req.start_run,
+            )
+        except LookupError as exc:
+            return JSONResponse({"ok": False, "detail": str(exc)}, status_code=404)
+        except RuntimeError as exc:
+            return JSONResponse({"ok": False, "detail": str(exc)}, status_code=409)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "detail": str(exc)}, status_code=400)
+        return JSONResponse(result)
+
     routes: list[Any] = [
         Route("/health", health, methods=["GET"]),
         Route("/customizations", customizations_endpoint, methods=["GET"]),
@@ -1099,6 +1363,13 @@ def create_agui_app(
         Route("/threads/events", all_thread_events_endpoint, methods=["GET"]),
         Route("/threads/{thread_id}/events", single_thread_events_endpoint, methods=["GET"]),
         Route("/threads/{thread_id}/snapshot", thread_snapshot_endpoint, methods=["GET"]),
+        Route("/threads/{thread_id}/surfaces", get_thread_surfaces_endpoint, methods=["GET"]),
+        Route("/threads/{thread_id}/surfaces/arrange", arrange_thread_surfaces_endpoint, methods=["POST"]),
+        Route("/threads/{thread_id}/surfaces/reset-layout", reset_thread_surfaces_layout_endpoint, methods=["POST"]),
+        Route("/threads/{thread_id}/surfaces/{instance_id}/promote", promote_thread_surface_endpoint, methods=["POST"]),
+        Route("/threads/{thread_id}/surfaces/{instance_id}/restore", restore_thread_surface_endpoint, methods=["POST"]),
+        Route("/threads/{thread_id}/surfaces/{instance_id}", dismiss_thread_surface_endpoint, methods=["DELETE"]),
+        Route("/threads/{thread_id}/surface-action", thread_surface_action_endpoint, methods=["POST"]),
         Route("/threads/{thread_id}/runs", start_thread_run_endpoint, methods=["POST"]),
         Route("/threads/{thread_id}/cancel", cancel_thread_run_endpoint, methods=["POST"]),
         Route("/threads/{thread_id}/queue", list_thread_queue_endpoint, methods=["GET"]),

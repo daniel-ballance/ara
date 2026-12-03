@@ -1,6 +1,11 @@
 """Textual widget components for Ara's AG-UI TUI."""
 
-from ara.tui.widgets.a2ui import A2UIActionTriggered, A2UISurfaceBlock
+from ara.tui.widgets.a2ui import (
+    A2UIActionTriggered,
+    A2UICanvasControlRequested,
+    A2UIPinRequested,
+    A2UISurfaceBlock,
+)
 from ara.tui.widgets.blocks import (
     AssistantMarkdownBlock,
     McpAppBlock,
@@ -38,6 +43,8 @@ from ara.tui.widgets.pickers import (
 
 __all__ = [
     "A2UIActionTriggered",
+    "A2UICanvasControlRequested",
+    "A2UIPinRequested",
     "A2UISurfaceBlock",
     "ActivityBar",
     "ApprovalCard",

@@ -13,6 +13,11 @@
     runningCount?: number;
     changedFileCount?: number;
     filesDrawerOpen?: boolean;
+    canvasTileCount?: number;
+    canvasUnreadCount?: number;
+    stageOpen?: boolean;
+    stageMode?: 'split' | 'tabs';
+    stageMobileTab?: 'chat' | 'canvas';
     hasMessages: boolean;
     hasWorkGroups: boolean;
     allWorkExpanded: boolean;
@@ -24,6 +29,8 @@
     onOpenPalette: () => void;
     onFork: () => void;
     onToggleFilesDrawer?: () => void;
+    onToggleStage?: () => void;
+    onSelectStageTab?: (tab: 'chat' | 'canvas') => void;
     onIsolateWorktree?: () => void;
     onToggleAllWork: () => void;
     onOpenSettings: () => void;
@@ -40,6 +47,11 @@
     runningCount = 0,
     changedFileCount = 0,
     filesDrawerOpen = false,
+    canvasTileCount = 0,
+    canvasUnreadCount = 0,
+    stageOpen = false,
+    stageMode = 'split',
+    stageMobileTab = 'chat',
     hasMessages,
     hasWorkGroups,
     allWorkExpanded,
@@ -51,6 +63,8 @@
     onOpenPalette,
     onFork,
     onToggleFilesDrawer,
+    onToggleStage,
+    onSelectStageTab,
     onIsolateWorktree,
     onToggleAllWork,
     onOpenSettings,
@@ -121,6 +135,58 @@
   </div>
 
   <div class="header-right">
+    {#if canvasTileCount > 0 || stageOpen}
+      {#if stageMode === 'tabs' && onSelectStageTab}
+        <div class="stage-switcher" role="tablist" aria-label="Switch between Chat and Canvas">
+          <button
+            type="button"
+            role="tab"
+            class="stage-tab-btn"
+            aria-selected={stageMobileTab === 'chat'}
+            data-active={stageMobileTab === 'chat'}
+            onclick={() => onSelectStageTab('chat')}
+          >
+            Chat
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="stage-tab-btn"
+            aria-selected={stageMobileTab === 'canvas'}
+            data-active={stageMobileTab === 'canvas'}
+            onclick={() => onSelectStageTab('canvas')}
+          >
+            <span>Canvas</span>
+            {#if canvasTileCount > 0}
+              <span class="stage-tab-count">{canvasTileCount}</span>
+            {/if}
+            {#if canvasUnreadCount > 0 && stageMobileTab !== 'canvas'}
+              <span class="stage-unread-dot" aria-label="{canvasUnreadCount} unread Canvas updates"></span>
+            {/if}
+          </button>
+        </div>
+      {:else if onToggleStage}
+        <button
+          type="button"
+          class="canvas-trigger badge-anchor"
+          data-active={stageOpen}
+          onclick={onToggleStage}
+          aria-pressed={stageOpen}
+          aria-label="Toggle Canvas ({canvasTileCount} tiles)"
+          title={stageOpen ? 'Hide Canvas' : `Show Canvas (${canvasTileCount})`}
+        >
+          <Icon name="layout-dashboard" size={14} />
+          <span class="canvas-trigger-label">Canvas</span>
+          {#if canvasTileCount > 0}
+            <span class="files-count">{canvasTileCount}</span>
+          {/if}
+          {#if canvasUnreadCount > 0 && !stageOpen}
+            <span class="stage-unread-dot" aria-hidden="true"></span>
+          {/if}
+        </button>
+      {/if}
+    {/if}
+
     {#if onToggleFilesDrawer && (changedFileCount > 0 || filesDrawerOpen)}
       <button
         type="button"
@@ -337,6 +403,73 @@
     align-items: center;
     gap: 2px;
     flex-shrink: 0;
+  }
+
+  .canvas-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    block-size: var(--h-control-sm);
+    padding-inline: var(--sp-2);
+    border-radius: var(--r-sm);
+    border: 1px solid var(--border-faint);
+    background: var(--surface);
+    color: var(--text-muted);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    cursor: pointer;
+    transition: color var(--dur-1), border-color var(--dur-1), background var(--dur-1);
+  }
+
+  .canvas-trigger:hover,
+  .canvas-trigger[data-active='true'] {
+    color: var(--text);
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  }
+
+  .stage-switcher {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    border-radius: var(--r-md);
+    border: 1px solid var(--border-faint);
+    background: var(--surface);
+    gap: 2px;
+  }
+
+  .stage-tab-btn {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    padding: 0.18rem 0.55rem;
+    border: none;
+    border-radius: calc(var(--r-md) - 2px);
+    background: transparent;
+    color: var(--text-muted);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .stage-tab-btn[data-active='true'] {
+    background: var(--wash-hover);
+    color: var(--text);
+    font-weight: 600;
+  }
+
+  .stage-tab-count {
+    font-family: var(--font-mono);
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
+  }
+
+  .stage-unread-dot {
+    inline-size: 6px;
+    block-size: 6px;
+    border-radius: var(--r-full);
+    background: var(--accent);
   }
 
   .files-trigger {

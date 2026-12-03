@@ -2,6 +2,7 @@
   import { onMount, tick } from 'svelte';
   import A2UISurface from './components/A2UISurface.svelte';
   import AddProjectDialog from './components/AddProjectDialog.svelte';
+  import CanvasStage from './components/CanvasStage.svelte';
   import ChatHeader from './components/ChatHeader.svelte';
   import CommandPalette from './components/CommandPalette.svelte';
   import ComposerHost from './components/ComposerHost.svelte';
@@ -12,6 +13,7 @@
   import ModelDialog from './components/ModelDialog.svelte';
   import SettingsDialog from './components/SettingsDialog.svelte';
   import SidebarRail from './components/SidebarRail.svelte';
+  import SplitDivider from './components/SplitDivider.svelte';
   import WorkGroup from './components/WorkGroup.svelte';
   import { formatPrettyModel } from './lib/format';
   import { SCRATCH_PROJECT_ID, store } from './lib/state.svelte';
@@ -28,8 +30,16 @@
   let addProjectDialogOpen = $state(false);
   let paletteOpen = $state(false);
   let mobileDrawerEl: HTMLDialogElement | undefined = $state();
+  let workspaceBodyEl: HTMLElement | undefined = $state();
   let timelineEl: HTMLElement | undefined = $state();
   let composerRef: ComposerHost | undefined = $state();
+
+  // Dynamic Canvas responsive geometry (`>= 58rem` / 928px enables side-by-side split)
+  let workspaceBodyWidth = $state(1280);
+  const stageMode = $derived<'split' | 'tabs'>(workspaceBodyWidth >= 928 ? 'split' : 'tabs');
+  const stageHasTiles = $derived(store.canvasTiles.length > 0);
+  const splitStageActive = $derived(stageMode === 'split' && store.stageOpen && stageHasTiles);
+  const tabStageActive = $derived(stageMode === 'tabs' && store.stageMobileTab === 'canvas' && (stageHasTiles || store.stageOpen));
 
   // Smart follow-bottom scroll state owned strictly by .timeline-viewport
   let isFollowingBottom = $state(true);
@@ -52,7 +62,7 @@
 
   const timelineRows = $derived.by(() => {
     const start = renderStart();
-    const rows = groupTimelineRows(store.items, store.isRunning);
+    const rows = groupTimelineRows(store.items, store.isRunning, store.surfacesById);
     recordRender('timeline', start);
     return rows;
   });
@@ -102,6 +112,52 @@
     }, 500);
     return () => window.clearInterval(timer);
   });
+
+  // Observe `.workspace-body` inline-size for split vs. tabs Canvas mode
+  $effect(() => {
+    const el = workspaceBodyEl;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    workspaceBodyWidth = el.clientWidth || window.innerWidth;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        workspaceBodyWidth = entry.contentRect.width;
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
+
+  // Preserve top-visible transcript row offset when Canvas split opens/closes for scrolled-up readers
+  function withScrollAnchorPreserved(fn: () => void) {
+    const el = timelineEl;
+    if (!el || isFollowingBottom) {
+      fn();
+      return;
+    }
+    const rows = el.querySelectorAll<HTMLElement>('[data-row-id]');
+    let anchorId: string | null = null;
+    let anchorOffset = 0;
+    for (const rowEl of rows) {
+      const top = rowEl.offsetTop - el.scrollTop;
+      if (top + rowEl.offsetHeight >= 0) {
+        anchorId = rowEl.dataset.rowId ?? null;
+        anchorOffset = top;
+        break;
+      }
+    }
+    fn();
+    if (anchorId) {
+      void tick().then(() => {
+        if (!timelineEl || isFollowingBottom) return;
+        const target = timelineEl.querySelector<HTMLElement>(
+          `[data-row-id="${CSS.escape(anchorId!)}"]`,
+        );
+        if (target) {
+          timelineEl.scrollTop = Math.max(0, target.offsetTop - anchorOffset);
+        }
+      });
+    }
+  }
 
   // Attach Safari backdrop light-dismiss on the mobile drawer dialog
   $effect(() => {
@@ -457,7 +513,41 @@
     />
   </aside>
 
-  <div class="workspace-body">
+  <div
+    bind:this={workspaceBodyEl}
+    class="workspace-body"
+    data-stage-open={splitStageActive}
+    data-stage-mode={stageMode}
+    style:--stage-width={`${Math.round(store.stageSplitRatio * 1000) / 10}%`}
+  >
+  {#if splitStageActive}
+    <div class="stage-split-slot">
+      <CanvasStage
+        tiles={store.canvasTiles}
+        layout={store.canvasLayout}
+        focusedId={store.stageFocusedId}
+        highlightedId={store.stageHighlightedId}
+        mode="split"
+        getCustomRenderer={(kind) => store.customizations.getRenderer(kind)}
+        customVersion={store.customizations.componentVersion}
+        onClose={() => withScrollAnchorPreserved(() => store.closeStage())}
+        onFocusTile={(id) => store.focusCanvasTile(id)}
+        onReorder={(order) => void store.arrangeCanvas(order)}
+        onResizeTile={(id, size) => void store.arrangeCanvas(undefined, { [id]: size })}
+        onResetLayout={() => void store.resetCanvasLayout()}
+        onDismissTile={(id) => void store.dismissSurface(id)}
+        onAction={(iid, sid, aid, label, payload) =>
+          void store.triggerSurfaceAction(iid, sid, aid, label, payload)}
+        onCopied={(msg) => store.announce(msg)}
+      />
+    </div>
+    <SplitDivider
+      ratio={store.stageSplitRatio}
+      containerEl={workspaceBodyEl}
+      onChangeRatio={(next, persist = true) => store.setStageSplitRatio(next, persist)}
+    />
+  {/if}
+
   <div class="workspace-column" data-workspace-area="conversation">
     <ChatHeader
       title={activeTitle}
@@ -470,6 +560,11 @@
       runningCount={store.totalRunningCount}
       {changedFileCount}
       filesDrawerOpen={store.filesDrawerOpen}
+      canvasTileCount={store.canvasTiles.length}
+      canvasUnreadCount={store.canvasUnreadCount}
+      stageOpen={store.stageOpen}
+      {stageMode}
+      stageMobileTab={store.stageMobileTab}
       {hasMessages}
       {hasWorkGroups}
       {allWorkExpanded}
@@ -483,6 +578,8 @@
       onToggleFilesDrawer={() => {
         store.filesDrawerOpen = !store.filesDrawerOpen;
       }}
+      onToggleStage={() => withScrollAnchorPreserved(() => store.toggleStage())}
+      onSelectStageTab={(tab) => store.setStageMobileTab(tab)}
       onIsolateWorktree={() => void store.isolateActiveThreadWorktree()}
       onToggleAllWork={toggleAllWork}
       onOpenSettings={() => {
@@ -494,6 +591,7 @@
       bind:this={timelineEl}
       id="main-content"
       class="timeline-viewport messages-timeline-scroll"
+      hidden={tabStageActive}
       onscroll={handleTimelineScroll}
     >
       <div class="transcript-inner">
@@ -556,6 +654,7 @@
         {/if}
 
         {#each timelineRows as row (row.id)}
+          <div class="timeline-row-anchor" data-row-id={row.id}>
           {#if row.rowKind === 'message'}
             <MessageRow
               role={row.item.kind}
@@ -572,6 +671,84 @@
               onToggleOverride={handleWorkOverride}
               onCopied={(msg) => store.announce(msg)}
             />
+          {:else if row.rowKind === 'inline-surface'}
+            {#if row.surface.payload.kind === 'a2ui'}
+              <A2UISurface
+                surfaceId={row.surface.surfaceId}
+                instanceId={row.surface.instanceId}
+                title={row.surface.payload.title ?? null}
+                components={row.surface.payload.components}
+                raw={row.surface.payload as unknown as Record<string, unknown>}
+                stale={row.surface.stale}
+                lastInteraction={row.surface.lastInteraction ?? null}
+                getCustomRenderer={(kind) => store.customizations.getRenderer(kind)}
+                customVersion={store.customizations.componentVersion}
+                onAction={(sid, aid, label, payload) =>
+                  void store.triggerSurfaceAction(row.surface.instanceId, sid, aid, label, payload)}
+                onPin={() => withScrollAnchorPreserved(() => void store.promoteSurface(row.surface.instanceId))}
+                onCopied={(msg) => store.announce(msg)}
+              />
+            {/if}
+          {:else if row.rowKind === 'promoted-pill'}
+            {#if row.liveOnCanvas}
+              <button
+                type="button"
+                class="promoted-pill"
+                onclick={() => store.jumpToCanvasTile(row.surface.instanceId)}
+                aria-label="Jump to {row.surface.payload.title || row.surface.surfaceId} on Canvas"
+              >
+                <Icon name="layout-dashboard" size={13} />
+                <span class="promoted-pill-title">{row.surface.payload.title || row.surface.surfaceId}</span>
+                <span class="promoted-pill-sep">·</span>
+                <span class="promoted-pill-meta">Live on Canvas</span>
+                <Icon name="arrow-up-right" size={13} />
+              </button>
+            {:else}
+              <div class="promoted-pill retired" role="note">
+                <Icon name="layout-dashboard" size={13} />
+                <span class="promoted-pill-title">{row.surface.payload.title || row.surface.surfaceId}</span>
+                <span class="promoted-pill-sep">·</span>
+                <span class="promoted-pill-meta">Removed from Canvas</span>
+              </div>
+            {/if}
+          {:else if row.rowKind === 'earlier-surfaces'}
+            <details class="earlier-cards-group">
+              <summary class="earlier-cards-summary">
+                <Icon name="layers" size={13} />
+                <span>Earlier cards ({row.surfaces.length})</span>
+              </summary>
+              <div class="earlier-cards-body">
+                {#each row.surfaces as sf (sf.instanceId)}
+                  {#if sf.payload.kind === 'a2ui'}
+                    <A2UISurface
+                      surfaceId={sf.surfaceId}
+                      instanceId={sf.instanceId}
+                      title={sf.payload.title ?? null}
+                      components={sf.payload.components}
+                      raw={sf.payload as unknown as Record<string, unknown>}
+                      stale={sf.stale}
+                      lastInteraction={sf.lastInteraction ?? null}
+                      getCustomRenderer={(kind) => store.customizations.getRenderer(kind)}
+                      customVersion={store.customizations.componentVersion}
+                      onAction={(sid, aid, label, payload) =>
+                        void store.triggerSurfaceAction(sf.instanceId, sid, aid, label, payload)}
+                      onPin={() => withScrollAnchorPreserved(() => void store.promoteSurface(sf.instanceId))}
+                      onCopied={(msg) => store.announce(msg)}
+                    />
+                  {/if}
+                {/each}
+              </div>
+            </details>
+          {:else if row.rowKind === 'surface-action'}
+            <div class="surface-action-chip" role="status">
+              <Icon name="corner-down-left" size={12} />
+              <span class="surface-action-title">{row.item.title}</span>
+              <span class="promoted-pill-sep">·</span>
+              <span class="surface-action-label">{row.item.label}</span>
+              {#if row.item.mode === 'steer'}
+                <span class="surface-action-mode">steer</span>
+              {/if}
+            </div>
           {:else if row.rowKind === 'surface'}
             {#if row.item.kind === 'a2ui'}
               <A2UISurface
@@ -622,6 +799,7 @@
               <span class="notice-text">{row.item.text}</span>
             </div>
           {/if}
+          </div>
         {/each}
 
         {#if store.isRunning}
@@ -638,7 +816,30 @@
       </div>
     </main>
 
-    {#if !isFollowingBottom && timelineRows.length > 0}
+    {#if stageMode === 'tabs' && (stageHasTiles || store.stageOpen)}
+      <div class="stage-tab-slot" hidden={!tabStageActive}>
+        <CanvasStage
+          tiles={store.canvasTiles}
+          layout={store.canvasLayout}
+          focusedId={store.stageFocusedId}
+          highlightedId={store.stageHighlightedId}
+          mode="tabs"
+          getCustomRenderer={(kind) => store.customizations.getRenderer(kind)}
+          customVersion={store.customizations.componentVersion}
+          onClose={() => store.setStageMobileTab('chat')}
+          onFocusTile={(id) => store.focusCanvasTile(id)}
+          onReorder={(order) => void store.arrangeCanvas(order)}
+          onResizeTile={(id, size) => void store.arrangeCanvas(undefined, { [id]: size })}
+          onResetLayout={() => void store.resetCanvasLayout()}
+          onDismissTile={(id) => void store.dismissSurface(id)}
+          onAction={(iid, sid, aid, label, payload) =>
+            void store.triggerSurfaceAction(iid, sid, aid, label, payload)}
+          onCopied={(msg) => store.announce(msg)}
+        />
+      </div>
+    {/if}
+
+    {#if !tabStageActive && !isFollowingBottom && timelineRows.length > 0}
       <button
         type="button"
         class="jump-latest-btn"
@@ -690,6 +891,7 @@
 
   <FilesDrawer
     open={store.filesDrawerOpen}
+    overlay={splitStageActive}
     edits={cumulativeEdits}
     branch={store.gitBranch}
     worktreePath={store.activeWorktreePath}
@@ -863,25 +1065,52 @@
   onReloadPlugins={() => void store.submitInput('/reload')}
 />
 
-{#if store.toast}
-  <div class="toast-banner" data-tone={store.toast.tone} role="status" aria-live="polite">
-    <Icon
-      name={store.toast.tone === 'error'
-        ? 'circle-x'
-        : store.toast.tone === 'warning'
-          ? 'triangle-alert'
-          : 'info'}
-      size={14}
-    />
-    <span>{store.toast.text}</span>
-    <button
-      type="button"
-      class="icon-btn toast-close"
-      onclick={() => store.dismissToast()}
-      aria-label="Dismiss notification"
-    >
-      <Icon name="x" size={13} />
-    </button>
+{#if store.undoDismiss || store.toast}
+  <div class="toast-stack">
+    {#if store.toast}
+      <div class="toast-banner" data-tone={store.toast.tone} role="status" aria-live="polite">
+        <Icon
+          name={store.toast.tone === 'error'
+            ? 'circle-x'
+            : store.toast.tone === 'warning'
+              ? 'triangle-alert'
+              : 'info'}
+          size={14}
+        />
+        <span>{store.toast.text}</span>
+        <button
+          type="button"
+          class="icon-btn toast-close"
+          onclick={() => store.dismissToast()}
+          aria-label="Dismiss notification"
+        >
+          <Icon name="x" size={13} />
+        </button>
+      </div>
+    {/if}
+    {#if store.undoDismiss}
+      <div class="toast-banner undo-banner" data-tone="info" role="status" aria-live="polite">
+        <Icon name="layout-dashboard" size={14} />
+        <span>Dismissed “{store.undoDismiss.title}”</span>
+        <button
+          type="button"
+          class="undo-action-btn"
+          onclick={() => void store.restoreDismissedSurface()}
+        >
+          Undo
+        </button>
+        <button
+          type="button"
+          class="icon-btn toast-close"
+          onclick={() => {
+            store.undoDismiss = null;
+          }}
+          aria-label="Dismiss undo prompt"
+        >
+          <Icon name="x" size={13} />
+        </button>
+      </div>
+    {/if}
   </div>
 {/if}
 
@@ -1104,11 +1333,20 @@
     background: var(--wash-hover);
   }
 
-  .toast-banner {
+  .toast-stack {
     position: fixed;
     inset-inline-end: max(var(--sp-4), env(safe-area-inset-right, 0px));
     inset-block-end: max(var(--sp-4), env(safe-area-inset-bottom, 0px));
     z-index: 40;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: var(--sp-2);
+    pointer-events: none;
+  }
+
+  .toast-banner {
+    pointer-events: auto;
     display: inline-flex;
     align-items: center;
     gap: var(--sp-2);
@@ -1183,5 +1421,117 @@
     block-size: 1px;
     background: var(--border-faint);
     margin-block: 2px;
+  }
+
+  .timeline-row-anchor {
+    display: block;
+    min-inline-size: 0;
+  }
+
+  .promoted-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    max-inline-size: 100%;
+    padding: 0.35rem 0.7rem;
+    border-radius: var(--r-full);
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    font-size: var(--text-xs);
+    cursor: pointer;
+    transition: border-color var(--dur-1), background var(--dur-1);
+  }
+
+  .promoted-pill:hover:not(.retired) {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+  }
+
+  .promoted-pill.retired {
+    cursor: default;
+    color: var(--text-muted);
+    border-style: dashed;
+    background: transparent;
+  }
+
+  .promoted-pill-title {
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .promoted-pill-sep {
+    opacity: 0.5;
+  }
+
+  .promoted-pill-meta {
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .earlier-cards-group {
+    border: 1px solid var(--border-faint);
+    border-radius: var(--r-md);
+    background: var(--surface);
+    overflow: clip;
+  }
+
+  .earlier-cards-summary {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 0.5rem 0.75rem;
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+
+  .earlier-cards-body {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
+    padding: var(--sp-3);
+    border-block-start: 1px solid var(--border-faint);
+  }
+
+  .surface-action-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.25rem 0.65rem;
+    border-radius: var(--r-full);
+    background: var(--wash-hover, var(--surface));
+    border: 1px solid var(--border-faint);
+    color: var(--text-muted);
+    font-size: var(--text-xs);
+    align-self: flex-end;
+  }
+
+  .surface-action-title {
+    font-weight: 500;
+    color: var(--text);
+  }
+
+  .surface-action-mode {
+    font-family: var(--font-mono);
+    font-size: var(--text-2xs);
+    padding: 0.05rem 0.35rem;
+    border-radius: var(--r-full);
+    background: var(--accent-surface);
+    color: var(--accent-text);
+  }
+
+  .undo-action-btn {
+    padding: 0.2rem 0.55rem;
+    border-radius: var(--r-sm);
+    border: 1px solid var(--accent-border, var(--accent));
+    background: var(--accent-surface, transparent);
+    color: var(--accent-text, var(--accent));
+    font-size: var(--text-xs);
+    font-weight: 600;
+    cursor: pointer;
   }
 </style>

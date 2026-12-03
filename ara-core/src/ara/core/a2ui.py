@@ -8,15 +8,19 @@ Pydantic AI `CapabilityEvent`s whose `to_agui_event()` maps onto AG-UI 1.0
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, SerializeAsAny
 from pydantic_ai import ModelRetry, RunContext
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import CapabilityEvent
+from pydantic_ai.messages import CapabilityEvent, InstructionPart
 from pydantic_ai.toolsets import FunctionToolset
+
+if TYPE_CHECKING:
+    from ara.core.canvas import CanvasCommit, TileSize, TranscriptAnchor
 
 STATUS_ACTIVITY_TYPE = "ara.status"
 STATUS_MESSAGE_ID = "ara-status"
@@ -56,6 +60,7 @@ class A2UIComponent(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     type: str
+    id: str | None = None
 
 
 # NOTE: `dict[str, Any]` MUST come BEFORE `SerializeAsAny[A2UIComponent]` so raw custom
@@ -396,6 +401,310 @@ class A2UICapability(AbstractCapability[Any]):
 
     def get_instructions(self) -> str | None:
         return _A2UI_INSTRUCTIONS if self.include_instructions else None
+
+    def get_toolset(self) -> FunctionToolset[Any]:
+        return self._toolset
+
+
+# ── Dynamic Canvas Capability (Per-Run) ──────────────────────────────────────
+
+_OUTER_TOOL_CALL_ID_VAR: ContextVar[str | None] = ContextVar("ara_outer_tool_call_id", default=None)
+_OUTER_CALL_ORDINAL_VAR: ContextVar[list[int] | None] = ContextVar("ara_outer_call_ordinal", default=None)
+
+
+def _build_canvas_instructions() -> str:
+    specs: list[str] = []
+    for cls in _BUILTIN_COMPONENT_TYPES:
+        type_field = cls.model_fields["type"]
+        kind = str(type_field.default)
+        fields: list[str] = []
+        for fname, finfo in cls.model_fields.items():
+            if fname == "type":
+                continue
+            wire_name = finfo.serialization_alias or fname
+            req = "" if finfo.is_required() else "?"
+            fields.append(f"{wire_name}{req}")
+        specs.append(f"`{kind}`({', '.join(fields)})")
+    return (
+        "You have Dynamic Canvas & A2UI tools (`render_surface`, `update_surface`, "
+        "`promote_surface`, `arrange_canvas`, `remove_surface`, `read_canvas`) to show "
+        "interactive UI in two places:\n"
+        "- `target=\"inline\"`: throwaway cards anchored in the chat log. Once rendered, "
+        "inline cards are **frozen** (cannot be updated in place; you may only promote them "
+        "to Canvas or remove them).\n"
+        "- `target=\"canvas\"`: live workspace tiles beside chat that stay visible as chat "
+        "scrolls, can be updated in place via `update_surface`, and arranged via `arrange_canvas` "
+        "(sizes: `compact`, `normal`, `wide`). Moving from Canvas back to chat is not allowed.\n"
+        "Give components stable `id` values (or use the auto-assigned `c1`, `c2`, ... ids returned "
+        "by `render_surface`) so `update_surface` can update them cleanly. `surface_id` must NOT "
+        "contain `:` (reserved for read-only extension tiles). Available components: "
+        + ", ".join(specs)
+        + "."
+    )
+
+
+_CANVAS_INSTRUCTIONS = _build_canvas_instructions()
+
+
+@dataclass(kw_only=True)
+class CanvasCommitEvent(CapabilityEvent, namespace="ara_a2ui"):
+    """Emit an atomic server-committed `CUSTOM("ara.canvas.commit")` event on the AG-UI stream."""
+
+    commit: CanvasCommit
+    already_journaled: bool = False
+
+    def to_agui_event(self) -> Any:
+        from ag_ui.core import CustomEvent
+        from ara.core.canvas import CANVAS_COMMIT_EVENT_NAME
+
+        ev = CustomEvent(
+            name=CANVAS_COMMIT_EVENT_NAME,
+            value=self.commit.to_wire_value(),
+        )
+        if self.already_journaled:
+            object.__setattr__(ev, "_ara_already_journaled", True)
+        return ev
+
+
+class SurfaceToolResult(BaseModel):
+    """Typed return schema for `render_surface`, `update_surface`, `promote_surface`, `remove_surface`."""
+
+    ok: bool
+    code: str | None = None
+    message: str | None = None
+    hint: str | None = None
+    instance_id: str | None = None
+    surface_id: str | None = None
+    placement: str | None = None
+    content_rev: int | None = None
+    layout_rev: int | None = None
+    current_content_rev: int | None = None
+    current_layout_rev: int | None = None
+    valid_component_ids: list[str] = Field(default_factory=list)
+    active_tile_count: int | None = None
+    max_tiles: int | None = None
+    component_ids: list[str] = Field(default_factory=list)
+    already_on_canvas: bool | None = None
+
+
+class CanvasToolResult(BaseModel):
+    """Typed return schema for `arrange_canvas`."""
+
+    ok: bool
+    code: str | None = None
+    message: str | None = None
+    hint: str | None = None
+    layout_rev: int | None = None
+    current_layout_rev: int | None = None
+    order: list[str] = Field(default_factory=list)
+
+
+class CanvasReadResult(BaseModel):
+    """Typed return schema for `read_canvas`."""
+
+    ok: bool
+    code: str | None = None
+    message: str | None = None
+    canvas_rev: int = 0
+    layout_rev: int = 0
+    user_arranged: bool = False
+    total_canvas_tiles: int = 0
+    tiles: list[dict[str, Any]] = Field(default_factory=list)
+    recent_inline: list[dict[str, Any]] = Field(default_factory=list)
+    surface: dict[str, Any] | None = None
+
+
+@dataclass(kw_only=True)
+class CanvasCapability(AbstractCapability[Any]):
+    """Per-run Pydantic AI capability exposing Dynamic Canvas tools + dynamic manifest.
+
+    Instantiated per run so each thread gets isolated state, outer `run_code`
+    anchoring, and cache-friendly `InstructionPart(..., on_change="append")` manifests.
+    """
+
+    thread_id: str
+    on_render: Callable[..., Awaitable[tuple[SurfaceToolResult, CanvasCommit | None]]]
+    on_update: Callable[..., Awaitable[tuple[SurfaceToolResult, CanvasCommit | None]]]
+    on_promote: Callable[..., Awaitable[tuple[SurfaceToolResult, CanvasCommit | None]]]
+    on_arrange: Callable[..., Awaitable[tuple[CanvasToolResult, CanvasCommit | None]]]
+    on_remove: Callable[..., Awaitable[tuple[SurfaceToolResult, CanvasCommit | None]]]
+    on_read: Callable[..., Awaitable[CanvasReadResult]]
+    get_manifest: Callable[[], str]
+    get_turn_index: Callable[[], int]
+    id: str = "ara_a2ui"
+    include_instructions: bool = True
+    _toolset: FunctionToolset[Any] = field(init=False, repr=False)
+
+    def _current_anchor(self, ctx: RunContext[Any]) -> TranscriptAnchor:
+        from ara.core.canvas import TranscriptAnchor
+
+        outer_id = _OUTER_TOOL_CALL_ID_VAR.get()
+        ord_box = _OUTER_CALL_ORDINAL_VAR.get()
+        if outer_id is not None and ord_box is not None:
+            ordinal = ord_box[0]
+            ord_box[0] += 1
+            return TranscriptAnchor(
+                tool_call_id=outer_id,
+                ordinal=ordinal,
+                turn_index=self.get_turn_index(),
+            )
+        return TranscriptAnchor(
+            tool_call_id=ctx.tool_call_id,
+            ordinal=0,
+            turn_index=self.get_turn_index(),
+        )
+
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[Any],
+        *,
+        call: Any,
+        tool_def: Any,
+        args: Any,
+        handler: Any,
+    ) -> Any:
+        # Capture the outer top-level tool_call_id (especially `run_code`) so nested
+        # CodeMode calls anchor onto the persisted `ToolCallPart.tool_call_id`.
+        if _OUTER_TOOL_CALL_ID_VAR.get() is None and getattr(call, "tool_call_id", None):
+            t1 = _OUTER_TOOL_CALL_ID_VAR.set(call.tool_call_id)
+            t2 = _OUTER_CALL_ORDINAL_VAR.set([0])
+            try:
+                return await handler(args)
+            finally:
+                _OUTER_TOOL_CALL_ID_VAR.reset(t1)
+                _OUTER_CALL_ORDINAL_VAR.reset(t2)
+        return await handler(args)
+
+    def __post_init__(self) -> None:
+        toolset: FunctionToolset[Any] = FunctionToolset(id=self.id)
+
+        @toolset.tool
+        async def render_surface(
+            ctx: RunContext[Any],
+            surface_id: str,
+            target: Literal["inline", "canvas"],
+            title: str | None = None,
+            components: list[dict[str, Any]] | None = None,
+            size: Literal["compact", "normal", "wide"] = "normal",
+            after_id: str | None = None,
+            op_id: str | None = None,
+        ) -> SurfaceToolResult:
+            """Create a new A2UI surface either inline in chat (`inline`, frozen) or on Canvas (`canvas`, live)."""
+            anchor = self._current_anchor(ctx) if target == "inline" else None
+            res, commit = await self.on_render(
+                surface_id=surface_id,
+                target=target,
+                title=title,
+                components=components or [],
+                size=size,
+                after_id=after_id,
+                anchor=anchor,
+                op_id=op_id,
+            )
+            if commit is not None:
+                await ctx.emit(CanvasCommitEvent(commit=commit, already_journaled=True))
+            return res
+
+        @toolset.tool
+        async def update_surface(
+            ctx: RunContext[Any],
+            surface_id: str,
+            expected_content_rev: int,
+            title: str | None = None,
+            components: list[dict[str, Any]] | None = None,
+            set_components: dict[str, dict[str, Any]] | None = None,
+            remove_component_ids: list[str] | None = None,
+        ) -> SurfaceToolResult:
+            """Update an existing live Canvas tile in place (rejected for frozen inline cards)."""
+            res, commit = await self.on_update(
+                surface_id=surface_id,
+                expected_content_rev=expected_content_rev,
+                title=title,
+                components=components,
+                set_components=set_components,
+                remove_component_ids=remove_component_ids,
+            )
+            if commit is not None:
+                await ctx.emit(CanvasCommitEvent(commit=commit, already_journaled=True))
+            return res
+
+        @toolset.tool
+        async def promote_surface(
+            ctx: RunContext[Any],
+            surface_id: str,
+            size: Literal["compact", "normal", "wide"] | None = None,
+            after_id: str | None = None,
+            before_id: str | None = None,
+        ) -> SurfaceToolResult:
+            """Move an inline chat card onto the live Canvas (one-way; leaves a link pill in chat)."""
+            res, commit = await self.on_promote(
+                surface_id=surface_id,
+                size=size,
+                after_id=after_id,
+                before_id=before_id,
+            )
+            if commit is not None:
+                await ctx.emit(CanvasCommitEvent(commit=commit, already_journaled=True))
+            return res
+
+        @toolset.tool
+        async def arrange_canvas(
+            ctx: RunContext[Any],
+            expected_layout_rev: int,
+            order: list[str] | None = None,
+            sizes: dict[str, Literal["compact", "normal", "wide"]] | None = None,
+        ) -> CanvasToolResult:
+            """Reorder and/or resize active Canvas tiles atomically."""
+            res, commit = await self.on_arrange(
+                expected_layout_rev=expected_layout_rev,
+                order=order,
+                sizes=sizes,
+            )
+            if commit is not None:
+                await ctx.emit(CanvasCommitEvent(commit=commit, already_journaled=True))
+            return res
+
+        @toolset.tool
+        async def remove_surface(
+            ctx: RunContext[Any],
+            surface_id: str,
+        ) -> SurfaceToolResult:
+            """Permanently remove an inline or Canvas surface you created."""
+            res, commit = await self.on_remove(surface_id=surface_id)
+            if commit is not None:
+                await ctx.emit(CanvasCommitEvent(commit=commit, already_journaled=True))
+            return res
+
+        @toolset.tool(metadata={"read_only": True})
+        async def read_canvas(
+            ctx: RunContext[Any],
+            surface_id: str | None = None,
+            offset: int = 0,
+            limit: int = 20,
+        ) -> CanvasReadResult:
+            """Inspect the Canvas inventory or full component details of one surface (read-only)."""
+            return await self.on_read(surface_id=surface_id, offset=offset, limit=limit)
+
+        self._toolset = toolset
+
+    def _dynamic_manifest(self) -> InstructionPart | None:
+        manifest = self.get_manifest()
+        if not manifest:
+            return None
+        return InstructionPart(
+            manifest,
+            dynamic=True,
+            on_change="append",
+            name="ara_canvas_manifest",
+        )
+
+    def get_instructions(self) -> Any:
+        if not self.include_instructions:
+            return None
+        return [
+            InstructionPart(_CANVAS_INSTRUCTIONS, dynamic=False, name="ara_a2ui_static"),
+            self._dynamic_manifest,
+        ]
 
     def get_toolset(self) -> FunctionToolset[Any]:
         return self._toolset

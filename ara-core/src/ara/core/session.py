@@ -48,6 +48,7 @@ from ag_ui.core import (
     UserMessage,
 )
 from pydantic import BaseModel, Field
+from pydantic_core import to_json
 from pydantic_ai import Agent, CancellationToken, DeferredToolRequests, DeferredToolResults, RunContext, ToolDenied
 from pydantic_ai.capabilities import HandleDeferredToolCalls, Hooks
 from pydantic_ai.exceptions import RunCancelled
@@ -79,12 +80,30 @@ from ara.providers import (
 from ara.core.a2ui import (
     STATUS_ACTIVITY_TYPE,
     STATUS_MESSAGE_ID,
-    A2UICapability,
     ActionEvent,
+    CanvasCapability,
+    CanvasReadResult,
+    CanvasToolResult,
     ComponentLike,
     StatusChip,
+    SurfaceToolResult,
+    dump_component,
     dump_components,
     ui,
+)
+from ara.core.canvas import (
+    CANVAS_COMMIT_EVENT_NAME,
+    SURFACE_ACTION_EVENT_NAME,
+    A2UIPayload,
+    CanvasCommit,
+    CanvasError,
+    ExtensionBinding,
+    RevealHint,
+    SurfaceRecord,
+    ThreadSurfaceState,
+    TileSize,
+    TranscriptAnchor,
+    collect_component_ids,
 )
 from ara.core.plugins import (
     CommandSpec,
@@ -506,11 +525,30 @@ class _RuntimeHost:
         target_tid = thread_id if thread_id is not None else self.thread_id
         if target_tid is not None:
             self._runtime._record_journal_event(target_tid, event)
+        # Keep side-stream events (`_ACTIVE_STREAM_VAR`) unsequenced so an out-of-band
+        # command/action HTTP response never advances `ThreadStore.lastAppliedSeq` past
+        # in-flight journal SSE events. (`ara.canvas.commit` dedupes by `canvasRev`,
+        # and `ara.notice` dedupes by `id`.)
         stream = _ACTIVE_STREAM_VAR.get()
         if stream is not None and (stream[0] is None or target_tid == stream[0]):
             stream[1].put_nowait(event)
             return
         self._runtime.publish_event(event, thread_id=target_tid)
+
+    def _resolve_surface_thread_id(self, thread_id: str | None) -> str:
+        target_tid = thread_id if thread_id is not None else self.thread_id
+        if target_tid is None:
+            target_tid = self._runtime._thread_id
+        return target_tid
+
+    def _extension_binding(self) -> ExtensionBinding:
+        return ExtensionBinding(
+            extension_name=self._loaded.name,
+            runtime_id=self._runtime._runtime_id,
+            ext_instance_uid=self._loaded.instance_uid,
+            generation_id=self._generation_id,
+            declared_actions=sorted(self._loaded.extension._actions.keys()),
+        )
 
     async def surface(
         self,
@@ -519,28 +557,59 @@ class _RuntimeHost:
         title: str | None = None,
         components: Sequence[ComponentLike] | None = None,
         data: dict[str, Any] | None = None,
+        target: Literal["inline", "canvas"] = "inline",
+        size: TileSize = "normal",
         replace: bool = True,
+        reveal_hint: RevealHint | None = None,
         thread_id: str | None = None,
     ) -> str:
         surface_id = self._namespaced_surface_id(local_id)
-        content: dict[str, Any] = {}
-        if title is not None:
-            content["title"] = title
-        if components is not None:
-            content["components"] = dump_components(components)
-        if data is not None:
-            content["data"] = data
-        self._runtime._register_issued_surface(surface_id, self._loaded.name, self._generation_id)
-        self._emit_scoped(
-            ActivitySnapshotEvent(
-                message_id=surface_id,
-                activity_type="a2ui",
-                content=content,
-                replace=replace,
-            ),
-            thread_id=thread_id,
+        target_tid = self._resolve_surface_thread_id(thread_id)
+        dumped = dump_components(components)
+        binding = self._extension_binding()
+        await self._runtime._commit_extension_render(
+            thread_id=target_tid,
+            surface_id=surface_id,
+            target=target,
+            title=title,
+            components=dumped,
+            data=data,
+            size=size,
+            replace=replace,
+            reveal_hint=reveal_hint,
+            binding=binding,
         )
         return surface_id
+
+    async def update_surface(
+        self,
+        local_id: str,
+        *,
+        title: str | None = None,
+        components: Sequence[ComponentLike] | None = None,
+        set_components: dict[str, ComponentLike] | None = None,
+        remove_component_ids: Sequence[str] | None = None,
+        thread_id: str | None = None,
+    ) -> None:
+        surface_id = self._namespaced_surface_id(local_id)
+        target_tid = self._resolve_surface_thread_id(thread_id)
+        dumped_components = dump_components(components) if components is not None else None
+        dumped_set = (
+            {cid: dump_component(comp) for cid, comp in set_components.items()}
+            if set_components is not None
+            else None
+        )
+        binding = self._extension_binding()
+        await self._runtime._commit_extension_update(
+            thread_id=target_tid,
+            surface_id=surface_id,
+            extension_name=self._loaded.name,
+            title=title,
+            components=dumped_components,
+            set_components=dumped_set,
+            remove_component_ids=remove_component_ids,
+            binding=binding,
+        )
 
     async def patch_surface(
         self,
@@ -550,13 +619,28 @@ class _RuntimeHost:
         thread_id: str | None = None,
     ) -> None:
         surface_id = self._namespaced_surface_id(local_id)
-        self._emit_scoped(
-            ActivityDeltaEvent(
-                message_id=surface_id,
-                activity_type="a2ui",
-                patch=patch,  # type: ignore[arg-type]
-            ),
-            thread_id=thread_id,
+        target_tid = self._resolve_surface_thread_id(thread_id)
+        binding = self._extension_binding()
+        await self._runtime._commit_extension_update(
+            thread_id=target_tid,
+            surface_id=surface_id,
+            extension_name=self._loaded.name,
+            patch=patch,
+            binding=binding,
+        )
+
+    async def remove_surface(
+        self,
+        local_id: str,
+        *,
+        thread_id: str | None = None,
+    ) -> None:
+        surface_id = self._namespaced_surface_id(local_id)
+        target_tid = self._resolve_surface_thread_id(thread_id)
+        await self._runtime._commit_extension_remove(
+            thread_id=target_tid,
+            surface_id=surface_id,
+            extension_name=self._loaded.name,
         )
 
     async def notify(
@@ -712,10 +796,13 @@ class AraRuntime:
         self._start_lock = asyncio.Lock()
         self._started = False
         self._closed = False
+        self._runtime_id = uuid4().hex[:16]
         self._retired_generations: dict[int, PluginGeneration] = {}
         self._inflight_generations: dict[int, PluginGeneration] = {}
         self._inflight_lifecycle_tasks: set[asyncio.Task[Any]] = set()
-        self._issued_surfaces: dict[str, tuple[str, int]] = {}
+        self._thread_surfaces: dict[str, ThreadSurfaceState] = {}
+        self._surface_locks: dict[str, asyncio.Lock] = {}
+        self._deprecated_inline_replace_warned: set[str] = set()
         self._extension_help_cap: Any | None = (
             self._build_extension_help_capability()
             if (self._allow_extensions and self._enable_ask_user)
@@ -758,7 +845,6 @@ class AraRuntime:
         self._active_queues: dict[str, asyncio.Queue[BaseEvent | None]] = {}
         self._pending_ask_futures: dict[str, tuple[str | None, asyncio.Future[AskUserResponse]]] = {}
         self._permissions_cap = Permissions(mode=permission_mode) if enable_permissions else None
-        self._a2ui_cap = A2UICapability() if enable_a2ui else None
 
         # Per-thread canonical server-held history (prevents HTTP prompt-cache busting
         # by preserving provider-native items like encrypted reasoning, tool item IDs,
@@ -1099,9 +1185,6 @@ class AraRuntime:
                 return wt[0]
         return self.workspace_dir
 
-    def _register_issued_surface(self, surface_id: str, extension_name: str, generation_id: int) -> None:
-        self._issued_surfaces[surface_id] = (extension_name, generation_id)
-
     def _build_managed_builtins(self) -> list[Extension[Any]]:
         builtins: list[Extension[Any]] = [self._core_extension]
         if self._explicit_mcp_servers is not None:
@@ -1180,7 +1263,15 @@ class AraRuntime:
                 )
             components.append(ui.Row(children=buttons))
 
-            await host.surface("plugins", title="Core Extensions", components=components, replace=True)
+            await host.surface(
+                "plugins",
+                title="Core Extensions",
+                components=components,
+                target="canvas",
+                size="wide",
+                replace=True,
+                reveal_hint="user",
+            )
 
         @ext.command("/plugins", "Inspect and manage loaded extensions, prompts, and trust")
         async def _cmd_plugins(host: Host[Any], arg: str) -> None:
@@ -1272,8 +1363,10 @@ class AraRuntime:
             "`@ext.action('id')` `(host, event)`, `@ext.status` `(host)` -> `list[StatusChip]`, "
             "`@ext.lifespan` `(host)` async generator.\n"
             "- Inside tools use `host = ext.host(ctx)`. Host provides `project_dir`, `workspace_dir`, "
-            "`thread_id`, `config`, `state`, `surface(local_id, title=..., components=[ui.Text(...), ui.Button(...)])`, "
-            "`patch_surface(...)`, `notify(...)`, `refresh_status()`, `ask_user(...)`, `send_prompt(...)`, `request_reload()`.\n"
+            "`thread_id`, `config`, `state`, `surface(local_id, title=..., components=[ui.Text(...), ui.Button(...)], "
+            "target='inline'|'canvas', size='compact'|'normal'|'wide', reveal_hint=...)`, "
+            "`update_surface(...)`, `patch_surface(...)`, `remove_surface(...)`, `notify(...)`, "
+            "`refresh_status()`, `ask_user(...)`, `send_prompt(...)`, `request_reload()`.\n"
             "- Unified themes: `.ara/themes/<slug>.toml` (strict slug & hex colors; built-ins `ara`, `t3-slate`, `omarchy`, `paper` are reserved).\n"
             "- TUI customizations: `.ara/tui/*.{py,tcss}` (`A2UI_COMPONENTS`, `THEMES`, `CSS`, `KEYBINDINGS`, `setup(app)`).\n"
             "- Web customizations: `.ara/web/*.{css,js,mjs}` (`export function activate(api) { ... }` with `registerComponent`, `registerCommand`, `onEvent`, `runCommand`, `sendPrompt`, `toast`).\n"
@@ -1440,13 +1533,603 @@ class AraRuntime:
 
         self._spawn_bg_task(_retire())
 
-    def _register_issued_surface(
-        self, surface_id: str, plugin_name: str, generation_id: int
+    # ── Dynamic Canvas State, Persistence & Commits ──────────────────────────
+
+    def _surface_lock(self, thread_id: str) -> asyncio.Lock:
+        lock = self._surface_locks.get(thread_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._surface_locks[thread_id] = lock
+        return lock
+
+    def get_surface_state(self, thread_id: str, *, create_cache: bool = True) -> ThreadSurfaceState:
+        """Return cached (or lazily loaded) `ThreadSurfaceState` for `thread_id`."""
+        state = self._thread_surfaces.get(thread_id)
+        if state is not None:
+            return state
+        if self._session_store is not None:
+            loaded = self._session_store.load_surfaces(thread_id)
+            loaded = loaded.mark_foreign_extensions_stale(self._runtime_id)
+        else:
+            loaded = ThreadSurfaceState(thread_id=thread_id)
+        if create_cache or loaded.surfaces or loaded.canvas_rev > 0:
+            self._thread_surfaces[thread_id] = loaded
+        return loaded
+
+    def _persist_surfaces(self, state: ThreadSurfaceState) -> None:
+        if self._session_store is not None:
+            try:
+                self._session_store.save_surfaces(state)
+            except Exception:
+                logger.warning("Failed to persist surfaces sidecar for %s", state.thread_id, exc_info=True)
+
+    def _emit_canvas_commit(
+        self,
+        thread_id: str,
+        commit: CanvasCommit,
+        *,
+        via_active_stream: bool = True,
+        publish_live: bool = True,
+    ) -> CustomEvent:
+        ev = CustomEvent(name=CANVAS_COMMIT_EVENT_NAME, value=commit.to_wire_value())
+        self._record_journal_event(thread_id, ev)
+        if not publish_live:
+            return ev
+        stream = _ACTIVE_STREAM_VAR.get() if via_active_stream else None
+        if stream is not None and (stream[0] is None or thread_id == stream[0]):
+            # Side streams stay unsequenced so they never skip in-flight journal SSE events.
+            stream[1].put_nowait(ev)
+        else:
+            self.publish_event(ev, thread_id=thread_id)
+        return ev
+
+    def _is_active_extension_uid(self, ext_uid: str) -> bool:
+        return any(ext.instance_uid == ext_uid for ext in self.plugins.current.extensions)
+
+    async def _commit_extension_render(
+        self,
+        *,
+        thread_id: str,
+        surface_id: str,
+        target: Literal["inline", "canvas"],
+        title: str | None,
+        components: list[dict[str, Any]],
+        data: dict[str, Any] | None,
+        size: TileSize,
+        replace: bool,
+        reveal_hint: RevealHint | None,
+        binding: ExtensionBinding,
+    ) -> SurfaceRecord:
+        if not self._is_active_extension_uid(binding.ext_instance_uid):
+            raise CanvasError(
+                "retired_extension",
+                f"Retired extension instance {binding.extension_name!r} cannot modify surfaces.",
+            )
+        async with self._surface_lock(thread_id):
+            if not self._is_active_extension_uid(binding.ext_instance_uid):
+                raise CanvasError(
+                    "retired_extension",
+                    f"Retired extension instance {binding.extension_name!r} cannot modify surfaces.",
+                )
+            state = self.get_surface_state(thread_id)
+            anchor: TranscriptAnchor | None = None
+            if target == "inline":
+                turn_idx = len(list_user_turns(self._get_canonical_history(thread_id) or ()))
+                anchor = TranscriptAnchor(turn_index=turn_idx)
+            # Re-stamp generation_id from current generation to stay linearized with reloads.
+            live_binding = binding.model_copy(update={"generation_id": self.plugins.current.generation_id})
+            next_state, commit, rec, auto_promoted = state.render_surface(
+                surface_id=surface_id,
+                target=target,
+                owner_kind="extension",
+                actor="extension",
+                title=title,
+                components=components,
+                data=data,
+                size=size,
+                anchor=anchor,
+                extension_binding=live_binding,
+                replace=replace,
+                reveal_hint=reveal_hint,
+            )
+            self._thread_surfaces[thread_id] = next_state
+            if auto_promoted and surface_id not in self._deprecated_inline_replace_warned:
+                self._deprecated_inline_replace_warned.add(surface_id)
+                logger.warning(
+                    "Extension surface %r called replace=True on an inline card; "
+                    "auto-promoted to Canvas. Pass target='canvas' explicitly.",
+                    surface_id,
+                )
+            if commit is not None:
+                await asyncio.to_thread(self._persist_surfaces, next_state)
+                self._emit_canvas_commit(thread_id, commit)
+            return rec
+
+    async def _commit_extension_update(
+        self,
+        *,
+        thread_id: str,
+        surface_id: str,
+        extension_name: str,
+        title: str | None = None,
+        components: list[dict[str, Any]] | None = None,
+        set_components: dict[str, dict[str, Any]] | None = None,
+        remove_component_ids: Sequence[str] | None = None,
+        patch: Sequence[dict[str, Any]] | None = None,
+        binding: ExtensionBinding | None = None,
+    ) -> SurfaceRecord:
+        if binding is not None and not self._is_active_extension_uid(binding.ext_instance_uid):
+            raise CanvasError(
+                "retired_extension",
+                f"Retired extension instance {extension_name!r} cannot update surfaces.",
+            )
+        async with self._surface_lock(thread_id):
+            if binding is not None and not self._is_active_extension_uid(binding.ext_instance_uid):
+                raise CanvasError(
+                    "retired_extension",
+                    f"Retired extension instance {extension_name!r} cannot update surfaces.",
+                )
+            state = self.get_surface_state(thread_id)
+            cur = state.get_active(surface_id)
+            # Backwards-compat bridge for legacy third-party plugins patching an inline surface:
+            # auto-promote to Canvas before applying patch/update instead of breaking them.
+            if cur is not None and cur.placement == "inline":
+                state, prom_commit, _rec, _already = state.promote_surface(
+                    surface_ref=surface_id,
+                    actor="extension",
+                    extension_name=extension_name,
+                    reveal_hint="auto",
+                )
+                if prom_commit is not None:
+                    self._thread_surfaces[thread_id] = state
+                    self._emit_canvas_commit(thread_id, prom_commit)
+                if surface_id not in self._deprecated_inline_replace_warned:
+                    self._deprecated_inline_replace_warned.add(surface_id)
+                    logger.warning(
+                        "Extension surface %r patched an inline card; auto-promoted to Canvas. "
+                        "Pass target='canvas' on host.surface() explicitly.",
+                        surface_id,
+                    )
+            live_binding = (
+                binding.model_copy(update={"generation_id": self.plugins.current.generation_id})
+                if binding is not None
+                else None
+            )
+            next_state, commit, rec = state.update_surface(
+                surface_ref=surface_id,
+                actor="extension",
+                extension_name=extension_name,
+                title=title,
+                components=components,
+                set_components=set_components,
+                remove_component_ids=remove_component_ids,
+                patch=patch,
+                extension_binding=live_binding,
+            )
+            self._thread_surfaces[thread_id] = next_state
+            await asyncio.to_thread(self._persist_surfaces, next_state)
+            self._emit_canvas_commit(thread_id, commit)
+            return rec
+
+    async def _commit_extension_remove(
+        self,
+        *,
+        thread_id: str,
+        surface_id: str,
+        extension_name: str,
     ) -> None:
-        self._issued_surfaces[surface_id] = (plugin_name, generation_id)
-        if len(self._issued_surfaces) > 1024:
-            oldest = next(iter(self._issued_surfaces))
-            self._issued_surfaces.pop(oldest, None)
+        async with self._surface_lock(thread_id):
+            state = self.get_surface_state(thread_id)
+            next_state, commit, _rec, _undo = state.remove_surface(
+                surface_ref=surface_id,
+                actor="extension",
+                extension_name=extension_name,
+            )
+            self._thread_surfaces[thread_id] = next_state
+            if commit is not None:
+                await asyncio.to_thread(self._persist_surfaces, next_state)
+                self._emit_canvas_commit(thread_id, commit)
+
+    async def _reconcile_surfaces_after_reload(self) -> None:
+        """Linearized per-thread reconciliation against the live `plugins.current` generation."""
+        for tid in list(self._thread_surfaces):
+            async with self._surface_lock(tid):
+                if self._closed:
+                    return
+                state = self._thread_surfaces.get(tid)
+                if state is None:
+                    continue
+                cur_gen = self.plugins.current
+                active_ext_uids = {ext.instance_uid for ext in cur_gen.extensions}
+                next_state, commit = state.reconcile_reload(
+                    active_ext_uids=active_ext_uids,
+                    new_generation_id=cur_gen.generation_id,
+                )
+                if next_state is not state:
+                    self._thread_surfaces[tid] = next_state
+                    await asyncio.to_thread(self._persist_surfaces, next_state)
+                if commit is not None:
+                    self._emit_canvas_commit(tid, commit, via_active_stream=False)
+
+    async def user_promote_surface(
+        self,
+        thread_id: str,
+        instance_id: str,
+        *,
+        expected_layout_rev: int | None = None,
+        size: TileSize | None = None,
+    ) -> tuple[CanvasCommit | None, SurfaceRecord]:
+        async with self._surface_lock(thread_id):
+            state = self.get_surface_state(thread_id)
+            if expected_layout_rev is not None and state.layout.layout_rev != expected_layout_rev:
+                raise CanvasError(
+                    "stale_revision",
+                    f"Canvas layout_rev is {state.layout.layout_rev}, expected {expected_layout_rev}.",
+                    details={"current_layout_rev": state.layout.layout_rev},
+                )
+            next_state, commit, rec, _already = state.promote_surface(
+                surface_ref=instance_id,
+                actor="user",
+                size=size,
+                reveal_hint="user",
+            )
+            self._thread_surfaces[thread_id] = next_state
+            if commit is not None:
+                await asyncio.to_thread(self._persist_surfaces, next_state)
+                self._emit_canvas_commit(thread_id, commit, via_active_stream=False)
+            return commit, rec
+
+    async def user_arrange_canvas(
+        self,
+        thread_id: str,
+        *,
+        expected_layout_rev: int | None = None,
+        order: Sequence[str] | None = None,
+        sizes: dict[str, TileSize] | None = None,
+    ) -> CanvasCommit:
+        async with self._surface_lock(thread_id):
+            state = self.get_surface_state(thread_id)
+            next_state, commit = state.arrange_canvas(
+                actor="user",
+                expected_layout_rev=expected_layout_rev,
+                order=order,
+                sizes=sizes,
+            )
+            self._thread_surfaces[thread_id] = next_state
+            await asyncio.to_thread(self._persist_surfaces, next_state)
+            self._emit_canvas_commit(thread_id, commit, via_active_stream=False)
+            return commit
+
+    async def user_reset_layout(self, thread_id: str) -> CanvasCommit:
+        async with self._surface_lock(thread_id):
+            state = self.get_surface_state(thread_id)
+            next_state, commit = state.reset_layout(actor="user")
+            self._thread_surfaces[thread_id] = next_state
+            await asyncio.to_thread(self._persist_surfaces, next_state)
+            self._emit_canvas_commit(thread_id, commit, via_active_stream=False)
+            return commit
+
+    async def user_dismiss_surface(
+        self,
+        thread_id: str,
+        instance_id: str,
+    ) -> tuple[CanvasCommit | None, str | None]:
+        async with self._surface_lock(thread_id):
+            state = self.get_surface_state(thread_id)
+            next_state, commit, _rec, undo_token = state.remove_surface(
+                surface_ref=instance_id,
+                actor="user",
+            )
+            self._thread_surfaces[thread_id] = next_state
+            if commit is not None:
+                await asyncio.to_thread(self._persist_surfaces, next_state)
+                self._emit_canvas_commit(thread_id, commit, via_active_stream=False)
+            return commit, undo_token
+
+    async def user_restore_surface(
+        self,
+        thread_id: str,
+        instance_id: str,
+        undo_token: str,
+    ) -> tuple[CanvasCommit, SurfaceRecord]:
+        async with self._surface_lock(thread_id):
+            state = self.get_surface_state(thread_id)
+            next_state, commit, rec = state.restore_surface(
+                instance_id=instance_id,
+                undo_token=undo_token,
+            )
+            self._thread_surfaces[thread_id] = next_state
+            await asyncio.to_thread(self._persist_surfaces, next_state)
+            self._emit_canvas_commit(thread_id, commit, via_active_stream=False)
+            return commit, rec
+
+    def _build_canvas_capability(self, thread_id: str) -> CanvasCapability:
+        async def _on_render(
+            *,
+            surface_id: str,
+            target: Literal["inline", "canvas"],
+            title: str | None,
+            components: list[dict[str, Any]],
+            size: TileSize,
+            after_id: str | None,
+            anchor: TranscriptAnchor | None,
+            op_id: str | None,
+        ) -> tuple[SurfaceToolResult, CanvasCommit | None]:
+            async with self._surface_lock(thread_id):
+                state = self.get_surface_state(thread_id)
+                try:
+                    next_state, commit, rec, _ = state.render_surface(
+                        surface_id=surface_id,
+                        target=target,
+                        owner_kind="model",
+                        actor="model",
+                        title=title,
+                        components=components,
+                        size=size,
+                        after_id=after_id,
+                        anchor=anchor,
+                        op_id=op_id,
+                    )
+                except CanvasError as exc:
+                    return SurfaceToolResult(**exc.to_dict()), None
+                self._thread_surfaces[thread_id] = next_state
+                if commit is not None:
+                    await asyncio.to_thread(self._persist_surfaces, next_state)
+                    self._emit_canvas_commit(
+                        thread_id, commit, via_active_stream=False, publish_live=False
+                    )
+                comp_ids = (
+                    collect_component_ids(rec.payload.components)
+                    if isinstance(rec.payload, A2UIPayload)
+                    else []
+                )
+                return (
+                    SurfaceToolResult(
+                        ok=True,
+                        instance_id=rec.instance_id,
+                        surface_id=rec.surface_id,
+                        placement=rec.placement,
+                        content_rev=rec.content_rev,
+                        layout_rev=next_state.layout.layout_rev,
+                        component_ids=comp_ids,
+                    ),
+                    commit,
+                )
+
+        async def _on_update(
+            *,
+            surface_id: str,
+            expected_content_rev: int,
+            title: str | None,
+            components: list[dict[str, Any]] | None,
+            set_components: dict[str, dict[str, Any]] | None,
+            remove_component_ids: list[str] | None,
+        ) -> tuple[SurfaceToolResult, CanvasCommit | None]:
+            async with self._surface_lock(thread_id):
+                state = self.get_surface_state(thread_id)
+                try:
+                    next_state, commit, rec = state.update_surface(
+                        surface_ref=surface_id,
+                        actor="model",
+                        expected_content_rev=expected_content_rev,
+                        title=title,
+                        components=components,
+                        set_components=set_components,
+                        remove_component_ids=remove_component_ids,
+                    )
+                except CanvasError as exc:
+                    return SurfaceToolResult(**exc.to_dict()), None
+                self._thread_surfaces[thread_id] = next_state
+                await asyncio.to_thread(self._persist_surfaces, next_state)
+                self._emit_canvas_commit(
+                    thread_id, commit, via_active_stream=False, publish_live=False
+                )
+                comp_ids = (
+                    collect_component_ids(rec.payload.components)
+                    if isinstance(rec.payload, A2UIPayload)
+                    else []
+                )
+                return (
+                    SurfaceToolResult(
+                        ok=True,
+                        instance_id=rec.instance_id,
+                        surface_id=rec.surface_id,
+                        placement=rec.placement,
+                        content_rev=rec.content_rev,
+                        layout_rev=next_state.layout.layout_rev,
+                        component_ids=comp_ids,
+                    ),
+                    commit,
+                )
+
+        async def _on_promote(
+            *,
+            surface_id: str,
+            size: TileSize | None,
+            after_id: str | None,
+            before_id: str | None,
+        ) -> tuple[SurfaceToolResult, CanvasCommit | None]:
+            async with self._surface_lock(thread_id):
+                state = self.get_surface_state(thread_id)
+                try:
+                    next_state, commit, rec, already = state.promote_surface(
+                        surface_ref=surface_id,
+                        actor="model",
+                        size=size,
+                        after_id=after_id,
+                        before_id=before_id,
+                    )
+                except CanvasError as exc:
+                    return SurfaceToolResult(**exc.to_dict()), None
+                self._thread_surfaces[thread_id] = next_state
+                if commit is not None:
+                    await asyncio.to_thread(self._persist_surfaces, next_state)
+                    self._emit_canvas_commit(
+                        thread_id, commit, via_active_stream=False, publish_live=False
+                    )
+                comp_ids = (
+                    collect_component_ids(rec.payload.components)
+                    if isinstance(rec.payload, A2UIPayload)
+                    else []
+                )
+                return (
+                    SurfaceToolResult(
+                        ok=True,
+                        instance_id=rec.instance_id,
+                        surface_id=rec.surface_id,
+                        placement=rec.placement,
+                        content_rev=rec.content_rev,
+                        layout_rev=next_state.layout.layout_rev,
+                        component_ids=comp_ids,
+                        already_on_canvas=already,
+                    ),
+                    commit,
+                )
+
+        async def _on_arrange(
+            *,
+            expected_layout_rev: int,
+            order: list[str] | None,
+            sizes: dict[str, TileSize] | None,
+        ) -> tuple[CanvasToolResult, CanvasCommit | None]:
+            async with self._surface_lock(thread_id):
+                state = self.get_surface_state(thread_id)
+                try:
+                    next_state, commit = state.arrange_canvas(
+                        actor="model",
+                        expected_layout_rev=expected_layout_rev,
+                        order=order,
+                        sizes=sizes,
+                    )
+                except CanvasError as exc:
+                    return CanvasToolResult(**exc.to_dict()), None
+                self._thread_surfaces[thread_id] = next_state
+                await asyncio.to_thread(self._persist_surfaces, next_state)
+                self._emit_canvas_commit(
+                    thread_id, commit, via_active_stream=False, publish_live=False
+                )
+                return (
+                    CanvasToolResult(
+                        ok=True,
+                        layout_rev=next_state.layout.layout_rev,
+                        order=[
+                            next_state.surfaces[iid].surface_id
+                            for iid in next_state.layout.order
+                            if iid in next_state.surfaces
+                        ],
+                    ),
+                    commit,
+                )
+
+        async def _on_remove(*, surface_id: str) -> tuple[SurfaceToolResult, CanvasCommit | None]:
+            async with self._surface_lock(thread_id):
+                state = self.get_surface_state(thread_id)
+                try:
+                    next_state, commit, rec, _ = state.remove_surface(
+                        surface_ref=surface_id,
+                        actor="model",
+                    )
+                except CanvasError as exc:
+                    return SurfaceToolResult(**exc.to_dict()), None
+                self._thread_surfaces[thread_id] = next_state
+                if commit is not None:
+                    await asyncio.to_thread(self._persist_surfaces, next_state)
+                    self._emit_canvas_commit(
+                        thread_id, commit, via_active_stream=False, publish_live=False
+                    )
+                return (
+                    SurfaceToolResult(
+                        ok=True,
+                        instance_id=rec.instance_id if rec else None,
+                        surface_id=rec.surface_id if rec else surface_id,
+                        placement="removed",
+                        layout_rev=next_state.layout.layout_rev,
+                    ),
+                    commit,
+                )
+
+        async def _on_read(
+            *,
+            surface_id: str | None,
+            offset: int,
+            limit: int,
+        ) -> CanvasReadResult:
+            state = self.get_surface_state(thread_id)
+            if surface_id is not None:
+                rec = state.get_active(surface_id)
+                if rec is None:
+                    return CanvasReadResult(
+                        ok=False,
+                        code="not_found",
+                        message=f"Surface {surface_id!r} not found.",
+                        canvas_rev=state.canvas_rev,
+                        layout_rev=state.layout.layout_rev,
+                        user_arranged=state.layout.user_arranged,
+                    )
+                return CanvasReadResult(
+                    ok=True,
+                    canvas_rev=state.canvas_rev,
+                    layout_rev=state.layout.layout_rev,
+                    user_arranged=state.layout.user_arranged,
+                    total_canvas_tiles=len(state.layout.order),
+                    surface=rec.model_dump(mode="json", exclude_none=True),
+                )
+            canvas_recs = state.active_canvas_records()
+            capped_limit = max(1, min(limit, 50))
+            page = canvas_recs[max(0, offset) : max(0, offset) + capped_limit]
+            tiles = [
+                {
+                    "instance_id": r.instance_id,
+                    "surface_id": r.surface_id,
+                    "owner_kind": r.owner_kind,
+                    "title": r.payload.title,
+                    "size": r.size,
+                    "content_rev": r.content_rev,
+                    "stale": r.stale,
+                    "component_ids": (
+                        collect_component_ids(r.payload.components)
+                        if isinstance(r.payload, A2UIPayload)
+                        else []
+                    ),
+                }
+                for r in page
+            ]
+            recent_inline = [
+                {
+                    "instance_id": r.instance_id,
+                    "surface_id": r.surface_id,
+                    "owner_kind": r.owner_kind,
+                    "title": r.payload.title,
+                }
+                for r in state.active_inline_records()[-10:]
+            ]
+            return CanvasReadResult(
+                ok=True,
+                canvas_rev=state.canvas_rev,
+                layout_rev=state.layout.layout_rev,
+                user_arranged=state.layout.user_arranged,
+                total_canvas_tiles=len(canvas_recs),
+                tiles=tiles,
+                recent_inline=recent_inline,
+            )
+
+        def _get_manifest() -> str:
+            return self.get_surface_state(thread_id).format_agent_manifest()
+
+        def _get_turn_index() -> int:
+            return len(list_user_turns(self._get_canonical_history(thread_id) or ()))
+
+        return CanvasCapability(
+            thread_id=thread_id,
+            on_render=_on_render,
+            on_update=_on_update,
+            on_promote=_on_promote,
+            on_arrange=_on_arrange,
+            on_remove=_on_remove,
+            on_read=_on_read,
+            get_manifest=_get_manifest,
+            get_turn_index=_get_turn_index,
+        )
 
     async def start(self) -> None:
         """Start initial extension lifespans (idempotent; safe for server lifespan & TUI mount)."""
@@ -1543,19 +2226,13 @@ class AraRuntime:
                     self._started = True
                     active_gen = started_gen
                     committed = True
-                    # Prune surfaces issued by retired generations.
-                    stale_ids = [
-                        sid
-                        for sid, (_pname, gid) in self._issued_surfaces.items()
-                        if gid != active_gen.generation_id
-                    ]
-                    for sid in stale_ids:
-                        self._issued_surfaces.pop(sid, None)
                     if old_gen is not None:
                         self._schedule_generation_retire(old_gen)
 
             if cleanup_exts:
                 await self._stop_extensions(cleanup_exts)
+            if committed and not self._closed:
+                await self._reconcile_surfaces_after_reload()
         finally:
             self._inflight_generations.pop(candidate.generation_id, None)
             if task is not None:
@@ -1922,6 +2599,8 @@ class AraRuntime:
         self._thread_interrupt_ended_at.pop(cleaned, None)
         self._thread_pending_ask.pop(cleaned, None)
         self._thread_worktrees.pop(cleaned, None)
+        self._thread_surfaces.pop(cleaned, None)
+        self._surface_locks.pop(cleaned, None)
         if deleted and cleaned == self._thread_id:
             self.reset()
         return deleted
@@ -1997,6 +2676,15 @@ class AraRuntime:
             parent_turn_index=turn_index,
         )
         self._thread_histories[summary.session_id] = list(messages)
+        if parent_id is not None:
+            src_surfaces = self.get_surface_state(parent_id)
+            forked_surfaces = src_surfaces.fork_for_thread(
+                summary.session_id,
+                turn_index=turn_index,
+            )
+            self._thread_surfaces[summary.session_id] = forked_surfaces
+            if forked_surfaces.surfaces or forked_surfaces.canvas_rev > 0:
+                store.save_surfaces(forked_surfaces)
         if mutate_runtime:
             self._thread_id = summary.session_id
             self.message_history = list(messages)
@@ -2100,6 +2788,15 @@ class AraRuntime:
         self._thread_histories[tid] = list(compacted)
         if tid == self._thread_id:
             self.message_history = list(compacted)
+        if changed:
+            turns = list_user_turns(compacted)
+            rebase_idx = max(0, len(turns) - 1) if turns else 0
+            async with self._surface_lock(tid):
+                cur_s = self.get_surface_state(tid, create_cache=False)
+                if cur_s.surfaces or cur_s.turn_checkpoints or cur_s.canvas_rev > 0:
+                    rebased = cur_s.clear_turn_checkpoints(rebase_turn_index=rebase_idx)
+                    self._thread_surfaces[tid] = rebased
+                    await asyncio.to_thread(self._persist_surfaces, rebased)
         await asyncio.to_thread(self.save_session, messages=compacted, thread_id=tid)
         result = CompactResult(
             thread_id=tid,
@@ -2266,6 +2963,7 @@ class AraRuntime:
             "lastSeq": self._next_seq,
             "summary": summary.model_dump(mode="json") if summary is not None else None,
             "snapshot": messages_to_agui_snapshot(messages).model_dump(mode="json", by_alias=True),
+            "surfaces": self.get_surface_state(thread_id).to_client_projection(),
             "liveEvents": list(self._thread_live_events.get(thread_id, ())),
             "pendingInterrupts": list(self._thread_pending_interrupts.get(thread_id, ())),
             "pendingAskUser": self._thread_pending_ask.get(thread_id),
@@ -2690,11 +3388,21 @@ class AraRuntime:
                 exc = err_box[0]
                 if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                     raise exc
-                yield CustomEvent(
+                err_ev = CustomEvent(
                     name=NOTICE_EVENT_NAME,
-                    value={"text": f"Extension error: {type(exc).__name__}: {exc}", "level": "error"},
+                    value={
+                        "id": f"err-{uuid4().hex[:10]}",
+                        "text": f"Extension error: {type(exc).__name__}: {exc}",
+                        "level": "error",
+                    },
                 )
-            yield self.status_snapshot_event()
+                if thread_id is not None:
+                    self._record_journal_event(thread_id, err_ev)
+                yield err_ev
+            status_ev = self.status_snapshot_event()
+            if thread_id is not None:
+                self._record_journal_event(thread_id, status_ev)
+            yield status_ev
         finally:
             if not task.done():
                 task.cancel()
@@ -2732,6 +3440,38 @@ class AraRuntime:
         ):
             yield ev
 
+    def validate_extension_action(
+        self,
+        surface_ref: str,
+        action_id: str,
+        *,
+        thread_id: str | None = None,
+    ) -> tuple[PluginGeneration, LoadedExtension, Any, SurfaceRecord, str]:
+        """Validate thread/instance/generation ownership for an extension A2UI action."""
+        target_tid = thread_id or self._thread_id
+        state = self.get_surface_state(target_tid)
+        rec = state.get_active(surface_ref)
+        if rec is None:
+            raise LookupError(f"Surface {surface_ref!r} is stale or not found on this thread.")
+        if rec.owner_kind != "extension" or ":" not in rec.surface_id:
+            raise ValueError("Direct A2UI actions require an extension-owned '<plugin>:<local>' surface.")
+        if rec.stale or rec.extension_binding is None:
+            raise LookupError(f"Surface {rec.surface_id!r} has expired; re-run its command to refresh.")
+        plugin_name, _local_id = rec.surface_id.split(":", 1)
+        binding = rec.extension_binding
+        gen = self.plugins.current
+        if binding.runtime_id != self._runtime_id or binding.generation_id != gen.generation_id:
+            raise LookupError(f"Surface {rec.surface_id!r} is stale (issued by an older generation).")
+        resolved = gen.resolve_action(plugin_name, action_id)
+        if resolved is None:
+            raise LookupError(f"Action {action_id!r} is not registered on extension {plugin_name!r}.")
+        loaded, handler = resolved
+        if loaded.instance_uid != binding.ext_instance_uid:
+            raise LookupError(f"Surface {rec.surface_id!r} belongs to a reloaded extension instance.")
+        if loaded.host is None:
+            raise LookupError(f"Extension {plugin_name!r} has no active host.")
+        return gen, loaded, handler, rec, target_tid
+
     async def dispatch_action(
         self,
         surface_id: str,
@@ -2743,28 +3483,16 @@ class AraRuntime:
     ) -> AsyncIterator[BaseEvent]:
         """Directly dispatch an A2UI action for a plugin-owned `plugin:local` surface (0 LLM tokens).
 
-        Raises:
-            ValueError: if `surface_id` is not namespaced (`plugin:local`).
-            LookupError: if `surface_id` was not issued by the current generation or the action is unregistered.
+        Accepts either an immutable `instance_id` or an active logical `plugin:local` `surface_id`.
         """
         await self.start()
-        if ":" not in surface_id:
-            raise ValueError("Direct A2UI actions require a plugin-owned '<plugin>:<local>' surfaceId.")
-        plugin_name, local_id = surface_id.split(":", 1)
-        gen = self.plugins.current
-        issued = self._issued_surfaces.get(surface_id)
-        if issued is None or issued != (plugin_name, gen.generation_id):
-            raise LookupError(f"Surface {surface_id!r} is stale or not owned by an active extension.")
-        resolved = gen.resolve_action(plugin_name, action_id)
-        if resolved is None:
-            raise LookupError(f"Action {action_id!r} is not registered on extension {plugin_name!r}.")
-        loaded, handler = resolved
-        if loaded.host is None:
-            raise LookupError(f"Extension {plugin_name!r} has no active host.")
-        target_tid = thread_id or self._thread_id
+        gen, loaded, handler, rec, target_tid = self.validate_extension_action(
+            surface_id,
+            action_id,
+            thread_id=thread_id,
+        )
         event = ActionEvent(
-            surface_id=surface_id,
-            local_id=local_id,
+            surface_id=rec.surface_id,
             action_id=action_id,
             label=label,
             payload=dict(payload or {}),
@@ -2777,6 +3505,125 @@ class AraRuntime:
             runner=lambda: handler(loaded.host, event),
         ):
             yield ev
+
+        # Record non-mutating interaction status on the surface (if still active).
+        async with self._surface_lock(target_tid):
+            state = self.get_surface_state(target_tid)
+            next_state, commit = state.record_interaction(
+                instance_id=rec.instance_id,
+                action_id=action_id,
+                label=label or action_id,
+                status="completed",
+            )
+            if commit is not None:
+                self._thread_surfaces[target_tid] = next_state
+                await asyncio.to_thread(self._persist_surfaces, next_state)
+                yield self._emit_canvas_commit(target_tid, commit, via_active_stream=False)
+
+    async def dispatch_model_surface_action(
+        self,
+        thread_id: str,
+        surface_ref: str,
+        action_id: str,
+        *,
+        label: str = "",
+        payload: dict[str, Any] | None = None,
+        start_run: bool = True,
+    ) -> dict[str, Any]:
+        """Handle a user action on a model-authored inline or Canvas surface (idle or mid-run).
+
+        When `start_run=True` (default, used by HTTP/Web), an idle thread launches a detached run
+        via `start_thread_run(..., queue_mode='steer')`. When `start_run=False` (used by TUI), an
+        idle thread returns the prompt so the foreground client can stream the turn directly.
+        """
+        async with self._surface_lock(thread_id):
+            state = self.get_surface_state(thread_id)
+            rec = state.get_active(surface_ref)
+            if rec is None:
+                raise LookupError(f"Surface {surface_ref!r} is no longer active.")
+            if rec.owner_kind != "model":
+                raise ValueError("Model surface action cannot target an extension-owned surface.")
+            rec_instance_id = rec.instance_id
+            rec_surface_id = rec.surface_id
+            rec_title = rec.payload.title or rec.surface_id
+            rec_placement = rec.placement
+
+        currently_running = self._is_thread_running(thread_id) or (
+            thread_id in self._detached_run_tasks
+            and not self._detached_run_tasks[thread_id].done()
+        )
+        effective_label = label or action_id
+        header_meta = to_json(
+            {
+                "title": rec_title,
+                "label": effective_label,
+                "actionId": action_id,
+                "surfaceId": rec_surface_id,
+                "instanceId": rec_instance_id,
+                "mode": "steer" if currently_running else "turn",
+            }
+        ).decode("utf-8")
+        payload_part = f" payload={to_json(payload).decode('utf-8')}" if payload else ""
+        prompt_text = (
+            f"[[ara:surface-action {header_meta}]]\n"
+            f"User clicked surface action {action_id!r} ({effective_label}) "
+            f"on surface {rec_surface_id!r} (instance={rec_instance_id}, placement={rec_placement})."
+            f"{payload_part}"
+        )
+
+        result: dict[str, Any]
+        if start_run:
+            started = self.start_thread_run(thread_id, prompt=prompt_text, queue_mode="steer")
+            if started.get("queued"):
+                mode = "steer"
+                entry = started.get("entry") or {}
+                result = {
+                    "ok": True,
+                    "mode": "steer",
+                    "entryId": entry.get("id"),
+                    "instanceId": rec_instance_id,
+                }
+            else:
+                mode = "turn"
+                result = {
+                    "ok": True,
+                    "mode": "turn",
+                    "runId": started.get("runId"),
+                    "instanceId": rec_instance_id,
+                }
+        else:
+            if currently_running:
+                queued = self.enqueue_prompt(thread_id, prompt_text, kind="steer")
+                mode = "steer"
+                result = {
+                    "ok": True,
+                    "mode": "steer",
+                    "entryId": queued.id,
+                    "instanceId": rec_instance_id,
+                }
+            else:
+                mode = "turn"
+                result = {
+                    "ok": True,
+                    "mode": "turn",
+                    "prompt": prompt_text,
+                    "instanceId": rec_instance_id,
+                }
+
+        async with self._surface_lock(thread_id):
+            state = self.get_surface_state(thread_id)
+            next_state, commit = state.record_interaction(
+                instance_id=rec_instance_id,
+                action_id=action_id,
+                label=effective_label,
+                status="queued" if mode == "steer" else "sent",
+            )
+            if commit is not None:
+                self._thread_surfaces[thread_id] = next_state
+                await asyncio.to_thread(self._persist_surfaces, next_state)
+                self._emit_canvas_commit(thread_id, commit, via_active_stream=False)
+
+        return result
 
     def list_workspace_files(self, *, query: str | None = None, limit: int = 200) -> list[str]:
         """List workspace-relative file paths for `@file` autocomplete (strictly inside `workspace_dir`)."""
@@ -2865,8 +3712,8 @@ class AraRuntime:
             return results
 
         capabilities.append(HandleDeferredToolCalls(handler=resolve_nested))
-        if self._a2ui_cap is not None:
-            capabilities.append(self._a2ui_cap)
+        if self._enable_a2ui:
+            capabilities.append(self._build_canvas_capability(thread_id or self._thread_id))
         if thread_id is not None:
             capabilities.append(self._build_steering_hook(thread_id))
         if self._allow_extensions and effective_mode != "read-only":
@@ -3112,6 +3959,15 @@ class AraRuntime:
                     self._thread_histories[thread_id] = msgs
                     if run_input is None and self._thread_id == thread_id:
                         self.message_history = msgs
+                    if thread_id in self._thread_surfaces:
+                        turns = list_user_turns(msgs)
+                        turn_idx = max(0, len(turns) - 1) if turns else 0
+                        async with self._surface_lock(thread_id):
+                            cur_s = self._thread_surfaces.get(thread_id)
+                            if cur_s is not None and (cur_s.surfaces or cur_s.canvas_rev > 0):
+                                cp_state = cur_s.record_turn_checkpoint(turn_idx)
+                                self._thread_surfaces[thread_id] = cp_state
+                                await asyncio.to_thread(self._persist_surfaces, cp_state)
                     if self._session_store is not None:
                         await asyncio.to_thread(
                             self.save_session,
@@ -3223,7 +4079,8 @@ class AraRuntime:
                         elif isinstance(agui_event.outcome, RunFinishedInterruptOutcome):
                             interrupted = True
                             interrupts = agui_event.outcome.interrupts
-                    self._record_journal_event(thread_id, agui_event, run_id=run_id)
+                    if not getattr(agui_event, "_ara_already_journaled", False):
+                        self._record_journal_event(thread_id, agui_event, run_id=run_id)
                     queue.put_nowait(agui_event)
                 if output_chunks:
                     record_span_output(span, "".join(output_chunks))
@@ -3346,7 +4203,8 @@ class AraRuntime:
                 pass
         self._retired_generations.clear()
         self._inflight_generations.clear()
-        self._issued_surfaces.clear()
+        self._thread_surfaces.clear()
+        self._surface_locks.clear()
         # Cleanly close stateful subprocess-backed models (e.g. `claude:`, `google-ai:`)
         # before event-loop shutdown so async generators never tear down cross-task.
         candidates: list[Any] = [

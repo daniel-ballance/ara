@@ -660,6 +660,19 @@ class _MCPState:
             except Exception:
                 pass
 
+    async def _prune_completed_task_tiles(self, thread_id: str | None, *, keep: int = 8) -> None:
+        """Keep at most `keep` completed MCP task tiles so background jobs never fill the 24-tile cap."""
+        completed_list = getattr(self, "_completed_task_surface_ids", None)
+        if completed_list is None:
+            completed_list = []
+            self._completed_task_surface_ids: list[tuple[str, str | None]] = completed_list
+        while len(completed_list) > keep:
+            old_local_id, old_tid = completed_list.pop(0)
+            try:
+                await self.host.remove_surface(old_local_id, thread_id=old_tid)
+            except Exception:
+                pass
+
     async def emit_task_started(
         self,
         server_name: str,
@@ -668,27 +681,36 @@ class _MCPState:
         handle: dict[str, Any],
         thread_id: str | None,
     ) -> None:
+        from ara.core.canvas import CanvasError
+
         corr = str(handle.get("correlation_id") or handle.get("task_id") or "job")
-        await self.host.surface(
-            f"task-{server_name}-{corr}",
-            title=f"MCP Task · {server_name}/{tool_name}",
-            components=[
-                ui.Progress(
-                    label=f"{corr} (running — waiting for push event)",
-                    value=25,
-                    total=100,
-                ),
-                ui.KeyValue(
-                    items={
-                        "server": server_name,
-                        "correlation_id": corr,
-                        "status": "running",
-                    }
-                ),
-            ],
-            replace=True,
-            thread_id=thread_id,
-        )
+        await self._prune_completed_task_tiles(thread_id, keep=7)
+        try:
+            await self.host.surface(
+                f"task-{server_name}-{corr}",
+                title=f"MCP Task · {server_name}/{tool_name}",
+                components=[
+                    ui.Progress(
+                        label=f"{corr} (running — waiting for push event)",
+                        value=25,
+                        total=100,
+                    ),
+                    ui.KeyValue(
+                        items={
+                            "server": server_name,
+                            "correlation_id": corr,
+                            "status": "running",
+                        }
+                    ),
+                ],
+                target="canvas",
+                size="compact",
+                replace=True,
+                reveal_hint="auto",
+                thread_id=thread_id,
+            )
+        except CanvasError as exc:
+            logger.warning("Skipping MCP task start tile (%s): %s", exc.code, exc.message)
         await self.host.refresh_status()
 
     def on_push_event(self, server_name: str, event_name: str, occ: Any) -> None:
@@ -735,16 +757,38 @@ class _MCPState:
         data: dict[str, Any],
         origin_thread: str | None,
     ) -> None:
-        await self.host.surface(
-            f"task-{server_name}-{corr}",
-            title=f"MCP Task · {server_name} ({status})",
-            components=[
-                ui.Progress(label=f"{corr} — {summary}", value=100, total=100),
-                ui.KeyValue(items={k: str(v) for k, v in data.items() if v is not None}),
-            ],
-            replace=True,
-            thread_id=origin_thread,
-        )
+        from ara.core.canvas import CanvasError
+
+        # Bound KeyValue entries so large MCP task payloads never exceed 128 KiB or block auto-wake.
+        compact_items: dict[str, str] = {}
+        for idx, (k, v) in enumerate(data.items()):
+            if v is None or idx >= 20:
+                continue
+            s = str(v)
+            compact_items[str(k)] = s if len(s) <= 256 else s[:253] + "..."
+        local_id = f"task-{server_name}-{corr}"
+        try:
+            await self.host.surface(
+                local_id,
+                title=f"MCP Task · {server_name} ({status})",
+                components=[
+                    ui.Progress(label=f"{corr} — {summary[:200]}", value=100, total=100),
+                    ui.KeyValue(items=compact_items),
+                ],
+                target="canvas",
+                size="compact",
+                replace=True,
+                reveal_hint="none",
+                thread_id=origin_thread,
+            )
+            completed_list = getattr(self, "_completed_task_surface_ids", None)
+            if completed_list is None:
+                completed_list = []
+                self._completed_task_surface_ids = completed_list
+            completed_list.append((local_id, origin_thread))
+            await self._prune_completed_task_tiles(origin_thread, keep=8)
+        except CanvasError as exc:
+            logger.warning("Skipping MCP task completion tile (%s): %s", exc.code, exc.message)
         await self.host.notify(
             f"[mcp:{server_name}] {corr} {status}: {summary}",
             level="error" if status == "failed" else "info",
@@ -847,7 +891,10 @@ def create_mcp_extension(
                         ]
                     ),
                 ],
+                target="canvas",
+                size="wide",
                 replace=True,
+                reveal_hint="user",
             )
             return
 
@@ -889,7 +936,15 @@ def create_mcp_extension(
         if buttons:
             components.append(ui.Row(children=buttons))
 
-        await host.surface("status", title="MCP 2.0 Servers", components=components, replace=True)
+        await host.surface(
+            "status",
+            title="MCP 2.0 Servers",
+            components=components,
+            target="canvas",
+            size="wide",
+            replace=True,
+            reveal_hint="user",
+        )
 
     @ext.command("/mcp", "Inspect MCP 2.0 servers, active tasks, and recent push events")
     async def _cmd_mcp(host: Host[Any], _arg: str) -> None:

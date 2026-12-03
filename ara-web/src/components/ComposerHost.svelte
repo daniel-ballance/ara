@@ -7,6 +7,7 @@
     formatPrettyModel,
   } from '../lib/format';
   import { inferLanguageFromPath } from '../lib/highlight';
+  import { parseSurfaceActionPrompt } from '../lib/stores/reducer';
   import { formatTokens } from '../lib/timeline';
   import type {
     AskUserPrompt,
@@ -708,6 +709,7 @@
       </div>
       <ul class="queue-list">
         {#each queue as item (item.id)}
+          {@const parsedAction = parseSurfaceActionPrompt(item.text)}
           <li class="queue-row">
             <button
               type="button"
@@ -725,7 +727,9 @@
             >
               {item.kind === 'steer' ? 'Steer' : 'Next'}
             </button>
-            <span class="queue-text">{item.text}</span>
+            <span class="queue-text">
+              {parsedAction ? `${parsedAction.title} · ${parsedAction.label}` : item.text}
+            </span>
             <button
               type="button"
               class="icon-btn queue-rm"

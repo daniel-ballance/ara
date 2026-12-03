@@ -319,6 +319,39 @@ class InProcessAGUITransport:
     async def discover_models(self) -> list[ModelChoice]:
         return await self.runtime.discover_models()
 
+    async def get_surfaces(self) -> dict[str, Any] | None:
+        return self.runtime.get_surface_state(self.runtime.thread_id).to_client_projection()
+
+    async def promote_surface(self, instance_id: str) -> dict[str, Any] | None:
+        commit, _rec = await self.runtime.user_promote_surface(self.runtime.thread_id, instance_id)
+        return commit.to_wire_value() if commit is not None else None
+
+    async def arrange_canvas(self, order: list[str]) -> dict[str, Any] | None:
+        commit = await self.runtime.user_arrange_canvas(self.runtime.thread_id, order=order)
+        return commit.to_wire_value()
+
+    async def dismiss_surface(self, instance_id: str) -> dict[str, Any] | None:
+        commit, _undo = await self.runtime.user_dismiss_surface(self.runtime.thread_id, instance_id)
+        return commit.to_wire_value() if commit is not None else None
+
+    async def trigger_surface_action(
+        self,
+        instance_id: str,
+        surface_id: str,
+        action_id: str,
+        *,
+        label: str = "",
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return await self.runtime.dispatch_model_surface_action(
+            self.runtime.thread_id,
+            instance_id,
+            action_id,
+            label=label,
+            payload=payload,
+            start_run=False,
+        )
+
     async def aclose(self) -> None:
         await self.runtime.aclose()
 
@@ -436,6 +469,7 @@ class HttpAGUITransport:
         self._remote_commands: list[CommandSpec] = []
         self._remote_plugins: list[PluginSummary] = []
         self._remote_chips: list[StatusChip] = []
+        self._remote_surfaces: dict[str, Any] | None = None
 
     @property
     def thread_id(self) -> str:
@@ -645,6 +679,7 @@ class HttpAGUITransport:
             self._remote_context_window = data["contextWindow"]
         self._thread_id = summary.session_id
         self._messages[:] = list(snapshot.messages)
+        self._remote_surfaces = data.get("surfaces") if isinstance(data.get("surfaces"), dict) else None
         return summary, snapshot
 
     async def delete_session(self, session_id: str) -> bool:
@@ -681,7 +716,93 @@ class HttpAGUITransport:
             self._remote_context_window = data["contextWindow"]
         self._thread_id = summary.session_id
         self._messages[:] = list(snapshot.messages)
+        self._remote_surfaces = data.get("surfaces") if isinstance(data.get("surfaces"), dict) else None
         return summary, snapshot
+
+    async def get_surfaces(self) -> dict[str, Any] | None:
+        if self._remote_surfaces is not None:
+            cached = self._remote_surfaces
+            self._remote_surfaces = None
+            return cached
+        encoded = quote(self._thread_id, safe="")
+        resp = await self._client.get(
+            urljoin(self._base_url, f"threads/{encoded}/surfaces"),
+            headers=self._headers,
+        )
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        return data if isinstance(data, dict) else None
+
+    async def promote_surface(self, instance_id: str) -> dict[str, Any] | None:
+        encoded_tid = quote(self._thread_id, safe="")
+        encoded_iid = quote(instance_id, safe="")
+        headers = {"Content-Type": "application/json", **self._headers}
+        resp = await self._client.post(
+            urljoin(self._base_url, f"threads/{encoded_tid}/surfaces/{encoded_iid}/promote"),
+            content="{}",
+            headers=headers,
+        )
+        if resp.status_code != 200:
+            raise ValueError(f"Promote failed (HTTP {resp.status_code}): {resp.text}")
+        data = resp.json()
+        return data.get("commit") if isinstance(data, dict) else None
+
+    async def arrange_canvas(self, order: list[str]) -> dict[str, Any] | None:
+        encoded_tid = quote(self._thread_id, safe="")
+        body = TypeAdapter(dict[str, Any]).dump_json({"order": order}).decode("utf-8")
+        headers = {"Content-Type": "application/json", **self._headers}
+        resp = await self._client.post(
+            urljoin(self._base_url, f"threads/{encoded_tid}/surfaces/arrange"),
+            content=body,
+            headers=headers,
+        )
+        if resp.status_code != 200:
+            raise ValueError(f"Arrange failed (HTTP {resp.status_code}): {resp.text}")
+        data = resp.json()
+        return data.get("commit") if isinstance(data, dict) else None
+
+    async def dismiss_surface(self, instance_id: str) -> dict[str, Any] | None:
+        encoded_tid = quote(self._thread_id, safe="")
+        encoded_iid = quote(instance_id, safe="")
+        resp = await self._client.delete(
+            urljoin(self._base_url, f"threads/{encoded_tid}/surfaces/{encoded_iid}"),
+            headers=self._headers,
+        )
+        if resp.status_code != 200:
+            raise ValueError(f"Dismiss failed (HTTP {resp.status_code}): {resp.text}")
+        data = resp.json()
+        return data.get("commit") if isinstance(data, dict) else None
+
+    async def trigger_surface_action(
+        self,
+        instance_id: str,
+        surface_id: str,
+        action_id: str,
+        *,
+        label: str = "",
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        encoded_tid = quote(self._thread_id, safe="")
+        body = TypeAdapter(dict[str, Any]).dump_json(
+            {
+                "instanceId": instance_id,
+                "surfaceId": surface_id,
+                "actionId": action_id,
+                "label": label,
+                "payload": payload or {},
+                "startRun": False,
+            }
+        ).decode("utf-8")
+        headers = {"Content-Type": "application/json", **self._headers}
+        resp = await self._client.post(
+            urljoin(self._base_url, f"threads/{encoded_tid}/surface-action"),
+            content=body,
+            headers=headers,
+        )
+        if resp.status_code != 200:
+            raise ValueError(f"Surface action failed (HTTP {resp.status_code}): {resp.text}")
+        return resp.json()
 
     async def resume_latest(
         self, *, all_workspaces: bool = False
