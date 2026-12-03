@@ -153,7 +153,7 @@ def test_mcp_core_plugin_fire_and_wake_a2ui_commands_and_elicitation(tmp_path: P
             async for ev in runtime.stream_run("Start index-codebase job"):
                 turn_events.append(ev)
 
-            # Initial live Canvas progress tile emitted when fire-and-wake task starts
+            # Initial live Canvas A2UI v1.0 progress tile emitted when fire-and-wake task starts
             from ag_ui.core import CustomEvent
             from ara.core import CANVAS_COMMIT_EVENT_NAME
 

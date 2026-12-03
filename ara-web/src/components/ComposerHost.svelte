@@ -1,12 +1,19 @@
 <script lang="ts">
   import {
+    MAX_ATTACHMENTS_PER_MESSAGE,
+    buildUserWireContent,
+    extractClipboardFiles,
+    formatAttachmentSize,
+    readFileToComposerAttachment,
+    type ComposerAttachment,
+  } from '../lib/attachments';
+  import {
     PERMISSION_MODE_OPTIONS,
     REASONING_EFFORT_OPTIONS,
     formatEffortLabel,
     formatPermissionMode,
     formatPrettyModel,
   } from '../lib/format';
-  import { inferLanguageFromPath } from '../lib/highlight';
   import { parseSurfaceActionPrompt } from '../lib/stores/reducer';
   import { formatTokens } from '../lib/timeline';
   import type {
@@ -19,18 +26,11 @@
     ReasoningEffort,
     StatusChip,
     UsageTotals,
+    UserAttachmentPreview,
+    UserContentPart,
   } from '../lib/types';
   import Icon from './Icon.svelte';
   import InterruptCards from './InterruptCards.svelte';
-
-  interface AttachedFile {
-    id: string;
-    name: string;
-    size: number;
-    content: string;
-    lang: string | null;
-    truncated?: boolean;
-  }
 
   interface Props {
     draft: string;
@@ -49,7 +49,13 @@
     askUser: AskUserPrompt | null;
     queue?: QueuedPrompt[];
     onDraftChange: (next: string) => void;
-    onSubmit: (text: string, queueMode?: 'steer' | 'followUp') => void;
+    onSubmit: (
+      text: string,
+      queueMode?: 'steer' | 'followUp',
+      contentParts?: UserContentPart[],
+      attachments?: UserAttachmentPreview[],
+    ) => void;
+    onNotify?: (msg: string, tone?: 'info' | 'warning' | 'error') => void;
     onCancel: () => void;
     onOpenModelPicker: () => void;
     onSetReasoningEffort: (effort: ReasoningEffort | null) => Promise<boolean> | void;
@@ -86,6 +92,7 @@
     queue = [],
     onDraftChange,
     onSubmit,
+    onNotify,
     onCancel,
     onOpenModelPicker,
     onSetReasoningEffort,
@@ -103,7 +110,6 @@
   const effortMenuId = 'ara-reasoning-effort-menu';
   const permTriggerId = 'ara-permission-mode-trigger';
   const permMenuId = 'ara-permission-mode-menu';
-  const MAX_ATTACHMENT_BYTES = 128 * 1024;
 
   let formEl: HTMLFormElement | undefined = $state();
   let textareaEl: HTMLTextAreaElement | undefined = $state();
@@ -119,7 +125,7 @@
   let activeFileIdx = $state(0);
   let fileMentionDismissed = $state(false);
   let cursorPos = $state(0);
-  let attachedFiles = $state<AttachedFile[]>([]);
+  let attachedFiles = $state<ComposerAttachment[]>([]);
   let isDragOver = $state(false);
   let effortOpen = $state(false);
   let effortBusy = $state(false);
@@ -454,29 +460,66 @@
   }
 
   async function ingestFiles(files: FileList | File[]) {
-    for (const file of Array.from(files)) {
-      if (attachedFiles.length >= 6) break;
+    const incoming = Array.from(files);
+    let skippedLimit = 0;
+    for (let i = 0; i < incoming.length; i++) {
+      if (attachedFiles.length >= MAX_ATTACHMENTS_PER_MESSAGE) {
+        skippedLimit += incoming.length - i;
+        break;
+      }
       try {
-        const sliced = file.size > MAX_ATTACHMENT_BYTES ? file.slice(0, MAX_ATTACHMENT_BYTES) : file;
-        const text = await sliced.text();
-        if (text.includes('\u0000')) {
-          continue; // Skip binary files cleanly
+        const res = await readFileToComposerAttachment(incoming[i], i);
+        if (res.error) {
+          onNotify?.(res.error, 'warning');
+          continue;
         }
-        attachedFiles = [
-          ...attachedFiles,
-          {
-            id: `${file.name}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            name: file.name,
-            size: file.size,
-            content: text,
-            lang: inferLanguageFromPath(file.name),
-            truncated: file.size > MAX_ATTACHMENT_BYTES,
-          },
-        ];
+        if (res.attachment) {
+          attachedFiles = [...attachedFiles, res.attachment];
+        }
       } catch {
-        // Ignore unreadable files
+        onNotify?.(`Could not read ${incoming[i].name || 'pasted file'}`, 'warning');
       }
     }
+    if (skippedLimit > 0) {
+      onNotify?.(
+        `Maximum of ${MAX_ATTACHMENTS_PER_MESSAGE} attachments per message reached`,
+        'warning',
+      );
+    }
+  }
+
+  function handleClipboardPaste(event: ClipboardEvent): boolean {
+    if (!connected) return false;
+    const { files, suppressDefaultText } = extractClipboardFiles(event.clipboardData);
+    if (files.length === 0) return false;
+    if (suppressDefaultText) {
+      event.preventDefault();
+    }
+    void ingestFiles(files);
+    return true;
+  }
+
+  function handleTextareaPaste(event: ClipboardEvent) {
+    handleClipboardPaste(event);
+  }
+
+  function handleFormPaste(event: ClipboardEvent) {
+    if (event.target === textareaEl) return;
+    handleClipboardPaste(event);
+  }
+
+  export function handleExternalPaste(event: ClipboardEvent): boolean {
+    const handled = handleClipboardPaste(event);
+    if (handled) {
+      textareaEl?.focus();
+    }
+    return handled;
+  }
+
+  export function addFiles(files: FileList | File[]) {
+    if (!connected || files.length === 0) return;
+    void ingestFiles(files);
+    textareaEl?.focus();
   }
 
   function handleFileInputChange(event: Event) {
@@ -492,25 +535,27 @@
   }
 
   function handleDragOver(event: DragEvent) {
-    if (!connected || isRunning) return;
-    if (event.dataTransfer?.types.includes('Files')) {
+    if (!connected) return;
+    if (event.dataTransfer?.types && Array.from(event.dataTransfer.types).includes('Files')) {
       event.preventDefault();
+      event.dataTransfer.dropEffect = 'copy';
       isDragOver = true;
     }
   }
 
   function handleDragLeave(event: DragEvent) {
-    if (event.currentTarget === event.target) {
+    if (!formEl?.contains(event.relatedTarget as Node | null)) {
       isDragOver = false;
     }
   }
 
   function handleDrop(event: DragEvent) {
     isDragOver = false;
-    if (!connected || isRunning) return;
+    if (!connected) return;
     if (event.dataTransfer?.files && event.dataTransfer.files.length > 0) {
       event.preventDefault();
       void ingestFiles(event.dataTransfer.files);
+      textareaEl?.focus();
     }
   }
 
@@ -668,21 +713,16 @@
     const text = draft.trim();
     if (!text && attachedFiles.length === 0) return;
 
-    const blocks: string[] = [];
-    if (text) blocks.push(text);
-    for (const file of attachedFiles) {
-      const fenceLang = file.lang ?? '';
-      const truncNote = file.truncated ? ' *(truncated to 128 KB)*' : '';
-      blocks.push(
-        `Attached \`${file.name}\`${truncNote}:\n\`\`\`${fenceLang}\n${file.content}\n\`\`\``,
-      );
-    }
+    const { promptText, contentParts, displayAttachments } = buildUserWireContent(
+      text,
+      attachedFiles,
+    );
 
     slashDismissed = false;
     fileMentionDismissed = false;
     attachedFiles = [];
     onDraftChange('');
-    onSubmit(blocks.join('\n\n'), queueMode);
+    onSubmit(promptText, queueMode, contentParts, displayAttachments);
   }
 
   function handleSubmit(event: SubmitEvent) {
@@ -793,6 +833,7 @@
     data-chat-composer-form=""
     data-drag-over={isDragOver}
     onsubmit={handleSubmit}
+    onpaste={handleFormPaste}
     ondragover={handleDragOver}
     ondragleave={handleDragLeave}
     ondrop={handleDrop}
@@ -800,18 +841,43 @@
     {#if attachedFiles.length > 0}
       <div class="attachment-strip" role="region" aria-label="Attached files">
         {#each attachedFiles as file (file.id)}
-          <span class="attachment-pill">
-            <Icon name="file-text" size={12} />
-            <span class="attachment-name">{file.name}</span>
-            <button
-              type="button"
-              class="attachment-remove"
-              aria-label="Remove {file.name}"
-              onclick={() => removeAttachment(file.id)}
-            >
-              <Icon name="x" size={11} />
-            </button>
-          </span>
+          {#if file.kind === 'image' && file.previewUrl}
+            <span class="attachment-pill attachment-pill-image" title="{file.name} ({formatAttachmentSize(file.size)})">
+              <img
+                class="attachment-thumb"
+                src={file.previewUrl}
+                alt={file.name}
+                width="36"
+                height="36"
+              />
+              <span class="attachment-meta">
+                <span class="attachment-name">{file.name}</span>
+                <span class="attachment-size">{formatAttachmentSize(file.size)}</span>
+              </span>
+              <button
+                type="button"
+                class="attachment-remove"
+                aria-label="Remove {file.name}"
+                onclick={() => removeAttachment(file.id)}
+              >
+                <Icon name="x" size={11} />
+              </button>
+            </span>
+          {:else}
+            <span class="attachment-pill" title="{file.name} ({formatAttachmentSize(file.size)})">
+              <Icon name={file.kind === 'image' ? 'image' : 'file-text'} size={12} />
+              <span class="attachment-name">{file.name}</span>
+              <span class="attachment-size">{formatAttachmentSize(file.size)}</span>
+              <button
+                type="button"
+                class="attachment-remove"
+                aria-label="Remove {file.name}"
+                onclick={() => removeAttachment(file.id)}
+              >
+                <Icon name="x" size={11} />
+              </button>
+            </span>
+          {/if}
         {/each}
       </div>
     {/if}
@@ -822,7 +888,7 @@
       multiple
       class="visually-hidden"
       tabindex="-1"
-      aria-label="Attach text or code files"
+      aria-label="Attach images or files"
       onchange={handleFileInputChange}
     />
 
@@ -840,12 +906,13 @@
         cursorPos = el.selectionStart ?? el.value.length;
         onDraftChange(el.value);
       }}
+      onpaste={handleTextareaPaste}
       onclick={syncCursor}
       onkeyup={syncCursor}
       onkeydown={handleKeydown}
       disabled={!connected}
       placeholder={connected
-        ? 'Ask Ara anything… (use / for commands, @ for files)'
+        ? 'Ask Ara anything… (/ commands, @ files, paste screenshots or files)'
         : 'Connect to an Ara server…'}
     ></textarea>
 
@@ -1007,16 +1074,16 @@
           type="button"
           class="icon-btn attach-btn"
           onclick={() => fileInputEl?.click()}
-          disabled={!connected || isRunning}
-          aria-label="Attach file"
-          title="Attach text or code file"
+          disabled={!connected}
+          aria-label="Attach images or files"
+          title="Attach images or files (or paste from clipboard)"
         >
           <Icon name="paperclip" size={15} />
         </button>
         <span class="enter-hint">
           {isRunning ? 'Enter steers · ⌥Enter queues' : 'Enter to send · ⇧Tab effort'}
         </span>
-        {#if isRunning && draft.trim()}
+        {#if isRunning && (draft.trim() || attachedFiles.length > 0)}
           <button
             type="button"
             class="send-btn"
@@ -1057,6 +1124,8 @@
 
 <style>
   .slash-popover {
+    max-block-size: min(18rem, 27dvh, calc(var(--shell-height, 100dvh) * 0.27));
+    overflow: auto;
     border: 1px solid var(--border);
     border-radius: var(--r-lg);
     background: var(--surface-overlay);
@@ -1068,6 +1137,8 @@
   }
 
   .slash-row {
+    flex-shrink: 0;
+    min-inline-size: 0;
     display: flex;
     align-items: center;
     gap: var(--sp-3);
@@ -1090,7 +1161,10 @@
     font-size: var(--text-xs);
     font-weight: 500;
     color: var(--accent-text);
-    flex-shrink: 0;
+    min-inline-size: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
   }
 
   .slash-desc {
@@ -1131,9 +1205,9 @@
   .attachment-pill {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    max-inline-size: 14rem;
-    padding: 2px var(--sp-1h) 2px var(--sp-2);
+    gap: 6px;
+    max-inline-size: 16rem;
+    padding: 3px var(--sp-1h) 3px var(--sp-2);
     border-radius: var(--r-full);
     background: var(--wash-hover);
     border: 1px solid var(--border-faint);
@@ -1142,10 +1216,37 @@
     color: var(--text);
   }
 
+  .attachment-pill-image {
+    border-radius: var(--r-md);
+    padding: 3px var(--sp-1h) 3px 3px;
+  }
+
+  .attachment-thumb {
+    inline-size: 2.25rem;
+    block-size: 2.25rem;
+    border-radius: calc(var(--r-md) - 2px);
+    object-fit: cover;
+    background: var(--surface);
+    flex-shrink: 0;
+  }
+
+  .attachment-meta {
+    display: flex;
+    flex-direction: column;
+    min-inline-size: 0;
+    line-height: 1.2;
+  }
+
   .attachment-name {
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
+  }
+
+  .attachment-size {
+    color: var(--text-faint);
+    font-size: 0.65rem;
+    flex-shrink: 0;
   }
 
   .attachment-remove {

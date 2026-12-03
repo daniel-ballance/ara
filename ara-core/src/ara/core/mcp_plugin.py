@@ -610,6 +610,14 @@ class _MCPCapability(AbstractCapability[Any]):
         return _build
 
 
+def _md_escape_inline(text: str) -> str:
+    """Escape untrusted remote MCP text before interpolating into Markdown."""
+    cleaned = str(text).replace("\r", " ").replace("\n", " ")
+    for ch in ("\\", "`", "*", "_", "[", "]", "<", ">", "|"):
+        cleaned = cleaned.replace(ch, f"\\{ch}")
+    return cleaned
+
+
 class _MCPState:
     """Runtime-scoped state held inside the MCP extension's `@ext.lifespan`."""
 
@@ -689,20 +697,24 @@ class _MCPState:
             await self.host.surface(
                 f"task-{server_name}-{corr}",
                 title=f"MCP Task · {server_name}/{tool_name}",
-                components=[
-                    ui.Progress(
-                        label=f"{corr} (running — waiting for push event)",
-                        value=25,
-                        total=100,
-                    ),
-                    ui.KeyValue(
-                        items={
-                            "server": server_name,
-                            "correlation_id": corr,
-                            "status": "running",
-                        }
-                    ),
-                ],
+                root=ui.Card(
+                    child=ui.Column(
+                        children=[
+                            ui.Text(text=f"### MCP Task · `{server_name}/{tool_name}`"),
+                            ui.Text(text=f"**Status:** running (`{corr}`) — waiting for push event"),
+                            ui.Text(
+                                text=f"- **server:** `{server_name}`\n- **correlation_id:** `{corr}`",
+                                variant="caption",
+                            ),
+                        ]
+                    )
+                ),
+                data_model={
+                    "server": server_name,
+                    "tool": tool_name,
+                    "correlation_id": corr,
+                    "status": "running",
+                },
                 target="canvas",
                 size="compact",
                 replace=True,
@@ -759,22 +771,36 @@ class _MCPState:
     ) -> None:
         from ara.core.canvas import CanvasError
 
-        # Bound KeyValue entries so large MCP task payloads never exceed 128 KiB or block auto-wake.
+        # Bound entries so large MCP task payloads never exceed 128 KiB or block auto-wake.
         compact_items: dict[str, str] = {}
         for idx, (k, v) in enumerate(data.items()):
             if v is None or idx >= 20:
                 continue
             s = str(v)
             compact_items[str(k)] = s if len(s) <= 256 else s[:253] + "..."
+        detail_lines = [
+            f"- **{_md_escape_inline(k)}:** {_md_escape_inline(v)}"
+            for k, v in compact_items.items()
+        ]
+        children: list[Any] = [
+            ui.Text(text=f"### MCP Task · {_md_escape_inline(server_name)} ({_md_escape_inline(status)})"),
+            ui.Text(text=f"{_md_escape_inline(corr)} — {_md_escape_inline(summary[:200])}"),
+        ]
+        if detail_lines:
+            children.append(ui.Text(text="\n".join(detail_lines), variant="caption"))
         local_id = f"task-{server_name}-{corr}"
         try:
             await self.host.surface(
                 local_id,
                 title=f"MCP Task · {server_name} ({status})",
-                components=[
-                    ui.Progress(label=f"{corr} — {summary[:200]}", value=100, total=100),
-                    ui.KeyValue(items=compact_items),
-                ],
+                root=ui.Card(child=ui.Column(children=children)),
+                data_model={
+                    "server": server_name,
+                    "correlation_id": corr,
+                    "status": status,
+                    "summary": summary[:200],
+                    **compact_items,
+                },
                 target="canvas",
                 size="compact",
                 replace=True,
@@ -876,21 +902,34 @@ def create_mcp_extension(
         if state.untrusted_project_file and not state.connections:
             await host.surface(
                 "status",
-                title="MCP 2.0 Servers",
-                components=[
-                    ui.Callout(
-                        text=(
-                            "Project `.mcp.json` is not trusted yet. Approve MCP servers only "
-                            "via `/mcp-trust`, or approve all project extensions via `/trust`."
-                        ),
-                        level="warning",
-                    ),
-                    ui.Row(
+                root=ui.Card(
+                    child=ui.Column(
                         children=[
-                            ui.Button(label="Trust .mcp.json", action_id="trust-mcp"),
+                            ui.Text(text="### MCP 2.0 Servers"),
+                            ui.Text(
+                                text=(
+                                    "> **Untrusted `.mcp.json`:** Approve MCP servers only via "
+                                    "`/mcp-trust`, or approve all project extensions via `/trust`."
+                                )
+                            ),
+                            ui.Row(
+                                children=[
+                                    ui.Button(
+                                        child=ui.Text(text="Trust .mcp.json"),
+                                        variant="primary",
+                                        action=ui.Action(
+                                            event=ui.ActionEvent(
+                                                name="trust-mcp",
+                                                user_message="Trust .mcp.json",
+                                            )
+                                        ),
+                                    )
+                                ]
+                            ),
                         ]
-                    ),
-                ],
+                    )
+                ),
+                title="MCP 2.0 Servers",
                 target="canvas",
                 size="wide",
                 replace=True,
@@ -908,38 +947,60 @@ def create_mcp_extension(
             events = ", ".join(conn.config.events) or "—"
             rows.append([name, conn_state, str(conn.pending_count), events])
 
-        components: list[Any] = [
-            ui.Table(
-                columns=["Server", "State", "Active Jobs", "Push Events"],
-                rows=rows,
-            )
-        ]
+        children: list[Any] = [ui.Text(text="### MCP 2.0 Servers")]
+        if rows:
+            header = "| Server | State | Active Jobs | Push Events |\n| --- | --- | --- | --- |"
+            body_lines = [
+                "| " + " | ".join(_md_escape_inline(cell) for cell in row) + " |"
+                for row in rows
+            ]
+            children.append(ui.Text(text="\n".join([header, *body_lines])))
+        else:
+            children.append(ui.Text(text="No MCP servers configured."))
+
         if state.untrusted_project_file:
-            components.append(
-                ui.Callout(
-                    text="Project `.mcp.json` is not trusted yet — run `/mcp-trust` to approve MCP servers.",
-                    level="warning",
+            children.append(
+                ui.Text(
+                    text="> Project `.mcp.json` is not trusted yet — run `/mcp-trust` to approve MCP servers."
                 )
             )
         if state.recent_events:
             recent_lines = [
-                f"{ev.server}/{ev.event_name}: {ev.data}"
+                f"{_md_escape_inline(ev.server)}/{_md_escape_inline(ev.event_name)}: {_md_escape_inline(str(ev.data))}"
                 for ev in list(state.recent_events)[-5:]
             ]
-            components.append(ui.KeyValue(items={"recent_events": " | ".join(recent_lines)}))
+            children.append(
+                ui.Text(text="**Recent events:** " + " | ".join(recent_lines), variant="caption")
+            )
 
         buttons: list[Any] = []
         if state.connections:
-            buttons.append(ui.Button(label="Reconnect", action_id="reconnect"))
+            buttons.append(
+                ui.Button(
+                    child=ui.Text(text="Reconnect"),
+                    action=ui.Action(
+                        event=ui.ActionEvent(name="reconnect", user_message="Reconnect MCP servers")
+                    ),
+                )
+            )
         if state.untrusted_project_file:
-            buttons.append(ui.Button(label="Trust .mcp.json", action_id="trust-mcp"))
+            buttons.append(
+                ui.Button(
+                    child=ui.Text(text="Trust .mcp.json"),
+                    variant="primary",
+                    action=ui.Action(
+                        event=ui.ActionEvent(name="trust-mcp", user_message="Trust .mcp.json")
+                    ),
+                )
+            )
         if buttons:
-            components.append(ui.Row(children=buttons))
+            children.append(ui.Divider())
+            children.append(ui.Row(children=buttons))
 
         await host.surface(
             "status",
             title="MCP 2.0 Servers",
-            components=components,
+            root=ui.Card(child=ui.Column(children=children)),
             target="canvas",
             size="wide",
             replace=True,

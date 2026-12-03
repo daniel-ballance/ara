@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Pi-inspired Textual AG-UI 1.0 TUI client for Ara."
 requires-python = ">=3.15"
 dependencies = [
+    "a2ui-core>=0.8.0",
     "ara-core",
     "textual>=8.2.0",
 ]

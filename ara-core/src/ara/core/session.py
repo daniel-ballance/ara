@@ -19,6 +19,7 @@ import time
 from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import ExitStack, aclosing, nullcontext
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -31,6 +32,7 @@ from ag_ui.core import (
     ActivitySnapshotEvent,
     BaseEvent,
     CustomEvent,
+    InputContent,
     MessagesSnapshotEvent,
     ResumeEntry,
     RunAgentInput,
@@ -47,7 +49,7 @@ from ag_ui.core import (
     TextMessageContentEvent,
     UserMessage,
 )
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from pydantic_core import to_json
 from pydantic_ai import Agent, CancellationToken, DeferredToolRequests, DeferredToolResults, RunContext, ToolDenied
 from pydantic_ai.capabilities import HandleDeferredToolCalls, Hooks
@@ -77,21 +79,37 @@ from ara.providers import (
     resolve_model,
     signed_in_providers,
 )
+from ara.core.attachments import (
+    UserMessageContent,
+    agui_content_to_user_content,
+    content_has_payload,
+    extract_text_from_content,
+    materialize_non_native_parts,
+)
+lazy from a2ui.builder.core.base_node import ComponentBuilderNode
 from ara.core.a2ui import (
+    A2UI_ACTIVITY_TYPE,
+    A2UI_OPERATIONS_KEY,
     STATUS_ACTIVITY_TYPE,
     STATUS_MESSAGE_ID,
     ActionEvent,
     CanvasCapability,
     CanvasReadResult,
     CanvasToolResult,
-    ComponentLike,
     StatusChip,
     SurfaceToolResult,
-    dump_component,
-    dump_components,
+    ThreadSurfaceStore,
+    active_surface_store,
+    build_create_surface,
+    build_delete_surface,
+    build_update_components,
+    build_update_data_model,
+    extract_button_actions,
+    scope_component_ids,
     ui,
 )
 from ara.core.canvas import (
+    _UNSET as _CANVAS_UNSET,
     CANVAS_COMMIT_EVENT_NAME,
     SURFACE_ACTION_EVENT_NAME,
     A2UIPayload,
@@ -126,6 +144,7 @@ from ara.core.sessions import (
     SessionStore,
     SessionSummary,
     TurnNode,
+    derive_title_from_text,
     export_session_html,
     list_user_turns,
     messages_to_agui_snapshot,
@@ -169,6 +188,8 @@ PLUGINS_RELOADED_EVENT_NAME = "ara.plugins.reloaded"
 QUEUE_UPDATED_EVENT_NAME = "ara.queue.updated"
 STEER_DELIVERED_EVENT_NAME = "ara.steer.delivered"
 THREAD_STATUS_EVENT_NAME = "ara.thread.status"
+SESSION_UPDATED_EVENT_NAME = "ara.session.updated"
+SESSION_DELETED_EVENT_NAME = "ara.session.deleted"
 JOURNAL_GAP_EVENT_NAME = "ara.journal.gap"
 
 # Active live command/action stream: `(thread_id_or_None, queue)`.
@@ -186,6 +207,7 @@ class QueuedPrompt(BaseModel):
     text: str
     kind: Literal["steer", "followUp"] = "followUp"
     attachments: list[str] = Field(default_factory=list)
+    content: list[InputContent] | None = None
     created_at: float = Field(default_factory=time.time)
 
 
@@ -401,6 +423,34 @@ USER_CANCELLED_TOOL_RETURN_CONTENT = (
 )
 
 
+def cancelled_run_history(run: RunCancelled, *, prompt_id: str | None) -> list[ModelMessage]:
+    """Remove the instruction from a cancelled turn that never reached a tool."""
+    from dataclasses import replace
+
+    from pydantic_ai.messages import ModelRequest, ToolCallPart, UserPromptPart
+
+    # SHIM(pydantic-ai): The adapter supplies the UI prompt in message_history,
+    # so RunCancelled.new_messages() can omit the prompt actually being cancelled.
+    # Remove when: RunCancelled or the UI adapter exposes the submitted request.
+    from pydantic_ai.ui._utils import get_ui_message_id
+
+    messages = list(run.all_messages())
+    new = run.new_messages()
+    if any(isinstance(part, ToolCallPart) for msg in new for part in msg.parts):
+        return close_user_cancelled_tool_calls(messages)
+    start = len(messages) - len(new)
+    for i, msg in enumerate(messages):
+        if isinstance(msg, ModelRequest) and (
+            i >= start or (prompt_id is not None and get_ui_message_id(msg) == prompt_id)
+        ):
+            messages[i] = replace(msg, parts=[
+                replace(part, content="[Prompt withdrawn by the user]")
+                if isinstance(part, UserPromptPart) else part
+                for part in msg.parts
+            ])
+    return close_user_cancelled_tool_calls(messages)
+
+
 def close_user_cancelled_tool_calls(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
     """Close the tool calls a user cancellation left without results, saying the user cancelled them.
 
@@ -460,6 +510,14 @@ def build_resume_entries(decisions: Sequence[InterruptDecision]) -> list[ResumeE
         )
         for dec in decisions
     ]
+
+
+@dataclass(frozen=True, slots=True)
+class _IssuedSurfaceRecord:
+    plugin_name: str
+    generation_id: int
+    thread_id: str | None
+    button_actions: dict[str, str]
 
 
 class _RuntimeHost:
@@ -554,9 +612,11 @@ class _RuntimeHost:
         self,
         local_id: str,
         *,
+        root: ComponentBuilderNode | None = None,
+        components: Sequence[dict[str, Any] | ComponentBuilderNode] | None = None,
+        data_model: dict[str, Any] | None = None,
+        send_data_model: bool = False,
         title: str | None = None,
-        components: Sequence[ComponentLike] | None = None,
-        data: dict[str, Any] | None = None,
         target: Literal["inline", "canvas"] = "inline",
         size: TileSize = "normal",
         replace: bool = True,
@@ -565,15 +625,18 @@ class _RuntimeHost:
     ) -> str:
         surface_id = self._namespaced_surface_id(local_id)
         target_tid = self._resolve_surface_thread_id(thread_id)
-        dumped = dump_components(components)
+        seq = self._runtime._next_surface_issue_seq()
         binding = self._extension_binding()
         await self._runtime._commit_extension_render(
             thread_id=target_tid,
             surface_id=surface_id,
             target=target,
             title=title,
-            components=dumped,
-            data=data,
+            root=root,
+            components=components,
+            data_model=data_model,
+            send_data_model=send_data_model,
+            scope_prefix=f"g{self._generation_id}_n{seq}_",
             size=size,
             replace=replace,
             reveal_hint=reveal_hint,
@@ -581,41 +644,36 @@ class _RuntimeHost:
         )
         return surface_id
 
-    async def update_surface(
+    async def update_components(
         self,
         local_id: str,
         *,
+        root: ComponentBuilderNode | None = None,
+        components: Sequence[dict[str, Any] | ComponentBuilderNode] | None = None,
         title: str | None = None,
-        components: Sequence[ComponentLike] | None = None,
-        set_components: dict[str, ComponentLike] | None = None,
         remove_component_ids: Sequence[str] | None = None,
         thread_id: str | None = None,
     ) -> None:
         surface_id = self._namespaced_surface_id(local_id)
         target_tid = self._resolve_surface_thread_id(thread_id)
-        dumped_components = dump_components(components) if components is not None else None
-        dumped_set = (
-            {cid: dump_component(comp) for cid, comp in set_components.items()}
-            if set_components is not None
-            else None
-        )
         binding = self._extension_binding()
         await self._runtime._commit_extension_update(
             thread_id=target_tid,
             surface_id=surface_id,
             extension_name=self._loaded.name,
             title=title,
-            components=dumped_components,
-            set_components=dumped_set,
+            root=root,
+            components=components,
             remove_component_ids=remove_component_ids,
             binding=binding,
         )
 
-    async def patch_surface(
+    async def update_data_model(
         self,
         local_id: str,
-        patch: list[dict[str, Any]],
         *,
+        value: Any,
+        path: str | None = None,
         thread_id: str | None = None,
     ) -> None:
         surface_id = self._namespaced_surface_id(local_id)
@@ -625,11 +683,12 @@ class _RuntimeHost:
             thread_id=target_tid,
             surface_id=surface_id,
             extension_name=self._loaded.name,
-            patch=patch,
+            data_model_path=path,
+            data_model_value=value,
             binding=binding,
         )
 
-    async def remove_surface(
+    async def delete_surface(
         self,
         local_id: str,
         *,
@@ -642,6 +701,14 @@ class _RuntimeHost:
             surface_id=surface_id,
             extension_name=self._loaded.name,
         )
+
+    async def remove_surface(
+        self,
+        local_id: str,
+        *,
+        thread_id: str | None = None,
+    ) -> None:
+        await self.delete_surface(local_id, thread_id=thread_id)
 
     async def notify(
         self,
@@ -803,6 +870,8 @@ class AraRuntime:
         self._thread_surfaces: dict[str, ThreadSurfaceState] = {}
         self._surface_locks: dict[str, asyncio.Lock] = {}
         self._deprecated_inline_replace_warned: set[str] = set()
+        self._surface_issue_seq: int = 0
+        self._a2ui_stores: dict[str, ThreadSurfaceStore] = {}
         self._extension_help_cap: Any | None = (
             self._build_extension_help_capability()
             if (self._allow_extensions and self._enable_ask_user)
@@ -1013,18 +1082,23 @@ class AraRuntime:
     def enqueue_prompt(
         self,
         thread_id: str,
-        text: str,
+        text: str = "",
         *,
         kind: Literal["steer", "followUp"] = "followUp",
         attachments: Sequence[str] | None = None,
+        content: Sequence[InputContent] | None = None,
     ) -> QueuedPrompt:
+        content_list = list(content) if content is not None else None
         cleaned = text.strip()
-        if not cleaned:
+        if not cleaned and content_list is not None:
+            cleaned = extract_text_from_content(content_list, include_attachment_fallback=True).strip()
+        if not cleaned and not content_has_payload(content_list):
             raise ValueError("Queued prompt text cannot be empty.")
         entry = QueuedPrompt(
             text=cleaned,
             kind=kind,
             attachments=list(attachments or ()),
+            content=content_list,
         )
         self._thread_queues.setdefault(thread_id, []).append(entry)
         self._emit_queue_updated(thread_id)
@@ -1111,10 +1185,24 @@ class AraRuntime:
         def _drain(ctx: Any) -> None:
             steers = self._pop_steer_prompts(thread_id)
             for item in steers:
-                ctx.enqueue(item.text, priority="asap")
+                ev_value: dict[str, Any] = {"threadId": thread_id, "id": item.id, "text": item.text}
+                if item.content:
+                    resolved = materialize_non_native_parts(item.content, thread_id=thread_id)
+                    user_items = agui_content_to_user_content(resolved)
+                    if user_items:
+                        ctx.enqueue(*user_items, priority="asap")
+                    else:
+                        ctx.enqueue(item.text, priority="asap")
+                    if isinstance(resolved, list):
+                        ev_value["content"] = [
+                            p.model_dump(mode="json", by_alias=True, exclude_none=True)
+                            for p in resolved
+                        ]
+                else:
+                    ctx.enqueue(item.text, priority="asap")
                 ev = CustomEvent(
                     name=STEER_DELIVERED_EVENT_NAME,
-                    value={"threadId": thread_id, "id": item.id, "text": item.text},
+                    value=ev_value,
                 )
                 self._record_journal_event(thread_id, ev)
                 self.publish_event(ev, thread_id=thread_id)
@@ -1185,6 +1273,42 @@ class AraRuntime:
                 return wt[0]
         return self.workspace_dir
 
+    def _next_surface_issue_seq(self) -> int:
+        self._surface_issue_seq += 1
+        return self._surface_issue_seq
+
+    def _surface_store(
+        self, thread_id: str, messages: Sequence[ModelMessage] | None = None
+    ) -> ThreadSurfaceStore:
+        store = self._a2ui_stores.get(thread_id)
+        if store is not None:
+            return store
+        checkpoint = None
+        if self._session_store is not None:
+            try:
+                checkpoint = self._session_store.load_model_surfaces(thread_id)
+                if checkpoint is None and messages is None:
+                    messages = self._thread_histories.get(thread_id)
+                    if messages is None and self._session_store._path_for(thread_id).is_file():
+                        _, messages = self._session_store.load(thread_id, sanitize=False)
+            except (OSError, ValueError):
+                pass
+        store = (
+            ThreadSurfaceStore.from_checkpoint(checkpoint)
+            if checkpoint is not None
+            else ThreadSurfaceStore.from_history(messages or ())
+        )
+        self._a2ui_stores[thread_id] = store
+        return store
+
+    def _snapshot_with_surfaces(
+        self, thread_id: str, messages: Sequence[ModelMessage]
+    ) -> MessagesSnapshotEvent:
+        snapshot = messages_to_agui_snapshot(messages)
+        store = self._surface_store(thread_id, messages)
+        return snapshot.model_copy(
+            update={"messages": [*snapshot.messages, *store.snapshot_activity_messages()]}
+        )
     def _build_managed_builtins(self) -> list[Extension[Any]]:
         builtins: list[Extension[Any]] = [self._core_extension]
         if self._explicit_mcp_servers is not None:
@@ -1215,58 +1339,76 @@ class AraRuntime:
                 cmds = ", ".join(summary.commands) or "—"
                 rows.append([summary.name, summary.source or "builtin", cmds, summary.description or "—"])
 
-            components: list[Any] = []
+            children: list[ComponentBuilderNode] = [
+                ui.Text(text="### Core Extensions"),
+            ]
             if rows:
-                components.append(
-                    ui.Table(columns=["Extension", "Source", "Commands", "Description"], rows=rows)
-                )
+                header = "| Extension | Source | Commands | Description |\n| --- | --- | --- | --- |"
+                body_lines = [
+                    "| " + " | ".join(cell.replace("|", "\\|").replace("\r", " ").replace("\n", " ") for cell in row) + " |"
+                    for row in rows
+                ]
+                children.append(ui.Text(text="\n".join([header, *body_lines])))
             else:
-                components.append(ui.Text(text="No core extensions loaded."))
+                children.append(ui.Text(text="No core extensions loaded."))
 
             if gen.prompts:
-                components.append(
-                    ui.KeyValue(
-                        items={"prompts": ", ".join(f"/{n}" for n in sorted(gen.prompts))}
-                    )
-                )
+                prompt_list = ", ".join(f"`/{n}`" for n in sorted(gen.prompts))
+                children.append(ui.Text(text=f"**Prompts:** {prompt_list}", variant="caption"))
 
             if gen.errors:
-                err_lines = "\n".join(f"• {e.source}: {e.error}" for e in gen.errors)
-                components.append(ui.Callout(text=f"Load errors:\n{err_lines}", level="error"))
+                err_lines = "\n".join(f"- `{e.source}`: {e.error}" for e in gen.errors)
+                children.append(ui.Text(text=f"> **Load errors**\n>\n{err_lines}"))
 
             if gen.untrusted_workspace and gen.untrusted_items:
                 preview = ", ".join(gen.untrusted_items[:8])
                 if len(gen.untrusted_items) > 8:
                     preview += f" (+{len(gen.untrusted_items) - 8} more)"
-                components.append(
-                    ui.Callout(
+                children.append(
+                    ui.Text(
                         text=(
-                            f"Untrusted project items gated in {host.project_dir.name}: {preview}. "
-                            "Run /trust or ara trust to approve project plugins, MCP, TUI, and Web code."
-                        ),
-                        level="warning",
+                            f"> **Untrusted project items gated in `{host.project_dir.name}`:** {preview}. "
+                            "Run `/trust` or `ara trust` to approve project plugins, MCP, TUI, and Web code."
+                        )
                     )
                 )
 
-            buttons: list[Any] = [ui.Button(label="Reload", action_id="reload")]
+            buttons: list[ComponentBuilderNode] = [
+                ui.Button(
+                    child=ui.Text(text="Reload"),
+                    variant="primary",
+                    action=ui.Action(event=ui.ActionEvent(name="reload", user_message="Reload extensions")),
+                )
+            ]
             if gen.untrusted_workspace and gen.untrusted_items:
-                buttons.append(ui.Button(label="Trust workspace", action_id="trust"))
+                buttons.append(
+                    ui.Button(
+                        child=ui.Text(text="Trust workspace"),
+                        action=ui.Action(event=ui.ActionEvent(name="trust", user_message="Trust workspace")),
+                    )
+                )
             for summary in gen.summaries():
                 if summary.name in ("ara", "mcp"):
                     continue
                 buttons.append(
                     ui.Button(
-                        label=f"Disable {summary.name}",
-                        action_id="disable",
-                        payload={"name": summary.name},
+                        child=ui.Text(text=f"Disable {summary.name}"),
+                        action=ui.Action(
+                            event=ui.ActionEvent(
+                                name="disable",
+                                context={"name": summary.name},
+                                user_message=f"Disable {summary.name}",
+                            )
+                        ),
                     )
                 )
-            components.append(ui.Row(children=buttons))
+            children.append(ui.Divider())
+            children.append(ui.Row(children=buttons))
 
             await host.surface(
                 "plugins",
                 title="Core Extensions",
-                components=components,
+                root=ui.Card(child=ui.Column(children=children)),
                 target="canvas",
                 size="wide",
                 replace=True,
@@ -1325,7 +1467,7 @@ class AraRuntime:
 
         @ext.action("disable")
         async def _act_disable(host: Host[Any], event: ActionEvent) -> None:
-            target = str(event.payload.get("name") or "").strip()
+            target = str(event.context.get("name") or "").strip()
             if not target or target == "ara":
                 return
             _written, warn = set_plugin_enabled(target, False, project_dir=host.project_dir)
@@ -1337,7 +1479,7 @@ class AraRuntime:
 
         @ext.action("enable")
         async def _act_enable(host: Host[Any], event: ActionEvent) -> None:
-            target = str(event.payload.get("name") or "").strip()
+            target = str(event.context.get("name") or "").strip()
             if not target:
                 return
             _written, warn = set_plugin_enabled(target, True, project_dir=host.project_dir)
@@ -1363,11 +1505,16 @@ class AraRuntime:
             "`@ext.action('id')` `(host, event)`, `@ext.status` `(host)` -> `list[StatusChip]`, "
             "`@ext.lifespan` `(host)` async generator.\n"
             "- Inside tools use `host = ext.host(ctx)`. Host provides `project_dir`, `workspace_dir`, "
-            "`thread_id`, `config`, `state`, `surface(local_id, title=..., components=[ui.Text(...), ui.Button(...)], "
-            "target='inline'|'canvas', size='compact'|'normal'|'wide', reveal_hint=...)`, "
-            "`update_surface(...)`, `patch_surface(...)`, `remove_surface(...)`, `notify(...)`, "
-            "`refresh_status()`, `ask_user(...)`, `send_prompt(...)`, `request_reload()`.\n"
-            "- Unified themes: `.ara/themes/<slug>.toml` (strict slug & hex colors; built-ins `ara`, `t3-slate`, `omarchy`, `paper` are reserved).\n"
+            "`thread_id`, `config`, `state`, `surface(local_id, root=ui.Card(child=ui.Column(children=[...])), data_model=..., "
+            "title=..., target='inline'|'canvas', size='compact'|'normal'|'wide', reveal_hint=...)`, "
+            "`update_components(...)`, `update_data_model(...)`, `delete_surface(...)`, "
+            "`notify(...)`, `refresh_status()`, `ask_user(...)`, `send_prompt(...)`, `request_reload()`.\n"
+            "- Unified themes: place a single `.toml` file in `.ara/themes/<slug>.toml` (workspace) or `~/.ara/themes/<slug>.toml` (user); "
+            "built-ins `ara`, `t3-slate`, `omarchy`, `paper` are reserved and all color values must be `#RGB`, `#RRGGBB`, or `#RRGGBBAA`.\n"
+            "  Prefer defining BOTH `[dark]` and `[light]` palette tables in the same `.toml` file so one theme adapts cleanly to System/Light/Dark "
+            "(do NOT split light and dark into two separate `.toml` files). Allowed palette keys inside `[dark]` / `[light]`: "
+            "`background`, `surface`, `panel`, `foreground`, `primary`, `secondary`, `accent`, `accent_ink`, `success`, `warning`, `error`, `code_bg` "
+            "(top-level metadata: `name`, `label`). Single-mode themes (`[dark]` alone, `[light]` alone, or flat keys with `dark = true|false`) also work.\n"
             "- TUI customizations: `.ara/tui/*.{py,tcss}` (`A2UI_COMPONENTS`, `THEMES`, `CSS`, `KEYBINDINGS`, `setup(app)`).\n"
             "- Web customizations: `.ara/web/*.{css,js,mjs}` (`export function activate(api) { ... }` with `registerComponent`, `registerCommand`, `onEvent`, `runCommand`, `sendPrompt`, `toast`).\n"
             "- Packages & validation via shell: `ara pkg check [path] --json`, `ara pkg list --json`, "
@@ -1593,8 +1740,11 @@ class AraRuntime:
         surface_id: str,
         target: Literal["inline", "canvas"],
         title: str | None,
-        components: list[dict[str, Any]],
-        data: dict[str, Any] | None,
+        root: Any | None = None,
+        components: Sequence[Any] | None = None,
+        data_model: dict[str, Any] | None = None,
+        send_data_model: bool = False,
+        scope_prefix: str | None = None,
         size: TileSize,
         replace: bool,
         reveal_hint: RevealHint | None,
@@ -1624,8 +1774,11 @@ class AraRuntime:
                 owner_kind="extension",
                 actor="extension",
                 title=title,
+                root=root,
                 components=components,
-                data=data,
+                data_model=data_model,
+                send_data_model=send_data_model,
+                scope_prefix=scope_prefix,
                 size=size,
                 anchor=anchor,
                 extension_binding=live_binding,
@@ -1652,10 +1805,12 @@ class AraRuntime:
         surface_id: str,
         extension_name: str,
         title: str | None = None,
-        components: list[dict[str, Any]] | None = None,
-        set_components: dict[str, dict[str, Any]] | None = None,
+        root: Any | None = None,
+        components: Sequence[Any] | None = None,
         remove_component_ids: Sequence[str] | None = None,
-        patch: Sequence[dict[str, Any]] | None = None,
+        data_model: dict[str, Any] | None = None,
+        data_model_path: str | None = None,
+        data_model_value: Any = _CANVAS_UNSET,
         binding: ExtensionBinding | None = None,
     ) -> SurfaceRecord:
         if binding is not None and not self._is_active_extension_uid(binding.ext_instance_uid):
@@ -1671,8 +1826,7 @@ class AraRuntime:
                 )
             state = self.get_surface_state(thread_id)
             cur = state.get_active(surface_id)
-            # Backwards-compat bridge for legacy third-party plugins patching an inline surface:
-            # auto-promote to Canvas before applying patch/update instead of breaking them.
+            # Auto-promote legacy inline extension surfaces to Canvas before updating.
             if cur is not None and cur.placement == "inline":
                 state, prom_commit, _rec, _already = state.promote_surface(
                     surface_ref=surface_id,
@@ -1686,7 +1840,7 @@ class AraRuntime:
                 if surface_id not in self._deprecated_inline_replace_warned:
                     self._deprecated_inline_replace_warned.add(surface_id)
                     logger.warning(
-                        "Extension surface %r patched an inline card; auto-promoted to Canvas. "
+                        "Extension surface %r updated an inline card; auto-promoted to Canvas. "
                         "Pass target='canvas' on host.surface() explicitly.",
                         surface_id,
                     )
@@ -1700,10 +1854,12 @@ class AraRuntime:
                 actor="extension",
                 extension_name=extension_name,
                 title=title,
+                root=root,
                 components=components,
-                set_components=set_components,
                 remove_component_ids=remove_component_ids,
-                patch=patch,
+                data_model=data_model,
+                data_model_path=data_model_path,
+                data_model_value=data_model_value,
                 extension_binding=live_binding,
             )
             self._thread_surfaces[thread_id] = next_state
@@ -1850,6 +2006,7 @@ class AraRuntime:
             target: Literal["inline", "canvas"],
             title: str | None,
             components: list[dict[str, Any]],
+            data_model: dict[str, Any] | None = None,
             size: TileSize,
             after_id: str | None,
             anchor: TranscriptAnchor | None,
@@ -1865,6 +2022,7 @@ class AraRuntime:
                         actor="model",
                         title=title,
                         components=components,
+                        data_model=data_model,
                         size=size,
                         after_id=after_id,
                         anchor=anchor,
@@ -1901,9 +2059,12 @@ class AraRuntime:
             surface_id: str,
             expected_content_rev: int,
             title: str | None,
-            components: list[dict[str, Any]] | None,
-            set_components: dict[str, dict[str, Any]] | None,
-            remove_component_ids: list[str] | None,
+            components: list[dict[str, Any]] | None = None,
+            data_model: dict[str, Any] | None = None,
+            data_model_path: str | None = None,
+            data_model_value: Any = None,
+            has_data_model_path: bool = False,
+            remove_component_ids: list[str] | None = None,
         ) -> tuple[SurfaceToolResult, CanvasCommit | None]:
             async with self._surface_lock(thread_id):
                 state = self.get_surface_state(thread_id)
@@ -1914,7 +2075,9 @@ class AraRuntime:
                         expected_content_rev=expected_content_rev,
                         title=title,
                         components=components,
-                        set_components=set_components,
+                        data_model=data_model,
+                        data_model_path=data_model_path,
+                        data_model_value=data_model_value if has_data_model_path else _CANVAS_UNSET,
                         remove_component_ids=remove_component_ids,
                     )
                 except CanvasError as exc:
@@ -2433,7 +2596,10 @@ class AraRuntime:
 
     def set_reasoning_effort(self, effort: str | bool | None) -> str | None:
         """Override reasoning/thinking effort for subsequent turns (`None` resets to default)."""
-        self._reasoning_effort = normalize_reasoning_effort(effort)
+        new_effort = normalize_reasoning_effort(effort)
+        if new_effort != self._reasoning_effort:
+            self._reasoning_effort = new_effort
+            self._broadcast_runtime_settings()
         return self._reasoning_effort
 
     def _build_run_model_settings(
@@ -2454,9 +2620,18 @@ class AraRuntime:
         return self._permission_mode
 
     def set_permission_mode(self, mode: PermissionMode) -> None:
+        changed = self._permission_mode != mode
         self._permission_mode = mode
         if self._enable_permissions:
             self._permissions_cap = Permissions(mode=mode)
+        if changed:
+            self._broadcast_runtime_settings()
+
+    def _broadcast_runtime_settings(self) -> None:
+        self.broadcast_event(CustomEvent(
+            name="ara.runtime.settings",
+            value={"reasoningEffort": self.reasoning_effort, "permissionMode": self.permission_mode},
+        ))
 
     def _init_model(self, model: str | Model | None) -> None:
         if model is None:
@@ -2505,6 +2680,7 @@ class AraRuntime:
             return None
         tid = thread_id or self._thread_id
         wt = self._thread_worktrees.get(tid)
+        surfaces = self._a2ui_stores.get(tid)
         summary = self._session_store.save(
             session_id=tid,
             workspace_dir=self.workspace_dir,
@@ -2516,6 +2692,7 @@ class AraRuntime:
                 else reasoning_effort
             ),
             messages=hist,
+            model_surfaces=surfaces.model_checkpoint() if surfaces is not None else None,
             worktree_path=str(wt[0]) if wt else None,
             branch=wt[1] if wt else None,
         )
@@ -2558,7 +2735,89 @@ class AraRuntime:
             self._thread_worktrees.setdefault(
                 summary.session_id, (Path(summary.worktree_path), summary.branch)
             )
-        return summary, messages_to_agui_snapshot(messages)
+        return summary, self._snapshot_with_surfaces(summary.session_id, messages)
+
+    def _broadcast_session_updated(self, summary: SessionSummary) -> None:
+        self._record_journal_event(
+            "",
+            CustomEvent(
+                name=SESSION_UPDATED_EVENT_NAME,
+                value={"summary": summary.model_dump(mode="json")},
+            ),
+        )
+
+    def create_session(
+        self,
+        session_id: str | None = None,
+        *,
+        title: str | None = None,
+    ) -> SessionSummary:
+        """Create and persist an empty session immediately (idempotent if already persisted)."""
+        tid = (session_id or str(uuid4())).strip()
+        store = self._session_store or SessionStore()
+        try:
+            return store.load_meta(tid, exact=True)
+        except FileNotFoundError:
+            pass
+        wt = self._thread_worktrees.get(tid)
+        summary = store.save(
+            session_id=tid,
+            workspace_dir=self.workspace_dir,
+            agent_name=self._agent.name or "ara",
+            model=self._model_label,
+            reasoning_effort=self._reasoning_effort,
+            messages=self._thread_histories.get(tid, ()),
+            title=title,
+            worktree_path=str(wt[0]) if wt else None,
+            branch=wt[1] if wt else None,
+            record_metrics=False,
+        )
+        self._thread_histories.setdefault(tid, [])
+        self._broadcast_session_updated(summary)
+        return summary
+
+    def _ensure_session_persisted_for_prompt(
+        self,
+        thread_id: str,
+        prompt: str,
+        *,
+        model: str,
+        reasoning_effort: str | None,
+        use_default_effort: bool,
+        existing_messages: Sequence[ModelMessage],
+    ) -> SessionSummary | None:
+        """Persist a new/untitled thread at turn start so it shows up before the run completes."""
+        if self._session_store is None:
+            return None
+        derived = derive_title_from_text(prompt)
+        try:
+            existing = self._session_store.load_meta(thread_id, exact=True)
+        except FileNotFoundError:
+            wt = self._thread_worktrees.get(thread_id)
+            return self._session_store.save(
+                session_id=thread_id,
+                workspace_dir=self.workspace_dir,
+                agent_name=self._agent.name or "ara",
+                model=model,
+                reasoning_effort=(
+                    self._reasoning_effort
+                    if (reasoning_effort is None and use_default_effort)
+                    else reasoning_effort
+                ),
+                messages=existing_messages,
+                title=derived or None,
+                worktree_path=str(wt[0]) if wt else None,
+                branch=wt[1] if wt else None,
+                record_metrics=False,
+            )
+        if not existing.title and derived:
+            return self._session_store.update_meta(
+                thread_id,
+                title=derived,
+                touch_updated_at=True,
+                exact=True,
+            )
+        return None
 
     def update_session(
         self,
@@ -2571,13 +2830,15 @@ class AraRuntime:
     ) -> SessionSummary:
         """Atomically update persisted session metadata (`title`, `pinned`, `archived`)."""
         store = self._session_store or SessionStore()
-        return store.update_meta(
+        summary = store.update_meta(
             session_id,
             title=title,
             pinned=pinned,
             archived=archived,
             exact=exact,
         )
+        self._broadcast_session_updated(summary)
+        return summary
 
     def delete_session(self, session_id: str, *, exact: bool = False) -> bool:
         """Delete a persisted session by exact ID (or unambiguous prefix when `exact=False`).
@@ -2592,6 +2853,7 @@ class AraRuntime:
         store = self._session_store or SessionStore()
         deleted = store.delete(cleaned, exact=exact)
         self._thread_histories.pop(cleaned, None)
+        self._thread_surfaces.pop(cleaned, None)
         self._thread_queues.pop(cleaned, None)
         self._thread_status.pop(cleaned, None)
         self._thread_live_events.pop(cleaned, None)
@@ -2599,8 +2861,13 @@ class AraRuntime:
         self._thread_interrupt_ended_at.pop(cleaned, None)
         self._thread_pending_ask.pop(cleaned, None)
         self._thread_worktrees.pop(cleaned, None)
-        self._thread_surfaces.pop(cleaned, None)
         self._surface_locks.pop(cleaned, None)
+        self._a2ui_stores.pop(cleaned, None)
+        if deleted:
+            self._record_journal_event(
+                "",
+                CustomEvent(name=SESSION_DELETED_EVENT_NAME, value={"sessionId": cleaned}),
+            )
         if deleted and cleaned == self._thread_id:
             self.reset()
         return deleted
@@ -2655,6 +2922,14 @@ class AraRuntime:
 
         if turn_index is not None:
             messages = slice_messages_through_turn(messages, turn_index)
+            surfaces = ThreadSurfaceStore.from_history(messages)
+        else:
+            assert parent_id is not None
+            checkpoint = store.load_model_surfaces(parent_id)
+            surfaces = (
+                ThreadSurfaceStore.from_checkpoint(checkpoint)
+                if checkpoint is not None else ThreadSurfaceStore.from_history(messages)
+            )
 
         new_id = str(uuid4())
         fork_title = title.strip() if title and title.strip() else None
@@ -2674,7 +2949,9 @@ class AraRuntime:
             title=fork_title,
             parent_session_id=parent_id,
             parent_turn_index=turn_index,
+            model_surfaces=surfaces.model_checkpoint(),
         )
+        self._a2ui_stores[summary.session_id] = surfaces
         self._thread_histories[summary.session_id] = list(messages)
         if parent_id is not None:
             src_surfaces = self.get_surface_state(parent_id)
@@ -2688,11 +2965,11 @@ class AraRuntime:
         if mutate_runtime:
             self._thread_id = summary.session_id
             self.message_history = list(messages)
-        return summary, messages_to_agui_snapshot(messages)
+        return summary, self._snapshot_with_surfaces(summary.session_id, messages)
 
     def snapshot_event(self) -> MessagesSnapshotEvent:
         """Build an AG-UI 1.0 `MessagesSnapshotEvent` for the current history."""
-        return messages_to_agui_snapshot(self.message_history)
+        return self._snapshot_with_surfaces(self._thread_id, self.message_history)
 
     def resume_session(
         self, session_id: str, *, restore_model: bool = True
@@ -2724,13 +3001,12 @@ class AraRuntime:
                 self.set_reasoning_effort(summary.reasoning_effort)
             except ValueError:
                 pass
-        return summary, messages_to_agui_snapshot(messages)
+        return summary, self._snapshot_with_surfaces(summary.session_id, messages)
 
     def _find_compaction_strategy(self) -> Any:
         """Find the agent's configured compaction strategy, or fall back to `SummarizingCompaction`."""
         from pydantic_ai_harness.compaction import (
             CompactOnRequest,
-            CompactionStrategy,
             FallbackCompaction,
             SummarizingCompaction,
         )
@@ -2744,7 +3020,7 @@ class AraRuntime:
             if isinstance(cap, FallbackCompaction):
                 return cap
         for cap in caps:
-            if isinstance(cap, CompactionStrategy):
+            if callable(getattr(cap, "compact", None)):
                 return cap
         return SummarizingCompaction(keep_messages=8)
 
@@ -2806,7 +3082,7 @@ class AraRuntime:
             after_tokens=after_tokens,
             compacted=changed,
         )
-        return result, messages_to_agui_snapshot(compacted)
+        return result, self._snapshot_with_surfaces(tid, compacted)
 
     def export_thread(
         self,
@@ -2955,6 +3231,8 @@ class AraRuntime:
             elif thread_id == self._thread_id and self.message_history:
                 messages = list(self.message_history)
 
+        snapshot_event = self._snapshot_with_surfaces(thread_id, messages)
+
         wt = self._thread_worktrees.get(thread_id)
         return {
             "threadId": thread_id,
@@ -2962,7 +3240,7 @@ class AraRuntime:
             "activeRunId": self._thread_active_runs.get(thread_id),
             "lastSeq": self._next_seq,
             "summary": summary.model_dump(mode="json") if summary is not None else None,
-            "snapshot": messages_to_agui_snapshot(messages).model_dump(mode="json", by_alias=True),
+            "snapshot": snapshot_event.model_dump(mode="json", by_alias=True),
             "surfaces": self.get_surface_state(thread_id).to_client_projection(),
             "liveEvents": list(self._thread_live_events.get(thread_id, ())),
             "pendingInterrupts": list(self._thread_pending_interrupts.get(thread_id, ())),
@@ -2997,9 +3275,11 @@ class AraRuntime:
         thread_id: str,
         *,
         prompt: str | None = None,
+        content: Sequence[InputContent] | None = None,
         run_id: str | None = None,
         message_id: str | None = None,
         resume: Sequence[ResumeEntry] | None = None,
+        a2ui_action: dict[str, Any] | None = None,
         run_input: RunAgentInput | None = None,
         model: str | None = None,
         reasoning_effort: str | None = None,
@@ -3016,16 +3296,24 @@ class AraRuntime:
                     "threadId": thread_id, "runId": run_id, "seq": self._next_seq,
                     "status": "running", "queued": False,
                 }
+        user_payload: UserMessageContent | None = (
+            list(content) if content is not None else prompt
+        )
         if self._is_thread_running(thread_id) or (
             thread_id in self._detached_run_tasks
             and not self._detached_run_tasks[thread_id].done()
         ):
-            if prompt and prompt.strip() and queue_mode in ("steer", "followUp"):
-                entry = self.enqueue_prompt(thread_id, prompt, kind=queue_mode)
+            if content_has_payload(user_payload) and queue_mode in ("steer", "followUp"):
+                entry = self.enqueue_prompt(
+                    thread_id,
+                    prompt or "",
+                    kind=queue_mode,
+                    content=list(content) if content is not None else None,
+                )
                 return {
                     "threadId": thread_id,
                     "queued": True,
-                    "entry": entry.model_dump(mode="json"),
+                    "entry": entry.model_dump(mode="json", by_alias=True),
                     "status": self.thread_status(thread_id),
                 }
             raise RuntimeError(f"Thread {thread_id} already has an active run.")
@@ -3042,17 +3330,27 @@ class AraRuntime:
         if run_input is not None:
             initial_input = run_input
         else:
+            resolved_payload = (
+                materialize_non_native_parts(user_payload, thread_id=thread_id)
+                if user_payload is not None
+                else None
+            )
             msgs = (
                 [
                     UserMessage(
                         id=message_id or f"user-{uuid4().hex[:10]}",
                         role="user",
-                        content=prompt,
+                        content=resolved_payload,
                     )
                 ]
-                if prompt is not None
+                if resolved_payload is not None
                 else []
             )
+            fwd_props: dict[str, Any] = {}
+            if ara_props:
+                fwd_props["ara"] = ara_props
+            if a2ui_action is not None:
+                fwd_props["a2uiAction"] = dict(a2ui_action)
             initial_input = RunAgentInput(
                 thread_id=thread_id,
                 run_id=run_id,
@@ -3061,7 +3359,7 @@ class AraRuntime:
                 messages=msgs,
                 tools=[],
                 context=[],
-                forwarded_props={"ara": ara_props} if ara_props else {},
+                forwarded_props=fwd_props,
                 resume=list(resume) if resume else None,
             )
 
@@ -3089,6 +3387,11 @@ class AraRuntime:
                     if next_item is None:
                         break
                     next_run_id = str(uuid4())
+                    next_content: UserMessageContent = (
+                        materialize_non_native_parts(next_item.content, thread_id=thread_id)
+                        if next_item.content
+                        else next_item.text
+                    )
                     current_input = RunAgentInput(
                         thread_id=thread_id,
                         run_id=next_run_id,
@@ -3098,7 +3401,7 @@ class AraRuntime:
                             UserMessage(
                                 id=f"user-{next_item.id}",
                                 role="user",
-                                content=next_item.text,
+                                content=next_content,
                             )
                         ],
                         tools=[],
@@ -3215,6 +3518,9 @@ class AraRuntime:
         self._thread_interrupt_ended_at.pop(self._thread_id, None)
         self.message_history.clear()
         self._thread_id = str(uuid4())
+
+    def is_active_run(self, thread_id: str, run_id: str) -> bool:
+        return self._thread_active_runs.get(thread_id) == run_id
 
     def cancel(self, *, thread_id: str | None = None) -> None:
         if thread_id is not None:
@@ -3367,7 +3673,9 @@ class AraRuntime:
             t_tok = set_thread_id_context(thread_id) if thread_id is not None else None
             s_tok = _ACTIVE_STREAM_VAR.set((thread_id, queue))
             try:
-                with bind_active_hosts(generation.hosts_map()):
+                with bind_active_hosts(generation.hosts_map()), active_surface_store(
+                    self._surface_store(thread_id or self._thread_id)
+                ):
                     outcome = runner()
                     if inspect.isawaitable(outcome):
                         await outcome
@@ -3440,21 +3748,24 @@ class AraRuntime:
         ):
             yield ev
 
-    def validate_extension_action(
+    def verify_action(
         self,
         surface_ref: str,
-        action_id: str,
+        action_name: str,
         *,
+        source_component_id: str | None = None,
         thread_id: str | None = None,
     ) -> tuple[PluginGeneration, LoadedExtension, Any, SurfaceRecord, str]:
-        """Validate thread/instance/generation ownership for an extension A2UI action."""
+        """Validate thread/instance/generation/component ownership for an extension A2UI action."""
         target_tid = thread_id or self._thread_id
-        state = self.get_surface_state(target_tid)
+        state = self.get_surface_state(target_tid, create_cache=False)
         rec = state.get_active(surface_ref)
         if rec is None:
+            if ":" not in surface_ref and not surface_ref.startswith("sf_"):
+                raise ValueError("Direct A2UI actions require a plugin-owned '<plugin>:<local>' surfaceId.")
             raise LookupError(f"Surface {surface_ref!r} is stale or not found on this thread.")
         if rec.owner_kind != "extension" or ":" not in rec.surface_id:
-            raise ValueError("Direct A2UI actions require an extension-owned '<plugin>:<local>' surface.")
+            raise ValueError("Direct A2UI actions require a plugin-owned '<plugin>:<local>' surfaceId.")
         if rec.stale or rec.extension_binding is None:
             raise LookupError(f"Surface {rec.surface_id!r} has expired; re-run its command to refresh.")
         plugin_name, _local_id = rec.surface_id.split(":", 1)
@@ -3462,9 +3773,15 @@ class AraRuntime:
         gen = self.plugins.current
         if binding.runtime_id != self._runtime_id or binding.generation_id != gen.generation_id:
             raise LookupError(f"Surface {rec.surface_id!r} is stale (issued by an older generation).")
-        resolved = gen.resolve_action(plugin_name, action_id)
+        if binding.button_actions:
+            if not source_component_id or binding.button_actions.get(source_component_id) != action_name:
+                raise LookupError(
+                    f"Action {action_name!r} from component {source_component_id!r} does not match "
+                    f"active surface {rec.surface_id!r}."
+                )
+        resolved = gen.resolve_action(plugin_name, action_name)
         if resolved is None:
-            raise LookupError(f"Action {action_id!r} is not registered on extension {plugin_name!r}.")
+            raise LookupError(f"Action {action_name!r} is not registered on extension {plugin_name!r}.")
         loaded, handler = resolved
         if loaded.instance_uid != binding.ext_instance_uid:
             raise LookupError(f"Surface {rec.surface_id!r} belongs to a reloaded extension instance.")
@@ -3472,32 +3789,42 @@ class AraRuntime:
             raise LookupError(f"Extension {plugin_name!r} has no active host.")
         return gen, loaded, handler, rec, target_tid
 
+    validate_extension_action = verify_action
+
     async def dispatch_action(
         self,
         surface_id: str,
-        action_id: str,
+        action_name: str,
         *,
-        label: str = "",
-        payload: dict[str, Any] | None = None,
+        source_component_id: str = "root",
+        timestamp: str | None = None,
+        context: dict[str, Any] | None = None,
+        user_message: str | None = None,
         thread_id: str | None = None,
     ) -> AsyncIterator[BaseEvent]:
-        """Directly dispatch an A2UI action for a plugin-owned `plugin:local` surface (0 LLM tokens).
+        """Directly dispatch a canonical A2UI v1.0 action for a plugin-owned `plugin:local` surface (0 LLM tokens).
 
         Accepts either an immutable `instance_id` or an active logical `plugin:local` `surface_id`.
         """
         await self.start()
-        gen, loaded, handler, rec, target_tid = self.validate_extension_action(
+        target_tid = thread_id or self._thread_id
+        gen, loaded, handler, rec, target_tid = self.verify_action(
             surface_id,
-            action_id,
-            thread_id=thread_id,
-        )
-        event = ActionEvent(
-            surface_id=rec.surface_id,
-            action_id=action_id,
-            label=label,
-            payload=dict(payload or {}),
+            action_name,
+            source_component_id=source_component_id,
             thread_id=target_tid,
         )
+        event_kwargs: dict[str, Any] = {
+            "name": action_name,
+            "surface_id": rec.surface_id,
+            "source_component_id": source_component_id,
+            "context": dict(context or {}),
+            "user_message": user_message,
+            "thread_id": target_tid,
+        }
+        if timestamp is not None:
+            event_kwargs["timestamp"] = timestamp
+        event = ActionEvent(**event_kwargs)
 
         async for ev in self._stream_handler_events(
             generation=gen,
@@ -3511,8 +3838,8 @@ class AraRuntime:
             state = self.get_surface_state(target_tid)
             next_state, commit = state.record_interaction(
                 instance_id=rec.instance_id,
-                action_id=action_id,
-                label=label or action_id,
+                action_id=action_name,
+                label=(user_message or action_name),
                 status="completed",
             )
             if commit is not None:
@@ -3725,10 +4052,11 @@ class AraRuntime:
 
     async def stream_run(
         self,
-        prompt: str | None = None,
+        prompt: UserMessageContent | None = None,
         *,
         resume: list[InterruptDecision] | None = None,
         run_input: RunAgentInput | None = None,
+        forwarded_props: dict[str, Any] | None = None,
     ) -> AsyncIterator[BaseEvent]:
         """Run one turn through `AraAGUIAdapter` and yield AG-UI 1.0 `BaseEvent`s.
 
@@ -3757,7 +4085,8 @@ class AraRuntime:
                 producer_task = asyncio.create_task(
                     self._produce_turn(
                         thread_id=thread_id, run_id=run_id, prompt=prompt, resume=resume,
-                        run_input=run_input, token=token, queue=queue, lock_wait_ms=lock_wait_ms,
+                        run_input=run_input, forwarded_props=forwarded_props,
+                        token=token, queue=queue, lock_wait_ms=lock_wait_ms,
                     ),
                     name=f"ara-core-run-{run_id[:8]}",
                 )
@@ -3789,8 +4118,9 @@ class AraRuntime:
                 self._thread_locks.pop(thread_id, None)
 
     async def _produce_turn(
-        self, *, thread_id: str, run_id: str, prompt: str | None,
+        self, *, thread_id: str, run_id: str, prompt: UserMessageContent | None,
         resume: list[InterruptDecision] | None, run_input: RunAgentInput | None,
+        forwarded_props: dict[str, Any] | None = None,
         token: CancellationToken, queue: asyncio.Queue[BaseEvent | None], lock_wait_ms: float,
     ) -> None:
         with ExitStack() as contexts:
@@ -3830,6 +4160,7 @@ class AraRuntime:
                 active_gen = self.plugins.current
                 active_gen.acquire()
                 contexts.enter_context(bind_active_hosts(active_gen.hosts_map()))
+                contexts.enter_context(active_surface_store(self._surface_store(thread_id)))
 
                 self._active_tokens[thread_id] = token
                 self._active_queues[thread_id] = queue
@@ -3887,9 +4218,14 @@ class AraRuntime:
                     })
 
                 if run_input is None:
-                    input_messages = (
-                        [UserMessage(id=f"user-{uuid4().hex[:10]}", role="user", content=prompt)]
+                    resolved_prompt = (
+                        materialize_non_native_parts(prompt, thread_id=thread_id)
                         if prompt is not None
+                        else None
+                    )
+                    input_messages = (
+                        [UserMessage(id=f"user-{uuid4().hex[:10]}", role="user", content=resolved_prompt)]
+                        if resolved_prompt is not None
                         else []
                     )
                     effective_input = RunAgentInput(
@@ -3900,13 +4236,30 @@ class AraRuntime:
                         messages=input_messages,
                         tools=[],
                         context=[],
-                        forwarded_props={},
+                        forwarded_props=dict(forwarded_props or {}),
                         resume=resume_entries,
                     )
                     history_arg: Sequence[ModelMessage] | None = self.message_history
                     manage_history: Literal["client", "server"] = "client"
                 else:
+                    # Materialize non-model-native binary attachments on the latest user turn
+                    # (e.g. direct `POST /ag-ui` callers sending `.xlsx` / `.zip`).
                     effective_input = run_input
+                    if effective_input.messages:
+                        msgs_copy = list(effective_input.messages)
+                        for idx in range(len(msgs_copy) - 1, -1, -1):
+                            msg = msgs_copy[idx]
+                            if isinstance(msg, UserMessage):
+                                if isinstance(msg.content, list):
+                                    resolved = materialize_non_native_parts(
+                                        msg.content, thread_id=thread_id
+                                    )
+                                    if resolved != msg.content:
+                                        msgs_copy[idx] = msg.model_copy(update={"content": resolved})
+                                        effective_input = effective_input.model_copy(
+                                            update={"messages": msgs_copy}
+                                        )
+                                break
                     if explicit_stateless:
                         history_arg = None
                         manage_history = "client"
@@ -3926,6 +4279,45 @@ class AraRuntime:
                             # from a stateless external AG-UI caller.
                             history_arg = None
                             manage_history = "client"
+
+                # Support standard AG-UI `forwardedProps.a2uiAction` for model-authored A2UI v1.0 actions
+                # identically for both empty and populated `messages` (and both in-process and HTTP callers).
+                if (
+                    isinstance(effective_input.forwarded_props, dict)
+                    and isinstance(effective_input.forwarded_props.get("a2uiAction"), dict)
+                ):
+                    from a2ui.core.schema.v1_0 import A2uiRendererAction, A2uiRendererActionMessage
+
+                    raw_a2ui = effective_input.forwarded_props["a2uiAction"]
+                    if "action" in raw_a2ui and isinstance(raw_a2ui.get("action"), dict):
+                        validated_msg = A2uiRendererActionMessage.model_validate(raw_a2ui)
+                        validated_act = validated_msg.action
+                    elif "userAction" in raw_a2ui and isinstance(raw_a2ui.get("userAction"), dict):
+                        validated_act = A2uiRendererAction.model_validate(raw_a2ui["userAction"])
+                        validated_msg = A2uiRendererActionMessage(action=validated_act)
+                    else:
+                        validated_act = A2uiRendererAction.model_validate(raw_a2ui)
+                        validated_msg = A2uiRendererActionMessage(action=validated_act)
+
+                    if ":" in validated_act.surface_id:
+                        raise ValueError(
+                            "Plugin-owned '<plugin>:<local>' A2UI surfaces must dispatch via POST /a2ui/action."
+                        )
+                    summary = (
+                        (validated_act.user_message or "").strip()
+                        or f"A2UI action `{validated_act.name}` on surface `{validated_act.surface_id}`"
+                    )
+                    action_json = to_json(
+                        validated_msg.model_dump(mode="json", by_alias=True, exclude_none=True)
+                    ).decode("utf-8")
+                    action_user_msg = UserMessage(
+                        id=f"a2ui-act-{uuid4().hex[:10]}",
+                        role="user",
+                        content=f"{summary}\n\n```json\n{action_json}\n```",
+                    )
+                    effective_input = effective_input.model_copy(
+                        update={"messages": [*effective_input.messages, action_user_msg]}
+                    )
 
                 if timing is not None and history_arg is not None:
                     timing.set_session_messages_count(len(history_arg))
@@ -3951,7 +4343,9 @@ class AraRuntime:
                     await _save_history(list(result.all_messages()))
 
                 async def _on_cancel(cancelled: RunCancelled) -> None:
-                    await _save_history(close_user_cancelled_tool_calls(cancelled.all_messages()))
+                    await _save_history(cancelled_run_history(
+                        cancelled, prompt_id=input_msg_id if not effective_input.resume else None,
+                    ))
 
                 async def _save_history(msgs: list[ModelMessage]) -> None:
                     if timing is not None:
@@ -3978,18 +4372,28 @@ class AraRuntime:
                             use_default_effort=not has_effort_override,
                         )
 
-                input_prompt = prompt
+                input_content: UserMessageContent | None = prompt
                 input_msg_id: str | None = None
                 if effective_input.messages:
                     for msg in reversed(effective_input.messages):
                         if getattr(msg, "role", None) == "user":
-                            content = getattr(msg, "content", None)
-                            if isinstance(content, str) and content.strip():
-                                if input_prompt is None:
-                                    input_prompt = content
+                            msg_content = getattr(msg, "content", None)
+                            if content_has_payload(msg_content):
+                                input_content = msg_content
                                 input_msg_id = str(getattr(msg, "id", "") or "") or None
                                 break
-                if input_prompt and not effective_input.resume:
+                input_prompt_text = extract_text_from_content(
+                    input_content, include_attachment_fallback=True
+                )
+                if content_has_payload(input_content) and not effective_input.resume:
+                    wire_content: Any = (
+                        [
+                            p.model_dump(mode="json", by_alias=True, exclude_none=True)
+                            for p in input_content
+                        ]
+                        if isinstance(input_content, list)
+                        else input_content
+                    )
                     self._record_journal_event(
                         thread_id,
                         CustomEvent(
@@ -3998,13 +4402,25 @@ class AraRuntime:
                                 "threadId": thread_id,
                                 "runId": run_id,
                                 "messageId": input_msg_id,
-                                "content": input_prompt,
+                                "content": wire_content,
                             },
                         ),
                         run_id=run_id,
                     )
+                    if self._session_store is not None:
+                        started_summary = await asyncio.to_thread(
+                            self._ensure_session_persisted_for_prompt,
+                            thread_id,
+                            input_prompt_text,
+                            model=run_model_label,
+                            reasoning_effort=run_effort,
+                            use_default_effort=not has_effort_override,
+                            existing_messages=list(history_arg or ()),
+                        )
+                        if started_summary is not None:
+                            self._broadcast_session_updated(started_summary)
 
-                record_span_input(span, input_prompt)
+                record_span_input(span, input_prompt_text)
                 log_event(
                     logger, logging.INFO, "Core turn started", event="turn.start",
                     agent=agent_name, model=run_model_label,

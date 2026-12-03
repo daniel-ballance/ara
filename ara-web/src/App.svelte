@@ -16,6 +16,7 @@
   import SplitDivider from './components/SplitDivider.svelte';
   import WorkGroup from './components/WorkGroup.svelte';
   import { formatPrettyModel } from './lib/format';
+  import { surfaceRecordToA2UIState } from './lib/a2ui';
   import { SCRATCH_PROJECT_ID, store } from './lib/state.svelte';
   import {
     attachBackdropLightDismiss,
@@ -24,6 +25,7 @@
     makeMonogram,
     type EditIndexEntry,
   } from './lib/timeline';
+  import type { UserAttachmentPreview, UserContentPart } from './lib/types';
 
   let modelDialogOpen = $state(false);
   let settingsDialogOpen = $state(false);
@@ -31,6 +33,12 @@
   let paletteOpen = $state(false);
   let mobileDrawerEl: HTMLDialogElement | undefined = $state();
   let workspaceBodyEl: HTMLElement | undefined = $state();
+  let bootstrapping = $state(true);
+  let hydrateTimedOut = $state(false);
+  const rawHydrating = $derived(
+    bootstrapping || (store.activeThread.hydrating && !store.activeThread.hydrated),
+  );
+  const hideWhileHydrating = $derived(rawHydrating && !hydrateTimedOut);
   let timelineEl: HTMLElement | undefined = $state();
   let composerRef: ComposerHost | undefined = $state();
 
@@ -48,6 +56,10 @@
 
   // Elapsed timer for the single tail "Working…" indicator
   let elapsedMs = $state(0);
+
+  // Full chat-pane drag-and-drop overlay state
+  let isWorkspaceDragOver = $state(false);
+  let workspaceDragDepth = 0;
 
   // Mobile visualViewport pinning for iOS virtual keyboard clearance
   let vvPinned = $state(false);
@@ -90,6 +102,18 @@
           ? ('error' as const)
           : ('idle' as const),
   );
+
+  // Bound hydration hiding so a stalled server/worker never leaves the viewport blank indefinitely
+  $effect(() => {
+    if (!rawHydrating) {
+      hydrateTimedOut = false;
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      hydrateTimedOut = true;
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  });
 
   // Reset per-thread work overrides whenever thread changes
   $effect(() => {
@@ -184,7 +208,7 @@
 
   onMount(() => {
     store.applyThemeAttribute();
-    void store.connect();
+    void store.connect().finally(() => { bootstrapping = false; });
 
     // Coalesced visualViewport handling for iOS virtual keyboard when an input is focused
     const desktop = window.matchMedia('(min-width: 60rem)');
@@ -293,9 +317,14 @@
     workOverrides = { ...workOverrides, [groupId]: open };
   }
 
-  function handleSubmitPrompt(text: string, queueMode: 'steer' | 'followUp' = 'steer') {
+  function handleSubmitPrompt(
+    text: string,
+    queueMode: 'steer' | 'followUp' = 'steer',
+    contentParts?: UserContentPart[],
+    attachments?: UserAttachmentPreview[],
+  ) {
     isFollowingBottom = true;
-    void store.submitInput(text, queueMode);
+    void store.submitInput(text, queueMode, contentParts, attachments);
   }
 
   function jumpToEditStep(stepId: string) {
@@ -320,7 +349,7 @@
   let lastEscAt = 0;
 
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (event.isComposing || event.keyCode === 229) return;
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
     const mod = event.metaKey || event.ctrlKey;
     const key = event.key.toLowerCase();
 
@@ -368,9 +397,10 @@
       return;
     }
 
-    // Ignore unmodified keys when a modal dialog is open or user is typing in a field.
+    // Ignore unmodified keys (Escape cancel, `/` focus) while any modal is open, including
+    // AddProjectDialog and A2UI `Modal`; Ctrl+K / Ctrl+B above must still close their dialogs.
     const anyModalOpen =
-      paletteOpen || modelDialogOpen || settingsDialogOpen || Boolean(mobileDrawerEl?.open);
+      paletteOpen || modelDialogOpen || settingsDialogOpen || Boolean(document.querySelector('dialog[open]'));
     if (anyModalOpen) return;
 
     const activeEl = document.activeElement;
@@ -404,9 +434,93 @@
       composerRef?.focusInput();
     }
   }
+
+  function hasFileTransfer(event: DragEvent): boolean {
+    return Boolean(
+      event.dataTransfer?.types && Array.from(event.dataTransfer.types).includes('Files'),
+    );
+  }
+
+  function resetWorkspaceDrag() {
+    workspaceDragDepth = 0;
+    isWorkspaceDragOver = false;
+  }
+
+  function handleWorkspaceDragEnter(event: DragEvent) {
+    if (!store.connected || !hasFileTransfer(event)) return;
+    event.preventDefault();
+    workspaceDragDepth += 1;
+    isWorkspaceDragOver = true;
+  }
+
+  function handleWorkspaceDragOver(event: DragEvent) {
+    if (!store.connected || !hasFileTransfer(event)) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+    isWorkspaceDragOver = true;
+  }
+
+  function handleWorkspaceDragLeave(event: DragEvent) {
+    if (!isWorkspaceDragOver) return;
+    workspaceDragDepth = Math.max(0, workspaceDragDepth - 1);
+    const container = event.currentTarget as HTMLElement | null;
+    if (workspaceDragDepth === 0 || !container?.contains(event.relatedTarget as Node | null)) {
+      resetWorkspaceDrag();
+    }
+  }
+
+  function handleWorkspaceDrop(event: DragEvent) {
+    resetWorkspaceDrag();
+    if (!store.connected || event.defaultPrevented) return;
+    if (event.dataTransfer?.files && event.dataTransfer.files.length > 0) {
+      event.preventDefault();
+      composerRef?.addFiles(event.dataTransfer.files);
+    }
+  }
+
+  function handleWindowDragOver(event: DragEvent) {
+    if (hasFileTransfer(event)) {
+      event.preventDefault();
+    }
+  }
+
+  function handleWindowDrop(event: DragEvent) {
+    resetWorkspaceDrag();
+    if (hasFileTransfer(event)) {
+      event.preventDefault();
+    }
+  }
+
+  function handleWindowPaste(event: ClipboardEvent) {
+    if (!store.connected || document.querySelector("dialog[open]")) return;
+    const anyModalOpen =
+      paletteOpen ||
+      modelDialogOpen ||
+      settingsDialogOpen ||
+      addProjectDialogOpen ||
+      Boolean(mobileDrawerEl?.open);
+    if (anyModalOpen) return;
+
+    const target = event.target;
+    if (
+      target instanceof HTMLInputElement ||
+      target instanceof HTMLTextAreaElement ||
+      (target instanceof HTMLElement && target.isContentEditable)
+    ) {
+      return;
+    }
+    composerRef?.handleExternalPaste(event);
+  }
 </script>
 
-<svelte:window onkeydown={handleWindowKeydown} />
+<svelte:window
+  onkeydown={handleWindowKeydown}
+  onpaste={handleWindowPaste}
+  ondragover={handleWindowDragOver}
+  ondrop={handleWindowDrop}
+  ondragend={resetWorkspaceDrag}
+  onblur={resetWorkspaceDrag}
+/>
 
 <a href="#main-content" class="skip-link">Skip to conversation</a>
 
@@ -536,8 +650,8 @@
         onResizeTile={(id, size) => void store.arrangeCanvas(undefined, { [id]: size })}
         onResetLayout={() => void store.resetCanvasLayout()}
         onDismissTile={(id) => void store.dismissSurface(id)}
-        onAction={(iid, sid, aid, label, payload) =>
-          void store.triggerSurfaceAction(iid, sid, aid, label, payload)}
+        onAction={(iid, msg) => void store.triggerSurfaceAction(iid, msg)}
+        onDataChange={(iid, nextModel) => store.updateManagedSurfaceDataModel(iid, nextModel)}
         onCopied={(msg) => store.announce(msg)}
       />
     </div>
@@ -548,7 +662,25 @@
     />
   {/if}
 
-  <div class="workspace-column" data-workspace-area="conversation">
+  <div
+    class="workspace-column"
+    role="region"
+    aria-label="Conversation workspace"
+    data-workspace-area="conversation"
+    data-drag-over={isWorkspaceDragOver}
+    ondragenter={handleWorkspaceDragEnter}
+    ondragover={handleWorkspaceDragOver}
+    ondragleave={handleWorkspaceDragLeave}
+    ondrop={handleWorkspaceDrop}
+  >
+    {#if isWorkspaceDragOver}
+      <div class="workspace-drop-overlay" aria-hidden="true">
+        <div class="workspace-drop-pill">
+          <Icon name="paperclip" size={18} />
+          <span>Drop files or screenshots to attach</span>
+        </div>
+      </div>
+    {/if}
     <ChatHeader
       title={activeTitle}
       workspaceName={store.workspaceName}
@@ -587,22 +719,25 @@
       }}
     />
 
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex (keyboard access to the scroll container) -->
     <main
       bind:this={timelineEl}
       id="main-content"
+      tabindex="0"
       class="timeline-viewport messages-timeline-scroll"
       hidden={tabStageActive}
+      class:hydrating={hideWhileHydrating}
       onscroll={handleTimelineScroll}
     >
       <div class="transcript-inner">
-        {#if !store.connected && store.connectionError}
+        {#if store.authRequired || (!store.connected && store.connectionError)}
           <section class="status-banner" role="alert">
             <div class="status-banner-icon">
               <Icon name={store.authRequired ? 'key-round' : 'triangle-alert'} size={16} />
             </div>
             <div class="status-banner-copy">
               <h2>{store.authRequired ? 'Authentication required' : 'Server disconnected'}</h2>
-              <p>{store.connectionError}</p>
+              <p>{store.authRequired ? (store.authToken ? "The server rejected this token." : "Enter your server token to connect.") : store.connectionError}</p>
             </div>
             <div class="status-banner-actions">
               {#if store.authRequired}
@@ -659,6 +794,7 @@
             <MessageRow
               role={row.item.kind}
               text={row.item.text}
+              attachments={row.item.kind === 'user' ? row.item.attachments : undefined}
               done={row.item.kind === 'assistant' ? row.item.done : true}
               perfRunId={row.item.kind === 'assistant' ? row.item.perfRunId : undefined}
               onReusePrompt={row.item.kind === 'user' ? handleReusePrompt : undefined}
@@ -674,17 +810,16 @@
           {:else if row.rowKind === 'inline-surface'}
             {#if row.surface.payload.kind === 'a2ui'}
               <A2UISurface
-                surfaceId={row.surface.surfaceId}
+                surface={surfaceRecordToA2UIState(row.surface)}
                 instanceId={row.surface.instanceId}
                 title={row.surface.payload.title ?? null}
-                components={row.surface.payload.components}
-                raw={row.surface.payload as unknown as Record<string, unknown>}
                 stale={row.surface.stale}
                 lastInteraction={row.surface.lastInteraction ?? null}
                 getCustomRenderer={(kind) => store.customizations.getRenderer(kind)}
                 customVersion={store.customizations.componentVersion}
-                onAction={(sid, aid, label, payload) =>
-                  void store.triggerSurfaceAction(row.surface.instanceId, sid, aid, label, payload)}
+                onAction={(msg) => void store.triggerSurfaceAction(row.surface.instanceId, msg)}
+                onDataChange={(_sid, nextModel) =>
+                  store.updateManagedSurfaceDataModel(row.surface.instanceId, nextModel)}
                 onPin={() => withScrollAnchorPreserved(() => void store.promoteSurface(row.surface.instanceId))}
                 onCopied={(msg) => store.announce(msg)}
               />
@@ -721,17 +856,16 @@
                 {#each row.surfaces as sf (sf.instanceId)}
                   {#if sf.payload.kind === 'a2ui'}
                     <A2UISurface
-                      surfaceId={sf.surfaceId}
+                      surface={surfaceRecordToA2UIState(sf)}
                       instanceId={sf.instanceId}
                       title={sf.payload.title ?? null}
-                      components={sf.payload.components}
-                      raw={sf.payload as unknown as Record<string, unknown>}
                       stale={sf.stale}
                       lastInteraction={sf.lastInteraction ?? null}
                       getCustomRenderer={(kind) => store.customizations.getRenderer(kind)}
                       customVersion={store.customizations.componentVersion}
-                      onAction={(sid, aid, label, payload) =>
-                        void store.triggerSurfaceAction(sf.instanceId, sid, aid, label, payload)}
+                      onAction={(msg) => void store.triggerSurfaceAction(sf.instanceId, msg)}
+                      onDataChange={(_sid, nextModel) =>
+                        store.updateManagedSurfaceDataModel(sf.instanceId, nextModel)}
                       onPin={() => withScrollAnchorPreserved(() => void store.promoteSurface(sf.instanceId))}
                       onCopied={(msg) => store.announce(msg)}
                     />
@@ -752,15 +886,12 @@
           {:else if row.rowKind === 'surface'}
             {#if row.item.kind === 'a2ui'}
               <A2UISurface
-                surfaceId={row.item.id}
-                title={row.item.title}
-                components={row.item.components}
-                raw={row.item.raw}
+                surface={row.item.surface}
                 disabled={store.isRunning}
                 getCustomRenderer={(kind) => store.customizations.getRenderer(kind)}
                 customVersion={store.customizations.componentVersion}
-                onAction={(sid, aid, label, payload) =>
-                  void store.triggerA2UIAction(sid, aid, label, payload)}
+                onAction={(msg) => void store.triggerA2UIAction(msg)}
+                onDataChange={(sid, nextModel) => store.updateA2UIDataModel(sid, nextModel)}
                 onCopied={(msg) => store.announce(msg)}
               />
             {:else}
@@ -832,31 +963,30 @@
           onResizeTile={(id, size) => void store.arrangeCanvas(undefined, { [id]: size })}
           onResetLayout={() => void store.resetCanvasLayout()}
           onDismissTile={(id) => void store.dismissSurface(id)}
-          onAction={(iid, sid, aid, label, payload) =>
-            void store.triggerSurfaceAction(iid, sid, aid, label, payload)}
+          onAction={(iid, msg) => void store.triggerSurfaceAction(iid, msg)}
+          onDataChange={(iid, nextModel) => store.updateManagedSurfaceDataModel(iid, nextModel)}
           onCopied={(msg) => store.announce(msg)}
         />
       </div>
     {/if}
 
-    {#if !tabStageActive && !isFollowingBottom && timelineRows.length > 0}
-      <button
-        type="button"
-        class="jump-latest-btn"
-        onclick={jumpToLatest}
-        aria-label="Jump to latest message"
-      >
-        <Icon name="arrow-down" size={14} />
-        <span>Jump to latest</span>
-      </button>
-    {/if}
-
-    <footer class="composer-dock">
+    <footer class="composer-dock" class:hydrating={hideWhileHydrating}>
+      {#if !tabStageActive && !isFollowingBottom && timelineRows.length > 0}
+        <button
+          type="button"
+          class="jump-latest-btn"
+          onclick={jumpToLatest}
+          aria-label="Jump to latest message"
+        >
+          <Icon name="arrow-down" size={14} />
+          <span>Jump to latest</span>
+        </button>
+      {/if}
       <ComposerHost
         bind:this={composerRef}
         draft={store.composerDraft}
         isRunning={store.isRunning}
-        connected={store.connected}
+        connected={store.connected && !store.authRequired}
         modelLabel={store.modelLabel}
         modelDisplayName={store.modelDisplayName}
         reasoningEffort={store.reasoningEffort}
@@ -874,6 +1004,7 @@
           store.composerDraft = next;
         }}
         onSubmit={handleSubmitPrompt}
+        onNotify={(msg, tone) => store.showToast(msg, tone)}
         onCancel={() => void store.cancelRun()}
         onOpenModelPicker={openModelPicker}
         onSetReasoningEffort={(effort) => store.setReasoningEffort(effort)}
@@ -977,6 +1108,7 @@
   reasoningEffort={store.reasoningEffort}
   permissionMode={store.permissionMode}
   commands={store.commands}
+  customThemes={store.customThemes}
   sidebarCollapsed={store.sidebarCollapsed}
   filesDrawerOpen={store.filesDrawerOpen}
   {allWorkExpanded}
@@ -1119,6 +1251,33 @@
 </div>
 
 <style>
+  .workspace-drop-overlay {
+    position: absolute;
+    inset: var(--sp-3);
+    z-index: 30;
+    pointer-events: none;
+    display: grid;
+    place-items: center;
+    border-radius: var(--r-2xl);
+    border: 2px dashed var(--ring);
+    background: color-mix(in oklab, var(--surface-overlay) 78%, transparent);
+    backdrop-filter: blur(3px);
+  }
+
+  .workspace-drop-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-2);
+    padding: var(--sp-2h) var(--sp-4);
+    border-radius: var(--r-full);
+    background: var(--surface-raised);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-pop);
+    color: var(--text);
+    font-size: var(--text-sm);
+    font-weight: 500;
+  }
+
   .status-banner {
     display: flex;
     flex-wrap: wrap;
@@ -1308,10 +1467,14 @@
     color: var(--text-faint);
   }
 
+  .hydrating { visibility: hidden; }
+
+  .composer-dock { position: relative; }
+
   .jump-latest-btn {
     position: absolute;
     inset-inline-start: 50%;
-    inset-block-end: calc(7.5rem + env(safe-area-inset-bottom, 0px));
+    inset-block-end: calc(100% + var(--sp-2));
     translate: -50% 0;
     z-index: 8;
     display: inline-flex;

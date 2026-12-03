@@ -39,7 +39,8 @@ from pydantic_ai.capabilities import AbstractCapability, Capability, Hooks
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_core import to_json
 
-from ara.core.a2ui import ActionEvent, ComponentLike, StatusChip
+lazy from a2ui.builder.core.base_node import ComponentBuilderNode
+from ara.core.a2ui import ActionEvent, StatusChip
 from ara.plugin_config import is_plugin_enabled, plugin_raw_config, read_plugin_configs
 from ara.trust import discover_untrusted_project_items, is_workspace_trusted
 
@@ -106,9 +107,11 @@ class Host(Protocol[ConfigT]):
         self,
         local_id: str,
         *,
+        root: ComponentBuilderNode | None = None,
+        components: Sequence[dict[str, Any] | ComponentBuilderNode] | None = None,
+        data_model: dict[str, Any] | None = None,
+        send_data_model: bool = False,
         title: str | None = None,
-        components: Sequence[ComponentLike] | None = None,
-        data: dict[str, Any] | None = None,
         target: Literal["inline", "canvas"] = "inline",
         size: Literal["compact", "normal", "wide"] = "normal",
         replace: bool = True,
@@ -116,21 +119,29 @@ class Host(Protocol[ConfigT]):
         thread_id: str | None = None,
     ) -> str: ...
 
-    async def update_surface(
+    async def update_components(
         self,
         local_id: str,
         *,
+        root: ComponentBuilderNode | None = None,
+        components: Sequence[dict[str, Any] | ComponentBuilderNode] | None = None,
         title: str | None = None,
-        components: Sequence[ComponentLike] | None = None,
-        set_components: dict[str, ComponentLike] | None = None,
         remove_component_ids: Sequence[str] | None = None,
         thread_id: str | None = None,
     ) -> None: ...
 
-    async def patch_surface(
+    async def update_data_model(
         self,
         local_id: str,
-        patch: list[dict[str, Any]],
+        *,
+        value: Any,
+        path: str | None = None,
+        thread_id: str | None = None,
+    ) -> None: ...
+
+    async def delete_surface(
+        self,
+        local_id: str,
         *,
         thread_id: str | None = None,
     ) -> None: ...

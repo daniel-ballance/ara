@@ -5,7 +5,7 @@ and programmatic callers).
 
 Launch with Ara's CLI:
     uv run ara
-    uv run ara -a py -m anthropic:claude-sonnet-4-6
+    uv run ara -a py -m claude:claude-sonnet-5-5
     uv run ara serve --port 8000
 """
 

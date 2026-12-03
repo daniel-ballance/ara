@@ -82,23 +82,83 @@ describe('AG-UI transcript reducer', () => {
           toolCalls: [{ id: 'tc1', type: 'function', function: { name: 'edit_file', arguments: '{}' } }],
         },
         { id: 'tr1', role: 'tool', toolCallId: 'tc1', content: 'Error: denied' },
+        {
+          id: 'hydrated-surf',
+          role: 'activity',
+          activityType: 'a2ui-surface',
+          content: {
+            a2ui_operations: [
+              {
+                version: '1.0',
+                createSurface: {
+                  surfaceId: 'hydrated-surf',
+                  catalogId: 'https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json',
+                  components: [{ id: 'root', component: 'Text', text: 'Restored!' }],
+                },
+              },
+            ],
+          },
+        } as unknown as never,
       ],
     });
-    expect(state.items).toHaveLength(3);
+    expect(state.items).toHaveLength(4);
     expect(state.items[1]).toMatchObject({ kind: 'tool', status: 'error', result: 'Error: denied' });
+    expect(state.items[3]).toMatchObject({ kind: 'a2ui', id: 'hydrated-surf' });
 
     applyAguiEvent(state, {
       type: 'ACTIVITY_SNAPSHOT',
-      activityType: 'a2ui',
+      activityType: 'a2ui-surface',
       messageId: 'surf-1',
-      content: { title: 'Card', components: [], data: { count: 1 } },
+      replace: true,
+      content: {
+        a2ui_operations: [
+          {
+            version: '1.0',
+            createSurface: {
+              surfaceId: 'surf-1',
+              catalogId: 'https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json',
+              components: [{ id: 'root', component: 'Text', text: { '@path': '/label' } }],
+              dataModel: { count: 1, label: 'Initial' },
+            },
+          },
+        ],
+      },
     });
     applyAguiEvent(state, {
-      type: 'ACTIVITY_DELTA',
+      type: 'ACTIVITY_SNAPSHOT',
+      activityType: 'a2ui-surface',
       messageId: 'surf-1',
-      patch: [{ op: 'replace', path: '/data/count', value: 2 }],
+      replace: false,
+      content: {
+        a2ui_operations: [
+          {
+            version: '1.0',
+            updateDataModel: {
+              surfaceId: 'surf-1',
+              path: '/count',
+              value: 2,
+            },
+          },
+        ],
+      },
     });
     const surf = state.items.find((i) => i.id === 'surf-1');
-    expect(surf?.kind === 'a2ui' && surf.data.count).toBe(2);
+    expect(surf?.kind === 'a2ui' && surf.surface.dataModel.count).toBe(2);
+
+    applyAguiEvent(state, {
+      type: 'ACTIVITY_SNAPSHOT',
+      activityType: 'a2ui-surface',
+      messageId: 'surf-1',
+      replace: false,
+      content: {
+        a2ui_operations: [
+          {
+            version: '1.0',
+            deleteSurface: { surfaceId: 'surf-1' },
+          },
+        ],
+      },
+    });
+    expect(state.items.find((i) => i.id === 'surf-1')).toBeUndefined();
   });
 });

@@ -1,5 +1,5 @@
 import type { IconName } from './icons';
-import { extractStructuredDiff, type ExtractedDiff } from './markdown';
+import { extractStructuredDiffs, type ExtractedDiff } from './markdown';
 import type { SessionSummary, SurfaceRecord, TranscriptItem } from './types';
 
 export type WorkStepItem =
@@ -104,7 +104,7 @@ function unescapePyLiteral(raw: string): string {
 
 /**
  * Conservatively scan simple top-level Code Mode Python calls (`await read_file(...)`,
- * `edit_file(...)`, `write_file(...)`, `shell(...)`, `render_surface(...)`) while
+ * `edit_file(...)`, `write_file(...)`, `shell(...)`, `a2ui_create_surface(...)`) while
  * skipping comments and string bodies. Falls back to `null` for control flow or
  * dynamic expressions so we never fabricate intent.
  */
@@ -137,7 +137,7 @@ function inspectRunCodeLiteral(code: string): ToolIntent | null {
 
   // Only summarize when the script is a single concise top-level tool call.
   const callRegex =
-    /(?:^|(?:[a-zA-Z_]\w*\s*=\s*))await\s+(read_file|edit_file|write_file|shell|grep|list_files|file_info|render_surface|patch_surface)\s*\(([\s\S]*)\)\s*$/;
+    /(?:^|(?:[a-zA-Z_]\w*\s*=\s*))(?:await\s+)?(read_file|edit_file|write_file|shell|grep|list_files|file_info|a2ui_create_surface|a2ui_update_components|a2ui_update_data_model|a2ui_delete_surface)\s*\(([\s\S]*)\)\s*$/;
   const singleLineMatch = trimmed.match(callRegex);
   if (!singleLineMatch || logicalLines.length > 3) {
     // Allow multiline triple-quoted string inside a single shell/edit/write call
@@ -237,14 +237,25 @@ function inspectRunCodeLiteral(code: string): ToolIntent | null {
     };
   }
 
-  if (fnName === 'render_surface' || fnName === 'patch_surface') {
-    const title = extractStringArg(['title', 'surface_id']);
-    const target = title ? truncateMiddle(title, 44) : null;
+  if (
+    fnName === 'a2ui_create_surface' ||
+    fnName === 'a2ui_update_components' ||
+    fnName === 'a2ui_update_data_model' ||
+    fnName === 'a2ui_delete_surface'
+  ) {
+    const sid = extractStringArg(['surface_id']);
+    const target = sid ? truncateMiddle(sid, 44) : null;
+    const verb =
+      fnName === 'a2ui_create_surface'
+        ? 'Render'
+        : fnName === 'a2ui_delete_surface'
+          ? 'Remove'
+          : 'Update';
     return {
       icon: 'layout-dashboard',
-      verb: fnName === 'render_surface' ? 'Render' : 'Update',
+      verb,
       target,
-      label: target ? `Render ${target}` : 'Update panel',
+      label: target ? `${verb} ${target}` : `${verb} surface`,
       category: 'surface',
       isCodeMode: true,
     };
@@ -370,14 +381,25 @@ export function describeToolIntent(name: string, argsRaw: string): ToolIntent {
     };
   }
 
-  if (name === 'render_surface' || name === 'patch_surface') {
-    const title = pickStr(['title', 'surface_id']);
-    const target = title ? truncateMiddle(title, 44) : null;
+  if (
+    name === 'a2ui_create_surface' ||
+    name === 'a2ui_update_components' ||
+    name === 'a2ui_update_data_model' ||
+    name === 'a2ui_delete_surface'
+  ) {
+    const sid = pickStr(['surface_id']);
+    const target = sid ? truncateMiddle(sid, 44) : null;
+    const verb =
+      name === 'a2ui_create_surface'
+        ? 'Render'
+        : name === 'a2ui_delete_surface'
+          ? 'Remove'
+          : 'Update';
     return {
       icon: 'layout-dashboard',
-      verb: name === 'render_surface' ? 'Render' : 'Update',
+      verb,
       target,
-      label: target ? `Render ${target}` : 'Update panel',
+      label: target ? `${verb} ${target}` : `${verb} surface`,
       category: 'surface',
       isCodeMode: false,
     };
@@ -441,7 +463,8 @@ function finalizeWorkGroup(steps: WorkStepItem[], runActive: boolean): WorkGroup
     } else if (step.kind === 'tool') {
       toolCount++;
       const intent = describeToolIntent(step.name, step.argsRaw);
-      const diff = extractStructuredDiff(step.name, step.argsRaw, step.result);
+      const diffs = extractStructuredDiffs(step.name, step.argsRaw, step.result);
+      const diff = diffs.length === 1 ? diffs[0] : null;
       toolSteps.push({ step, intent, diff });
 
       if (step.status === 'running') {
@@ -451,15 +474,15 @@ function finalizeWorkGroup(steps: WorkStepItem[], runActive: boolean): WorkGroup
         errorCount++;
       }
 
-      if (diff) {
-        diffAdded += diff.added;
-        diffRemoved += diff.removed;
+      for (const d of diffs) {
+        diffAdded += d.added;
+        diffRemoved += d.removed;
         edits.push({
           stepId: step.id,
-          path: diff.path,
-          added: diff.added,
-          removed: diff.removed,
-          proposed: diff.proposed,
+          path: d.path,
+          added: d.added,
+          removed: d.removed,
+          proposed: d.proposed,
         });
       }
 

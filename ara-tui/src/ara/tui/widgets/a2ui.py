@@ -1,46 +1,191 @@
-"""Declarative A2UI surface renderer for Ara's Textual TUI.
+"""Official Google A2UI v1.0 Basic Catalog renderer for Ara's Textual TUI.
 
-Maps JSON A2UI payloads carried inside AG-UI `ACTIVITY_SNAPSHOT` / `ACTIVITY_DELTA`
-(`activity_type="a2ui"`) directly onto quiet, aligned Textual widgets with
-1-row borderless action chips and a safe JSON fallback for unknown types.
+Processes canonical A2UI v1.0 `a2ui_operations` (`createSurface`,
+`updateComponents`, `updateDataModel`, `deleteSurface`) using `a2ui-core`'s
+`MessageProcessor` + `NodeResolver` + `BasicCatalog()`, rendering all 18 Basic
+Catalog components natively into Textual widgets with reactive two-way data
+binding, `@checks` validation enforcement, cycle/node-budget guards, and
+canonical v1.0 `action` dispatch.
 """
 
 from __future__ import annotations
 
 import json
+import math
+import re
 from collections.abc import Callable, Mapping
+from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlparse
 
+lazy from a2ui.core.processing import MessageProcessor
+lazy from a2ui.core.resolution import ComponentNode, NodeResolver
+lazy from a2ui.core.state.data_model import DataModel
 from rich.markup import escape
 from rich.syntax import Syntax
-from rich.table import Table
 from rich.text import Text
 from textual.app import ComposeResult
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, HorizontalScroll, Vertical
 from textual.message import Message
 from textual.widget import Widget
-from textual.widgets import Button, Markdown, Static
+from textual.widgets import Button, Checkbox, Input, Markdown, Rule, Static, TextArea
 
+from ara.core.a2ui import MAX_SURFACE_DEPTH, MAX_SURFACE_NODES, get_basic_catalog
 from ara.tui.models import A2UISurfaceItem
+from ara.tui.terminal import sanitize_terminal
+
+_SAFE_ID_RE = re.compile(r"[^a-zA-Z0-9_-]+")
+
+_ICON_GLYPHS: dict[str, str] = {
+    "accountCircle": "◉",
+    "add": "+",
+    "arrowBack": "←",
+    "arrowForward": "→",
+    "attachFile": "📎",
+    "calendarToday": "📅",
+    "call": "☎",
+    "camera": "📷",
+    "check": "✓",
+    "close": "✕",
+    "delete": "⌫",
+    "download": "↓",
+    "edit": "✎",
+    "error": "✗",
+    "event": "◈",
+    "fastForward": "⏩",
+    "favorite": "♥",
+    "favoriteOff": "♡",
+    "folder": "📁",
+    "help": "?",
+    "home": "⌂",
+    "info": "ℹ",
+    "locationOn": "📍",
+    "lock": "🔒",
+    "lockOpen": "🔓",
+    "mail": "✉",
+    "menu": "☰",
+    "moreHoriz": "…",
+    "moreVert": "⋮",
+    "notifications": "🔔",
+    "notificationsOff": "🔕",
+    "pause": "⏸",
+    "payment": "💳",
+    "person": "●",
+    "phone": "☎",
+    "photo": "🖼",
+    "play": "▶",
+    "print": "🖨",
+    "refresh": "↻",
+    "rewind": "⏪",
+    "search": "⌕",
+    "send": "➤",
+    "settings": "⚙",
+    "share": "↗",
+    "shoppingCart": "🛒",
+    "skipNext": "⏭",
+    "skipPrevious": "⏮",
+    "star": "★",
+    "starHalf": "⯪",
+    "starOff": "☆",
+    "stop": "■",
+    "upload": "↑",
+    "visibility": "👁",
+    "visibilityOff": "⊘",
+    "volumeDown": "🔉",
+    "volumeMute": "🔇",
+    "volumeOff": "🔇",
+    "volumeUp": "🔊",
+    "warning": "⚠",
+}
+
+
+def _safe_widget_id(raw: str) -> str:
+    cleaned = _SAFE_ID_RE.sub("-", raw).strip("-")
+    if not cleaned or cleaned[0].isdigit():
+        cleaned = f"w-{cleaned}"
+    return cleaned
+
+
+def _unwrap(val: Any) -> Any:
+    """Unwrap an `a2ui-core` `ResolvedBinding` / `WritableBinding` to its plain value."""
+    if hasattr(val, "value") and not isinstance(val, (dict, list, str, bytes, int, float, bool)):
+        return val.value
+    return val
+
+
+def _safe_float(val: Any, default: float) -> float:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        out = float(val)
+        return out if math.isfinite(out) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_open_url(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    trimmed = raw.strip()
+    if not trimmed:
+        return None
+    parsed = urlparse(trimmed)
+    if parsed.scheme in ("http", "https") and parsed.netloc:
+        return trimmed
+    return None
+
+
+def _plain_text(value: str, *, style: str = "") -> Text:
+    return Text(sanitize_terminal(value), style=style)
+
+
+def _extract_node_text(node: ComponentNode | None, *, depth: int = 0) -> str:
+    """Extract a concise plain-text label from a Button/Modal trigger component node."""
+    if node is None or depth > 8:
+        return ""
+    if node.type == "Text":
+        return str(_unwrap(node.props.get("text")) or "").strip()
+    if node.type == "Icon":
+        name = _unwrap(node.props.get("name"))
+        if isinstance(name, str):
+            return _ICON_GLYPHS.get(name, name)
+        return "◈"
+    if node.type in ("Row", "Column"):
+        children = node.props.get("children")
+        if isinstance(children, list):
+            parts = [
+                _extract_node_text(c, depth=depth + 1)
+                for c in children
+                if isinstance(c, ComponentNode)
+            ]
+            return " ".join(p for p in parts if p)
+    child = node.props.get("child")
+    if isinstance(child, ComponentNode):
+        return _extract_node_text(child, depth=depth + 1)
+    return ""
 
 
 class A2UIActionTriggered(Message):
-    """Posted when the user interacts with a declarative A2UI button or choice."""
+    """Posted when the user triggers an A2UI v1.0 component action."""
 
     def __init__(
         self,
         *,
+        name: str,
         surface_id: str,
-        action_id: str,
-        label: str,
-        payload: dict[str, Any] | None = None,
+        source_component_id: str = "root",
+        timestamp: str | None = None,
+        context: dict[str, Any] | None = None,
+        user_message: str | None = None,
         instance_id: str | None = None,
     ) -> None:
         super().__init__()
+        self.name = name
         self.surface_id = surface_id
-        self.action_id = action_id
-        self.label = label
-        self.payload = payload or {}
+        self.source_component_id = source_component_id
+        self.timestamp = timestamp or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        self.context = dict(context or {})
+        self.user_message = user_message
         self.instance_id = instance_id
 
 
@@ -62,7 +207,7 @@ class A2UICanvasControlRequested(Message):
 
 
 class A2UISurfaceBlock(Vertical):
-    """Container widget that renders an `A2UISurfaceItem` into quiet Textual widgets."""
+    """Container widget that executes and renders an A2UI v1.0 surface via `a2ui-core`."""
 
     DEFAULT_CLASSES = "block a2ui-surface"
 
@@ -80,7 +225,105 @@ class A2UISurfaceBlock(Vertical):
             for k, v in (custom_renderers or {}).items()
             if k.lower() not in ("button", "action")
         }
-        self._action_meta: dict[str, tuple[str, str, dict[str, Any]]] = {}
+        self._processor: MessageProcessor | None = None
+        self._resolver: NodeResolver | None = None
+        self._rendered_revision: int = -1
+        self._rendered_item_id: int = -1
+        self._action_callbacks: dict[str, tuple[ComponentNode, Callable[[], None] | None, str | None]] = {}
+        self._field_errors: list[tuple[Static, ComponentNode]] = []
+        self._focus_keys: dict[str, tuple[str, str]] = {}
+        self._drafts: dict[str, Any] = {}
+        self._server_model: Any = None
+        self._bound_text_widgets: list[tuple[Widget, ComponentNode, bool]] = []
+        self._bound_buttons: list[tuple[Button, ComponentNode]] = []
+        self._input_bindings: dict[str, tuple[Any, str]] = {}
+        self._choice_meta: dict[str, tuple[Any, str, str]] = {}
+        self._slider_meta: dict[str, tuple[Any, float, float, float]] = {}
+        self._tab_state: dict[str, int] = {}
+        self._tab_buttons: dict[str, tuple[str, int]] = {}
+        self._modal_open: dict[str, bool] = {}
+        self._modal_buttons: dict[str, str] = {}
+        self._last_error: str | None = None
+        self._sync_processor(reset=True)
+
+    @property
+    def _effective_surface_id(self) -> str:
+        return self._item.surface_id or self._item.id
+
+    def _on_processor_action(self, action: dict[str, Any]) -> None:
+        self.post_message(
+            A2UIActionTriggered(
+                name=str(action.get("name") or ""),
+                surface_id=str(action.get("surfaceId") or self._effective_surface_id),
+                source_component_id=str(action.get("sourceComponentId") or "root"),
+                timestamp=str(action.get("timestamp") or "") or None,
+                context=dict(action.get("context") or {})
+                if isinstance(action.get("context"), dict)
+                else {},
+                user_message=str(action["userMessage"])
+                if isinstance(action.get("userMessage"), str)
+                else None,
+                instance_id=self._item.instance_id,
+            )
+        )
+
+    def _sync_processor(self, *, reset: bool) -> None:
+        ops = self._item.operations
+        item_changed = (
+            reset
+            or self._processor is None
+            or self._item.revision != self._rendered_revision
+            or id(self._item) != self._rendered_item_id
+        )
+        if not item_changed:
+            return
+
+        if self._resolver is not None:
+            self._resolver.dispose()
+            self._resolver = None
+        if self._processor is not None:
+            self._processor.dispose()
+            self._processor = None
+
+        self._processor = MessageProcessor(
+            catalogs=[get_basic_catalog()],
+            action_handler=self._on_processor_action,
+        )
+        self._last_error = None
+        if ops:
+            try:
+                self._processor.process_messages(ops)
+            except Exception as exc:
+                self._last_error = f"{type(exc).__name__}: {exc}"
+
+        self._rendered_revision = self._item.revision
+        self._rendered_item_id = id(self._item)
+
+        surface = self._processor.model.get_surface(self._effective_surface_id)
+        if surface is not None:
+            try:
+                server_model = DataModel(surface.data_model.get("/"))
+                # Incoming snapshots carry the server's data. Keep local edits on
+                # paths whose server value did not change.
+                if self._server_model is not None:
+                    self._drafts = {
+                        path: value for path, value in self._drafts.items()
+                        if server_model.get(path) == self._server_model.get(path)
+                    }
+                    for path, value in self._drafts.items():
+                        surface.data_model.set(path, value)
+                self._server_model = server_model
+                self._resolver = NodeResolver(surface)
+            except Exception as exc:
+                self._last_error = f"{type(exc).__name__}: {exc}"
+
+    def on_unmount(self) -> None:
+        if self._resolver is not None:
+            self._resolver.dispose()
+            self._resolver = None
+        if self._processor is not None:
+            self._processor.dispose()
+            self._processor = None
 
     def compose(self) -> ComposeResult:
         yield from self._build_children()
@@ -90,6 +333,7 @@ class A2UISurfaceBlock(Vertical):
         item: A2UISurfaceItem | None = None,
         *,
         custom_renderers: Mapping[str, Callable[[dict[str, Any]], Widget]] | None = None,
+        reset: bool = False,
     ) -> None:
         if item is not None:
             self._item = item
@@ -99,46 +343,114 @@ class A2UISurfaceBlock(Vertical):
                 for k, v in custom_renderers.items()
                 if k.lower() not in ("button", "action")
             }
+        self._sync_processor(reset=reset)
+        await self._rerender()
+
+    async def _rerender(self) -> None:
+        focused_id: str | None = None
         had_focus = False
         try:
             focused = self.app.focused
             if focused is not None and (focused is self or self in focused.ancestors):
                 had_focus = True
+                focused_id = focused.id
         except Exception:
             had_focus = False
+        focus_key = self._focus_keys.get(focused_id)
         await self.remove_children()
-        self._action_meta.clear()
         children = list(self._build_children())
         if children:
             await self.mount(*children)
         if had_focus:
-            btns = list(self.query(Button))
-            if btns:
-                btns[0].focus()
+            restored = next((key for key, value in self._focus_keys.items() if value == focus_key), None)
+            if restored:
+                widget = self.query_one(f"#{restored}")
+                if not widget.disabled:
+                    widget.focus()
+                    return
+            composer = self.app.query("#composer-input")
+            if composer:
+                composer.first().focus()
+            else:
+                self.screen.set_focus(None)
+
+    def _track_focus(self, widget_id: str, node: ComponentNode, part: str = "") -> None:
+        self._focus_keys[widget_id] = (node.instance_id, part)
+
+    def _validation_widget(self, node: ComponentNode) -> Static:
+        widget = Static(classes="a2ui-validation-err")
+        self._field_errors.append((widget, node))
+        self._update_validation(widget, node)
+        return widget
+
+    @staticmethod
+    def _update_validation(widget: Static, node: ComponentNode) -> None:
+        errors = node.validation_errors
+        widget.display = bool(errors)
+        widget.update(_plain_text("\n".join(f"! {err}" for err in errors), style="red"))
+
+    def _write_binding(self, binding: Any, value: Any) -> None:
+        if hasattr(binding, "set") and _unwrap(binding) != value:
+            self._drafts[binding.path] = value
+            binding.set(value)
+
+    def _clear_bindings(self) -> None:
+        self._field_errors.clear()
+        self._focus_keys.clear()
+        self._action_callbacks.clear()
+        self._bound_text_widgets.clear()
+        self._bound_buttons.clear()
+        self._input_bindings.clear()
+        self._choice_meta.clear()
+        self._slider_meta.clear()
+        self._tab_buttons.clear()
+        self._modal_buttons.clear()
+
+    def _refresh_live_bindings_in_place(self) -> None:
+        """Update bound Text widgets and Button validity without tearing down focused inputs."""
+        for widget, node, is_caption in self._bound_text_widgets:
+            try:
+                raw_text = sanitize_terminal(str(_unwrap(node.props.get("text")) or ""))
+                if isinstance(widget, Static) and not isinstance(widget, Markdown):
+                    widget.update(_plain_text(raw_text, style="dim" if is_caption else ""))
+                elif isinstance(widget, Markdown):
+                    self.app.call_later(widget.update, raw_text)
+            except Exception:
+                pass
+        for btn, node in self._bound_buttons:
+            try:
+                btn.disabled = not bool(node.is_valid)
+                btn.label = _plain_text(_extract_node_text(node.props.get("child")) or node.component_id)
+            except Exception:
+                pass
+
+        for widget, node in self._field_errors:
+            self._update_validation(widget, node)
 
     def _build_children(self) -> list[Widget]:
-        widgets: list[Widget] = []
-        safe_key = (self._item.instance_id or self._item.id).replace(":", "-")
+        self._clear_bindings()
+        safe_key = _SAFE_ID_RE.sub("-", self._item.instance_id or self._item.id).strip("-") or "sf"
 
         # Promoted inline cards collapse into a compact 1-line pill in the transcript.
         if self._item.promoted:
             title = self._item.title or self._item.surface_id or self._item.id
             if self._item.placement == "canvas":
                 btn = Button(
-                    f"↗ {title} — Live on Canvas (Ctrl+G)",
+                    _plain_text(f"↗ {title} — Live on Canvas (Ctrl+G)"),
                     id=f"a2ui-jump-{safe_key}",
                     classes="a2ui-button chip-btn",
                     compact=True,
                 )
                 return [btn]
-            return [Static(Text(f"{title} · Removed from Canvas", style="dim"), classes="a2ui-text")]
+            return [Static(_plain_text(f"{title} · Removed from Canvas", style="dim"), classes="a2ui-text")]
 
+        widgets: list[Widget] = []
         header_bits: list[Widget] = []
         title_str = self._item.title or (
             (self._item.surface_id or self._item.id) if self._item.placement == "canvas" else ""
         )
         if title_str:
-            title_text = Text(title_str, style="bold")
+            title_text = _plain_text(title_str, style="bold")
             if self._item.stale:
                 title_text.append("  [Expired]", style="yellow")
             header_bits.append(Static(title_text, classes="a2ui-title"))
@@ -148,29 +460,53 @@ class A2UISurfaceBlock(Vertical):
                 Button(
                     "Pin to Canvas",
                     id=f"a2ui-pin-{safe_key}",
-                    classes="a2ui-button chip-btn",
+                    classes="a2ui-button chip-btn a2ui-canvas-chrome",
                     compact=True,
                 )
             )
         elif self._item.placement == "canvas" and self._item.instance_id:
             header_bits.extend(
                 [
-                    Button("↑", id=f"a2ui-up-{safe_key}", classes="a2ui-button chip-btn", compact=True),
-                    Button("↓", id=f"a2ui-dn-{safe_key}", classes="a2ui-button chip-btn", compact=True),
-                    Button("✕", id=f"a2ui-rm-{safe_key}", classes="a2ui-button chip-btn", compact=True),
+                    Button("↑", id=f"a2ui-up-{safe_key}", classes="a2ui-button chip-btn a2ui-canvas-chrome", compact=True),
+                    Button("↓", id=f"a2ui-dn-{safe_key}", classes="a2ui-button chip-btn a2ui-canvas-chrome", compact=True),
+                    Button("✕", id=f"a2ui-rm-{safe_key}", classes="a2ui-button chip-btn a2ui-canvas-chrome", compact=True),
                 ]
             )
         if header_bits:
             widgets.append(Horizontal(*header_bits, classes="a2ui-row"))
 
-        if self._item.components:
-            for idx, comp in enumerate(self._item.components):
-                widgets.append(self._render_component(comp, path=str(idx)))
-        elif self._item.raw:
+        if self._last_error:
+            widgets.append(
+                Static(
+                    _plain_text(f"A2UI surface error: {self._last_error}", style="bold red"),
+                    classes="a2ui-fallback a2ui-custom-error",
+                )
+            )
+        elif self._resolver is not None and self._resolver.root is not None:
+            try:
+                budget = [0]
+                widgets.append(
+                    self._render_node(
+                        self._resolver.root,
+                        path="root",
+                        ancestors=frozenset(),
+                        depth=0,
+                        budget=budget,
+                    )
+                )
+            except Exception as exc:
+                widgets.append(
+                    Static(
+                        _plain_text(f"A2UI render error ({type(exc).__name__}): {exc}", style="bold red"),
+                        classes="a2ui-fallback a2ui-custom-error",
+                    )
+                )
+        elif self._item.operations:
             widgets.append(
                 Static(
                     Syntax(
-                        json.dumps(self._item.raw, indent=2, ensure_ascii=False),
+                        # ensure_ascii=False leaves C1 controls (e.g. U+009B CSI) raw.
+                        sanitize_terminal(json.dumps(self._item.operations, indent=2, ensure_ascii=False)),
                         "json",
                         theme="ansi_dark",
                         background_color="default",
@@ -182,165 +518,389 @@ class A2UISurfaceBlock(Vertical):
         if self._item.last_interaction:
             lbl = str(self._item.last_interaction.get("label") or self._item.last_interaction.get("actionId") or "")
             st = str(self._item.last_interaction.get("status") or "sent")
-            widgets.append(Static(Text(f"↳ {st}: {lbl}", style="dim"), classes="a2ui-text"))
+            widgets.append(Static(_plain_text(f"↳ {st}: {lbl}", style="dim"), classes="a2ui-text"))
         return widgets
 
-    def _render_component(self, comp: dict[str, Any], *, path: str) -> Widget:
-        kind = str(comp.get("type") or comp.get("component") or "").lower()
+    def _raw_button_action(self, node: ComponentNode) -> Mapping[str, Any]:
+        surface = self._processor.model.get_surface(self._effective_surface_id) if self._processor is not None else None
+        component = surface.components_model.get(node.component_id) if surface else None
+        action = component.properties.get("action") if component else None
+        return action if isinstance(action, Mapping) else {}
 
-        if kind in self._custom_renderers and kind not in ("button", "action"):
+    def _extract_open_url(self, node: ComponentNode, raw_action: Mapping[str, Any]) -> str | None:
+        """Check whether a Button's raw model action is an `openUrl` functionCall."""
+        fn_call = raw_action.get("functionCall")
+        if isinstance(fn_call, Mapping) and fn_call.get("@call") == "openUrl":
+            args = fn_call.get("args")
+            if isinstance(args, Mapping):
+                resolved = node.data_context.resolve_dynamic_value(args.get("url"))
+                return _safe_open_url(resolved)
+        return None
+
+    def _render_node(
+        self,
+        node: ComponentNode,
+        *,
+        path: str,
+        ancestors: frozenset[str],
+        depth: int,
+        budget: list[int],
+    ) -> Widget:
+        if node.component_id in ancestors:
+            return Static(
+                _plain_text(f"[A2UI cycle detected at {node.component_id}]", style="dim"),
+                classes="a2ui-fallback",
+            )
+        if depth > MAX_SURFACE_DEPTH or budget[0] >= MAX_SURFACE_NODES:
+            return Static(
+                _plain_text("[A2UI surface truncated: size limit reached]", style="dim"),
+                classes="a2ui-fallback",
+            )
+        budget[0] += 1
+        next_anc = ancestors | {node.component_id}
+        kind = node.type
+        kind_lower = kind.lower()
+
+        if kind_lower in self._custom_renderers and kind_lower not in ("button", "action"):
             try:
-                rendered = self._custom_renderers[kind](comp)
+                plain_props = {k: _unwrap(v) for k, v in node.props.items()}
+                rendered = self._custom_renderers[kind_lower](
+                    {"id": node.component_id, "component": kind, **plain_props}
+                )
                 if isinstance(rendered, Widget):
                     return rendered
-                return Static(str(rendered), classes="a2ui-custom")
+                return Static(_plain_text(str(rendered)), classes="a2ui-custom")
             except Exception as exc:
                 return Static(
-                    Text(f"[custom renderer {kind!r} failed: {type(exc).__name__}: {exc}]", style="dim"),
+                    _plain_text(f"[custom renderer {kind!r} failed: {type(exc).__name__}: {exc}]", style="dim"),
                     classes="a2ui-fallback a2ui-custom-error",
                 )
 
-        if kind in ("heading", "title"):
-            text = str(comp.get("text") or comp.get("label") or "")
-            return Static(Text(text, style="bold"), classes="a2ui-heading")
-
-        if kind == "progress":
-            label = str(comp.get("label") or "")
-            value = float(comp.get("value") or 0)
-            total = max(float(comp.get("total") or 100), 1e-9)
-            ratio = max(0.0, min(1.0, value / total))
-            width = int(comp.get("width") or 18)
-            filled = round(ratio * width)
-            empty = width - filled
-            pct = round(ratio * 100)
-            bar_color = "$success" if ratio >= 1.0 else "$accent"
-            count_str = (
-                f"{int(value)}/{int(total)}"
-                if value.is_integer() and total.is_integer()
-                else f"{pct}%"
+        if kind == "Card":
+            child = node.props.get("child")
+            inner = (
+                [self._render_node(child, path=f"{path}-c", ancestors=next_anc, depth=depth + 1, budget=budget)]
+                if isinstance(child, ComponentNode)
+                else []
             )
-            prefix = f"[dim]{escape(label)}[/dim]  " if label else ""
-            return Static(
-                f"{prefix}[{bar_color}]{'━' * filled}[/][dim]{'─' * empty}  {count_str}[/dim]",
-                classes="a2ui-progress",
-            )
+            return Vertical(*inner, classes="a2ui-card")
 
-        if kind == "checklist":
-            items = comp.get("items") or []
-            lines: list[str] = []
-            for entry in items:
-                if isinstance(entry, dict):
-                    done = bool(entry.get("done") or entry.get("checked"))
-                    status = str(entry.get("status") or "").lower()
-                    lbl = escape(str(entry.get("label") or entry.get("text") or ""))
-                    if status == "error":
-                        lines.append(f"[$error]✗[/] {lbl}")
-                    elif done or status == "done":
-                        lines.append(f"[$success]✓[/] {lbl}")
-                    elif status == "running":
-                        lines.append(f"[$accent]⋯[/] {lbl}")
-                    else:
-                        lines.append(f"[dim]○ {lbl}[/dim]")
-                else:
-                    lines.append(f"[dim]○ {escape(str(entry))}[/dim]")
-            return Static("\n".join(lines), classes="a2ui-checklist")
-
-        if kind in ("markdown", "md"):
-            return Markdown(str(comp.get("text") or comp.get("content") or ""), classes="a2ui-md")
-
-        if kind in ("text", "paragraph"):
-            return Static(Text(str(comp.get("text") or comp.get("content") or "")), classes="a2ui-text")
-
-        if kind in ("callout", "badge", "banner"):
-            level = str(comp.get("level") or "info").lower()
-            text = str(comp.get("text") or comp.get("message") or "")
-            return Static(Text(text), classes=f"a2ui-callout a2ui-callout-{level}")
-
-        if kind == "key_value":
-            items = comp.get("items") or comp.get("entries") or {}
-            table = Table(show_header=False, box=None, padding=(0, 2, 0, 0), pad_edge=False)
-            table.add_column("Key", style="dim", no_wrap=True)
-            table.add_column("Value")
-            if isinstance(items, dict):
-                for k, v in items.items():
-                    table.add_row(str(k), str(v))
-            elif isinstance(items, list):
-                for entry in items:
-                    if isinstance(entry, dict):
-                        table.add_row(str(entry.get("key", "")), str(entry.get("value", "")))
-            return Static(table, classes="a2ui-kv")
-
-        if kind == "table":
-            columns = comp.get("columns") or []
-            rows = comp.get("rows") or []
-            table = Table(box=None, padding=(0, 2, 0, 0), pad_edge=False)
-            for col in columns:
-                table.add_column(str(col), style="dim")
-            for row in rows:
-                if isinstance(row, list):
-                    table.add_row(*(str(cell) for cell in row))
-                elif isinstance(row, dict) and columns:
-                    table.add_row(*(str(row.get(str(col), "")) for col in columns))
-            return Static(table, classes="a2ui-table")
-
-        if kind in ("button", "action"):
-            label = str(comp.get("label") or comp.get("text") or "Run")
-            action_id = str(
-                comp.get("actionId") or comp.get("action_id") or comp.get("action") or f"action-{path}"
-            )
-            payload = comp.get("payload") if isinstance(comp.get("payload"), dict) else {}
-            btn_id = f"a2ui-btn-{self._item.id}-{path}".replace(":", "-")
-            self._action_meta[btn_id] = (action_id, label, payload)
-            return Button(label, id=btn_id, classes="a2ui-button chip-btn", compact=True)
-
-        if kind == "choice":
-            prompt = comp.get("prompt") or comp.get("label")
-            options = comp.get("options") or []
-            choice_action_id = comp.get("actionId") or comp.get("action_id")
-            children: list[Widget] = []
-            if prompt:
-                children.append(Static(Text(str(prompt), style="bold"), classes="a2ui-choice-prompt"))
-            buttons: list[Widget] = []
-            for i, opt in enumerate(options):
-                if isinstance(opt, dict):
-                    label = str(opt.get("label") or opt.get("value") or f"Option {i + 1}")
-                    action_id = str(
-                        choice_action_id or opt.get("actionId") or opt.get("action_id") or opt.get("value") or label
-                    )
-                    payload = dict(opt)
-                else:
-                    label = str(opt)
-                    action_id = str(choice_action_id or label)
-                    payload = {"value": label}
-                btn_id = f"a2ui-choice-{self._item.id}-{path}-{i}".replace(":", "-")
-                self._action_meta[btn_id] = (action_id, label, payload)
-                buttons.append(Button(label, id=btn_id, classes="a2ui-button chip-btn", compact=True))
-            if buttons:
-                children.append(Horizontal(*buttons, classes="a2ui-row"))
-            return Vertical(*children, classes="a2ui-choice")
-
-        if kind in ("card", "column"):
-            nested = comp.get("children") or comp.get("components") or []
-            inner: list[Widget] = []
-            if comp.get("title"):
-                inner.append(Static(Text(str(comp["title"]), style="bold"), classes="a2ui-heading"))
-            for i, child in enumerate(nested):
-                if isinstance(child, dict):
-                    inner.append(self._render_component(child, path=f"{path}-{i}"))
-            return Vertical(*inner, classes=f"a2ui-{kind}")
-
-        if kind == "row":
-            nested = comp.get("children") or comp.get("components") or []
+        if kind == "Column":
+            children = node.props.get("children") or []
             inner = [
-                self._render_component(child, path=f"{path}-{i}")
-                for i, child in enumerate(nested)
-                if isinstance(child, dict)
+                self._render_node(ch, path=f"{path}-{i}", ancestors=next_anc, depth=depth + 1, budget=budget)
+                for i, ch in enumerate(children)
+                if isinstance(ch, ComponentNode)
+            ]
+            return Vertical(*inner, classes="a2ui-column")
+
+        if kind == "Row":
+            children = node.props.get("children") or []
+            inner = [
+                self._render_node(ch, path=f"{path}-{i}", ancestors=next_anc, depth=depth + 1, budget=budget)
+                for i, ch in enumerate(children)
+                if isinstance(ch, ComponentNode)
             ]
             return Horizontal(*inner, classes="a2ui-row")
 
+        if kind == "List":
+            direction = str(_unwrap(node.props.get("direction")) or "vertical")
+            children = node.props.get("children") or []
+            inner = [
+                self._render_node(ch, path=f"{path}-{i}", ancestors=next_anc, depth=depth + 1, budget=budget)
+                for i, ch in enumerate(children)
+                if isinstance(ch, ComponentNode)
+            ]
+            if direction == "horizontal":
+                return Horizontal(*inner, classes="a2ui-row a2ui-list")
+            return Vertical(*inner, classes="a2ui-column a2ui-list")
+
+        if kind == "Divider":
+            axis = str(_unwrap(node.props.get("axis")) or "horizontal")
+            return Rule(orientation="vertical" if axis == "vertical" else "horizontal", classes="a2ui-divider")
+
+        if kind == "Text":
+            raw_text = sanitize_terminal(str(_unwrap(node.props.get("text")) or ""))
+            variant = str(_unwrap(node.props.get("variant")) or "body")
+            is_caption = variant == "caption"
+            cls = "a2ui-text a2ui-caption" if is_caption else "a2ui-md"
+            if is_caption and not any(tok in raw_text for tok in ("**", "`", "|", "\n", "# ")):
+                w: Widget = Static(_plain_text(raw_text, style="dim"), classes=cls)
+            else:
+                w = Markdown(raw_text, classes=cls)
+            self._bound_text_widgets.append((w, node, is_caption))
+            return w
+
+        if kind == "Icon":
+            name_val = _unwrap(node.props.get("name"))
+            if isinstance(name_val, str):
+                glyph = _ICON_GLYPHS.get(name_val, f"[{name_val}]")
+            else:
+                glyph = "◈"
+            return Static(_plain_text(glyph), classes="a2ui-icon")
+
+        if kind == "Image":
+            url = str(_unwrap(node.props.get("url")) or "")
+            desc = str(_unwrap(node.props.get("description")) or url or "Image")
+            return Static(
+                _plain_text(f"🖼 {desc} ({url})" if url and desc != url else f"🖼 {desc}", style="dim"),
+                classes="a2ui-media",
+            )
+
+        if kind == "Video":
+            url = str(_unwrap(node.props.get("url")) or "")
+            return Static(_plain_text(f"🎬 Video: {url}", style="dim"), classes="a2ui-media")
+
+        if kind == "AudioPlayer":
+            url = str(_unwrap(node.props.get("url")) or "")
+            desc = str(_unwrap(node.props.get("description")) or url or "Audio")
+            return Static(
+                _plain_text(f"🔊 {desc}" + (f" ({url})" if url and desc != url else ""), style="dim"),
+                classes="a2ui-media",
+            )
+
+        if kind == "Button":
+            child_node = node.props.get("child")
+            label = (
+                _extract_node_text(child_node if isinstance(child_node, ComponentNode) else None)
+                or node.component_id
+            )
+            variant = str(_unwrap(node.props.get("variant")) or "default")
+            action_fn = node.props.get("action")
+            raw_action = self._raw_button_action(node)
+            open_url = self._extract_open_url(node, raw_action)
+            btn_id = _safe_widget_id(f"a2ui-btn-{self._item.id}-{path}")
+            # Auto-generated component IDs can be reused for a different
+            # button when an extension rebuilds its surface.
+            self._track_focus(btn_id, node, json.dumps(raw_action, sort_keys=True))
+            self._action_callbacks[btn_id] = (
+                node,
+                action_fn if callable(action_fn) else None,
+                open_url,
+            )
+            classes = f"a2ui-button chip-btn a2ui-btn-{variant}"
+            btn = Button(
+                _plain_text(label),
+                id=btn_id,
+                classes=classes,
+                compact=True,
+                disabled=self._item.stale or (not bool(node.is_valid)),
+            )
+            self._bound_buttons.append((btn, node))
+            return btn
+
+        if kind == "TextField":
+            label = str(_unwrap(node.props.get("label")) or "")
+            placeholder = sanitize_terminal(str(_unwrap(node.props.get("placeholder")) or ""))
+            variant = str(_unwrap(node.props.get("variant")) or "shortText")
+            binding = node.props.get("value")
+            value = _unwrap(binding)
+            current = sanitize_terminal(str(value)) if value is not None else ""
+            input_id = _safe_widget_id(f"a2ui-in-{self._item.id}-{path}")
+            self._track_focus(input_id, node)
+            self._input_bindings[input_id] = (binding, variant)
+            widgets: list[Widget] = []
+            if label:
+                widgets.append(Static(_plain_text(label, style="dim"), classes="a2ui-field-label"))
+            if variant == "longText":
+                widgets.append(TextArea(current, id=input_id, classes="a2ui-textarea"))
+            else:
+                widgets.append(
+                    Input(
+                        value=current,
+                        placeholder=placeholder,
+                        password=(variant == "obscured"),
+                        id=input_id,
+                        classes="a2ui-input",
+                    )
+                )
+            widgets.append(self._validation_widget(node))
+            return Vertical(*widgets, classes="a2ui-field")
+
+        if kind == "CheckBox":
+            label = str(_unwrap(node.props.get("label")) or "")
+            binding = node.props.get("value")
+            checked = bool(_unwrap(binding))
+            cb_id = _safe_widget_id(f"a2ui-cb-{self._item.id}-{path}")
+            self._track_focus(cb_id, node)
+            self._input_bindings[cb_id] = (binding, "checkbox")
+            return Vertical(
+                Checkbox(_plain_text(label), value=checked, id=cb_id, classes="a2ui-checkbox"),
+                self._validation_widget(node),
+                classes="a2ui-field",
+            )
+
+        if kind == "ChoicePicker":
+            label = str(_unwrap(node.props.get("label")) or "")
+            variant = str(_unwrap(node.props.get("variant")) or "mutuallyExclusive")
+            options = node.props.get("options") or []
+            binding = node.props.get("value")
+            raw_selected = _unwrap(binding)
+            selected = list(raw_selected) if isinstance(raw_selected, list) else []
+            widgets = []
+            if label:
+                widgets.append(Static(_plain_text(label, style="bold"), classes="a2ui-choice-prompt"))
+            buttons: list[Widget] = []
+            for idx, opt in enumerate(options):
+                if not isinstance(opt, dict):
+                    continue
+                opt_label = str(_unwrap(opt.get("label")) or opt.get("value") or f"Option {idx + 1}")
+                opt_val = str(opt.get("value") or opt_label)
+                is_sel = opt_val in selected
+                mark = "● " if (is_sel and variant == "mutuallyExclusive") else ("✓ " if is_sel else "○ ")
+                btn_id = _safe_widget_id(f"a2ui-cp-{self._item.id}-{path}-{idx}")
+                self._track_focus(btn_id, node, opt_val)
+                self._choice_meta[btn_id] = (binding, variant, opt_val)
+                buttons.append(
+                    Button(
+                        _plain_text(f"{mark}{opt_label}"),
+                        id=btn_id,
+                        classes="a2ui-button chip-btn" + (" a2ui-selected" if is_sel else ""),
+                        compact=True,
+                    )
+                )
+            if buttons:
+                widgets.append(HorizontalScroll(*buttons, classes="a2ui-scroll-row"))
+            widgets.append(self._validation_widget(node))
+            return Vertical(*widgets, classes="a2ui-choice")
+
+        if kind == "Slider":
+            label = str(_unwrap(node.props.get("label")) or "")
+            min_v = _safe_float(_unwrap(node.props.get("min")), 0.0)
+            max_v = max(_safe_float(_unwrap(node.props.get("max")), 100.0), min_v + 1e-9)
+            raw_steps = _unwrap(node.props.get("steps"))
+            steps_count = _safe_float(raw_steps, 0.0)
+            # Per A2UI v1.0 Basic Catalog: `steps` is the number of discrete divisions.
+            step_delta = (max_v - min_v) / steps_count if steps_count >= 1.0 else max((max_v - min_v) / 10.0, 0.1)
+            binding = node.props.get("value")
+            val = _safe_float(_unwrap(binding), min_v)
+            ratio = max(0.0, min(1.0, (val - min_v) / (max_v - min_v)))
+            width = 16
+            filled = round(ratio * width)
+            bar = f"[$accent]{'━' * filled}[/][dim]{'─' * (width - filled)}[/dim]"
+            val_str = str(int(val)) if val.is_integer() else f"{val:.2f}".rstrip("0").rstrip(".")
+            dec_id = _safe_widget_id(f"a2ui-sl-dec-{self._item.id}-{path}")
+            inc_id = _safe_widget_id(f"a2ui-sl-inc-{self._item.id}-{path}")
+            self._track_focus(dec_id, node, "decrease")
+            self._track_focus(inc_id, node, "increase")
+            self._slider_meta[dec_id] = (binding, min_v, max_v, -step_delta)
+            self._slider_meta[inc_id] = (binding, min_v, max_v, step_delta)
+            row = Horizontal(
+                Static(f"{bar}  {escape(val_str)}", classes="a2ui-progress"),
+                Button(_plain_text("−"), id=dec_id, classes="a2ui-button chip-btn", compact=True),
+                Button(_plain_text("+"), id=inc_id, classes="a2ui-button chip-btn", compact=True),
+                classes="a2ui-row a2ui-slider",
+            )
+            widgets = [Static(_plain_text(label), classes="a2ui-field-label")] if label else []
+            return Vertical(*widgets, row, self._validation_widget(node), classes="a2ui-field")
+
+        if kind == "DateTimeInput":
+            label = str(_unwrap(node.props.get("label")) or "")
+            enable_date = bool(_unwrap(node.props.get("enableDate")))
+            enable_time = bool(_unwrap(node.props.get("enableTime")))
+            placeholder = (
+                "YYYY-MM-DDTHH:MM"
+                if (enable_date and enable_time)
+                else ("HH:MM" if enable_time else "YYYY-MM-DD")
+            )
+            binding = node.props.get("value")
+            value = _unwrap(binding)
+            current = sanitize_terminal(str(value)) if value is not None else ""
+            input_id = _safe_widget_id(f"a2ui-dt-{self._item.id}-{path}")
+            self._track_focus(input_id, node)
+            self._input_bindings[input_id] = (binding, "datetime")
+            widgets = []
+            if label:
+                widgets.append(Static(_plain_text(label, style="dim"), classes="a2ui-field-label"))
+            widgets.append(Input(value=current, placeholder=placeholder, id=input_id, classes="a2ui-input"))
+            widgets.append(self._validation_widget(node))
+            return Vertical(*widgets, classes="a2ui-field")
+
+        if kind == "Tabs":
+            tabs = node.props.get("tabs") or []
+            active_idx = self._tab_state.get(path, 0)
+            if active_idx >= len(tabs):
+                active_idx = 0
+            tab_buttons: list[Widget] = []
+            active_child: ComponentNode | None = None
+            for idx, tab in enumerate(tabs):
+                if not isinstance(tab, dict):
+                    continue
+                title = str(_unwrap(tab.get("title")) or f"Tab {idx + 1}")
+                btn_id = _safe_widget_id(f"a2ui-tab-{self._item.id}-{path}-{idx}")
+                tab_child = tab.get("child")
+                self._track_focus(btn_id, node, tab_child.component_id if isinstance(tab_child, ComponentNode) else title)
+                self._tab_buttons[btn_id] = (path, idx)
+                tab_buttons.append(
+                    Button(
+                        _plain_text(f"▸ {title}" if idx == active_idx else title),
+                        id=btn_id,
+                        classes="a2ui-button chip-btn" + (" a2ui-selected" if idx == active_idx else ""),
+                        compact=True,
+                    )
+                )
+                if idx == active_idx and isinstance(tab.get("child"), ComponentNode):
+                    active_child = tab["child"]
+            widgets = []
+            if tab_buttons:
+                widgets.append(HorizontalScroll(*tab_buttons, classes="a2ui-scroll-row a2ui-tabs"))
+            if active_child is not None:
+                widgets.append(
+                    self._render_node(
+                        active_child,
+                        path=f"{path}-t{active_idx}",
+                        ancestors=next_anc,
+                        depth=depth + 1,
+                        budget=budget,
+                    )
+                )
+            return Vertical(*widgets, classes="a2ui-tabs-container")
+
+        if kind == "Modal":
+            trigger_node = node.props.get("trigger")
+            content_node = node.props.get("content")
+            is_open = self._modal_open.get(path, False)
+            trigger_label = (
+                _extract_node_text(trigger_node if isinstance(trigger_node, ComponentNode) else None)
+                or "Open"
+            )
+            toggle_id = _safe_widget_id(f"a2ui-modal-{self._item.id}-{path}")
+            self._track_focus(toggle_id, node)
+            self._modal_buttons[toggle_id] = path
+            widgets = [
+                Button(
+                    _plain_text(f"▾ {trigger_label}" if is_open else f"▸ {trigger_label}"),
+                    id=toggle_id,
+                    classes="a2ui-button chip-btn",
+                    compact=True,
+                )
+            ]
+            if is_open and isinstance(content_node, ComponentNode):
+                widgets.append(
+                    Vertical(
+                        self._render_node(
+                            content_node,
+                            path=f"{path}-mc",
+                            ancestors=next_anc,
+                            depth=depth + 1,
+                            budget=budget,
+                        ),
+                        classes="a2ui-card a2ui-modal-inline",
+                    )
+                )
+            return Vertical(*widgets, classes="a2ui-modal")
+
         return Static(
             Syntax(
-                json.dumps(comp, indent=2, ensure_ascii=False),
+                sanitize_terminal(json.dumps(
+                    {
+                        "id": node.component_id,
+                        "component": kind,
+                        "props": {k: str(_unwrap(v)) for k, v in node.props.items()},
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )),
                 "json",
                 word_wrap=True,
                 theme="ansi_dark",
@@ -349,8 +909,34 @@ class A2UISurfaceBlock(Vertical):
             classes="a2ui-fallback",
         )
 
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        btn_id = event.button.id or ""
+    def on_input_changed(self, event: Input.Changed) -> None:
+        widget_id = event.input.id
+        if widget_id and widget_id in self._input_bindings:
+            binding, _variant = self._input_bindings[widget_id]
+            if hasattr(binding, "set"):
+                self._write_binding(binding, event.value)
+                self._refresh_live_bindings_in_place()
+
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        widget_id = event.text_area.id
+        if widget_id and widget_id in self._input_bindings:
+            binding, _variant = self._input_bindings[widget_id]
+            if hasattr(binding, "set"):
+                self._write_binding(binding, event.text_area.text)
+                self._refresh_live_bindings_in_place()
+
+    def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
+        widget_id = event.checkbox.id
+        if widget_id and widget_id in self._input_bindings:
+            binding, _variant = self._input_bindings[widget_id]
+            if hasattr(binding, "set"):
+                self._write_binding(binding, bool(event.value))
+                self._refresh_live_bindings_in_place()
+
+    async def on_button_pressed(self, event: Button.Pressed) -> None:
+        btn_id = event.button.id
+        if not btn_id:
+            return
         if btn_id.startswith("a2ui-pin-") and self._item.instance_id:
             event.stop()
             self.post_message(A2UIPinRequested(instance_id=self._item.instance_id))
@@ -371,18 +957,52 @@ class A2UISurfaceBlock(Vertical):
             event.stop()
             self.post_message(A2UICanvasControlRequested(instance_id=self._item.instance_id, op="dismiss"))
             return
-        if btn_id and btn_id in self._action_meta:
-            if self._item.stale:
-                event.stop()
-                return
-            action_id, label, payload = self._action_meta[btn_id]
+        if btn_id in self._action_callbacks:
             event.stop()
-            self.post_message(
-                A2UIActionTriggered(
-                    surface_id=self._item.surface_id or self._item.id,
-                    action_id=action_id,
-                    label=label,
-                    payload=payload,
-                    instance_id=self._item.instance_id,
-                )
-            )
+            if self._item.stale:
+                return
+            node, action_fn, open_url = self._action_callbacks[btn_id]
+            if not bool(node.is_valid):
+                return
+            if open_url:
+                try:
+                    self.app.open_url(open_url)
+                except Exception:
+                    pass
+                return
+            if callable(action_fn):
+                action_fn()
+            return
+        if btn_id in self._choice_meta:
+            event.stop()
+            binding, variant, opt_val = self._choice_meta[btn_id]
+            if hasattr(binding, "set"):
+                cur = list(_unwrap(binding)) if isinstance(_unwrap(binding), list) else []
+                if variant == "mutuallyExclusive":
+                    next_val = [opt_val]
+                else:
+                    next_val = [v for v in cur if v != opt_val] if opt_val in cur else [*cur, opt_val]
+                self._write_binding(binding, next_val)
+                await self._rerender()
+            return
+        if btn_id in self._slider_meta:
+            event.stop()
+            binding, min_v, max_v, delta = self._slider_meta[btn_id]
+            if hasattr(binding, "set"):
+                cur = _safe_float(_unwrap(binding), min_v)
+                nxt = max(min_v, min(max_v, cur + delta))
+                self._write_binding(binding, int(nxt) if nxt.is_integer() else round(nxt, 6))
+                await self._rerender()
+            return
+        if btn_id in self._tab_buttons:
+            event.stop()
+            tab_path, tab_idx = self._tab_buttons[btn_id]
+            self._tab_state[tab_path] = tab_idx
+            await self._rerender()
+            return
+        if btn_id in self._modal_buttons:
+            event.stop()
+            modal_path = self._modal_buttons[btn_id]
+            self._modal_open[modal_path] = not self._modal_open.get(modal_path, False)
+            await self._rerender()
+            return

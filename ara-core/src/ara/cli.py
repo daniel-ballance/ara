@@ -1,4 +1,4 @@
-"""Typer + Rich CLI for Ara (`ara-core` + Textual AG-UI TUI).
+"""Typer + Rich CLI for Ara (`ara-core`, Textual AG-UI TUI, and Web UI server).
 
 Examples:
     uv run ara                                  # launch Ara's Textual AG-UI TUI
@@ -7,8 +7,13 @@ Examples:
     uv run ara -a py -m chatgpt:gpt-6.2-sol     # pick agent & model
     uv run ara run "Explain this repo"          # headless non-interactive run (UI-free stdout)
     uv run ara run "Summarize" --json           # stream raw AG-UI 1.0 NDJSON events to stdout
-    uv run ara serve --port 8000                # serve ara-core over AG-UI 1.0 HTTP SSE
-    uv run ara sessions                         # list persisted sessions
+    uv run ara serve --port 8000                # serve the Web UI (`/`) & AG-UI 1.0 HTTP SSE API
+    uv run ara sessions [show|fork|delete]      # list, inspect, fork, or delete saved sessions
+    uv run ara pkg [install|list|check|...]     # manage extension packages in Ara's uv overlay
+    uv run ara trust [path] [--revoke]          # approve or revoke workspace trust
+    uv run ara perf [--since 24h] [--url ...]   # inspect recent turn & worker performance
+    uv run ara logs [-n 30] [--level ERROR]     # inspect unified JSONL logs
+    uv run ara eval -a py --phoenix             # run coding-agent benchmarks
     uv run ara list                             # list available YAML agent specs
     uv run ara providers [--models]             # show subscription providers & auth status
     uv run ara login chatgpt                    # sign in to a subscription provider
@@ -35,7 +40,7 @@ AGENTS_DIR = Path(__file__).parent / "agents"
 console = Console()
 
 app = typer.Typer(
-    help="Launch Ara's Textual AG-UI TUI, run headlessly, serve ara-core over AG-UI 1.0, or manage providers.",
+    help="Launch Ara's Textual TUI, run headlessly, serve the Web UI & AG-UI 1.0 API, or manage sessions, providers, and extensions.",
     no_args_is_help=False,
 )
 
@@ -84,7 +89,7 @@ def launch(
         typer.Option(
             "-a",
             "--agent",
-            help="Agent YAML name in ara-core/src/ara/agents/ (defaults to ARA_AGENT / 'ara').",
+            help="Agent YAML name (see `ara list`; defaults to ARA_AGENT / 'ara').",
         ),
     ] = None,
     model: Annotated[
@@ -92,28 +97,28 @@ def launch(
         typer.Option(
             "-m",
             "--model",
-            help="Override model as `<provider:model>` (e.g. 'chatgpt:gpt-6.2-sol', 'x:grok-4.7', 'anthropic:claude-sonnet-4-6').",
+            help="Override model as `<provider:model>` (e.g. 'chatgpt:gpt-6.2-sol', 'claude:claude-sonnet-5-5', 'google-ai:gemini-4-neon', 'x:grok-4.7'; defaults to ARA_MODEL).",
         ),
     ] = None,
     url: Annotated[
         str | None,
         typer.Option(
             "--url",
-            help="Connect to an external AG-UI 1.0 HTTP SSE endpoint instead of running in-process.",
+            help="Connect to a remote AG-UI 1.0 HTTP SSE endpoint instead of running in-process (defaults to ARA_TUI_URL).",
         ),
     ] = None,
     token: Annotated[
         str | None,
         typer.Option(
             "--token",
-            help="Bearer token for authenticating against a protected `ara serve` endpoint.",
+            help="Bearer token for a protected `ara serve` endpoint (defaults to ARA_TUI_TOKEN / ARA_SERVER_TOKEN).",
         ),
     ] = None,
     permission_mode: Annotated[
         str | None,
         typer.Option(
             "--permission-mode",
-            help="Local tool permission mode: 'full', 'auto' (default), or 'read-only'.",
+            help="Tool permission mode: 'full', 'auto', or 'read-only' (defaults to ARA_TUI_PERMISSION_MODE / 'auto').",
         ),
     ] = None,
     prompt: Annotated[
@@ -163,7 +168,7 @@ def run_tui(
         typer.Option(
             "-a",
             "--agent",
-            help="Agent YAML name in ara-core/src/ara/agents/ (defaults to ARA_AGENT / 'ara').",
+            help="Agent YAML name (see `ara list`; defaults to ARA_AGENT / 'ara').",
         ),
     ] = None,
     model: Annotated[
@@ -171,28 +176,28 @@ def run_tui(
         typer.Option(
             "-m",
             "--model",
-            help="Override model as `<provider:model>` (e.g. 'chatgpt:gpt-6.2-sol', 'x:grok-4.7', 'anthropic:claude-sonnet-4-6').",
+            help="Override model as `<provider:model>` (e.g. 'chatgpt:gpt-6.2-sol', 'claude:claude-sonnet-5-5', 'google-ai:gemini-4-neon', 'x:grok-4.7'; defaults to ARA_MODEL).",
         ),
     ] = None,
     url: Annotated[
         str | None,
         typer.Option(
             "--url",
-            help="Connect to an external AG-UI 1.0 HTTP SSE endpoint instead of running in-process.",
+            help="Connect to a remote AG-UI 1.0 HTTP SSE endpoint instead of running in-process (defaults to ARA_TUI_URL).",
         ),
     ] = None,
     token: Annotated[
         str | None,
         typer.Option(
             "--token",
-            help="Bearer token for authenticating against a protected `ara serve` endpoint.",
+            help="Bearer token for a protected `ara serve` endpoint (defaults to ARA_TUI_TOKEN / ARA_SERVER_TOKEN).",
         ),
     ] = None,
     permission_mode: Annotated[
         str | None,
         typer.Option(
             "--permission-mode",
-            help="Local tool permission mode: 'full', 'auto' (default), or 'read-only'.",
+            help="Tool permission mode: 'full', 'auto', or 'read-only' (defaults to ARA_TUI_PERMISSION_MODE / 'auto').",
         ),
     ] = None,
     prompt: Annotated[
@@ -245,7 +250,7 @@ def run_prompt(
         typer.Option(
             "-a",
             "--agent",
-            help="Agent YAML name in ara-core/src/ara/agents/ (defaults to ARA_AGENT / 'ara').",
+            help="Agent YAML name (see `ara list`; defaults to ARA_AGENT / 'ara').",
         ),
     ] = None,
     model: Annotated[
@@ -253,14 +258,14 @@ def run_prompt(
         typer.Option(
             "-m",
             "--model",
-            help="Override model as `<provider:model>`.",
+            help="Override model as `<provider:model>` (e.g. 'chatgpt:gpt-6.2-sol', 'claude:claude-sonnet-5-5'; defaults to ARA_MODEL).",
         ),
     ] = None,
     permission_mode: Annotated[
         str | None,
         typer.Option(
             "--permission-mode",
-            help="Tool permission mode: 'full', 'auto' (default), or 'read-only'.",
+            help="Tool permission mode: 'full', 'auto', or 'read-only' (defaults to ARA_TUI_PERMISSION_MODE / 'auto').",
         ),
     ] = None,
     continue_session: Annotated[
@@ -327,7 +332,7 @@ def serve_core(
         typer.Option(
             "-a",
             "--agent",
-            help="Agent YAML name in ara-core/src/ara/agents/ (defaults to ARA_AGENT / 'ara').",
+            help="Agent YAML name (see `ara list`; defaults to ARA_AGENT / 'ara').",
         ),
     ] = None,
     model: Annotated[
@@ -335,22 +340,22 @@ def serve_core(
         typer.Option(
             "-m",
             "--model",
-            help="Override model as `<provider:model>` (e.g. 'chatgpt:gpt-6.2-sol', 'x:grok-4.7', 'anthropic:claude-sonnet-4-6').",
+            help="Override model as `<provider:model>` (e.g. 'chatgpt:gpt-6.2-sol', 'claude:claude-sonnet-5-5', 'x:grok-4.7'; defaults to ARA_MODEL).",
         ),
     ] = None,
     host: Annotated[
         str | None,
-        typer.Option("--host", help="Bind host for the AG-UI 1.0 HTTP server (defaults to ARA_SERVER_HOST / 127.0.0.1)."),
+        typer.Option("--host", help="Bind host for the HTTP server (defaults to ARA_SERVER_HOST / 127.0.0.1)."),
     ] = None,
     port: Annotated[
         int | None,
-        typer.Option("--port", help="Bind port for the AG-UI 1.0 HTTP server (defaults to ARA_SERVER_PORT / 8000)."),
+        typer.Option("--port", help="Bind port for the HTTP server (defaults to ARA_SERVER_PORT / 8000)."),
     ] = None,
     permission_mode: Annotated[
         str | None,
         typer.Option(
             "--permission-mode",
-            help="Tool permission mode: 'full', 'auto' (default), or 'read-only'.",
+            help="Tool permission mode: 'full', 'auto', or 'read-only' (defaults to ARA_TUI_PERMISSION_MODE / 'auto').",
         ),
     ] = None,
     token: Annotated[
@@ -371,19 +376,19 @@ def serve_core(
         bool,
         typer.Option(
             "--web/--no-web",
-            help="Serve the built ara-web UI at `/` when present (default: enabled).",
+            help="Serve the built `ara-web` UI at `/` when present (uses ARA_SERVER_WEB_DIR or `ara-web/dist`).",
         ),
     ] = True,
     hub: Annotated[
         bool,
         typer.Option(
             "--hub/--no-hub",
-            help="Enable multi-project Hub mode and Scratch workspace proxying (default: enabled).",
+            help="Enable multi-project Hub mode and Scratch workspace proxying.",
         ),
     ] = True,
 ) -> None:
-    """Serve `ara-core` over AG-UI 1.0 HTTP SSE (for `ara --url` or any AG-UI frontend)."""
-    from ara.core.server import serve_agui
+    """Serve the Ara Web UI (`/`) and AG-UI 1.0 HTTP SSE API (`/ag-ui`), with multi-project Hub support."""
+    from ara.core.server import _resolve_web_dir, serve_agui
     from ara.settings import get_settings
 
     settings = get_settings()
@@ -392,10 +397,17 @@ def serve_core(
     resolved_port = port if port is not None else settings.server.port
     has_auth = bool(token or settings.server.token)
     auth_note = " [dim](Bearer auth enabled)[/dim]" if has_auth else ""
-    console.print(
-        f"[bold cyan]Serving ara-core ({resolved_agent})[/bold cyan] at "
-        f"[green]http://{resolved_host}:{resolved_port}/ag-ui[/green]{auth_note}"
-    )
+    base_url = f"http://{resolved_host}:{resolved_port}"
+    if web and _resolve_web_dir(settings.server.web_dir) is not None:
+        console.print(
+            f"[bold cyan]Serving Ara Web UI ({resolved_agent})[/bold cyan] at "
+            f"[green]{base_url}/[/green] [dim](AG-UI API: {base_url}/ag-ui)[/dim]{auth_note}"
+        )
+    else:
+        console.print(
+            f"[bold cyan]Serving ara-core ({resolved_agent})[/bold cyan] at "
+            f"[green]{base_url}/ag-ui[/green]{auth_note}"
+        )
     try:
         serve_agui(
             agent_name=resolved_agent,
@@ -490,6 +502,7 @@ def show_saved_session(
     """Inspect a saved session's metadata and message transcript preview."""
     from rich.text import Text
 
+    from ara.core.attachments import extract_text_from_content
     from ara.core.sessions import SessionStore, messages_to_agui_snapshot
 
     store = SessionStore()
@@ -515,12 +528,13 @@ def show_saved_session(
 
     for msg in shown:
         role = getattr(msg, "role", "unknown")
-        content = getattr(msg, "content", None) or ""
+        content = getattr(msg, "content", None)
         tool_calls = getattr(msg, "tool_calls", None) or []
         role_style = {"user": "bold cyan", "assistant": "bold green", "tool": "dim"}.get(
             role, "dim"
         )
-        preview = " ".join(str(content).split())[:220]
+        text = extract_text_from_content(content, include_attachment_fallback=True)
+        preview = " ".join(text.split())[:220]
         if not preview and tool_calls:
             names = ", ".join(tc.function.name for tc in tool_calls)
             preview = f"[tool calls: {names}]"
@@ -725,15 +739,21 @@ def _perf_value(value: float | int | None) -> str:
 
 @app.command("perf")
 def show_perf(
-    limit: Annotated[int, typer.Option(help="Maximum number of turns and of worker spawns.")] = 50,
-    since: Annotated[str | None, typer.Option(help="Relative window or offset-aware ISO timestamp.")] = None,
+    limit: Annotated[int, typer.Option(help="Maximum number of turns and worker spawns to include.")] = 50,
+    since: Annotated[
+        str | None,
+        typer.Option(help="Relative window (e.g. '30m', '24h', '7d') or offset-aware ISO-8601 timestamp."),
+    ] = None,
     model: Annotated[str | None, typer.Option(help="Filter turns by model.")] = None,
     agent: Annotated[str | None, typer.Option(help="Filter turns by agent.")] = None,
-    service: Annotated[str | None, typer.Option(help="Filter by service.")] = None,
+    service: Annotated[str | None, typer.Option(help="Filter by service name (e.g. 'ara', 'ara-core', 'ara-tui').")] = None,
     slow: Annotated[int, typer.Option(help="Number of slow turns to display.")] = 5,
     json_output: Annotated[bool, typer.Option("--json", help="Emit the full report as JSON.")] = False,
     url: Annotated[str | None, typer.Option(help="Read from a running server or project base URL.")] = None,
-    token: Annotated[str | None, typer.Option(help="Bearer token for a live server.")] = None,
+    token: Annotated[
+        str | None,
+        typer.Option(help="Bearer token for a live server (defaults to ARA_TUI_TOKEN / ARA_SERVER_TOKEN)."),
+    ] = None,
 ) -> None:
     """Inspect recent turn performance from local logs or a running Ara server."""
     import re

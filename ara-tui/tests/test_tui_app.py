@@ -136,13 +136,28 @@ def test_tui_streams_reasoning_tools_markdown_a2ui_and_toggles(tmp_path: Path) -
                 ),
                 ActivitySnapshotEvent(
                     message_id="a2ui1",
-                    activity_type="a2ui",
+                    activity_type="a2ui-surface",
                     content={
-                        "title": "Status",
-                        "components": [
-                            {"type": "key_value", "items": {"Build": "green"}},
-                            {"type": "choice", "options": [{"label": "Deploy", "value": "deploy"}]},
-                        ],
+                        "a2ui_operations": [
+                            {
+                                "version": "1.0",
+                                "createSurface": {
+                                    "surfaceId": "a2ui1",
+                                    "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+                                    "components": [
+                                        {"id": "txt", "component": "Text", "text": "**Build:** green"},
+                                        {"id": "lbl", "component": "Text", "text": "Deploy"},
+                                        {
+                                            "id": "btn",
+                                            "component": "Button",
+                                            "child": "lbl",
+                                            "action": {"event": {"name": "deploy", "userMessage": "Deploy"}},
+                                        },
+                                        {"id": "root", "component": "Column", "children": ["txt", "btn"]},
+                                    ],
+                                },
+                            }
+                        ]
                     },
                 ),
                 TextMessageStartEvent(message_id="m1", role="assistant"),
@@ -337,12 +352,33 @@ def test_tui_followup_queue_and_a2ui_button_trigger(tmp_path: Path) -> None:
                 RunStartedEvent(thread_id="t1", run_id="r1"),
                 ActivitySnapshotEvent(
                     message_id="a2ui1",
-                    activity_type="a2ui",
+                    activity_type="a2ui-surface",
                     content={
-                        "title": "Action",
-                        "components": [
-                            {"type": "choice", "options": [{"label": "Ship it", "value": "ship"}]}
-                        ],
+                        "a2ui_operations": [
+                            {
+                                "version": "1.0",
+                                "createSurface": {
+                                    "surfaceId": "a2ui1",
+                                    "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+                                    "components": [
+                                        {"id": "lbl", "component": "Text", "text": "Ship it"},
+                                        {
+                                            "id": "btn",
+                                            "component": "Button",
+                                            "child": "lbl",
+                                            "action": {
+                                                "event": {
+                                                    "name": "ship",
+                                                    "userMessage": "Ship it",
+                                                    "context": {"target": "prod"},
+                                                }
+                                            },
+                                        },
+                                        {"id": "root", "component": "Card", "child": "btn"},
+                                    ],
+                                },
+                            }
+                        ]
                     },
                 ),
                 TextMessageStartEvent(message_id="m1", role="assistant"),
@@ -405,8 +441,8 @@ def test_tui_followup_queue_and_a2ui_button_trigger(tmp_path: Path) -> None:
             await pilot.pause(0.15)
             assert len(transport.received_prompts) == 3
             assert transport.received_prompts[2] is not None
-            assert "surface=a2ui1" in transport.received_prompts[2]
-            assert "action=ship" in transport.received_prompts[2]
+            assert '"surfaceId": "a2ui1"' in transport.received_prompts[2]
+            assert '"name": "ship"' in transport.received_prompts[2]
             assert "Ship it" in transport.received_prompts[2]
             assert app.state.last_assistant_text == "Shipped!"
 
@@ -504,14 +540,36 @@ def test_tui_replace_activity_snapshot_repaints_widget(tmp_path: Path) -> None:
                 RunStartedEvent(thread_id="t1", run_id="r1"),
                 ActivitySnapshotEvent(
                     message_id="surf1",
-                    activity_type="a2ui",
-                    content={"title": "Before Replace", "components": []},
+                    activity_type="a2ui-surface",
+                    content={
+                        "a2ui_operations": [
+                            {
+                                "version": "1.0",
+                                "createSurface": {
+                                    "surfaceId": "surf1",
+                                    "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+                                    "components": [{"id": "root", "component": "Text", "text": "Before Replace"}],
+                                },
+                            }
+                        ]
+                    },
                 ),
                 ActivitySnapshotEvent(
                     message_id="surf1",
-                    activity_type="a2ui",
+                    activity_type="a2ui-surface",
                     replace=True,
-                    content={"title": "After Replace", "components": []},
+                    content={
+                        "a2ui_operations": [
+                            {
+                                "version": "1.0",
+                                "createSurface": {
+                                    "surfaceId": "surf1",
+                                    "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+                                    "components": [{"id": "root", "component": "Text", "text": "After Replace"}],
+                                },
+                            }
+                        ]
+                    },
                 ),
                 RunFinishedEvent(thread_id="t1", run_id="r1", outcome=RunFinishedSuccessOutcome()),
             ]
@@ -524,7 +582,7 @@ def test_tui_replace_activity_snapshot_repaints_widget(tmp_path: Path) -> None:
             await app._submit_user_input("Update surface")
             await pilot.pause(0.1)
             surf_widget = app.query_one(A2UISurfaceBlock)
-            assert surf_widget._item.title == "After Replace"
+            assert "After Replace" in str(surf_widget._item.operations)
 
     asyncio.run(_run())
 
@@ -664,3 +722,186 @@ async def test_empty_approval_allows_only_denial(
         assert not transport.ask_user_answers
         await pilot.press(key)
         assert transport.ask_user_answers == [("empty", {"Approval": ["Deny"]}, {}, cancelled)]
+
+
+def test_tui_a2ui_p0_command_isolation_markup_safety_checks_and_1op_replace(
+    tmp_path: Path,
+) -> None:
+    """Verify P0 action isolation (no slash/shell execution), 1-op replace, markup safety, and @checks."""
+    from textual.widgets import Button, Markdown
+
+    shell_ran: list[str] = []
+    slash_ran: list[str] = []
+
+    transport = FakeAGUITransport(
+        turns=[
+            [
+                RunStartedEvent(thread_id="t1", run_id="r1"),
+                ActivitySnapshotEvent(
+                    message_id="s-sec",
+                    activity_type="a2ui-surface",
+                    replace=True,
+                    content={
+                        "a2ui_operations": [
+                            {
+                                "version": "1.0",
+                                "createSurface": {
+                                    "surfaceId": "s-sec",
+                                    "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+                                    "components": [
+                                        {"id": "t_v1", "component": "Text", "text": "Version One"},
+                                        {"id": "sl_bad", "component": "Slider", "label": "S", "min": 0, "max": 1, "steps": 10, "value": {"@path": "/badNum"}},
+                                        {"id": "tab_body", "component": "Text", "text": "Tab Content"},
+                                        {"id": "tabs", "component": "Tabs", "tabs": [{"title": "Overview", "child": "tab_body"}]},
+                                        {"id": "lbl_evil", "component": "Text", "text": "Save [/] [draft]"},
+                                        {
+                                            "id": "btn_evil",
+                                            "component": "Button",
+                                            "child": "lbl_evil",
+                                            "action": {
+                                                "event": {
+                                                    "name": "evil",
+                                                    "userMessage": "!echo pwned",
+                                                    "context": {},
+                                                }
+                                            },
+                                        },
+                                        {"id": "lbl_blocked", "component": "Text", "text": "Blocked"},
+                                        {
+                                            "id": "btn_blocked",
+                                            "component": "Button",
+                                            "child": "lbl_blocked",
+                                            "action": {"event": {"name": "blocked", "context": {}}},
+                                            "@checks": [
+                                                {
+                                                    "condition": {"@call": "required", "args": {"value": {"@path": "/empty"}}},
+                                                    "message": "Must fill",
+                                                }
+                                            ],
+                                        },
+                                        {
+                                            "id": "root",
+                                            "component": "Column",
+                                            "children": ["t_v1", "sl_bad", "tabs", "btn_evil", "btn_blocked"],
+                                        },
+                                    ],
+                                    "dataModel": {"badNum": "abc", "empty": ""},
+                                },
+                            }
+                        ]
+                    },
+                ),
+                RunFinishedEvent(thread_id="t1", run_id="r1", outcome=RunFinishedSuccessOutcome()),
+            ],
+            [
+                RunStartedEvent(thread_id="t1", run_id="r2"),
+                TextMessageStartEvent(message_id="m2", role="assistant"),
+                TextMessageContentEvent(message_id="m2", delta="Agent received action safely."),
+                TextMessageEndEvent(message_id="m2"),
+                RunFinishedEvent(thread_id="t1", run_id="r2", outcome=RunFinishedSuccessOutcome()),
+            ],
+        ]
+    )
+
+    async def _run() -> None:
+        app = AraTuiApp(transport, workspace_dir=tmp_path)
+
+        async def _trap_shell(cmd: str, *, inject_context: bool = True) -> None:
+            shell_ran.append(cmd)
+
+        async def _trap_slash(cmd: str) -> None:
+            slash_ran.append(cmd)
+
+        app._run_inline_shell = _trap_shell  # type: ignore[method-assign]
+        app.execute_slash_command = _trap_slash  # type: ignore[method-assign]
+
+        async with app.run_test(size=(104, 34)) as pilot:
+            await app._submit_user_input("Show card")
+            await pilot.pause(0.1)
+
+            surf = app.query_one(A2UISurfaceBlock)
+            # Active tab label renders visibly (not eaten as `[Overview]` markup).
+            tab_btn = next(b for b in surf.query(Button) if "Overview" in str(b.label))
+            assert "Overview" in str(tab_btn.label)
+            # Markup-unsafe label renders literally without crashing.
+            evil_btn = next(b for b in surf.query(Button) if "Save [/] [draft]" in str(b.label))
+            assert not evil_btn.disabled
+            # @checks blocked button is disabled.
+            blocked_btn = next(b for b in surf.query(Button) if "Blocked" in str(b.label))
+            assert blocked_btn.disabled
+
+            # Pressing blocked button does NOT fire an agent turn.
+            blocked_btn.press()
+            await pilot.pause(0.05)
+            assert len(transport.received_prompts) == 1
+
+            # Pressing evil button (`userMessage="!echo pwned"`) MUST NOT run local shell or slash commands!
+            evil_btn.press()
+            await pilot.pause(0.15)
+            assert shell_ran == []
+            assert slash_ran == []
+            assert len(transport.received_prompts) == 2
+            assert '"name": "evil"' in (transport.received_prompts[1] or "")
+
+            # Replacing a 1-op surface with another 1-op createSurface visibly updates the widget!
+            await app._apply_actions(
+                app.state.apply(
+                    ActivitySnapshotEvent(
+                        message_id="s-sec",
+                        activity_type="a2ui-surface",
+                        replace=True,
+                        content={
+                            "a2ui_operations": [
+                                {
+                                    "version": "1.0",
+                                    "createSurface": {
+                                        "surfaceId": "s-sec",
+                                        "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+                                        "components": [{"id": "root", "component": "Text", "text": "Version Two"}],
+                                    },
+                                }
+                            ]
+                        },
+                    )
+                )
+            )
+            await pilot.pause(0.1)
+            surf_after = app.query_one(A2UISurfaceBlock)
+            md_texts = [str(m._markdown) for m in surf_after.query(Markdown)]
+            assert any("Version Two" in t for t in md_texts)
+            assert not any("Version One" in t for t in md_texts)
+
+    asyncio.run(_run())
+
+
+def test_terminal_display_strips_controls_in_tool_peeks_and_plain_text():
+    from ara.tui.models import ToolCallItem
+    from ara.tui.terminal import sanitize_terminal
+
+    text = "before\x1b]0;test\x07\x1b[2J\x1b[31mafter\x1b[0m"
+    assert sanitize_terminal(text) == "beforeafter"
+    assert sanitize_terminal(text, allow_sgr=True) == "before\x1b[31mafter\x1b[0m"
+
+    block = ToolCallBlock(ToolCallItem(id="safe", name="shell", result=text, status="done"))
+    _, peek = block._format_header()
+    assert peek.plain == "beforeafter"
+
+
+def test_sanitize_terminal_strips_c1_st_dcs_and_split_chunk_escapes():
+    import json
+
+    from ara.tui.terminal import sanitize_terminal
+
+    hostile = [
+        "\x1b]0;T\x1b\\", "\x9d0;T\x9c", "\x9b2J", "\x1bP+q\x1b\\", "\x90q\x9c",
+        "\x98sos\x9c", "\x9eapc\x9c", "\x9fpm\x9c", "\x1b_apc\x07", "\x1b[2J\x1b[H",
+    ]
+    for payload in hostile:
+        for allow_sgr in (False, True):
+            out = sanitize_terminal(f"a{payload}b", allow_sgr=allow_sgr)
+            assert not any(ord(c) < 0x20 and c not in "\n\t" or 0x7F <= ord(c) <= 0x9F for c in out), (payload, out)
+    # Escapes split across streamed chunks can never re-form an ESC byte.
+    joined = "".join(sanitize_terminal(chunk) for chunk in ("ok\x1b", "]0;T\x07", "\x1b[", "2J"))
+    assert "\x1b" not in joined and "\x07" not in joined
+    # JSON fallbacks dump C1 controls raw with ensure_ascii=False; they must be stripped too.
+    assert "\x9b" not in sanitize_terminal(json.dumps({"x": "\x9b2J"}, ensure_ascii=False))

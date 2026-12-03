@@ -12,15 +12,29 @@
         var d = document.documentElement;
         var t = localStorage.getItem('ara.web.theme');
         var p = localStorage.getItem('ara.web.preset');
-        if (t === 'light' || t === 'dark') d.dataset.theme = t;
+        var meta = document.querySelector('meta[name="color-scheme"]');
+        if (t === 'light' || t === 'dark') {
+          d.dataset.theme = t;
+          if (meta) meta.setAttribute('content', t);
+        }
         if (p && p !== 't3-slate') {
           d.dataset.preset = p;
           var rawSeeds = localStorage.getItem('ara.web.customThemeSeeds');
           if (rawSeeds) {
             var cached = JSON.parse(rawSeeds);
             if (cached && cached.id === p && cached.seeds) {
-              if (cached.dark === true || cached.dark === false) {
-                d.style.colorScheme = cached.dark ? 'dark' : 'light';
+              var modes = Array.isArray(cached.modes) ? cached.modes : null;
+              var singleMode = modes
+                ? modes.length === 1
+                  ? modes[0]
+                  : null
+                : cached.dark === true
+                  ? 'dark'
+                  : cached.dark === false
+                    ? 'light'
+                    : null;
+              if (singleMode === 'dark' || singleMode === 'light') {
+                d.style.colorScheme = singleMode;
               }
               for (var k in cached.seeds) {
                 if (k.indexOf('--') === 0 && typeof cached.seeds[k] === 'string') {

@@ -13,6 +13,7 @@ import asyncio
 import json
 import logging
 import os
+import signal
 import time
 from collections import deque
 from collections.abc import Callable
@@ -28,7 +29,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.command import DiscoveryHit, Hit, Hits, Provider
 from textual.containers import VerticalScroll
-from textual.events import Click
+from textual.events import Click, MouseDown
 from textual.theme import Theme
 from textual.widget import Widget
 from textual.widgets import Input, Markdown, TextArea
@@ -52,8 +53,18 @@ from ara.telemetry import (
     telemetry_status,
 )
 from ag_ui.core import CustomEvent
+from httpx2 import HTTPError
+from rich.markup import escape
+
 from ara.core import StatusChip, format_reasoning_effort, normalize_reasoning_effort
+from ara.core.attachments import MAX_ATTACHMENTS_PER_MESSAGE, UserMessageContent, extract_text_from_content
 from ara.providers import format_model_display_name
+from ara.tui.clipboard import (
+    ClipboardAttachment,
+    build_tui_prompt_payload,
+    load_attachment_from_path,
+    read_system_clipboard_async,
+)
 from ara.tui.customizations import TuiCustomizations
 from ara.tui.models import (
     A2UISurfaceItem,
@@ -69,6 +80,7 @@ from ara.tui.models import (
     McpAppItem,
     NoticeItem,
     ReasoningItem,
+    RemoveItemAction,
     RunStateChangedAction,
     StatusChipsUpdatedAction,
     ToolCallItem,
@@ -76,6 +88,7 @@ from ara.tui.models import (
     UIAction,
     UpdateItemAction,
     UsageUpdatedAction,
+    UserAttachmentSummary,
     UserPromptItem,
 )
 from ara.tui.state import TranscriptState
@@ -91,9 +104,14 @@ from ara.tui.widgets import (
     AskUserCard,
     AskUserSubmitted,
     AssistantMarkdownBlock,
+    ClipboardPasteRequested,
     Composer,
+    ComposerContextMenu,
+    ComposerContextMenuRequested,
     ComposerKeyNavigation,
+    ContextMenuActionSelected,
     CycleEffortRequested,
+    FilesPasted,
     InlinePickerPanel,
     McpAppBlock,
     NoticeBlock,
@@ -214,7 +232,8 @@ Shell Escape:
 Keys:
   / or @ in composer           Live autocomplete for slash commands & workspace files
   Enter                        Submit prompt (or steer mid-run while running)
-  Alt+Enter                    Queue follow-up prompt after current turn finishes
+  Ctrl+V / Cmd+V / Right-click Paste screenshots, files, or text from clipboard
+  Ctrl+Q / Alt+Enter           Queue follow-up prompt after current turn finishes
   Alt+Up                       Recall last queued prompt back into composer
   Shift+Tab                    Cycle reasoning effort level
   Ctrl+G                       Open current prompt in external $EDITOR
@@ -248,6 +267,7 @@ _BUILTIN_SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/trace", "Show last turn trace ID and OTel viewer URL"),
     ("/logs", "Show recent unified JSONL log entries"),
     ("/copy", "Copy last assistant response to clipboard"),
+    ("/mode", "Show permission mode (/mode [mode])"),
     ("/mode auto", "Permission mode: ask only on risky commands"),
     ("/mode full", "Permission mode: run all tools without asking"),
     ("/mode read-only", "Permission mode: ask before every write or shell command"),
@@ -269,7 +289,7 @@ class _AraSlashCommandsProvider(Provider):
     async def discover(self) -> Hits:
         app = cast(AraTuiApp, self.app)
         for cmd, desc in self._all_commands(app):
-            yield DiscoveryHit(cmd, partial(app.execute_slash_command, cmd), help=desc)
+            yield DiscoveryHit(cmd, partial(app.execute_slash_command, cmd), help=escape(desc))
 
     async def search(self, query: str) -> Hits:
         app = cast(AraTuiApp, self.app)
@@ -281,7 +301,7 @@ class _AraSlashCommandsProvider(Provider):
                     score,
                     matcher.highlight(cmd),
                     partial(app.execute_slash_command, cmd),
-                    help=desc,
+                    help=escape(desc),
                 )
 
 
@@ -363,10 +383,13 @@ class AraTuiApp(App[None]):
         self._resume_session = resume_session
 
         self._widgets_by_id: dict[str, Widget] = {}
-        self._queued_prompts: deque[tuple[str, float | None]] = deque()
+        self._queued_prompts: deque[
+            tuple[str, float | None] | tuple[str, list[ClipboardAttachment], float | None]
+        ] = deque()
         self._turn_render_perf: _TurnRenderPerf | None = None
         self._unmounting = False
         self._pending_shell_context: list[str] = []
+        self._inline_shell_task: asyncio.Task[None] | None = None
         self._active_run_task: asyncio.Task[None] | None = None
         self._model_discovery_task: asyncio.Task[None] | None = None
         self._bg_events_task: asyncio.Task[None] | None = None
@@ -405,11 +428,32 @@ class AraTuiApp(App[None]):
             context_window=self.transport.context_window,
             permission_mode=self._permission_mode,
         )
+        yield ComposerContextMenu()
+
+    def _resolve_theme_name(self, raw: str) -> str | None:
+        cleaned = raw.strip()
+        if not cleaned:
+            return None
+        if cleaned in self.available_themes:
+            return cleaned
+        parts = cleaned.split()
+        if len(parts) == 2 and parts[1].lower() in ("dark", "light"):
+            candidate = f"{parts[0]}-{parts[1].lower()}"
+            if candidate in self.available_themes:
+                return candidate
+        prefer_dark = getattr(self.current_theme, "dark", True)
+        order = ("dark", "light") if prefer_dark else ("light", "dark")
+        for suffix in order:
+            candidate = f"{cleaned}-{suffix}"
+            if candidate in self.available_themes:
+                return candidate
+        return None
 
     async def on_mount(self) -> None:
         self.customizations.apply_to_app(self)
-        if self._theme_name in self.available_themes:
-            self.theme = self._theme_name
+        resolved_theme = self._resolve_theme_name(self._theme_name)
+        if resolved_theme is not None:
+            self.theme = resolved_theme
         transcript = self.query_one("#transcript", VerticalScroll)
         transcript.anchor()
         self.watch(transcript, "scroll_y", self._on_transcript_scroll_y)
@@ -467,6 +511,7 @@ class AraTuiApp(App[None]):
                 pass
         if self._model_discovery_task is not None and not self._model_discovery_task.done():
             self._model_discovery_task.cancel()
+        await self._cancel_inline_shell()
         await self._cancel_active_run()
         await self.transport.aclose()
 
@@ -542,6 +587,15 @@ class AraTuiApp(App[None]):
 
     def _on_background_event(self, event: Any) -> None:
         async def _deliver() -> None:
+            if getattr(event, "name", None) == "ara.runtime.settings":
+                if isinstance(self.transport, HttpAGUITransport):
+                    self.transport.apply_runtime_settings(event.value)
+                    self._permission_mode = self.transport.permission_mode
+                    footer = self.query_one(StatusFooter)
+                    footer.permission_mode = self._permission_mode
+                    footer.reasoning_effort = self.transport.reasoning_effort
+                    self._sync_composer_mode()
+                return
             if getattr(event, "name", None) == "ara.plugins.reloaded":
                 if isinstance(self.transport, HttpAGUITransport):
                     try:
@@ -590,6 +644,7 @@ class AraTuiApp(App[None]):
         return (
             (self._active_run_task is not None and not self._active_run_task.done())
             or self._active_interrupt_card is not None
+            or (self._inline_shell_task is not None and not self._inline_shell_task.done())
         )
 
     def _sync_composer_mode(self) -> None:
@@ -597,7 +652,9 @@ class AraTuiApp(App[None]):
         if not composers:
             return
         composer = composers.first()
-        if self._active_interrupt_card is not None:
+        if isinstance(self._active_interrupt_card, AskUserCard):
+            composer.set_mode("question", permission_mode=self._permission_mode)
+        elif self._active_interrupt_card is not None:
             composer.set_mode("approval", permission_mode=self._permission_mode)
         elif self.state.is_running:
             composer.set_mode("running", permission_mode=self._permission_mode)
@@ -688,12 +745,13 @@ class AraTuiApp(App[None]):
                 for it in all_cmds
                 if needle[1:] in it.value.lower() and it not in prefix_hits
             ]
-            matches = prefix_hits + sub_hits
+            matches = sorted(prefix_hits + sub_hits, key=lambda it: it.value.lower() != needle)
             if matches:
                 popup.show_suggestions(
                     matches, kind="command", token_start=0, token_end=len(text)
                 )
                 editor.suggestions_open = True  # type: ignore[attr-defined]
+                editor.suggestion_text = text  # type: ignore[attr-defined]
                 return
             self._hide_suggestions()
             return
@@ -734,6 +792,7 @@ class AraTuiApp(App[None]):
                         token_end=line_offset + end_col,
                     )
                     editor.suggestions_open = True  # type: ignore[attr-defined]
+                    editor.suggestion_text = text  # type: ignore[attr-defined]
                     return
 
         self._hide_suggestions()
@@ -789,15 +848,153 @@ class AraTuiApp(App[None]):
     async def on_prompt_submitted(self, message: PromptSubmitted) -> None:
         submitted = time.monotonic() if perf_enabled() else None
         self._hide_suggestions()
-        await self._submit_user_input(message.text, mode=message.mode, submitted=submitted)
+        self._close_context_menu()
+        await self._submit_user_input(
+            message.text,
+            mode=message.mode,
+            attachments=message.attachments,
+            submitted=submitted,
+        )
+
+    def _close_context_menu(self) -> bool:
+        menus = self.query(ComposerContextMenu)
+        if menus and menus.first().is_open:
+            menus.first().close_menu()
+            return True
+        return False
+
+    def _open_context_menu(self, screen_x: int, screen_y: int) -> None:
+        menus = self.query(ComposerContextMenu)
+        if not menus:
+            return
+        composer = self.query_one(Composer)
+        has_selection = bool(composer.editor.selected_text)
+        has_attachments = bool(composer.attachments)
+        menus.first().open_menu(
+            x=screen_x,
+            y=screen_y,
+            has_selection=has_selection,
+            has_attachments=has_attachments,
+        )
+
+    def on_mouse_down(self, event: MouseDown) -> None:
+        menus = self.query(ComposerContextMenu)
+        menu = menus.first() if menus else None
+        if menu is not None and menu.is_open:
+            clicked = event.widget
+            if clicked is None or (clicked is not menu and menu not in clicked.ancestors):
+                menu.close_menu()
+                if event.button != 3:
+                    return
+        if event.button == 3:
+            event.prevent_default()
+            event.stop()
+            self._open_context_menu(event.screen_x, event.screen_y)
+
+    @on(ComposerContextMenuRequested)
+    def _on_context_menu_requested(self, message: ComposerContextMenuRequested) -> None:
+        self._open_context_menu(message.screen_x, message.screen_y)
+
+    @on(ContextMenuActionSelected)
+    async def _on_context_menu_action(self, message: ContextMenuActionSelected) -> None:
+        composer = self.query_one(Composer)
+        if message.action == "paste":
+            composer.editor.focus()
+            await self._paste_from_system_clipboard(allow_text_fallback=True)
+        elif message.action == "copy":
+            if composer.editor.selected_text:
+                self.copy_to_clipboard(composer.editor.selected_text)
+            composer.editor.focus()
+        elif message.action == "cut":
+            if composer.editor.selected_text:
+                self.copy_to_clipboard(composer.editor.selected_text)
+                composer.editor.replace("", *composer.editor.selection)
+            composer.editor.focus()
+        elif message.action == "clear_attachments":
+            composer.clear_attachments()
+            composer.editor.focus()
+
+    @on(ClipboardPasteRequested)
+    async def _on_clipboard_paste_requested(self, message: ClipboardPasteRequested) -> None:
+        await self._paste_from_system_clipboard(allow_text_fallback=message.allow_text_fallback)
+
+    @on(FilesPasted)
+    async def _on_files_pasted(self, message: FilesPasted) -> None:
+        loaded: list[ClipboardAttachment] = []
+        errors: list[str] = []
+        for path in message.paths:
+            try:
+                loaded.append(load_attachment_from_path(path))
+            except Exception as exc:
+                errors.append(str(exc))
+        await self._stage_composer_attachments(loaded, error="; ".join(errors) if errors else None)
+
+    async def _stage_composer_attachments(
+        self,
+        items: list[ClipboardAttachment],
+        *,
+        error: str | None = None,
+    ) -> None:
+        composer = self.query_one(Composer)
+        if items:
+            added, skipped = composer.add_attachments(items)
+            if added > 0:
+                names = ", ".join(att.name for att in items[:added])
+                self.notify(f"Attached {names}", timeout=2.0)
+            if skipped > 0:
+                self.notify(
+                    f"Maximum of {MAX_ATTACHMENTS_PER_MESSAGE} attachments per message reached",
+                    severity="warning",
+                    timeout=3.0,
+                )
+        if error:
+            self.notify(error, severity="warning", timeout=3.5)
+        composer.editor.focus()
+
+    async def _paste_from_system_clipboard(self, *, allow_text_fallback: bool = True) -> None:
+        composer = self.query_one(Composer)
+        payload = await read_system_clipboard_async()
+        if payload.attachments:
+            await self._stage_composer_attachments(payload.attachments, error=payload.error)
+            return
+        if payload.text:
+            from ara.tui.clipboard import parse_pasted_file_paths
+
+            paths = parse_pasted_file_paths(payload.text)
+            if paths:
+                await self._on_files_pasted(FilesPasted(paths))
+                return
+            if allow_text_fallback:
+                composer.editor.insert_pasted_text(payload.text)
+                composer.editor.focus()
+            return
+        if allow_text_fallback and self.clipboard:
+            composer.editor.insert_pasted_text(self.clipboard)
+            composer.editor.focus()
+            return
+        if payload.error:
+            self.notify(payload.error, severity="warning", timeout=4.0)
+        elif allow_text_fallback:
+            self.notify("Clipboard is empty", timeout=1.5)
+
+    @staticmethod
+    def _unpack_queued_entry(
+        entry: tuple[str, float | None] | tuple[str, list[ClipboardAttachment], float | None],
+    ) -> tuple[str, list[ClipboardAttachment], float | None]:
+        if len(entry) == 2:
+            text, submitted = entry
+            return text, [], submitted
+        return entry
 
     @on(WithdrawQueuedRequested)
     async def _on_withdraw_queued(self, _message: WithdrawQueuedRequested) -> None:
         if not self._queued_prompts:
             return
-        recalled, _ = self._queued_prompts.pop()
+        recalled, recalled_attachments, _ = self._unpack_queued_entry(self._queued_prompts.pop())
         composer = self.query_one(Composer)
         composer.set_queue_count(len(self._queued_prompts))
+        if recalled_attachments:
+            composer.add_attachments(recalled_attachments)
         existing = composer.editor.text
         combined = f"{recalled}\n{existing}".strip() if existing.strip() else recalled
         composer.editor.load_text(combined)
@@ -849,6 +1046,29 @@ class AraTuiApp(App[None]):
             except OSError:
                 pass
 
+    async def _cancel_inline_shell(self) -> None:
+        task = self._inline_shell_task
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self._inline_shell_task = None
+
+    async def _start_inline_shell(self, raw_cmd: str, *, inject_context: bool) -> None:
+        if self._is_busy:
+            await self._apply_actions(self.state.add_notice(
+                "Wait for the active operation before running a shell command.", level="warning",
+            ))
+            return
+
+        async def run() -> None:
+            try:
+                await self._run_inline_shell(raw_cmd, inject_context=inject_context)
+            finally:
+                self._inline_shell_task = None
+            await self._drain_queue_if_ready()
+
+        self._inline_shell_task = asyncio.create_task(run(), name="ara-tui-inline-shell")
+
     async def _run_inline_shell(self, raw_cmd: str, *, inject_context: bool) -> None:
         await self._dismiss_welcome()
         cmd = raw_cmd.strip()
@@ -871,12 +1091,21 @@ class AraTuiApp(App[None]):
                 cwd=str(self.workspace_dir),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
+                start_new_session=os.name == "posix",
             )
             try:
                 out_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=60.0)
-            except TimeoutError:
-                proc.kill()
+            except (TimeoutError, asyncio.CancelledError) as exc:
+                try:
+                    if os.name == "posix":
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    else:
+                        proc.kill()
+                except ProcessLookupError:
+                    pass
                 await proc.communicate()
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
                 await self._apply_actions(
                     self.state.add_notice(f"Command timed out after 60s: {cmd}", level="error")
                 )
@@ -903,51 +1132,68 @@ class AraTuiApp(App[None]):
             self._welcome = None
 
     async def _submit_user_input(
-        self, text: str, *, mode: Literal["steer", "followUp"] = "followUp",
+        self,
+        text: str,
+        *,
+        mode: Literal["steer", "followUp"] = "followUp",
+        attachments: list[ClipboardAttachment] | None = None,
         submitted: float | None = None,
     ) -> None:
-        if text.startswith("/"):
+        staged = list(attachments or ())
+        if not staged and text.startswith("/"):
             await self.execute_slash_command(text)
             return
 
-        if text.startswith("!!") and len(text) > 2:
-            await self._run_inline_shell(text[2:], inject_context=False)
+        if not staged and text.startswith("!!") and len(text) > 2:
+            await self._start_inline_shell(text[2:], inject_context=False)
             return
 
-        if text.startswith("!") and len(text) > 1:
-            await self._run_inline_shell(text[1:], inject_context=True)
+        if not staged and text.startswith("!") and len(text) > 1:
+            await self._start_inline_shell(text[1:], inject_context=True)
             return
 
         await self._dismiss_welcome()
 
-        if self._pending_shell_context:
-            shell_prefix = "\n\n".join(self._pending_shell_context)
-            self._pending_shell_context.clear()
-            text = f"{shell_prefix}\n\n{text}"
-
         if self._is_busy:
-            if mode == "steer":
+            if mode == "steer" and self._inline_shell_task is None:
                 enqueue_fn = getattr(self.transport, "enqueue_prompt", None)
                 if callable(enqueue_fn):
                     try:
-                        await enqueue_fn(text, kind="steer")
+                        wire_payload, display_text = build_tui_prompt_payload(text, staged)
+                        if isinstance(wire_payload, list):
+                            await enqueue_fn(display_text, kind="steer", content=wire_payload)
+                        else:
+                            await enqueue_fn(wire_payload, kind="steer")
+                        preview = display_text[:120] or (
+                            f"[{len(staged)} attachment{'s' if len(staged) != 1 else ''}]"
+                        )
                         await self._apply_actions(
-                            self.state.add_notice(f"⚡ Steering mid-run: {text[:120]}")
+                            self.state.add_notice(f"⚡ Steering mid-run: {preview}")
                         )
                         return
                     except Exception:
                         pass
-            self._queued_prompts.append((text, submitted))
+            self._queued_prompts.append((text, staged, submitted))
             self.query_one(Composer).set_queue_count(len(self._queued_prompts))
             return
 
-        await self._start_run(prompt=text, submitted=submitted)
+        await self._start_run(prompt=self._add_shell_context(text), attachments=staged, submitted=submitted)
+
+    def _add_shell_context(self, prompt: str) -> str:
+        if not self._pending_shell_context:
+            return prompt
+        context = "\n\n".join(self._pending_shell_context)
+        self._pending_shell_context.clear()
+        return f"{context}\n\n{prompt}".strip()
 
     async def _start_run(
         self,
         *,
-        prompt: str | None = None,
+        prompt: UserMessageContent | None = None,
+        attachments: list[ClipboardAttachment] | None = None,
         resume: list[InterruptDecision] | None = None,
+        forwarded_props: dict[str, Any] | None = None,
+        display_label: str | None = None,
         submitted: float | None = None,
         queued: bool = False,
     ) -> None:
@@ -958,8 +1204,59 @@ class AraTuiApp(App[None]):
             turn_perf = _TurnRenderPerf(
                 submitted=submit_time, queue_wait_ms=(dequeued_at - submit_time) * 1000 if queued else 0.0,
             )
-        if prompt is not None:
-            await self._apply_actions(self.state.add_user_prompt(prompt))
+
+        wire_prompt: UserMessageContent | None = prompt
+        display_text: str | None = None
+        display_attachments: list[UserAttachmentSummary] = []
+
+        if attachments:
+            raw_text = prompt if isinstance(prompt, str) else extract_text_from_content(prompt)
+            wire_prompt, display_text = build_tui_prompt_payload(raw_text, attachments)
+            display_attachments = [
+                UserAttachmentSummary(
+                    kind=att.kind,
+                    name=att.name,
+                    mime_type=att.mime_type,
+                    size_bytes=att.size_bytes,
+                )
+                for att in attachments
+                if att.kind != "text"
+            ]
+        elif isinstance(prompt, str):
+            display_text = display_label if display_label is not None else prompt
+        elif display_label is not None:
+            display_text = display_label
+        elif isinstance(prompt, list):
+            display_text = extract_text_from_content(prompt)
+            for part in prompt:
+                ptype = getattr(part, "type", None)
+                if ptype == "text":
+                    continue
+                meta = getattr(part, "metadata", None)
+                meta_dict = meta if isinstance(meta, dict) else {}
+                src = getattr(part, "source", None)
+                mime = str(getattr(src, "mime_type", None) or "application/octet-stream")
+                kind = ptype if ptype in ("image", "audio", "video", "document") else "document"
+                fname = str(meta_dict.get("filename") or f"{kind} ({mime})")
+                size_val = meta_dict.get("sizeBytes")
+                display_attachments.append(
+                    UserAttachmentSummary(
+                        kind=kind,  # type: ignore[arg-type]
+                        name=fname,
+                        mime_type=mime,
+                        size_bytes=int(size_val) if isinstance(size_val, int) else None,
+                    )
+                )
+
+        if display_text is not None or display_attachments:
+            await self._apply_actions(
+                self.state.add_user_prompt(display_text or "", attachments=display_attachments)
+            )
+        span_input_text = (
+            extract_text_from_content(wire_prompt, include_attachment_fallback=True)
+            if wire_prompt is not None
+            else None
+        )
 
         async def _consume() -> None:
             thread_token = set_thread_id_context(self.transport.thread_id)
@@ -982,7 +1279,7 @@ class AraTuiApp(App[None]):
                         "ara.resume": bool(resume),
                     },
                 ) as span:
-                    record_span_input(span, prompt)
+                    record_span_input(span, span_input_text)
                     trace_id = current_trace_id()
                     if trace_id:
                         self._last_trace_id = trace_id
@@ -997,7 +1294,13 @@ class AraTuiApp(App[None]):
                     )
                     tui_outcome = "ok"
                     try:
-                        async for event in self.transport.stream_run(prompt, resume=resume):
+                        if forwarded_props:
+                            stream_iter = self.transport.stream_run(
+                                wire_prompt, resume=resume, forwarded_props=forwarded_props
+                            )
+                        else:
+                            stream_iter = self.transport.stream_run(wire_prompt, resume=resume)
+                        async for event in stream_iter:
                             if turn_perf is not None:
                                 turn_perf.record_event(event)
                             ev_type = getattr(event, "type", None)
@@ -1193,14 +1496,23 @@ class AraTuiApp(App[None]):
         if self._unmounting or self._is_busy or self.state.pending_interrupts:
             return
         if self._queued_prompts:
-            next_prompt, submitted = self._queued_prompts.popleft()
+            next_prompt, next_attachments, submitted = self._unpack_queued_entry(
+                self._queued_prompts.popleft()
+            )
             self.query_one(Composer).set_queue_count(len(self._queued_prompts))
-            await self._start_run(prompt=next_prompt, submitted=submitted, queued=True)
+            await self._start_run(
+                prompt=self._add_shell_context(next_prompt),
+                attachments=next_attachments,
+                submitted=submitted,
+                queued=True,
+            )
             return
         pop_fn = getattr(self.transport, "pop_next_queued", None)
         if callable(pop_fn):
             leftover = pop_fn()
-            if isinstance(leftover, str) and leftover.strip():
+            if (isinstance(leftover, str) and leftover.strip()) or (
+                isinstance(leftover, list) and leftover
+            ):
                 await self._start_run(prompt=leftover)
 
     async def _apply_actions(self, actions: list[UIAction]) -> None:
@@ -1244,6 +1556,11 @@ class AraTuiApp(App[None]):
                             item,
                             custom_renderers=self.customizations.a2ui_components,
                         )
+
+                case RemoveItemAction(item_id=item_id):
+                    widget = self._widgets_by_id.pop(item_id, None)
+                    if widget is not None:
+                        await widget.remove()
 
                 case RunStateChangedAction(running=running):
                     self._set_running_chrome(running)
@@ -1371,6 +1688,11 @@ class AraTuiApp(App[None]):
                     await task
                 except asyncio.CancelledError:
                     pass
+                if isinstance(self.transport, HttpAGUITransport):
+                    await self._apply_actions(self.state.add_notice(
+                        "The server did not confirm cancellation.", level="warning",
+                    ))
+        await self._apply_actions(self.state.settle_tools("Cancelled by the user"))
         self.state.is_running = False
         self._set_running_chrome(False)
 
@@ -1395,6 +1717,8 @@ class AraTuiApp(App[None]):
                     cancelled=message.cancelled,
                 )
             except Exception as exc:
+                if isinstance(self._active_interrupt_card, AskUserCard):
+                    self._active_interrupt_card.allow_retry()
                 await self._apply_actions(
                     self.state.add_notice(
                         f"Failed to send answer ({type(exc).__name__}); retry or press Esc to cancel.",
@@ -1413,6 +1737,8 @@ class AraTuiApp(App[None]):
                     )
                     self.query_one(Composer).editor.focus()
                     return
+                if isinstance(self._active_interrupt_card, AskUserCard):
+                    self._active_interrupt_card.allow_retry()
                 await self._apply_actions(
                     self.state.add_notice(
                         f"Server rejected answer (HTTP {status}: {detail or 'error'}); retry or press Esc to cancel.",
@@ -1447,7 +1773,15 @@ class AraTuiApp(App[None]):
             try:
                 await self._dismiss_welcome()
                 async for ev in stream_factory():
-                    await self._apply_actions(self.state.apply(ev))
+                    actions = self.state.apply(ev)
+                    await self._apply_actions(actions)
+                    if label in ("Command /plugins", "Command /mcp"):
+                        for action in actions:
+                            item = getattr(action, "item", None)
+                            if isinstance(item, A2UISurfaceItem):
+                                widget = self._widgets_by_id.get(item.id)
+                                if widget is not None:
+                                    self.query_one("#transcript", VerticalScroll).scroll_to_widget(widget, animate=False)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -1572,6 +1906,31 @@ class AraTuiApp(App[None]):
                     self.state.apply(CustomEvent(name="ara.canvas.commit", value=commit))
                 )
 
+    async def _submit_a2ui_action(self, action_envelope: dict[str, Any], *, summary: str) -> None:
+        """Submit a model-authored A2UI v1.0 action directly to the agent, NEVER through slash/`!` command parsing."""
+        import inspect
+
+        if self._is_busy:
+            await self._apply_actions(self.state.add_notice(
+                "Wait for the current turn before triggering this action.", level="warning",
+            ))
+            return
+        self.query_one(Composer).editor.focus()
+        await self._dismiss_welcome()
+        stream_sig = inspect.signature(self.transport.stream_run)
+        if "forwarded_props" in stream_sig.parameters:
+            await self._start_run(
+                prompt=None,
+                forwarded_props={"a2uiAction": action_envelope},
+                display_label=summary,
+            )
+            return
+
+        # Fallback for custom/test transports that do not accept `forwarded_props`:
+        # still bypasses `_submit_user_input`, `execute_slash_command`, and `_run_inline_shell`!
+        wire_text = f"{summary}\n\n```json\n{json.dumps(action_envelope, ensure_ascii=False)}\n```"
+        await self._start_run(prompt=wire_text, display_label=summary)
+
     @on(A2UIActionTriggered)
     async def _handle_a2ui_action(self, message: A2UIActionTriggered) -> None:
         # Plugin-owned namespaced surfaces (`<plugin>:<local>`) dispatch directly (0 LLM tokens).
@@ -1579,25 +1938,31 @@ class AraTuiApp(App[None]):
         if ":" in message.surface_id and callable(dispatch_fn):
             self._spawn_extension_stream(
                 lambda: dispatch_fn(
-                    message.instance_id or message.surface_id,
-                    message.action_id,
-                    label=message.label,
-                    payload=message.payload,
+                    message.surface_id,
+                    message.name,
+                    source_component_id=message.source_component_id,
+                    timestamp=message.timestamp,
+                    context=message.context,
+                    user_message=message.user_message,
                 ),
-                label=f"Action {message.action_id}",
+                label=f"Action {message.name}",
             )
             return
 
-        # Model-authored managed surfaces use unified surface-action endpoint (idle or mid-run steer).
+        # Model-authored managed Canvas/inline surfaces use unified surface-action endpoint
+        # (supports both idle turn and mid-run steer without routing through `/` or `!` parsing).
         trigger_fn = getattr(self.transport, "trigger_surface_action", None)
         if message.instance_id and callable(trigger_fn):
             try:
                 res = await trigger_fn(
                     message.instance_id,
                     message.surface_id,
-                    message.action_id,
-                    label=message.label,
-                    payload=message.payload,
+                    message.name,
+                    label=message.user_message or message.name,
+                    payload=message.context,
+                    source_component_id=message.source_component_id,
+                    timestamp=message.timestamp,
+                    user_message=message.user_message,
                 )
             except Exception as exc:
                 await self._apply_actions(
@@ -1605,19 +1970,23 @@ class AraTuiApp(App[None]):
                 )
                 return
             if isinstance(res, dict) and res.get("mode") == "turn" and isinstance(res.get("prompt"), str):
-                await self._submit_user_input(res["prompt"])
+                await self._dismiss_welcome()
+                await self._start_run(prompt=res["prompt"])
             return
 
-        payload_suffix = (
-            f" payload={json.dumps(message.payload, ensure_ascii=False)}"
-            if message.payload
-            else ""
-        )
-        follow_up = (
-            f"[A2UI surface={message.surface_id} action={message.action_id}] "
-            f"{message.label}{payload_suffix}"
-        )
-        await self._submit_user_input(follow_up)
+        action_envelope: dict[str, Any] = {
+            "version": "1.0",
+            "action": {
+                "name": message.name,
+                "surfaceId": message.surface_id,
+                "sourceComponentId": message.source_component_id,
+                "timestamp": message.timestamp,
+                "context": message.context,
+                **({"userMessage": message.user_message} if message.user_message else {}),
+            },
+        }
+        summary = message.user_message or f"A2UI action `{message.name}` on `{message.surface_id}`"
+        await self._submit_a2ui_action(action_envelope, summary=summary)
 
     # --- Actions & Slash Commands ---
 
@@ -1634,9 +2003,13 @@ class AraTuiApp(App[None]):
                 widget.set_expanded(self._thinking_expanded)
 
     async def action_clear_view(self) -> None:
-        await self._apply_actions(self.state.clear(keep_pending=True))
+        await self._apply_actions(self.state.clear(keep_pending=True, keep_active_text=True))
 
     async def action_cancel_run(self) -> None:
+        if self._close_context_menu():
+            self.query_one(Composer).editor.focus()
+            return
+
         if self._canvas_open:
             self._set_canvas_open(False)
             self.query_one(Composer).editor.focus()
@@ -1665,6 +2038,12 @@ class AraTuiApp(App[None]):
             await self._start_run(prompt=None, resume=decisions)
             return
 
+        if self._inline_shell_task is not None:
+            await self._cancel_inline_shell()
+            await self._apply_actions(self.state.add_notice("Shell command cancelled", level="warning"))
+            await self._drain_queue_if_ready()
+            return
+
         if self._is_busy:
             await self._cancel_active_run()
             self.query_one(Composer).editor.focus()
@@ -1684,8 +2063,9 @@ class AraTuiApp(App[None]):
             return
 
         composer = self.query_one(Composer)
-        if composer.editor.text:
+        if composer.editor.text or composer.attachments:
             composer.editor.clear()
+            composer.clear_attachments()
             return
         now = time.monotonic()
         if now - self._last_ctrl_c_at < 1.5:
@@ -1695,6 +2075,12 @@ class AraTuiApp(App[None]):
         self.notify("Press Ctrl+C again to quit", timeout=1.5)
 
     async def execute_slash_command(self, raw: str) -> None:
+        try:
+            await self._execute_slash_command(raw)
+        except (HTTPError, OSError) as exc:
+            await self._apply_actions(self.state.add_notice(str(exc), level="error"))
+
+    async def _execute_slash_command(self, raw: str) -> None:
         parts = raw.strip().split(maxsplit=1)
         cmd = parts[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else ""
@@ -1705,14 +2091,26 @@ class AraTuiApp(App[None]):
 
         if cmd == "/help":
             await self._dismiss_welcome()
-            await self._apply_actions(self.state.add_notice(_SLASH_HELP))
+            help_text = _SLASH_HELP
+            builtin_cmds = {name.split()[0] for name, _ in _BUILTIN_SLASH_COMMANDS}
+            extra_cmds = [
+                spec for spec in self.core_commands() if spec.name not in builtin_cmds
+            ]
+            if extra_cmds:
+                lines = ["", "Extensions & Core Commands:"]
+                for spec in extra_cmds:
+                    lines.append(f"  {spec.name:<28} {spec.description}")
+                help_text = help_text + "\n" + "\n".join(lines)
+            await self._apply_actions(self.state.add_notice(help_text))
             return
 
         if cmd == "/clear":
+            await self._cancel_inline_shell()
             self._queued_prompts.clear()
             self.query_one(Composer).set_queue_count(0)
             await self._cancel_active_run()
             self.transport.reset()
+            self._reset_usage()
             await self._apply_actions(self.state.clear(keep_pending=False))
             await self._apply_actions(self.state.add_notice("Conversation cleared"))
             return
@@ -1741,13 +2139,14 @@ class AraTuiApp(App[None]):
                     self.state.add_notice(f"Active theme: {self.theme}\n  Available: {names}")
                 )
                 return
-            if arg not in self.available_themes:
+            resolved = self._resolve_theme_name(arg)
+            if resolved is None:
                 await self._apply_actions(
                     self.state.add_notice(f"Unknown theme: {arg}", level="error")
                 )
                 return
-            self.theme = arg
-            await self._apply_actions(self.state.add_notice(f"Switched theme to {arg}"))
+            self.theme = resolved
+            await self._apply_actions(self.state.add_notice(f"Switched theme to {resolved}"))
             return
 
         if cmd == "/reload":
@@ -1785,7 +2184,7 @@ class AraTuiApp(App[None]):
                 parts_msg.append(f"tui css: {len(custom_res.styles)}")
             if custom_res.keybindings:
                 parts_msg.append(f"tui keys: {custom_res.keybindings}")
-            for err in custom_res.errors:
+            for err in self.customizations.errors:
                 await self._apply_actions(
                     self.state.add_notice(
                         f"TUI customization error ({err.source}): {err.error}", level="error"
@@ -1926,6 +2325,7 @@ class AraTuiApp(App[None]):
                     self.state.add_notice(f"Compaction failed: {exc}", level="error")
                 )
                 return
+            self._reset_usage()
             actions = self.state.apply(snapshot)
             await self._apply_actions(actions)
             msg = (
@@ -1960,7 +2360,11 @@ class AraTuiApp(App[None]):
             )
             if not target.is_absolute():
                 target = (self.workspace_dir / target).resolve()
-            target.write_text(content, encoding="utf-8")
+            try:
+                target.write_text(content, encoding="utf-8")
+            except OSError as exc:
+                await self._apply_actions(self.state.add_notice(f"Export failed: {exc}", level="error"))
+                return
             await self._apply_actions(
                 self.state.add_notice(f"Exported transcript ({fmt.upper()}) to {target}")
             )
@@ -2074,6 +2478,8 @@ class AraTuiApp(App[None]):
         footer.reasoning_effort = getattr(self.transport, "reasoning_effort", footer.reasoning_effort)
         footer.context_window = self.transport.context_window
         pretty = format_model_display_name(new_label)
+        if self._welcome is not None:
+            self._welcome.update_metadata(None, new_label, pretty)
         await self._apply_actions(self.state.add_notice(f"Switched model to {pretty}"))
 
     async def _set_reasoning_effort(self, raw: str | None) -> None:
@@ -2281,8 +2687,13 @@ class AraTuiApp(App[None]):
         summary, snapshot = resumed
         await self._apply_resumed_snapshot(summary, snapshot)
 
+    def _reset_usage(self) -> None:
+        self.state.usage = type(self.state.usage)()
+        self.query_one(StatusFooter).usage = self.state.usage.model_copy()
+
     async def _apply_resumed_snapshot(self, summary: Any, snapshot: Any) -> None:
         await self._dismiss_welcome()
+        self._reset_usage()
         actions = self.state.apply(snapshot)
         await self._apply_actions(actions)
         get_surfaces_fn = getattr(self.transport, "get_surfaces", None)
@@ -2369,7 +2780,10 @@ class AraTuiApp(App[None]):
     @on(PickerToggleScope)
     async def _on_picker_toggle_scope(self, message: PickerToggleScope) -> None:
         if message.kind == "resume":
-            await self._open_resume_picker(all_workspaces=not self._resume_all_workspaces)
+            try:
+                await self._open_resume_picker(all_workspaces=not self._resume_all_workspaces)
+            except (HTTPError, OSError) as exc:
+                await self._apply_actions(self.state.add_notice(str(exc), level="error"))
 
 
 def _iter_workspace_files(root: Path, *, limit: int = 600) -> list[str]:

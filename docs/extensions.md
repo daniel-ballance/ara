@@ -53,17 +53,28 @@ async def check_status(ctx: RunContext[None]) -> str:
 async def run_checks(host: Host[ChecksConfig], arg: str) -> None:
     await host.surface(
         "summary",
-        title="Workspace Checks",
-        components=[
-            ui.Progress(label="pytest", value=10, total=10),
-            ui.Button(label="Re-run", action_id="rerun"),
-        ],
+        root=ui.Card(
+            child=ui.Column(
+                children=[
+                    ui.Text(text="### Workspace Checks"),
+                    ui.Text(text=ui.DataBinding(path="/summary")),
+                    ui.Button(
+                        child=ui.Text(text="Re-run"),
+                        variant="primary",
+                        action=ui.Action(
+                            event=ui.ActionEvent(name="rerun", user_message="Re-run workspace checks")
+                        ),
+                    ),
+                ]
+            )
+        ),
+        data_model={"summary": "pytest: 10/10 passed"},
     )
 
 
 @ext.action("rerun")
 async def rerun(host: Host[ChecksConfig], event: ActionEvent) -> None:
-    await host.notify(f"Re-running checks for {event.local_id}...")
+    await host.notify(f"Re-running checks for {event.local_id} ({event.name})...")
 
 
 @ext.status
@@ -77,12 +88,12 @@ def status_chips(host: Host[ChecksConfig]) -> list[StatusChip]:
 - `host.thread_id` — invoking turn/command/action thread ID.
 - `host.config` — validated Pydantic model loaded from `[plugins.<name>]` in `~/.config/ara/config.toml` (layered with trusted `<project>/.ara.toml`).
 - `host.state` — value yielded by `@ext.lifespan`.
-- `host.surface(local_id, *, title, components, data, replace, target="inline"|"canvas", size="compact"|"normal"|"wide", reveal_hint="auto"|"user"|"silent", thread_id)` — emits a spoof-proof `<plugin>:<local_id>` A2UI surface (`:` is rejected in `local_id` and in model surface tools). Pass `target="canvas"` for live updatable dashboards/status panels (inline cards are content-immutable once rendered).
-- `host.update_surface(local_id, *, title, components, set_components, remove_component_ids, thread_id)`, `host.remove_surface(local_id, *, thread_id)`, `host.patch_surface(local_id, patch)`, `host.notify(text, level=...)`, `host.refresh_status()`, `host.ask_user(request)`, `host.send_prompt(text)`, `host.request_reload()`.
+- `host.surface(local_id, *, root, components, data_model, send_data_model, title, target="inline"|"canvas", size="compact"|"normal"|"wide", replace, reveal_hint="auto"|"user"|"silent", thread_id)` — builds, validates against official Google A2UI v1.0 Basic Catalog (`a2ui-core`), and emits a spoof-proof `<plugin>:<local_id>` surface (`:` is rejected in `local_id` and in model surface tools). Pass `target="canvas"` for live updatable dashboards/status panels (inline cards are content-immutable once rendered).
+- `host.update_components(local_id, ...)`, `host.update_data_model(local_id, path=..., value=...)`, `host.delete_surface(local_id)` (alias `host.remove_surface(local_id)`), `host.notify(text, level=...)`, `host.refresh_status()`, `host.ask_user(request)`, `host.send_prompt(text)`, `host.request_reload()`.
 
 ### Refcounted Hot Reload & Direct Actions
 - Active turns, commands, and actions hold a refcount lease on their `PluginGeneration`. Calling `/reload` or `host.request_reload()` starts only new/changed lifespans, atomically swaps the current generation for future turns, and tears down retired lifespans once in-flight work drains. Unchanged extensions (including live MCP connections) are reused warmly.
-- Clicking a button on a plugin-owned `<plugin>:<local>` A2UI surface dispatches directly via `POST /a2ui/action` (0 LLM tokens), verified against the current generation (stale surfaces return `409 Conflict`).
+- Clicking a button on a plugin-owned `<plugin>:<local>` A2UI v1.0 surface dispatches a canonical v1.0 `{"version": "1.0", "action": {...}}` envelope directly via `POST /a2ui/action` (0 LLM tokens), verified against the current generation (stale surfaces return `409 Conflict`).
 
 ---
 
@@ -134,22 +145,41 @@ Workspace `.ara.toml` and `.env` can never self-trust a repository or override `
 
 ## Unified Themes (`.ara/themes/*.toml`)
 
-A single flat TOML file styles both `ara-tui` and `ara-web`:
+A single TOML file styles both `ara-tui` and `ara-web`, and supports **both dark and light modes** via `[dark]` and `[light]` palette tables:
 
 ```toml
-name = "nord-frost"
-label = "Nord Frost"
-dark = true
-background = "#2e3440"
-surface = "#3b4252"
-foreground = "#eceff4"
-accent = "#88c0d0"
-success = "#a3be8c"
-warning = "#ebcb8b"
-error = "#bf616a"
+name = "atom-one"
+label = "Atom One"
+
+[dark]
+background = "#282c34"
+surface = "#21252b"
+panel = "#2c313a"
+foreground = "#abb2bf"
+primary = "#61afef"
+accent = "#528bff"
+accent_ink = "#ffffff"
+success = "#98c379"
+warning = "#e5c07b"
+error = "#e06c75"
+
+[light]
+background = "#fafafa"
+surface = "#f0f0f1"
+panel = "#e5e5e6"
+foreground = "#383a42"
+primary = "#4078f2"
+accent = "#526fff"
+accent_ink = "#ffffff"
+success = "#50a14f"
+warning = "#c18401"
+error = "#e45649"
 ```
 
-Every slug (`^[a-z0-9][a-z0-9-]{0,47}$`) and hex color is strictly validated before compiling to Textual `Theme` and Web `@layer presets` CSS.
+- **Dual-mode (`[dark]` + `[light]`):** `ara-web` compiles one preset using CSS `light-dark(...)` so the System / Light / Dark switch flips seamlessly between both palettes. `ara-tui` registers `<slug>-dark` and `<slug>-light` (and `/theme <slug>` resolves automatically).
+- **Single-mode:** Defining only `[dark]`, only `[light]`, or legacy flat top-level color fields with `dark = true|false` is also supported.
+- **Allowed palette keys:** `background`, `surface`, `panel`, `foreground`, `primary`, `secondary`, `accent`, `accent_ink`, `success`, `warning`, `error`, `code_bg`.
+- Every slug (`^[a-z0-9][a-z0-9-]{0,47}$`) and hex color (`#RGB`, `#RRGGBB`, `#RRGGBBAA`) is strictly validated before compiling to Textual `Theme` and Web `@layer presets` CSS.
 
 ---
 

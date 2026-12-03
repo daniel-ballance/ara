@@ -297,7 +297,9 @@ def test_losing_concurrent_reload_never_clobbers_reused_host_generation(
         assert shared_loaded.host is not None
         assert shared_loaded.host._generation_id == rt.plugins.current.generation_id == 3
 
-        sid = await shared_loaded.host.surface("panel", title="Test")
+        from ara.core.a2ui import ui
+
+        sid = await shared_loaded.host.surface("panel", root=ui.Card(child=ui.Text(text="Test")))
         events = [ev async for ev in rt.dispatch_action(sid, "ping")]
         assert pings == ["shared:panel"]
         assert events

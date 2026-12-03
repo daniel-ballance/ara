@@ -12,6 +12,7 @@ from pydantic_ai.models.function import FunctionModel
 
 from ara.core.server import create_agui_app
 from ara.core.session import AraRuntime
+from ara.packages import check_extensions_isolated
 from ara.trust import trust_workspace
 
 
@@ -32,6 +33,12 @@ def test_customizations_and_assets_require_auth_and_respect_workspace_trust(
 
     (themes_dir / "nord.toml").write_text(
         'name = "nord"\nlabel = "Nord"\ndark = true\nbackground = "#2e3440"\naccent = "#88c0d0"\n',
+        encoding="utf-8",
+    )
+    (themes_dir / "atom-one.toml").write_text(
+        'name = "atom-one"\nlabel = "Atom One"\n'
+        '[dark]\nbackground = "#282c34"\nsurface = "#21252b"\nforeground = "#abb2bf"\naccent = "#528bff"\n'
+        '[light]\nbackground = "#fafafa"\nsurface = "#f0f0f1"\nforeground = "#383a42"\naccent = "#526fff"\n',
         encoding="utf-8",
     )
     (web_dir / "custom.css").write_text(".custom-rule { color: green; }\n", encoding="utf-8")
@@ -61,7 +68,15 @@ def test_customizations_and_assets_require_auth_and_respect_workspace_trust(
             assert r1.status_code == 200
             assert r1.headers.get("cache-control") == "no-store"
             m1 = r1.json()
-            assert [t["id"] for t in m1["themes"]] == ["nord"]
+            assert [t["id"] for t in m1["themes"]] == ["atom-one", "nord"]
+            atom = m1["themes"][0]
+            nord = m1["themes"][1]
+            assert atom["modes"] == ["light", "dark"]
+            assert "light-dark(#fafafa, #282c34)" in atom["css"]
+            assert "color-scheme:" not in atom["css"]
+            assert atom["seeds"]["--canvas"] == "light-dark(#fafafa, #282c34)"
+            assert nord["modes"] == ["dark"]
+            assert "color-scheme: dark;" in nord["css"]
             assert m1["styles"] == []
             assert m1["scripts"] == []
             assert any("web" in item for item in m1["untrusted"])
@@ -98,3 +113,12 @@ def test_customizations_and_assets_require_auth_and_respect_workspace_trust(
         await rt.aclose()
 
     asyncio.run(_run())
+
+    # 5. `ara pkg check` validates `.ara/themes/*.toml` (both whole-workspace and single-file).
+    report = check_extensions_isolated(proj)
+    assert report["ok"] is True
+    assert "atom-one" in report["themes"]
+    assert "nord" in report["themes"]
+    single = check_extensions_isolated(proj, target_path=themes_dir / "atom-one.toml")
+    assert single["ok"] is True
+    assert single["themes"] == ["atom-one"]

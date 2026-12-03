@@ -1,5 +1,11 @@
 import fc from 'fast-check';
 import { expect, it } from 'vitest';
+import {
+  BASIC_CATALOG_ID,
+  MAX_ARRAY_INDEX,
+  applyA2UIOperations,
+  setJsonPointer,
+} from '../a2ui';
 import type { AGUIEvent, CanvasCommitValue, SurfaceRecord, ThreadSnapshotResponse } from '../types';
 import {
   accumulateUsage,
@@ -444,7 +450,13 @@ const mkSurfaceRecord = (
   placement,
   contentRev,
   size: 'normal',
-  payload: { kind: 'a2ui', title: `${surfaceId} v${contentRev}`, components: [] },
+  payload: {
+    kind: 'a2ui',
+    catalogId: BASIC_CATALOG_ID,
+    title: `${surfaceId} v${contentRev}`,
+    components: [{ id: 'root', component: 'Text', text: `${surfaceId} v${contentRev}` }],
+    dataModel: {},
+  },
   stale: false,
   createdAt: '2026-01-01T00:00:00Z',
   updatedAt: '2026-01-01T00:00:00Z',
@@ -487,6 +499,46 @@ it('applyCanvasCommit is idempotent on duplicate/stale canvasRev and flags gaps'
   );
 });
 
+it('setJsonPointer never mutates input, blocks prototype pollution, and caps array indices', () => {
+  const segArb = fc.oneof(
+    fc.constantFrom('__proto__', 'constructor', 'prototype', 'items', 'a', 'b', '0', '1', String(MAX_ARRAY_INDEX + 5)),
+    shortText.filter((s) => s.length > 0 && !s.includes('/')),
+  );
+  const pointerArb = fc.oneof(
+    fc.constant(`/items/${MAX_ARRAY_INDEX + 5}`),
+    fc.array(segArb, { minLength: 1, maxLength: 4 }).map((segs) => `/${segs.join('/')}`),
+  );
+  const beforePrototypes = [
+    prototypeDescriptors(Object.prototype),
+    prototypeDescriptors(Array.prototype),
+  ];
+  fc.assert(
+    fc.property(
+      fc.record({
+        items: fc.constant(['x', 'y']),
+        a: fc.oneof(shortText, fc.integer()),
+      }),
+      pointerArb,
+      fc.oneof(shortText, fc.integer(), fc.constant(null)),
+      fc.boolean(),
+      (doc, ptr, val, delOnNull) => {
+        const before = JSON.stringify(doc);
+        const after = setJsonPointer(doc, ptr, val, '', delOnNull);
+        expect(JSON.stringify(doc)).toBe(before);
+        expect([
+          prototypeDescriptors(Object.prototype),
+          prototypeDescriptors(Array.prototype),
+        ]).toEqual(beforePrototypes);
+        expect(typeof after).toBe('object');
+        if (Array.isArray(after.items)) {
+          expect(after.items.length).toBeLessThanOrEqual(MAX_ARRAY_INDEX + 1);
+        }
+      },
+    ),
+    options,
+  );
+});
+
 it('MESSAGES_SNAPSHOT preserves Canvas and inline surfaces slice', () => {
   fc.assert(
     fc.property(fc.integer({ min: 1, max: 5 }), shortText, (tileCount, msgText) => {
@@ -513,6 +565,66 @@ it('MESSAGES_SNAPSHOT preserves Canvas and inline surfaces slice', () => {
 
       expect(thread.canvasRev).toBe(tileCount);
       expect(thread.canvasTiles.map((t) => t.instanceId)).toEqual(order);
+    }),
+    options,
+  );
+});
+
+it('applyA2UIOperations preserves lifecycle invariants across create, update, delete, and re-create', () => {
+  const stepArb = fc.oneof(
+    fc.record({ kind: fc.constant('create' as const), text: shortText }),
+    fc.record({ kind: fc.constant('updateData' as const), key: fc.constantFrom('a', 'b'), val: fc.oneof(shortText, fc.constant(null)) }),
+    fc.record({ kind: fc.constant('updateComp' as const), text: shortText }),
+    fc.record({ kind: fc.constant('delete' as const) }),
+  );
+  fc.assert(
+    fc.property(fc.array(stepArb, { minLength: 1, maxLength: 12 }), (steps) => {
+      let surf = null;
+      let expectedDeleted = false;
+      for (const s of steps) {
+        const prevSnapshot = surf ? JSON.stringify({ c: surf.components, d: surf.dataModel }) : null;
+        if (s.kind === 'create') {
+          surf = applyA2UIOperations(surf, 's1', [{
+            version: '1.0',
+            createSurface: {
+              surfaceId: 's1',
+              catalogId: BASIC_CATALOG_ID,
+              components: [{ id: 'root', component: 'Text', text: s.text }],
+              dataModel: { a: s.text },
+            },
+          }]);
+          expectedDeleted = false;
+          expect(surf.components.root?.text).toBe(s.text);
+        } else if (s.kind === 'updateData') {
+          surf = applyA2UIOperations(surf, 's1', [{
+            version: '1.0',
+            updateDataModel: { surfaceId: 's1', path: `/${s.key}`, value: s.val },
+          }]);
+          if (expectedDeleted) {
+            expect(JSON.stringify({ c: surf.components, d: surf.dataModel })).toBe(prevSnapshot);
+          }
+        } else if (s.kind === 'updateComp') {
+          surf = applyA2UIOperations(surf, 's1', [{
+            version: '1.0',
+            updateComponents: {
+              surfaceId: 's1',
+              components: [{ id: 'root', component: 'Text', text: s.text }],
+            },
+          }]);
+          if (expectedDeleted) {
+            expect(JSON.stringify({ c: surf.components, d: surf.dataModel })).toBe(prevSnapshot);
+          }
+        } else {
+          surf = applyA2UIOperations(surf, 's1', [{
+            version: '1.0',
+            deleteSurface: { surfaceId: 's1' },
+          }]);
+          expectedDeleted = true;
+          expect(surf.components).toEqual({});
+          expect(surf.dataModel).toEqual({});
+        }
+        expect(surf.deleted).toBe(expectedDeleted);
+      }
     }),
     options,
   );

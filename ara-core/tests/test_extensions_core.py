@@ -24,7 +24,13 @@ from ara.core import (
     StatusChip,
     ui,
 )
-from ara.core.a2ui import A2UICapability, dump_components
+from ara.core.a2ui import (
+    A2UI_ACTIVITY_TYPE,
+    A2UI_OPERATIONS_KEY,
+    A2UICapability,
+    BASIC_CATALOG_ID,
+    build_create_surface,
+)
 from ara.core.mcp_plugin import AraMCPPlugin, MCPServerConfig
 from ara.core.server import create_agui_app
 from ara.core.session import ASK_USER_EVENT_NAME, NOTICE_EVENT_NAME, AraRuntime
@@ -391,56 +397,104 @@ async def _ask(host: Host, arg: str) -> None:
 def test_a2ui_spoofing_rejection_and_direct_action_endpoint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 1. Typed component serialization keeps subclass fields + raw custom dict fields.
-    dumped = dump_components(
-        [
-            ui.Card(
-                title="C",
-                children=[ui.Progress(label="p", value=1.5, total=3)],
-            ),
-            {"type": "sparkline", "values": [1, 2, 3]},
-        ]
+    # 1. Official A2UI v1.0 Basic Catalog builder produces flat validated wire JSON.
+    msg = build_create_surface(
+        "demo-flat",
+        root=ui.Card(
+            child=ui.Column(
+                children=[
+                    ui.Text(text="Status", variant="body"),
+                    ui.Slider(label="Progress", min=0, max=3, value=1.5),
+                ]
+            )
+        ),
     )
-    assert dumped[0]["children"][0]["value"] == 1.5
-    assert dumped[1]["values"] == [1, 2, 3]
+    assert msg["version"] == "1.0"
+    assert msg["createSurface"]["catalogId"] == BASIC_CATALOG_ID
+    by_id = {c["id"]: c for c in msg["createSurface"]["components"]}
+    assert by_id["root"]["component"] == "Card"
+    slider = next(c for c in msg["createSurface"]["components"] if c["component"] == "Slider")
+    assert slider["value"] == 1.5
 
-    # 2. Model `render_surface` & `patch_surface` reject `:` via ModelRetry.
+    # 2. Model A2UI v1.0 tools reject `:` namespace spoofing and invalid schemas via ModelRetry.
     cap = A2UICapability()
     ts = cap.get_toolset()
     assert ts is not None
-    assert "render_surface" in ts.tools and "patch_surface" in ts.tools
+    assert {
+        "a2ui_create_surface",
+        "a2ui_update_components",
+        "a2ui_update_data_model",
+        "a2ui_delete_surface",
+    }.issubset(ts.tools.keys())
 
     async def _run() -> None:
         from pydantic_ai import ModelRetry
 
         with pytest.raises(ModelRetry):
-            await ts.tools["render_surface"].function(
-                None, surface_id="ara:plugins", title="Spoof", components=[]
+            await ts.tools["a2ui_create_surface"].function(
+                None,
+                surface_id="ara:plugins",
+                components=[{"id": "root", "component": "Text", "text": "Spoof"}],
             )
         with pytest.raises(ModelRetry):
-            await ts.tools["patch_surface"].function(
-                None, surface_id="mcp:status", patch=[]
+            await ts.tools["a2ui_update_data_model"].function(
+                None, surface_id="mcp:status", path="/x", value=1
+            )
+        # Non-Basic-Catalog component rejected by official a2ui-core validator!
+        with pytest.raises(ModelRetry):
+            await ts.tools["a2ui_create_surface"].function(
+                None,
+                surface_id="bad-widget",
+                components=[{"id": "root", "component": "MadeUpWidget", "text": "Nope"}],
+            )
+        # Non-canonical v0.9 binding and snake_case keys rejected!
+        with pytest.raises(ModelRetry):
+            await ts.tools["a2ui_create_surface"].function(
+                None,
+                surface_id="bad-v09",
+                components=[{"id": "root", "component": "Text", "text": {"path": "/x"}}],
+            )
+        # Exponential fan-out DAG (15 components, 6x per layer) rejected before rendering!
+        fanout_comps: list[dict[str, Any]] = [
+            {"id": "leaf", "component": "Text", "text": "x"},
+        ]
+        prev = "leaf"
+        for lvl in range(13):
+            cid = "root" if lvl == 12 else f"n{lvl}"
+            fanout_comps.append({"id": cid, "component": "Column", "children": [prev] * 6})
+            prev = cid
+        with pytest.raises(ModelRetry):
+            await ts.tools["a2ui_create_surface"].function(
+                None, surface_id="fanout", components=fanout_comps
             )
 
-        # 3. Direct plugin action + spoof/stale rejection over HTTP.
+        # 3. Direct plugin action + spoof/stale/reissued/wrong-thread rejection over HTTP.
         ext: Extension[Any] = Extension(name="demo", description="Demo")
         clicks: list[ActionEvent] = []
 
         @ext.command("/demo", "Show card")
         async def _demo(host: Host[Any], arg: str) -> None:
             if arg == "bad":
-                await host.surface("ara:spoof", title="No")
+                await host.surface("ara:spoof", root=ui.Text(text="No"))
                 return
             await host.surface(
                 "card",
-                title="Demo Card",
-                components=[ui.Button(label="Go", action_id="go", payload={"k": 1})],
+                root=ui.Card(
+                    child=ui.Button(
+                        child=ui.Text(text="Go"),
+                        action=ui.Action(event=ui.ActionEvent(name="go", context={"k": 1})),
+                    )
+                ),
             )
 
         @ext.action("go")
         async def _go(host: Host[Any], event: ActionEvent) -> None:
             clicks.append(event)
-            await host.notify(f"clicked:{event.action_id}:{event.payload.get('k')}")
+            await host.notify(f"clicked:{event.name}:{event.context.get('k')}")
+
+        @ext.action("other")
+        async def _other(host: Host[Any], event: ActionEvent) -> None:
+            await host.notify("other")
 
         rt = AraRuntime(
             Agent(_echo_model("ok"), name="ara"),
@@ -455,6 +509,28 @@ def test_a2ui_spoofing_rejection_and_direct_action_endpoint(
             transport=httpx2.ASGITransport(app=app), base_url="http://test"
         ) as client:
             await rt.start()
+
+            def _action_body(
+                surface_id: str,
+                name: str,
+                context: dict[str, Any] | None = None,
+                *,
+                source_component_id: str = "root__button_1",
+                thread_id: str | None = None,
+            ) -> dict[str, Any]:
+                body: dict[str, Any] = {
+                    "version": "1.0",
+                    "action": {
+                        "name": name,
+                        "surfaceId": surface_id,
+                        "sourceComponentId": source_component_id,
+                        "timestamp": "2026-12-03T19:00:00Z",
+                        "context": context or {},
+                    },
+                }
+                if thread_id is not None:
+                    body["threadId"] = thread_id
+                return body
 
             # `host.surface("ara:spoof")` raises ValueError inside command (surfaced as error notice).
             bad_events = [ev async for ev in rt.execute_command("/demo bad")]
@@ -472,39 +548,72 @@ def test_a2ui_spoofing_rejection_and_direct_action_endpoint(
             # Unprefixed surface -> 400
             r_unpref = await client.post(
                 "/a2ui/action",
-                json={"surfaceId": "plain-card", "actionId": "go"},
+                json=_action_body("plain-card", "go"),
             )
             assert r_unpref.status_code == 400
 
             # Never-issued surface -> 409
             r_missing = await client.post(
                 "/a2ui/action",
-                json={"surfaceId": "demo:card", "actionId": "go"},
+                json=_action_body("demo:card", "go"),
             )
             assert r_missing.status_code == 409
 
-            # Issue surface via `/demo`, then click `go` -> 200 SSE with notice!
+            # Issue surface via `/demo`, extract its real generation-scoped button component ID
             from ara.core import CANVAS_COMMIT_EVENT_NAME
 
             evs = [ev async for ev in rt.execute_command("/demo")]
-            assert any(
-                isinstance(ev, CustomEvent)
-                and ev.name == CANVAS_COMMIT_EVENT_NAME
-                and ev.value.get("surface", {}).get("surfaceId") == "demo:card"
-                for ev in evs
+            commit_ev = next(
+                (
+                    ev
+                    for ev in evs
+                    if isinstance(ev, CustomEvent)
+                    and ev.name == CANVAS_COMMIT_EVENT_NAME
+                    and ev.value.get("surface", {}).get("surfaceId") == "demo:card"
+                ),
+                None,
             )
+            assert commit_ev is not None
+            payload = commit_ev.value["surface"]["payload"]
+            assert payload["kind"] == "a2ui"
+            gen1_btn_id = next(
+                c["id"] for c in payload["components"] if c["component"] == "Button"
+            )
+
+            # Thread snapshot rehydrates live Canvas/inline A2UI surface!
+            thread_snap = rt.get_thread_snapshot(rt.thread_id)
+            assert any(
+                s.get("surfaceId") == "demo:card"
+                for s in (thread_snap.get("surfaces") or {}).get("surfaces", [])
+            )
+
+            # Clicking with the active button's scoped ID -> 200 SSE with notice!
             r_ok = await client.post(
                 "/a2ui/action",
-                json={"surfaceId": "demo:card", "actionId": "go", "payload": {"k": 42}},
+                json=_action_body("demo:card", "go", {"k": 42}, source_component_id=gen1_btn_id),
             )
             assert r_ok.status_code == 200
             assert "clicked:go:42" in r_ok.text
             assert len(clicks) == 1 and clicks[0].local_id == "card"
 
+            # Forged action (`other`, registered on plugin but NOT on this button) -> 409!
+            r_forged = await client.post(
+                "/a2ui/action",
+                json=_action_body("demo:card", "other", source_component_id=gen1_btn_id),
+            )
+            assert r_forged.status_code == 409
+
+            # Wrong threadId -> 409!
+            r_wrong_tid = await client.post(
+                "/a2ui/action",
+                json=_action_body("demo:card", "go", source_component_id=gen1_btn_id, thread_id="other-thread"),
+            )
+            assert r_wrong_tid.status_code == 409
+
             # Unknown action on valid surface -> 409
             r_no_act = await client.post(
                 "/a2ui/action",
-                json={"surfaceId": "demo:card", "actionId": "nope"},
+                json=_action_body("demo:card", "nope", source_component_id=gen1_btn_id),
             )
             assert r_no_act.status_code == 409
 
@@ -512,7 +621,7 @@ def test_a2ui_spoofing_rejection_and_direct_action_endpoint(
             await rt.request_reload()
             r_warm = await client.post(
                 "/a2ui/action",
-                json={"surfaceId": "demo:card", "actionId": "go", "payload": {"k": 7}},
+                json=_action_body("demo:card", "go", {"k": 7}, source_component_id=gen1_btn_id),
             )
             assert r_warm.status_code == 200
 
@@ -521,9 +630,39 @@ def test_a2ui_spoofing_rejection_and_direct_action_endpoint(
             await rt.request_reload()
             r_stale = await client.post(
                 "/a2ui/action",
-                json={"surfaceId": "demo:card", "actionId": "go"},
+                json=_action_body("demo:card", "go", source_component_id=gen1_btn_id),
             )
             assert r_stale.status_code == 409
+
+            # Re-registering `demo` and reissuing the same local ID (`demo:card`) gives a new
+            # generation-scoped button ID; clicking the old generation's button still returns 409!
+            rt.plugins.set_builtins([rt._core_extension, ext])
+            await rt.request_reload()
+            evs2 = [ev async for ev in rt.execute_command("/demo")]
+            commit_ev2 = next(
+                ev
+                for ev in evs2
+                if isinstance(ev, CustomEvent)
+                and ev.name == CANVAS_COMMIT_EVENT_NAME
+                and ev.value.get("surface", {}).get("surfaceId") == "demo:card"
+            )
+            gen2_btn_id = next(
+                c["id"]
+                for c in commit_ev2.value["surface"]["payload"]["components"]
+                if c["component"] == "Button"
+            )
+            assert gen2_btn_id != gen1_btn_id
+            r_reissued_old_btn = await client.post(
+                "/a2ui/action",
+                json=_action_body("demo:card", "go", source_component_id=gen1_btn_id),
+            )
+            assert r_reissued_old_btn.status_code == 409
+            r_reissued_new_btn = await client.post(
+                "/a2ui/action",
+                json=_action_body("demo:card", "go", {"k": 99}, source_component_id=gen2_btn_id),
+            )
+            assert r_reissued_new_btn.status_code == 200
+            assert "clicked:go:99" in r_reissued_new_btn.text
 
         await rt.aclose()
 
@@ -654,3 +793,213 @@ def test_deferred_ara_extensions_capability_scoping_and_reload_tool(
         await rt_review.aclose()
 
     asyncio.run(_run())
+
+
+def test_a2ui_forwarded_props_action_cycle_and_update_data_model_invariants(
+    tmp_path: Path,
+) -> None:
+    """Verify `forwardedProps.a2uiAction` with empty & populated history, cycle rejection, and explicit null delete."""
+    from ag_ui.core import RunAgentInput, UserMessage
+    from pydantic_ai.messages import ModelMessage
+    from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+    from ara.core.a2ui import ThreadSurfaceStore
+
+    # 1. ThreadSurfaceStore blocks cycles introduced by `updateComponents` and handles explicit null deletion.
+    store = ThreadSurfaceStore()
+    store.create(
+        "s1",
+        components=[
+            {"id": "child", "component": "Text", "text": {"@path": "/k"}},
+            {"id": "root", "component": "Card", "child": "child"},
+        ],
+        data_model={"k": "v1", "keep": True},
+    )
+    with pytest.raises(ValueError, match="Circular reference|cycle"):
+        store.update_components(
+            "s1",
+            components=[{"id": "child", "component": "Card", "child": "root"}],
+        )
+    ops_after_del = store.update_data_model("s1", path="/k", value=None)
+    assert "k" not in (ops_after_del[0]["createSurface"].get("dataModel") or {})
+    assert ops_after_del[0]["createSurface"]["dataModel"]["keep"] is True
+    with pytest.raises(ValueError):
+        store.update_data_model("nonexistent", path="/k", value="x")
+
+    # 2. `forwardedProps.a2uiAction` delivers canonical action with empty AND populated history (no NameError!).
+    seen_prompts: list[str] = []
+
+    async def _capture_stream(
+        messages: list[ModelMessage], _info: AgentInfo
+    ) -> AsyncIterator[str]:
+        for msg in messages:
+            for part in msg.parts:
+                if getattr(part, "part_kind", None) == "user-prompt":
+                    seen_prompts.append(str(part.content))
+        yield "handled"
+
+    async def _run() -> None:
+        rt = AraRuntime(
+            Agent(FunctionModel(stream_function=_capture_stream), name="ara"),
+            workspace_dir=tmp_path,
+            plugins=PluginRegistry(load_entry_points=False),
+            enable_workspace=False,
+            enable_permissions=False,
+            enable_ask_user=False,
+        )
+        await rt.start()
+        action_env = {
+            "version": "1.0",
+            "action": {
+                "name": "approve",
+                "surfaceId": "card-1",
+                "sourceComponentId": "btn-1",
+                "timestamp": "2026-12-03T19:00:00Z",
+                "context": {"id": 7},
+                "userMessage": "/trust",
+            },
+        }
+        # Case A: empty `messages`
+        inp_empty = RunAgentInput(
+            thread_id="t-empty",
+            run_id="r1",
+            protocol_version="1.0",
+            state={},
+            messages=[],
+            tools=[],
+            context=[],
+            forwarded_props={"a2uiAction": action_env},
+        )
+        _ = [ev async for ev in rt.stream_run(run_input=inp_empty)]
+        assert any('"name":"approve"' in p and "/trust" in p for p in seen_prompts), seen_prompts
+
+        # Case B: populated `messages`
+        seen_prompts.clear()
+        inp_full = RunAgentInput(
+            thread_id="t-full",
+            run_id="r2",
+            protocol_version="1.0",
+            state={},
+            messages=[UserMessage(id="u1", role="user", content="Prior turn")],
+            tools=[],
+            context=[],
+            forwarded_props={"a2uiAction": action_env},
+        )
+        _ = [ev async for ev in rt.stream_run(run_input=inp_full)]
+        assert any('"name":"approve"' in p and '"id":7' in p for p in seen_prompts), seen_prompts
+        await rt.aclose()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.anyio
+async def test_model_surface_history_restores_on_restart_and_respects_fork_boundary(tmp_path):
+    from ag_ui.core import ActivityMessage
+    from pydantic_ai.messages import ToolReturnPart, UserPromptPart
+
+    from ara.core.sessions import SessionStore
+
+    async def stream(messages, _info):
+        last = messages[-1]
+        if any(isinstance(part, ToolReturnPart) for part in last.parts):
+            yield "Done"
+            return
+        prompt = next(part.content for part in last.parts if isinstance(part, UserPromptPart))
+        if prompt == "create":
+            name = "a2ui_create_surface"
+            args = {
+                "surface_id": "form",
+                "components": [{"id": "root", "component": "Text", "text": {"@path": "/name"}}],
+                "data_model": {"name": "Ada"},
+            }
+        elif prompt == "update":
+            name = "a2ui_update_data_model"
+            args = {"surface_id": "form", "path": "/name", "value": "Grace"}
+        else:
+            name = "a2ui_delete_surface"
+            args = {"surface_id": "form"}
+        yield {0: DeltaToolCall(name=name, json_args=json.dumps(args))}
+
+    def runtime():
+        return AraRuntime(
+            Agent(FunctionModel(stream_function=stream), capabilities=[A2UICapability()]),
+            workspace_dir=tmp_path,
+            session_store=SessionStore(tmp_path / "sessions"),
+            plugins=PluginRegistry(load_entry_points=False),
+            enable_workspace=False,
+            enable_permissions=False,
+            enable_ask_user=False,
+        )
+
+    def model_data(snapshot):
+        return [
+            msg.content[A2UI_OPERATIONS_KEY][0]["createSurface"]["dataModel"]
+            for msg in snapshot.messages
+            if isinstance(msg, ActivityMessage)
+        ]
+
+    original = runtime()
+    thread_id = original.thread_id
+    try:
+        for prompt in ("create", "update", "delete"):
+            events = [ev async for ev in original.stream_run(prompt)]
+            assert any(
+                isinstance(ev, ActivitySnapshotEvent) and ev.activity_type == A2UI_ACTIVITY_TYPE
+                for ev in events
+            )
+    finally:
+        await original.aclose()
+
+    restarted = runtime()
+    try:
+        assert model_data(restarted.resume_session(thread_id)[1]) == []
+        fork, snapshot = restarted.fork_session(source_session_id=thread_id, turn_index=0)
+        assert model_data(snapshot) == [{"name": "Ada"}]
+        assert model_data(restarted.resume_session(fork.session_id)[1]) == [{"name": "Ada"}]
+        latest, snapshot = restarted.fork_session(source_session_id=thread_id, turn_index=1)
+        assert model_data(snapshot) == [{"name": "Grace"}]
+
+        # Simulate a history strategy removing the tools that created the form.
+        # Persisted surface state must outlive those tool returns.
+        from pydantic_ai.messages import ModelRequest
+
+        summary = restarted.save_session(
+            thread_id=latest.session_id,
+            messages=[ModelRequest(parts=[UserPromptPart("Compacted conversation")])],
+        )
+        assert summary is not None and summary.message_count == 1
+    finally:
+        await restarted.aclose()
+
+    after_compaction = runtime()
+    try:
+        assert model_data(after_compaction.resume_session(latest.session_id)[1]) == [{"name": "Grace"}]
+        _, snapshot = after_compaction.fork_session()
+        assert model_data(snapshot) == [{"name": "Grace"}]
+    finally:
+        await after_compaction.aclose()
+
+
+def test_empty_surface_checkpoint_is_authoritative_and_legacy_files_still_load(tmp_path):
+    from pydantic_ai.messages import ModelRequest, UserPromptPart
+
+    from ara.core.sessions import SessionStore
+
+    store = SessionStore(tmp_path / "sessions")
+    msgs = [ModelRequest(parts=[UserPromptPart("hi")])]
+    common = dict(workspace_dir=tmp_path, agent_name="a", model="m", messages=msgs)
+    store.save(session_id="legacy", **common)
+    assert store.load_model_surfaces("legacy") is None
+    assert len(store._path_for("legacy").read_bytes().splitlines()) == 2
+
+    op = {"createSurface": {"surfaceId": "s", "catalogId": "c", "components": []}}
+    store.save(session_id="s1", model_surfaces=[op], **common)
+    # Saving without an in-memory store keeps the on-disk checkpoint.
+    store.save(session_id="s1", **common)
+    assert store.load_model_surfaces("s1") == [op]
+    # Deleting every surface persists an empty, authoritative checkpoint.
+    store.save(session_id="s1", model_surfaces=[], **common)
+    assert store.load_model_surfaces("s1") == []
+    store.save(session_id="s1", **common)
+    assert store.load_model_surfaces("s1") == []
+    assert store.load("s1")[1][0].parts[0].content == "hi"

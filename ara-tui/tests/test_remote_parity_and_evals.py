@@ -979,3 +979,60 @@ async def test_resolution_before_http_success_keeps_receipt(tmp_path: Path, monk
             drain.assert_awaited_once()
             assert app.query_one(Composer).editor.has_focus
             assert any(getattr(item, "text", "") == "cancelled · shell" for item in app.state.items)
+
+
+@pytest.mark.anyio
+async def test_http_cancel_reaches_running_tool_and_drops_local_cancelled_prompt(tmp_path):
+    import socket
+
+    import uvicorn
+    from ag_ui.core import RunFinishedCancelledOutcome, RunFinishedEvent
+
+    entered = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def stream(messages, _info):
+        if any(getattr(part, "content", "") == "cancel me" for part in messages[-1].parts):
+            yield {0: DeltaToolCall(name="wait_for_cancel", json_args="{}", tool_call_id="wait")}
+        else:
+            yield "next turn"
+
+    agent = Agent(FunctionModel(stream_function=stream))
+
+    @agent.tool_plain
+    async def wait_for_cancel() -> str:
+        entered.set()
+        try:
+            await asyncio.Future()
+        finally:
+            stopped.set()
+        return "completed"
+
+    runtime = AraRuntime(agent, workspace_dir=tmp_path, enable_permissions=False)
+    asgi_app = create_agui_app(runtime)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(asgi_app, log_level="critical"))
+        server.install_signal_handlers = lambda: None
+        serve = asyncio.create_task(server.serve(sockets=[sock]))
+        transport = HttpAGUITransport(f"http://127.0.0.1:{port}/ag-ui")
+
+        async def run():
+            return [event async for event in transport.stream_run("cancel me")]
+
+        try:
+            async with asyncio.timeout(10):
+                while not server.started:
+                    await asyncio.sleep(0.01)
+                active = asyncio.create_task(run())
+                await entered.wait()
+                transport.cancel()
+                await stopped.wait()
+                finish = next(ev for ev in await active if isinstance(ev, RunFinishedEvent))
+                assert isinstance(finish.outcome, RunFinishedCancelledOutcome)
+                assert not transport._messages
+        finally:
+            await transport.aclose()
+            server.should_exit = True
+            await serve

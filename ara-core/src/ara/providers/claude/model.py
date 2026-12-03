@@ -67,6 +67,7 @@ from ara.perf import measure_startup, measure_step
 from ara.providers._common import (
     extract_instructions,
     extract_latest_tool_returns,
+    extract_latest_user_attachments,
     extract_latest_user_prompt,
     serialize_history_seed,
 )
@@ -448,13 +449,53 @@ class _ClaudeSession:
             if newly_started
             else extract_latest_user_prompt(messages)
         )
+        attachments = extract_latest_user_attachments(messages)
         self._drain_queue()
         self.native_call_ids.clear()
         assert self._client is not None
         self.bridge.begin_turn()
         self._turn_in_progress = True
         try:
-            await self._client.query(prompt)
+            if attachments:
+                blocks: list[dict[str, Any]] = []
+                if prompt.strip():
+                    blocks.append({"type": "text", "text": prompt})
+                for att in attachments:
+                    if att.media_type in ("image/png", "image/jpeg", "image/webp", "image/gif"):
+                        blocks.append(
+                            {
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": att.media_type,
+                                    "data": att.base64,
+                                },
+                            }
+                        )
+                    elif att.media_type == "application/pdf":
+                        blocks.append(
+                            {
+                                "type": "document",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": att.media_type,
+                                    "data": att.base64,
+                                },
+                            }
+                        )
+                if blocks:
+                    async def _multimodal_stream() -> AsyncIterator[dict[str, Any]]:
+                        yield {
+                            "type": "user",
+                            "message": {"role": "user", "content": blocks},
+                            "parent_tool_use_id": None,
+                        }
+
+                    await self._client.query(_multimodal_stream())
+                else:
+                    await self._client.query(prompt)
+            else:
+                await self._client.query(prompt)
         except BaseException:
             await self.reset()
             raise

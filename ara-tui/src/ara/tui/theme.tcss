@@ -11,6 +11,7 @@ Screen {
     background: $background;
     color: $text;
     layout: vertical;
+    layers: base overlay;
 }
 
 #transcript,
@@ -72,6 +73,13 @@ Screen {
     border: none;
     background: $surface;
     padding: 0 2;
+}
+
+.user-attachments {
+    color: $text-muted;
+    margin: 0;
+    padding: 0;
+    height: auto;
 }
 
 .user-text,
@@ -246,6 +254,18 @@ MarkdownFence {
     border: none;
 }
 
+.approval-actions {
+    layout: grid;
+    grid-size: 4 1;
+}
+
+.approval-actions > Button {
+    width: 1fr;
+    min-width: 0;
+    padding: 0;
+    margin: 0;
+}
+
 .interrupt-actions {
     height: 1;
     margin-top: 1;
@@ -275,6 +295,10 @@ MarkdownFence {
 }
 
 .a2ui-row,
+.a2ui-field,
+.a2ui-modal,
+.a2ui-modal-content,
+.a2ui-tabs-container,
 .a2ui-choice,
 .a2ui-card,
 .a2ui-column {
@@ -282,8 +306,32 @@ MarkdownFence {
 }
 
 .a2ui-row {
-    height: 1;
     margin-top: 1;
+}
+
+.a2ui-row > Static, .a2ui-row > Markdown {
+    width: 1fr;
+    min-width: 0;
+    height: auto;
+}
+
+.a2ui-row > Button, .a2ui-scroll-row > Button {
+    width: auto;
+    min-width: 3;
+}
+
+.a2ui-scroll-row {
+    height: auto;
+    max-height: 3;
+    overflow-y: hidden;
+}
+
+.a2ui-divider {
+    margin: 0;
+}
+
+.a2ui-validation-err {
+    height: auto;
 }
 
 .a2ui-callout {
@@ -325,7 +373,7 @@ MarkdownFence {
 /* Inline filterable picker panel (`/model`, `/resume`) */
 .inline-picker {
     height: auto;
-    max-height: 14;
+    max-height: 60vh;
     border-left: outer $accent;
     background: $surface;
     margin: 0 2 1 2;
@@ -347,7 +395,7 @@ MarkdownFence {
 
 .picker-list {
     height: auto;
-    max-height: 9;
+    max-height: 33vh;
     border: none;
     background: transparent;
     padding: 0;
@@ -383,16 +431,68 @@ MarkdownFence {
     display: block;
 }
 
-/* State-aware composer bar with right-aligned queue count in top rule */
+/* State-aware composer bar with attachment strip and right-aligned queue count in top rule */
 .composer-bar {
     height: auto;
-    max-height: 8;
+    max-height: 10;
     border-top: solid $foreground 20%;
     border-bottom: solid $foreground 20%;
     border-title-align: right;
     border-title-color: $warning;
     padding: 0 2;
     background: $background;
+}
+
+.composer-attachments {
+    height: auto;
+    max-height: 2;
+    margin: 0 0 0 2;
+    padding: 0;
+    overflow-x: auto;
+}
+
+.composer-attachment-chip {
+    background: $panel;
+    color: $text;
+    margin-right: 1;
+}
+
+.composer-row {
+    height: auto;
+    width: 1fr;
+}
+
+/* Floating right-click context menu */
+.context-menu {
+    layer: overlay;
+    position: absolute;
+    width: 22;
+    height: auto;
+    background: $surface;
+    border: solid $accent 60%;
+    padding: 0;
+}
+
+.context-menu-item {
+    width: 1fr;
+    height: 1;
+    min-width: 0;
+    border: none;
+    background: transparent;
+    color: $text;
+    content-align: left middle;
+    padding: 0 1;
+    text-style: none;
+}
+
+.context-menu-item:hover {
+    background: $panel;
+}
+
+.context-menu-item:focus {
+    background: $accent;
+    color: $background;
+    text-style: bold;
 }
 
 .composer-bar.-running {

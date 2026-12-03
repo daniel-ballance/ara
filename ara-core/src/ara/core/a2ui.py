@@ -1,23 +1,59 @@
-"""Protocol-level UI primitives for `ara-core`: typed A2UI components and status chips.
+"""Official Google A2UI v1.0 protocol primitives for `ara-core` and status chips.
 
-Zero UI-framework imports. Capabilities, tools, and extensions emit typed
-Pydantic AI `CapabilityEvent`s whose `to_agui_event()` maps onto AG-UI 1.0
-`ActivitySnapshotEvent` / `ActivityDeltaEvent` payloads so any interface
-(`ara-tui`, `ara-web`, or remote AG-UI clients) renders them natively.
+Zero UI-framework imports. Capabilities, tools, and extensions construct and
+validate canonical A2UI v1.0 (`https://a2ui.org/specification/v1.0-a2ui/`)
+messages backed by `a2ui-core` and `a2ui-agent-sdk` (Basic Catalog v1.0),
+carried over AG-UI 1.0 `ActivitySnapshotEvent`s with
+`activity_type="a2ui-surface"` and `content={"a2ui_operations": [...]}`.
 """
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+import contextvars
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, SerializeAsAny
+lazy from a2ui.builder import v1_0 as _a2ui_builder
+lazy from a2ui.builder.core.base_node import ComponentBuilderNode
+lazy from a2ui.core.basic_catalog.v1_0 import BasicCatalog
+lazy from a2ui.core.exceptions import A2uiError
+lazy from a2ui.core.processing import MessageProcessor
+lazy from a2ui.core.schema.v1_0 import (
+    A2uiRendererAction,
+    A2uiRendererActionMessage,
+    CreateSurface,
+    CreateSurfaceMessage,
+    DeleteSurface,
+    DeleteSurfaceMessage,
+    UpdateComponents,
+    UpdateComponentsMessage,
+    UpdateDataModel,
+    UpdateDataModelMessage,
+)
+lazy from a2ui.utils.renderer_state import validate_payload
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic_ai import ToolReturn
 from pydantic_ai import ModelRetry, RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import CapabilityEvent, InstructionPart
 from pydantic_ai.toolsets import FunctionToolset
+from pydantic_core import to_jsonable_python
+
+if TYPE_CHECKING:
+    from a2ui.builder.core.base_node import ComponentBuilderNode as _ComponentBuilderNode
+    from a2ui.core.basic_catalog.v1_0 import BasicCatalog as _BasicCatalog
+    from a2ui.core.schema.v1_0 import A2uiRendererAction as _A2uiRendererAction
+
+A2UI_PROTOCOL_VERSION: Literal["1.0"] = "1.0"
+A2UI_ACTIVITY_TYPE = "a2ui-surface"
+A2UI_OPERATIONS_KEY = "a2ui_operations"
+BASIC_CATALOG_ID = "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"
 
 if TYPE_CHECKING:
     from ara.core.canvas import CanvasCommit, TileSize, TranscriptAnchor
@@ -25,8 +61,40 @@ if TYPE_CHECKING:
 STATUS_ACTIVITY_TYPE = "ara.status"
 STATUS_MESSAGE_ID = "ara-status"
 
+MAX_SURFACE_NODES = 1024
+MAX_SURFACE_DEPTH = 32
+
+_DANGEROUS_IDS: frozenset[str] = frozenset({"__proto__", "constructor", "prototype"})
+
+# Non-canonical v0.9 or Python snake_case keys that Pydantic's `populate_by_name`
+# would otherwise accept on raw dict inputs and pass through verbatim to Web clients.
+_NON_CANONICAL_COMPONENT_KEYS: frozenset[str] = frozenset(
+    {
+        "checks",
+        "catalog_id",
+        "poster_url",
+        "enable_date",
+        "enable_time",
+        "display_style",
+        "user_message",
+        "function_call",
+        "component_id",
+        "surface_id",
+        "data_model",
+        "send_data_model",
+    }
+)
+_LEGACY_V09_DIRECTIVE_KEYS: frozenset[str] = frozenset(
+    {"call", "literalString", "literalNumber", "literalBoolean"}
+)
+
 StatusTone = Literal["muted", "info", "accent", "success", "warning", "error"]
-CalloutLevel = Literal["info", "success", "warning", "error"]
+
+
+@lru_cache(maxsize=1)
+def get_basic_catalog() -> _BasicCatalog:
+    """Return the singleton official A2UI v1.0 Basic Catalog."""
+    return BasicCatalog()
 
 
 class StatusChip(BaseModel):
@@ -37,221 +105,799 @@ class StatusChip(BaseModel):
     tone: StatusTone = "muted"
 
 
-class ActionEvent(BaseModel):
-    """Payload delivered to an `@ext.action(...)` handler when a user clicks an A2UI control."""
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
-    surface_id: str
-    action_id: str
-    label: str = ""
-    payload: dict[str, Any] = Field(default_factory=dict)
-    thread_id: str | None = None
+
+class ActionEvent(BaseModel):
+    """Canonical A2UI v1.0 renderer-to-agent `action` delivered to `@ext.action(...)`."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    name: str
+    surface_id: str = Field(alias="surfaceId")
+    source_component_id: str = Field(default="root", alias="sourceComponentId")
+    timestamp: str = Field(default_factory=_utc_now_iso)
+    context: dict[str, Any] = Field(default_factory=dict)
+    user_message: str | None = Field(default=None, alias="userMessage")
+    thread_id: str | None = Field(default=None, alias="threadId")
 
     @property
     def local_id(self) -> str:
         return self.surface_id.split(":", 1)[1] if ":" in self.surface_id else self.surface_id
 
+    @classmethod
+    def from_renderer_action(
+        cls,
+        action: _A2uiRendererAction,
+        *,
+        thread_id: str | None = None,
+    ) -> ActionEvent:
+        return cls(
+            name=action.name,
+            surface_id=action.surface_id,
+            source_component_id=action.source_component_id,
+            timestamp=action.timestamp,
+            context=dict(action.context or {}),
+            user_message=action.user_message,
+            thread_id=thread_id,
+        )
 
-# ── Typed A2UI Authoring Components ──────────────────────────────────────────
-
-
-class A2UIComponent(BaseModel):
-    """Base model for declarative A2UI components serialized onto AG-UI snapshots."""
-
-    model_config = ConfigDict(populate_by_name=True)
-
-    type: str
-    id: str | None = None
-
-
-# NOTE: `dict[str, Any]` MUST come BEFORE `SerializeAsAny[A2UIComponent]` so raw custom
-# component dicts (e.g. `{"type": "sparkline", "values": [1, 2]}`) keep arbitrary keys
-# instead of matching `A2UIComponent(extra="ignore")` and dropping them.
-ComponentLike = dict[str, Any] | SerializeAsAny[A2UIComponent]
-
-
-class Heading(A2UIComponent):
-    type: Literal["heading"] = "heading"
-    text: str
-
-
-class Text(A2UIComponent):
-    type: Literal["text"] = "text"
-    text: str
-
-
-class Markdown(A2UIComponent):
-    type: Literal["markdown"] = "markdown"
-    text: str
+    def to_renderer_message(self) -> dict[str, Any]:
+        """Serialize as a canonical A2UI v1.0 `renderer_to_agent` action envelope."""
+        msg = A2uiRendererActionMessage(
+            action=A2uiRendererAction(
+                name=self.name,
+                surface_id=self.surface_id,
+                source_component_id=self.source_component_id,
+                timestamp=self.timestamp,
+                context=dict(self.context),
+                user_message=self.user_message,
+            )
+        )
+        return msg.model_dump(mode="json", by_alias=True, exclude_none=True)
 
 
-class Callout(A2UIComponent):
-    type: Literal["callout"] = "callout"
-    text: str
-    level: CalloutLevel = "info"
+A2UIUserAction = ActionEvent
 
 
-class Progress(A2UIComponent):
-    type: Literal["progress"] = "progress"
-    label: str = ""
-    value: int | float = 0
-    total: int | float = 100
-    width: int | None = None
+# ── Official A2UI v1.0 Basic Catalog Authoring Namespace ─────────────────────
 
 
-class CheckItem(BaseModel):
-    label: str
-    done: bool = False
-    status: Literal["pending", "running", "done", "error"] | None = None
+class _UINamespaceMeta(type):
+    """Lazily resolve official A2UI v1.0 Basic Catalog builders from `a2ui.builder.v1_0`."""
 
-
-class Checklist(A2UIComponent):
-    type: Literal["checklist"] = "checklist"
-    items: list[CheckItem | str] = Field(default_factory=list)
-
-
-class KeyValue(A2UIComponent):
-    type: Literal["key_value"] = "key_value"
-    items: dict[str, Any] = Field(default_factory=dict)
-
-
-class Table(A2UIComponent):
-    type: Literal["table"] = "table"
-    columns: list[str] = Field(default_factory=list)
-    rows: list[list[Any] | dict[str, Any]] = Field(default_factory=list)
-
-
-class Button(A2UIComponent):
-    type: Literal["button"] = "button"
-    label: str
-    action_id: str = Field(serialization_alias="actionId", validation_alias="actionId")
-    payload: dict[str, Any] | None = None
-
-
-class ChoiceOption(BaseModel):
-    model_config = ConfigDict(populate_by_name=True)
-
-    label: str
-    value: str
-    payload: dict[str, Any] | None = None
-
-
-class Choice(A2UIComponent):
-    type: Literal["choice"] = "choice"
-    prompt: str | None = None
-    action_id: str | None = Field(
-        default=None, serialization_alias="actionId", validation_alias="actionId"
+    _EXPORTS: frozenset[str] = frozenset(
+        {
+            "Text",
+            "Image",
+            "Icon",
+            "IconNameSvgPath",
+            "Video",
+            "AudioPlayer",
+            "Row",
+            "Column",
+            "List",
+            "Card",
+            "Tabs",
+            "TabItem",
+            "Modal",
+            "Divider",
+            "Button",
+            "TextField",
+            "CheckBox",
+            "ChoicePicker",
+            "ChoicePickerOption",
+            "Slider",
+            "DateTimeInput",
+            "Action",
+            "ActionEvent",
+            "DataBinding",
+            "DynamicChildList",
+            "CheckRule",
+            "FunctionCall",
+            "AccessibilityAttributes",
+            "flatten_component_tree",
+            "Required",
+            "Regex",
+            "Length",
+            "Numeric",
+            "Email",
+            "FormatString",
+            "FormatNumber",
+            "FormatCurrency",
+            "FormatDate",
+            "Pluralize",
+            "OpenUrl",
+            "And",
+            "Or",
+            "Not",
+        }
     )
-    options: list[ChoiceOption | str] = Field(default_factory=list)
+
+    def __getattr__(cls, name: str) -> Any:
+        if name == "ComponentNode":
+            return ComponentBuilderNode
+        if name in cls._EXPORTS:
+            val = getattr(_a2ui_builder, name)
+            setattr(cls, name, val)
+            return val
+        raise AttributeError(f"type object 'ui' has no attribute {name!r}")
+
+    def __dir__(cls) -> list[str]:
+        return sorted(set(super().__dir__()) | cls._EXPORTS | {"ComponentNode"})
 
 
-class Card(A2UIComponent):
-    type: Literal["card"] = "card"
-    title: str | None = None
-    children: list[ComponentLike] = Field(default_factory=list)
+class ui(metaclass=_UINamespaceMeta):
+    """Official A2UI v1.0 Basic Catalog Pydantic builders (`from ara.core import ui`)."""
 
 
-class Column(A2UIComponent):
-    type: Literal["column"] = "column"
-    children: list[ComponentLike] = Field(default_factory=list)
+def flatten_root(root: _ComponentBuilderNode) -> list[dict[str, Any]]:
+    """Flatten a nested `a2ui.builder.v1_0` tree ensuring the root component has `id='root'`."""
+    pinned = root if root.id == "root" else root.model_copy(update={"id": "root"})
+    return _a2ui_builder.flatten_component_tree(pinned)
 
 
-class Row(A2UIComponent):
-    type: Literal["row"] = "row"
-    children: list[ComponentLike] = Field(default_factory=list)
+def _assert_canonical_value(val: Any, *, path: str) -> None:
+    """Reject non-canonical v0.9 bindings or snake_case aliases on raw dict payloads."""
+    if isinstance(val, list):
+        for idx, item in enumerate(val):
+            _assert_canonical_value(item, path=f"{path}[{idx}]")
+        return
+    if not isinstance(val, Mapping):
+        return
+
+    keys = set(val.keys())
+    # Reject v0.9 `{"path": "..."}` bindings (allow repeat template `{componentId, path}`).
+    if keys == {"path"}:
+        raise ValueError(
+            f"Non-canonical v0.9 binding at {path}: use {{'@path': ...}} in A2UI v1.0."
+        )
+    bad_v09 = keys & _LEGACY_V09_DIRECTIVE_KEYS
+    if bad_v09:
+        k = sorted(bad_v09)[0]
+        raise ValueError(
+            f"Non-canonical v0.9 directive {k!r} at {path}: use A2UI v1.0 '@path'/'@call' syntax."
+        )
+    bad_snake = keys & _NON_CANONICAL_COMPONENT_KEYS
+    if bad_snake:
+        k = sorted(bad_snake)[0]
+        raise ValueError(
+            f"Non-canonical key {k!r} at {path}: use A2UI v1.0 camelCase / '@'-prefixed wire keys."
+        )
+    for k, v in val.items():
+        if k == "context":
+            # User action context maps may contain arbitrary developer keys,
+            # though nested values must still use canonical `@path`/`@call`.
+            if isinstance(v, Mapping):
+                for ck, cv in v.items():
+                    _assert_canonical_value(cv, path=f"{path}.context.{ck}")
+            continue
+        _assert_canonical_value(v, path=f"{path}.{k}")
 
 
-_BUILTIN_COMPONENT_TYPES: tuple[type[A2UIComponent], ...] = (
-    Heading,
-    Text,
-    Markdown,
-    Callout,
-    Progress,
-    Checklist,
-    KeyValue,
-    Table,
-    Button,
-    Choice,
-    Card,
-    Column,
-    Row,
+def _assert_canonical_components(components: Sequence[Mapping[str, Any]]) -> None:
+    for idx, comp in enumerate(components):
+        cid = comp.get("id")
+        if not isinstance(cid, str) or not cid.strip():
+            raise ValueError(f"Component at index {idx} must have a non-empty string 'id'.")
+        if cid in _DANGEROUS_IDS:
+            raise ValueError(f"Disallowed component id {cid!r}.")
+        _assert_canonical_value(comp, path=f"components[{cid}]")
+
+
+def _resolve_pointer_for_budget(data_model: Mapping[str, Any], pointer: str, base_path: str = "") -> Any:
+    raw = pointer.strip()
+    if not raw or raw == "/":
+        return data_model
+    full = raw if raw.startswith("/") else f"{base_path.rstrip('/')}/{raw}"
+    cur: Any = data_model
+    for seg in full.lstrip("/").split("/"):
+        seg = seg.replace("~1", "/").replace("~0", "~")
+        if isinstance(cur, Mapping) and seg in cur:
+            cur = cur[seg]
+        elif isinstance(cur, list) and seg.isdigit():
+            i = int(seg)
+            if 0 <= i < len(cur):
+                cur = cur[i]
+            else:
+                return None
+        else:
+            return None
+    return cur
+
+
+def validate_surface_topology(
+    components: Sequence[Mapping[str, Any]],
+    data_model: Mapping[str, Any] | None = None,
+    *,
+    max_nodes: int = MAX_SURFACE_NODES,
+    max_depth: int = MAX_SURFACE_DEPTH,
+) -> None:
+    """Enforce acyclicity, max depth, and expanded-node budget across the rendered tree.
+
+    Blocks exponential DAG fan-out (e.g. a 15-component surface expanding to 10^10 nodes)
+    and cycles introduced via `updateComponents` before any event reaches clients.
+    """
+    by_id: dict[str, Mapping[str, Any]] = {}
+    for comp in components:
+        cid = comp.get("id")
+        if isinstance(cid, str) and cid:
+            by_id[cid] = comp
+
+    if "root" not in by_id:
+        return
+
+    dm = data_model or {}
+    expanded = 0
+
+    def _walk(cid: str, base_path: str, ancestors: frozenset[str], depth: int) -> None:
+        nonlocal expanded
+        if cid in ancestors:
+            raise ValueError(f"Component cycle detected at {cid!r}.")
+        if depth > max_depth:
+            raise ValueError(f"Surface exceeds maximum nesting depth ({max_depth}).")
+        comp = by_id.get(cid)
+        if comp is None:
+            return
+        expanded += 1
+        if expanded > max_nodes:
+            raise ValueError(f"Surface exceeds maximum expanded node budget ({max_nodes}).")
+
+        next_anc = ancestors | {cid}
+        child = comp.get("child")
+        if isinstance(child, str) and child:
+            _walk(child, base_path, next_anc, depth + 1)
+
+        children = comp.get("children")
+        if isinstance(children, list):
+            for ch in children:
+                if isinstance(ch, str) and ch:
+                    _walk(ch, base_path, next_anc, depth + 1)
+        elif isinstance(children, Mapping):
+            tpl_id = children.get("componentId")
+            tpl_path = children.get("path")
+            if isinstance(tpl_id, str) and isinstance(tpl_path, str):
+                coll = _resolve_pointer_for_budget(dm, tpl_path, base_path)
+                full_tpl_path = tpl_path if tpl_path.startswith("/") else f"{base_path.rstrip('/')}/{tpl_path}"
+                if isinstance(coll, list):
+                    for idx in range(len(coll)):
+                        _walk(tpl_id, f"{full_tpl_path.rstrip('/')}/{idx}", next_anc, depth + 1)
+                elif isinstance(coll, Mapping):
+                    for key in coll.keys():
+                        _walk(tpl_id, f"{full_tpl_path.rstrip('/')}/{key}", next_anc, depth + 1)
+
+        tabs = comp.get("tabs")
+        if isinstance(tabs, list):
+            for tab in tabs:
+                if isinstance(tab, Mapping) and isinstance(tab.get("child"), str):
+                    _walk(tab["child"], base_path, next_anc, depth + 1)
+
+        for slot in ("trigger", "content"):
+            slot_id = comp.get(slot)
+            if isinstance(slot_id, str) and slot_id:
+                _walk(slot_id, base_path, next_anc, depth + 1)
+
+    _walk("root", "", frozenset(), 0)
+
+
+def _normalize_components(
+    *,
+    root: _ComponentBuilderNode | None = None,
+    components: Sequence[dict[str, Any] | _ComponentBuilderNode] | None = None,
+) -> list[dict[str, Any]] | None:
+    if root is not None and components is not None:
+        raise ValueError("Pass either `root` or `components`, not both.")
+    if root is not None:
+        return flatten_root(root)
+    if components is None:
+        return None
+    out: list[dict[str, Any]] = []
+    for item in components:
+        if isinstance(item, ComponentBuilderNode):
+            out.extend(_a2ui_builder.flatten_component_tree(item))
+        elif isinstance(item, Mapping):
+            out.append(deepcopy(dict(item)))
+        else:
+            raise TypeError(
+                f"Expected A2UI v1.0 component dict or ComponentBuilderNode, got {type(item).__name__}"
+            )
+    _assert_canonical_components(out)
+    return out
+
+
+def scope_component_ids(
+    components: Sequence[Mapping[str, Any]],
+    *,
+    prefix: str,
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Prefix non-`root` component IDs for generation-scoped button provenance.
+
+    Returns `(rewritten_components, button_actions)` where `button_actions` maps
+    each rendered `Button`'s scoped `id` -> `action.event.name`.
+    """
+    id_map: dict[str, str] = {}
+    for comp in components:
+        cid = comp.get("id")
+        if isinstance(cid, str) and cid:
+            id_map[cid] = "root" if cid == "root" else f"{prefix}{cid}"
+
+    def _map_id(val: Any) -> Any:
+        if isinstance(val, str) and val in id_map:
+            return id_map[val]
+        return val
+
+    rewritten: list[dict[str, Any]] = []
+    button_actions: dict[str, str] = {}
+    for comp in components:
+        copied = deepcopy(dict(comp))
+        new_id = _map_id(copied.get("id"))
+        copied["id"] = new_id
+        if isinstance(copied.get("child"), str):
+            copied["child"] = _map_id(copied["child"])
+        children = copied.get("children")
+        if isinstance(children, list):
+            copied["children"] = [_map_id(c) for c in children]
+        elif isinstance(children, dict) and isinstance(children.get("componentId"), str):
+            children["componentId"] = _map_id(children["componentId"])
+        if isinstance(copied.get("tabs"), list):
+            for tab in copied["tabs"]:
+                if isinstance(tab, dict) and isinstance(tab.get("child"), str):
+                    tab["child"] = _map_id(tab["child"])
+        for slot in ("trigger", "content"):
+            if isinstance(copied.get(slot), str):
+                copied[slot] = _map_id(copied[slot])
+
+        if copied.get("component") == "Button":
+            act = copied.get("action")
+            if isinstance(act, Mapping):
+                ev = act.get("event")
+                if isinstance(ev, Mapping) and isinstance(ev.get("name"), str):
+                    button_actions[str(new_id)] = ev["name"]
+
+        rewritten.append(copied)
+
+    return rewritten, button_actions
+
+
+def extract_button_actions(components: Sequence[Mapping[str, Any]]) -> dict[str, str]:
+    """Return `{component_id: action_event_name}` for all `Button`s in `components`."""
+    out: dict[str, str] = {}
+    for comp in components:
+        if comp.get("component") == "Button" and isinstance(comp.get("id"), str):
+            act = comp.get("action")
+            if isinstance(act, Mapping):
+                ev = act.get("event")
+                if isinstance(ev, Mapping) and isinstance(ev.get("name"), str):
+                    out[comp["id"]] = ev["name"]
+    return out
+
+
+def validate_a2ui_messages(
+    messages: Sequence[dict[str, Any]],
+    *,
+    surface_catalog_ids: Mapping[str, str] | None = None,
+) -> None:
+    """Validate one or more A2UI v1.0 messages against the official Basic Catalog."""
+    validate_payload(
+        [get_basic_catalog()],
+        list(messages),
+        surface_catalog_ids=surface_catalog_ids,
+    )
+
+
+def build_create_surface(
+    surface_id: str,
+    *,
+    root: _ComponentBuilderNode | None = None,
+    components: Sequence[dict[str, Any] | _ComponentBuilderNode] | None = None,
+    data_model: dict[str, Any] | None = None,
+    send_data_model: bool = False,
+    catalog_id: str = BASIC_CATALOG_ID,
+    validate: bool = True,
+) -> dict[str, Any]:
+    """Construct and validate a canonical A2UI v1.0 `createSurface` message."""
+    flat = _normalize_components(root=root, components=components)
+    safe_dm = to_jsonable_python(data_model) if data_model is not None else None
+    msg = CreateSurfaceMessage(
+        create_surface=CreateSurface(
+            surface_id=surface_id,
+            catalog_id=catalog_id,
+            components=flat,
+            data_model=safe_dm,
+            send_data_model=True if send_data_model else None,
+        )
+    )
+    dumped = msg.model_dump(mode="json", by_alias=True, exclude_none=True)
+    if validate:
+        validate_a2ui_messages([dumped])
+        if flat is not None:
+            validate_surface_topology(flat, safe_dm if isinstance(safe_dm, Mapping) else None)
+    return dumped
+
+
+def build_update_components(
+    surface_id: str,
+    *,
+    root: _ComponentBuilderNode | None = None,
+    components: Sequence[dict[str, Any] | _ComponentBuilderNode] | None = None,
+    catalog_id: str = BASIC_CATALOG_ID,
+    validate: bool = True,
+) -> dict[str, Any]:
+    """Construct and validate a canonical A2UI v1.0 `updateComponents` message."""
+    flat = _normalize_components(root=root, components=components)
+    if not flat:
+        raise ValueError("updateComponents requires at least one component.")
+    msg = UpdateComponentsMessage(
+        update_components=UpdateComponents(
+            surface_id=surface_id,
+            components=flat,
+        )
+    )
+    dumped = msg.model_dump(mode="json", by_alias=True, exclude_none=True)
+    if validate:
+        validate_a2ui_messages([dumped], surface_catalog_ids={surface_id: catalog_id})
+    return dumped
+
+
+def build_update_data_model(
+    surface_id: str,
+    *,
+    value: Any,
+    path: str | None = None,
+    catalog_id: str = BASIC_CATALOG_ID,
+    validate: bool = True,
+) -> dict[str, Any]:
+    """Construct and validate a canonical A2UI v1.0 `updateDataModel` message.
+
+    `value` is required (nullable). Passing `value=None` explicitly serializes
+    `"value": null` to delete the key at `path`.
+    """
+    json_val = to_jsonable_python(value)
+    msg = UpdateDataModelMessage(
+        update_data_model=UpdateDataModel(
+            surface_id=surface_id,
+            path=path,
+            value=json_val,
+        )
+    )
+    dumped = msg.model_dump(mode="json", by_alias=True, exclude_unset=True)
+    dumped["version"] = A2UI_PROTOCOL_VERSION
+    inner = dumped["updateDataModel"]
+    if path is None:
+        inner.pop("path", None)
+    inner["value"] = json_val
+    if validate:
+        validate_a2ui_messages([dumped], surface_catalog_ids={surface_id: catalog_id})
+    return dumped
+
+
+def build_delete_surface(
+    surface_id: str,
+    *,
+    catalog_id: str = BASIC_CATALOG_ID,
+    validate: bool = True,
+) -> dict[str, Any]:
+    """Construct and validate a canonical A2UI v1.0 `deleteSurface` message."""
+    msg = DeleteSurfaceMessage(delete_surface=DeleteSurface(surface_id=surface_id))
+    dumped = msg.model_dump(mode="json", by_alias=True, exclude_none=True)
+    if validate:
+        validate_a2ui_messages([dumped], surface_catalog_ids={surface_id: catalog_id})
+    return dumped
+
+
+# ── Per-Thread Canonical Surface State Store ─────────────────────────────────
+
+
+@dataclass
+class _LiveSurface:
+    surface_id: str
+    catalog_id: str
+    components: dict[str, dict[str, Any]]
+    data_model: dict[str, Any]
+    send_data_model: bool = False
+
+    def to_create_op(self) -> dict[str, Any]:
+        return build_create_surface(
+            self.surface_id,
+            components=list(self.components.values()),
+            data_model=deepcopy(self.data_model) if self.data_model else None,
+            send_data_model=self.send_data_model,
+            catalog_id=self.catalog_id,
+            validate=False,
+        )
+
+
+class ThreadSurfaceStore:
+    """Maintains validated, self-contained A2UI v1.0 surface state for one thread.
+
+    Every mutation validates against the official `a2ui-core` `BasicCatalog` and
+    `MessageProcessor` plus expanded-node/cycle budgets, and produces a
+    self-contained `replace=True` AG-UI `a2ui-surface` operation batch so any
+    conforming AG-UI client or reconnecting session restores the exact surface.
+    """
+
+    def __init__(self) -> None:
+        self._surfaces: dict[str, _LiveSurface] = {}
+
+    @classmethod
+    def from_history(cls, messages: Sequence[Any]) -> ThreadSurfaceStore:
+        """Restore the latest model-authored snapshots in a single pass over history."""
+        from pydantic_ai.messages import ModelRequest, ToolReturnPart
+
+        snapshots = {}
+        for msg in messages:
+            if not isinstance(msg, ModelRequest):
+                continue
+            for part in msg.parts:
+                if not isinstance(part, ToolReturnPart):
+                    continue
+                if not isinstance(part.metadata, dict):
+                    continue
+                payload = part.metadata.get("ara_a2ui_snapshot")
+                if isinstance(payload, dict):
+                    for key in ("createSurface", "deleteSurface"):
+                        body = payload.get(key)
+                        if isinstance(body, dict):
+                            sid = body.get("surfaceId")
+                            if isinstance(sid, str) and sid.strip() and ":" not in sid:
+                                if key == "deleteSurface":
+                                    snapshots.pop(sid, None)
+                                else:
+                                    snapshots[sid] = body
+
+        return cls.from_checkpoint([{"createSurface": body} for body in snapshots.values()])
+
+    @classmethod
+    def from_checkpoint(cls, operations: Sequence[dict[str, Any]]) -> ThreadSurfaceStore:
+        store = cls()
+        for op in operations:
+            body = op.get("createSurface")
+            if not isinstance(body, dict):
+                continue
+            sid = body.get("surfaceId")
+            if not isinstance(sid, str) or not sid.strip() or ":" in sid:
+                continue
+            try:
+                store.create(
+                    sid, components=body.get("components"), data_model=body.get("dataModel"),
+                    send_data_model=body.get("sendDataModel", False),
+                    catalog_id=body.get("catalogId", BASIC_CATALOG_ID),
+                )
+            except (A2uiError, ValidationError, ValueError, TypeError):
+                continue
+        return store
+
+    def model_checkpoint(self) -> list[dict[str, Any]]:
+        return [surface.to_create_op() for sid, surface in self._surfaces.items() if ":" not in sid]
+
+    def has(self, surface_id: str) -> bool:
+        return surface_id in self._surfaces
+
+    def get_button_actions(self, surface_id: str) -> dict[str, str]:
+        surf = self._surfaces.get(surface_id)
+        if surf is None:
+            return {}
+        return extract_button_actions(list(surf.components.values()))
+
+    def create(
+        self,
+        surface_id: str,
+        *,
+        root: _ComponentBuilderNode | None = None,
+        components: Sequence[dict[str, Any] | _ComponentBuilderNode] | None = None,
+        data_model: dict[str, Any] | None = None,
+        send_data_model: bool = False,
+        catalog_id: str = BASIC_CATALOG_ID,
+    ) -> list[dict[str, Any]]:
+        op = build_create_surface(
+            surface_id,
+            root=root,
+            components=components,
+            data_model=data_model,
+            send_data_model=send_data_model,
+            catalog_id=catalog_id,
+            validate=True,
+        )
+        cs = op["createSurface"]
+        comp_map = {str(c["id"]): deepcopy(c) for c in cs.get("components", [])}
+        dm = deepcopy(cs.get("dataModel") or {})
+        self._surfaces[surface_id] = _LiveSurface(
+            surface_id=surface_id,
+            catalog_id=catalog_id,
+            components=comp_map,
+            data_model=dm,
+            send_data_model=send_data_model,
+        )
+        return [op]
+
+    def update_components(
+        self,
+        surface_id: str,
+        *,
+        root: _ComponentBuilderNode | None = None,
+        components: Sequence[dict[str, Any] | _ComponentBuilderNode] | None = None,
+    ) -> list[dict[str, Any]]:
+        live = self._surfaces.get(surface_id)
+        if live is None:
+            raise ValueError(f"Surface {surface_id!r} does not exist; create it first.")
+        op = build_update_components(
+            surface_id,
+            root=root,
+            components=components,
+            catalog_id=live.catalog_id,
+            validate=True,
+        )
+        merged = dict(live.components)
+        for comp in op["updateComponents"]["components"]:
+            merged[str(comp["id"])] = deepcopy(comp)
+        merged_list = list(merged.values())
+        # Validate merged full tree for integrity, cycles, and expanded-node budget.
+        full_op = build_create_surface(
+            surface_id,
+            components=merged_list,
+            data_model=live.data_model if live.data_model else None,
+            send_data_model=live.send_data_model,
+            catalog_id=live.catalog_id,
+            validate=True,
+        )
+        live.components = merged
+        return [full_op]
+
+    def update_data_model(
+        self,
+        surface_id: str,
+        *,
+        value: Any,
+        path: str | None = None,
+    ) -> list[dict[str, Any]]:
+        live = self._surfaces.get(surface_id)
+        if live is None:
+            raise ValueError(f"Surface {surface_id!r} does not exist; create it first.")
+        upd_op = build_update_data_model(
+            surface_id,
+            path=path,
+            value=value,
+            catalog_id=live.catalog_id,
+            validate=True,
+        )
+        # Apply via official a2ui-core MessageProcessor so JSON Pointer & null-delete
+        # semantics match the Google reference implementation identically.
+        proc = MessageProcessor(catalogs=[get_basic_catalog()])
+        try:
+            proc.process_messages([live.to_create_op(), upd_op])
+            surf_model = proc.model.get_surface(surface_id)
+            next_dm = deepcopy(surf_model.data_model.get("/")) if surf_model is not None else {}
+            if not isinstance(next_dm, dict):
+                next_dm = {}
+        finally:
+            proc.dispose()
+
+        validate_surface_topology(list(live.components.values()), next_dm)
+        live.data_model = next_dm
+        return [live.to_create_op()]
+
+    def delete(self, surface_id: str, *, require_exists: bool = False) -> list[dict[str, Any]]:
+        if require_exists and surface_id not in self._surfaces:
+            raise ValueError(f"Surface {surface_id!r} does not exist.")
+        live = self._surfaces.pop(surface_id, None)
+        catalog_id = live.catalog_id if live is not None else BASIC_CATALOG_ID
+        return [build_delete_surface(surface_id, catalog_id=catalog_id, validate=True)]
+
+    def snapshot_activity_messages(self) -> list[Any]:
+        """Return canonical AG-UI `ActivityMessage`s for every live surface in this thread."""
+        from ag_ui.core import ActivityMessage
+
+        return [
+            ActivityMessage(
+                id=surf.surface_id,
+                role="activity",
+                activity_type=A2UI_ACTIVITY_TYPE,
+                content={A2UI_OPERATIONS_KEY: [surf.to_create_op()]},
+            )
+            for surf in self._surfaces.values()
+        ]
+
+
+_ACTIVE_SURFACE_STORE_VAR: contextvars.ContextVar[ThreadSurfaceStore | None] = (
+    contextvars.ContextVar("ara_active_surface_store", default=None)
 )
 
 
-def dump_component(comp: ComponentLike) -> dict[str, Any]:
-    """Serialize one typed `A2UIComponent` or raw custom `dict` to wire JSON format."""
-    if isinstance(comp, A2UIComponent):
-        return comp.model_dump(mode="json", by_alias=True, exclude_none=True)
-    if isinstance(comp, dict):
-        return dict(comp)
-    raise TypeError(f"Expected A2UIComponent or dict, got {type(comp).__name__}")
+def bind_active_surface_store(
+    store: ThreadSurfaceStore | None,
+) -> contextvars.Token[ThreadSurfaceStore | None]:
+    return _ACTIVE_SURFACE_STORE_VAR.set(store)
 
 
-def dump_components(components: Sequence[ComponentLike] | None) -> list[dict[str, Any]]:
-    """Serialize a sequence of typed components or raw dicts to wire JSON dicts."""
-    if not components:
-        return []
-    return [dump_component(c) for c in components]
+def reset_active_surface_store(token: contextvars.Token[ThreadSurfaceStore | None]) -> None:
+    _ACTIVE_SURFACE_STORE_VAR.reset(token)
+
+
+@contextmanager
+def active_surface_store(store: ThreadSurfaceStore | None) -> Iterator[None]:
+    tok = _ACTIVE_SURFACE_STORE_VAR.set(store)
+    try:
+        yield
+    finally:
+        _ACTIVE_SURFACE_STORE_VAR.reset(tok)
+
+
+def extract_surface_summary(operations: Sequence[Mapping[str, Any]]) -> str | None:
+    """Return a concise human-readable label for a batch of A2UI v1.0 operations."""
+    for op in operations:
+        if not isinstance(op, Mapping):
+            continue
+        for key in ("createSurface", "updateComponents"):
+            body = op.get(key)
+            if isinstance(body, Mapping):
+                comps = body.get("components")
+                if isinstance(comps, list):
+                    for comp in comps:
+                        if isinstance(comp, Mapping) and comp.get("component") == "Text":
+                            txt = comp.get("text")
+                            if isinstance(txt, str) and txt.strip():
+                                first_line = txt.strip().splitlines()[0].lstrip("# ").strip()
+                                if first_line:
+                                    return first_line[:80]
+                sid = body.get("surfaceId")
+                if isinstance(sid, str) and sid:
+                    return sid
+        body = op.get("deleteSurface")
+        if isinstance(body, Mapping) and isinstance(body.get("surfaceId"), str):
+            return f"Deleted surface {body['surfaceId']}"
+    return None
 
 
 def _build_a2ui_instructions() -> str:
-    """Auto-generate concise model instructions from the typed component models."""
-    specs: list[str] = []
-    for cls in _BUILTIN_COMPONENT_TYPES:
-        type_field = cls.model_fields["type"]
-        kind = str(type_field.default)
-        fields: list[str] = []
-        for fname, finfo in cls.model_fields.items():
-            if fname == "type":
-                continue
-            wire_name = finfo.serialization_alias or fname
-            req = "" if finfo.is_required() else "?"
-            fields.append(f"{wire_name}{req}")
-        specs.append(f"`{kind}`({', '.join(fields)})")
+    """Generate concise, spec-accurate A2UI v1.0 Basic Catalog model instructions."""
     return (
-        "You have `render_surface` and `patch_surface` tools to display compact, live "
-        "interactive UI cards directly in the user's interface (A2UI). Use them when a "
-        "structured view is clearer than prose (status tables, live checklists, progress "
-        "bars, or explicit next-step buttons). `surface_id` must NOT contain `:` "
-        "(reserved for extension surfaces). Available components: "
-        + ", ".join(specs)
-        + "."
+        "You have official Google A2UI v1.0 tools (`a2ui_create_surface`, "
+        "`a2ui_update_components`, `a2ui_update_data_model`, `a2ui_delete_surface`) "
+        f"using the Basic Catalog (`{BASIC_CATALOG_ID}`). "
+        "Use them when a structured interactive surface is clearer than prose (status cards, "
+        "forms, checklists, tabs, or next-step action buttons).\n"
+        "A2UI v1.0 rules:\n"
+        "- `surface_id` must NOT contain `:` (reserved for core extensions).\n"
+        "- `components` is a FLAT adjacency list of objects, each with unique string `id` and "
+        "`component` (PascalCase Basic Catalog name). One component MUST have `id: \"root\"`.\n"
+        "- Parent containers reference children by string ID (`child: \"id\"`, `children: [\"id1\", ...]`, "
+        "or dynamic template `children: {\"componentId\": \"tpl\", \"path\": \"/items\"}`).\n"
+        "- Dynamic data bindings use `{\"@path\": \"/pointer\"}` (or relative path inside templates); "
+        "functions use `{\"@call\": \"formatString\", \"args\": {\"value\": \"...\"}}`; "
+        "validation checks use `@checks: [{\"condition\": ..., \"message\": \"...\"}]`.\n"
+        "- Buttons require `child` (ID of a `Text`/`Row` label) and `action: {\"event\": {\"name\": \"...\", "
+        "\"context\": {...}, \"userMessage\": \"...\"}}` (or `{\"functionCall\": {\"@call\": \"openUrl\", ...}}`).\n"
+        "- `a2ui_update_data_model` requires explicit `value` (`null` deletes `path`).\n"
+        "- Available Basic Catalog v1.0 components: "
+        "`Text`(text, variant?: 'body'|'caption'), `Image`(url, description?, fit?, variant?), "
+        "`Icon`(name), `Video`(url, posterUrl?), `AudioPlayer`(url, description?), "
+        "`Row`(children, justify?, align?), `Column`(children, justify?, align?), "
+        "`List`(children, direction?, align?), `Card`(child), "
+        "`Tabs`(tabs: [{title, child}]), `Modal`(trigger, content), `Divider`(axis?), "
+        "`Button`(child, action, variant?: 'default'|'primary'|'borderless', @checks?), "
+        "`TextField`(label, value, placeholder?, variant?: 'shortText'|'longText'|'number'|'obscured', @checks?), "
+        "`CheckBox`(label, value, @checks?), `ChoicePicker`(options: [{label, value}], value, label?, variant?: "
+        "'mutuallyExclusive'|'multipleSelection', displayStyle?: 'checkbox'|'chips', filterable?, @checks?), "
+        "`Slider`(value, max, min?, steps?, label?, @checks?), `DateTimeInput`(value, label?, enableDate?, enableTime?, @checks?).\n"
+        "- Standard functions (`@call`): `required`, `regex`, `length`, `numeric`, `email`, "
+        "`formatString`, `formatNumber`, `formatCurrency`, `formatDate`, `pluralize`, `openUrl`, "
+        "`and`, `or`, `not`. `Text.text` supports Markdown (headings, tables, lists, bold, code)."
     )
 
 
 _A2UI_INSTRUCTIONS = _build_a2ui_instructions()
 
 
-class ui:
-    """Namespace of typed A2UI authoring models for `ara-core` extensions (`from ara.core import ui`)."""
-
-    ActionEvent = ActionEvent
-    Component = A2UIComponent
-    Heading = Heading
-    Text = Text
-    Markdown = Markdown
-    Callout = Callout
-    Progress = Progress
-    CheckItem = CheckItem
-    Checklist = Checklist
-    KeyValue = KeyValue
-    Table = Table
-    Button = Button
-    ChoiceOption = ChoiceOption
-    Choice = Choice
-    Card = Card
-    Column = Column
-    Row = Row
-
-
 # ── AG-UI Capability Events & Model Capability ───────────────────────────────
 
 
 @dataclass(kw_only=True)
-class A2UISnapshotEvent(CapabilityEvent, namespace="ara_a2ui"):
-    """Emit or replace a declarative A2UI surface on the active AG-UI stream."""
+class A2UIOperationsEvent(CapabilityEvent, namespace="ara_a2ui"):
+    """Emit self-contained canonical A2UI v1.0 operations on the active AG-UI stream."""
 
     surface_id: str
-    content: dict[str, Any] = field(default_factory=dict)
+    operations: list[dict[str, Any]] = field(default_factory=list)
     replace: bool = True
 
     def to_agui_event(self) -> Any:
@@ -259,26 +905,9 @@ class A2UISnapshotEvent(CapabilityEvent, namespace="ara_a2ui"):
 
         return ActivitySnapshotEvent(
             message_id=self.surface_id,
-            activity_type="a2ui",
-            content=self.content,
+            activity_type=A2UI_ACTIVITY_TYPE,
+            content={A2UI_OPERATIONS_KEY: list(self.operations)},
             replace=self.replace,
-        )
-
-
-@dataclass(kw_only=True)
-class A2UIDeltaEvent(CapabilityEvent, namespace="ara_a2ui"):
-    """Apply an RFC 6902 JSON Patch list to an existing A2UI surface in place."""
-
-    surface_id: str
-    patch: list[dict[str, Any]] = field(default_factory=list)
-
-    def to_agui_event(self) -> Any:
-        from ag_ui.core import ActivityDeltaEvent
-
-        return ActivityDeltaEvent(
-            message_id=self.surface_id,
-            activity_type="a2ui",
-            patch=self.patch,  # type: ignore[arg-type]
         )
 
 
@@ -299,35 +928,87 @@ class StatusChipsEvent(CapabilityEvent, namespace="ara_a2ui"):
         )
 
 
-async def emit_surface(
+async def emit_create_surface(
     ctx: RunContext[Any],
     surface_id: str,
     *,
-    title: str | None = None,
-    components: Sequence[ComponentLike] | None = None,
-    data: dict[str, Any] | None = None,
-    replace: bool = True,
-) -> A2UISnapshotEvent:
-    """Emit a declarative A2UI surface from inside any Pydantic AI tool."""
-    content: dict[str, Any] = {}
-    if title is not None:
-        content["title"] = title
-    if components is not None:
-        content["components"] = dump_components(components)
-    if data is not None:
-        content["data"] = data
-    event = A2UISnapshotEvent(surface_id=surface_id, content=content, replace=replace)
+    root: _ComponentBuilderNode | None = None,
+    components: Sequence[dict[str, Any] | _ComponentBuilderNode] | None = None,
+    data_model: dict[str, Any] | None = None,
+    send_data_model: bool = False,
+) -> A2UIOperationsEvent:
+    """Validate and emit a self-contained A2UI v1.0 `createSurface` operation."""
+    store = _ACTIVE_SURFACE_STORE_VAR.get()
+    if store is not None:
+        ops = store.create(
+            surface_id,
+            root=root,
+            components=components,
+            data_model=data_model,
+            send_data_model=send_data_model,
+        )
+    else:
+        ops = [
+            build_create_surface(
+                surface_id,
+                root=root,
+                components=components,
+                data_model=data_model,
+                send_data_model=send_data_model,
+            )
+        ]
+    event = A2UIOperationsEvent(surface_id=surface_id, operations=ops, replace=True)
     await ctx.emit(event)
     return event
 
 
-async def patch_surface(
+async def emit_update_components(
     ctx: RunContext[Any],
     surface_id: str,
-    patch: list[dict[str, Any]],
-) -> A2UIDeltaEvent:
-    """Patch an existing A2UI surface in place using RFC 6902 JSON Patch ops."""
-    event = A2UIDeltaEvent(surface_id=surface_id, patch=patch)
+    *,
+    root: _ComponentBuilderNode | None = None,
+    components: Sequence[dict[str, Any] | _ComponentBuilderNode] | None = None,
+) -> A2UIOperationsEvent:
+    """Validate and emit updated A2UI v1.0 surface state (compacted self-contained snapshot)."""
+    store = _ACTIVE_SURFACE_STORE_VAR.get()
+    if store is not None:
+        ops = store.update_components(surface_id, root=root, components=components)
+    else:
+        ops = [build_update_components(surface_id, root=root, components=components)]
+    event = A2UIOperationsEvent(surface_id=surface_id, operations=ops, replace=True)
+    await ctx.emit(event)
+    return event
+
+
+async def emit_update_data_model(
+    ctx: RunContext[Any],
+    surface_id: str,
+    *,
+    value: Any,
+    path: str | None = None,
+) -> A2UIOperationsEvent:
+    """Validate and emit updated A2UI v1.0 data model (compacted self-contained snapshot)."""
+    store = _ACTIVE_SURFACE_STORE_VAR.get()
+    if store is not None:
+        ops = store.update_data_model(surface_id, path=path, value=value)
+    else:
+        ops = [build_update_data_model(surface_id, path=path, value=value)]
+    event = A2UIOperationsEvent(surface_id=surface_id, operations=ops, replace=True)
+    await ctx.emit(event)
+    return event
+
+
+async def emit_delete_surface(
+    ctx: RunContext[Any],
+    surface_id: str,
+) -> A2UIOperationsEvent:
+    """Validate and emit an A2UI v1.0 `deleteSurface` operation."""
+    store = _ACTIVE_SURFACE_STORE_VAR.get()
+    if store is not None:
+        ops = store.delete(surface_id, require_exists=True)
+    else:
+        ops = [build_delete_surface(surface_id)]
+    event = A2UIOperationsEvent(surface_id=surface_id, operations=ops, replace=True)
     await ctx.emit(event)
     return event
 
@@ -352,9 +1033,13 @@ def _validate_model_surface_id(surface_id: str) -> None:
         )
 
 
+def _format_validation_error(exc: Exception) -> str:
+    return f"Invalid A2UI v1.0 payload ({type(exc).__name__}): {exc}"
+
+
 @dataclass
 class A2UICapability(AbstractCapability[Any]):
-    """Pydantic AI capability exposing `render_surface` and `patch_surface` tools."""
+    """Pydantic AI capability exposing official A2UI v1.0 surface lifecycle tools."""
 
     id: str = "ara_a2ui"
     include_instructions: bool = True
@@ -364,39 +1049,79 @@ class A2UICapability(AbstractCapability[Any]):
         toolset: FunctionToolset[Any] = FunctionToolset(id=self.id)
 
         @toolset.tool
-        async def render_surface(
+        async def a2ui_create_surface(
             ctx: RunContext[Any],
             surface_id: str,
-            title: str | None = None,
-            components: list[dict[str, Any]] | None = None,
-            data: dict[str, Any] | None = None,
-            replace: bool = True,
-        ) -> str:
-            """Render or replace a live interactive A2UI surface in the user's interface."""
+            components: list[dict[str, Any]],
+            data_model: dict[str, Any] | None = None,
+        ) -> ToolReturn:
+            """Create (or replace) a live A2UI v1.0 surface using Basic Catalog components."""
             _validate_model_surface_id(surface_id)
-            await emit_surface(
-                ctx,
-                surface_id,
-                title=title,
-                components=components or [],
-                data=data,
-                replace=replace,
+            try:
+                event = await emit_create_surface(
+                    ctx,
+                    surface_id,
+                    components=components,
+                    data_model=data_model,
+                )
+            except (A2uiError, ValidationError, ValueError, TypeError) as exc:
+                raise ModelRetry(_format_validation_error(exc)) from exc
+            return ToolReturn(
+                f"Created A2UI v1.0 surface {surface_id!r} ({len(components)} components).",
+                metadata={"ara_a2ui_snapshot": event.operations[0]},
             )
-            return f"Rendered A2UI surface {surface_id!r}."
 
         @toolset.tool
-        async def patch_surface_tool(
+        async def a2ui_update_components(
             ctx: RunContext[Any],
             surface_id: str,
-            patch: list[dict[str, Any]],
-        ) -> str:
-            """Update an existing A2UI surface in place via RFC 6902 JSON Patch operations."""
+            components: list[dict[str, Any]],
+        ) -> ToolReturn:
+            """Upsert components in an existing A2UI v1.0 surface by component `id`."""
             _validate_model_surface_id(surface_id)
-            await patch_surface(ctx, surface_id, patch)
-            return f"Patched A2UI surface {surface_id!r} ({len(patch)} ops)."
+            try:
+                event = await emit_update_components(ctx, surface_id, components=components)
+            except (A2uiError, ValidationError, ValueError, TypeError) as exc:
+                raise ModelRetry(_format_validation_error(exc)) from exc
+            return ToolReturn(
+                f"Updated {len(components)} component(s) on A2UI v1.0 surface {surface_id!r}.",
+                metadata={"ara_a2ui_snapshot": event.operations[0]},
+            )
 
-        toolset.tools["patch_surface"] = toolset.tools.pop("patch_surface_tool")
-        toolset.tools["patch_surface"].name = "patch_surface"
+        @toolset.tool
+        async def a2ui_update_data_model(
+            ctx: RunContext[Any],
+            surface_id: str,
+            value: Any,
+            path: str = "/",
+        ) -> ToolReturn:
+            """Update (or explicitly delete with `value=null`) a JSON Pointer path in an A2UI v1.0 surface."""
+            _validate_model_surface_id(surface_id)
+            try:
+                event = await emit_update_data_model(ctx, surface_id, path=path, value=value)
+            except (A2uiError, ValidationError, ValueError, TypeError) as exc:
+                raise ModelRetry(_format_validation_error(exc)) from exc
+            return ToolReturn(
+                f"Updated dataModel path {path!r} on A2UI v1.0 surface {surface_id!r}.",
+                metadata={"ara_a2ui_snapshot": event.operations[0]},
+            )
+
+        @toolset.tool
+        async def a2ui_delete_surface(
+            ctx: RunContext[Any],
+            surface_id: str,
+        ) -> ToolReturn:
+            """Delete an existing A2UI v1.0 surface from the user's interface."""
+            _validate_model_surface_id(surface_id)
+            try:
+                event = await emit_delete_surface(ctx, surface_id)
+            except (A2uiError, ValidationError, ValueError, TypeError) as exc:
+                raise ModelRetry(_format_validation_error(exc)) from exc
+            return ToolReturn(
+                f"Deleted A2UI v1.0 surface {surface_id!r}.",
+                metadata={"ara_a2ui_snapshot": event.operations[0]},
+            )
+
         self._toolset = toolset
 
     def get_instructions(self) -> str | None:
@@ -413,33 +1138,44 @@ _OUTER_CALL_ORDINAL_VAR: ContextVar[list[int] | None] = ContextVar("ara_outer_ca
 
 
 def _build_canvas_instructions() -> str:
-    specs: list[str] = []
-    for cls in _BUILTIN_COMPONENT_TYPES:
-        type_field = cls.model_fields["type"]
-        kind = str(type_field.default)
-        fields: list[str] = []
-        for fname, finfo in cls.model_fields.items():
-            if fname == "type":
-                continue
-            wire_name = finfo.serialization_alias or fname
-            req = "" if finfo.is_required() else "?"
-            fields.append(f"{wire_name}{req}")
-        specs.append(f"`{kind}`({', '.join(fields)})")
     return (
-        "You have Dynamic Canvas & A2UI tools (`render_surface`, `update_surface`, "
-        "`promote_surface`, `arrange_canvas`, `remove_surface`, `read_canvas`) to show "
-        "interactive UI in two places:\n"
+        "You have Dynamic Canvas & Official Google A2UI v1.0 tools (`render_surface`, `update_surface`, "
+        "`promote_surface`, `arrange_canvas`, `remove_surface`, `read_canvas`) using the Basic Catalog "
+        f"(`{BASIC_CATALOG_ID}`) to show interactive UI in two places:\n"
         "- `target=\"inline\"`: throwaway cards anchored in the chat log. Once rendered, "
         "inline cards are **frozen** (cannot be updated in place; you may only promote them "
         "to Canvas or remove them).\n"
         "- `target=\"canvas\"`: live workspace tiles beside chat that stay visible as chat "
         "scrolls, can be updated in place via `update_surface`, and arranged via `arrange_canvas` "
         "(sizes: `compact`, `normal`, `wide`). Moving from Canvas back to chat is not allowed.\n"
-        "Give components stable `id` values (or use the auto-assigned `c1`, `c2`, ... ids returned "
-        "by `render_surface`) so `update_surface` can update them cleanly. `surface_id` must NOT "
-        "contain `:` (reserved for read-only extension tiles). Available components: "
-        + ", ".join(specs)
-        + "."
+        "A2UI v1.0 Basic Catalog rules:\n"
+        "- `surface_id` must NOT contain `:` (reserved for read-only core extension tiles).\n"
+        "- `components` is a FLAT adjacency list of objects, each with unique string `id` and "
+        "`component` (PascalCase Basic Catalog name). One component MUST have `id: \"root\"`.\n"
+        "- Parent containers reference children by string ID (`child: \"id\"`, `children: [\"id1\", ...]`, "
+        "or dynamic template `children: {\"componentId\": \"tpl\", \"path\": \"/items\"}`).\n"
+        "- Dynamic data bindings use `{\"@path\": \"/pointer\"}` (or relative path inside templates); "
+        "functions use `{\"@call\": \"formatString\", \"args\": {\"value\": \"...\"}}`; "
+        "validation checks use `@checks: [{\"condition\": ..., \"message\": \"...\"}]`.\n"
+        "- Buttons require `child` (ID of a `Text`/`Row` label) and `action: {\"event\": {\"name\": \"...\", "
+        "\"context\": {...}, \"userMessage\": \"...\"}}` (or `{\"functionCall\": {\"@call\": \"openUrl\", ...}}`).\n"
+        "- In `update_surface`, pass `components` to upsert components by `id`, `remove_component_ids` to delete "
+        "non-root components, `data_model` to replace the dataModel, or `data_model_path` + `data_model_value` "
+        "(`null` deletes the path).\n"
+        "- Available Basic Catalog v1.0 components: "
+        "`Text`(text, variant?: 'body'|'caption'), `Image`(url, description?, fit?, variant?), "
+        "`Icon`(name), `Video`(url, posterUrl?), `AudioPlayer`(url, description?), "
+        "`Row`(children, justify?, align?), `Column`(children, justify?, align?), "
+        "`List`(children, direction?, align?), `Card`(child), "
+        "`Tabs`(tabs: [{title, child}]), `Modal`(trigger, content), `Divider`(axis?), "
+        "`Button`(child, action, variant?: 'default'|'primary'|'borderless', @checks?), "
+        "`TextField`(label, value, placeholder?, variant?: 'shortText'|'longText'|'number'|'obscured', @checks?), "
+        "`CheckBox`(label, value, @checks?), `ChoicePicker`(options: [{label, value}], value, label?, variant?: "
+        "'mutuallyExclusive'|'multipleSelection', displayStyle?: 'checkbox'|'chips', filterable?, @checks?), "
+        "`Slider`(value, max, min?, steps?, label?, @checks?), `DateTimeInput`(value, label?, enableDate?, enableTime?, @checks?).\n"
+        "- Standard functions (`@call`): `required`, `regex`, `length`, `numeric`, `email`, "
+        "`formatString`, `formatNumber`, `formatCurrency`, `formatDate`, `pluralize`, `openUrl`, "
+        "`and`, `or`, `not`. `Text.text` supports Markdown (headings, tables, lists, bold, code)."
     )
 
 
@@ -531,7 +1267,7 @@ class CanvasCapability(AbstractCapability[Any]):
     on_read: Callable[..., Awaitable[CanvasReadResult]]
     get_manifest: Callable[[], str]
     get_turn_index: Callable[[], int]
-    id: str = "ara_a2ui"
+    id: str = "ara_canvas"
     include_instructions: bool = True
     _toolset: FunctionToolset[Any] = field(init=False, repr=False)
 
@@ -583,19 +1319,21 @@ class CanvasCapability(AbstractCapability[Any]):
             ctx: RunContext[Any],
             surface_id: str,
             target: Literal["inline", "canvas"],
+            components: list[dict[str, Any]],
+            data_model: dict[str, Any] | None = None,
             title: str | None = None,
-            components: list[dict[str, Any]] | None = None,
             size: Literal["compact", "normal", "wide"] = "normal",
             after_id: str | None = None,
             op_id: str | None = None,
         ) -> SurfaceToolResult:
-            """Create a new A2UI surface either inline in chat (`inline`, frozen) or on Canvas (`canvas`, live)."""
+            """Create a new A2UI v1.0 Basic Catalog surface inline in chat (`inline`, frozen) or on Canvas (`canvas`, live)."""
             anchor = self._current_anchor(ctx) if target == "inline" else None
             res, commit = await self.on_render(
                 surface_id=surface_id,
                 target=target,
                 title=title,
-                components=components or [],
+                components=components,
+                data_model=data_model,
                 size=size,
                 after_id=after_id,
                 anchor=anchor,
@@ -610,18 +1348,23 @@ class CanvasCapability(AbstractCapability[Any]):
             ctx: RunContext[Any],
             surface_id: str,
             expected_content_rev: int,
-            title: str | None = None,
             components: list[dict[str, Any]] | None = None,
-            set_components: dict[str, dict[str, Any]] | None = None,
+            data_model: dict[str, Any] | None = None,
+            data_model_path: str | None = None,
+            data_model_value: Any = None,
             remove_component_ids: list[str] | None = None,
+            title: str | None = None,
         ) -> SurfaceToolResult:
-            """Update an existing live Canvas tile in place (rejected for frozen inline cards)."""
+            """Update an existing live Canvas tile's A2UI v1.0 components or dataModel (rejected for frozen inline cards)."""
             res, commit = await self.on_update(
                 surface_id=surface_id,
                 expected_content_rev=expected_content_rev,
                 title=title,
                 components=components,
-                set_components=set_components,
+                data_model=data_model,
+                data_model_path=data_model_path,
+                data_model_value=data_model_value,
+                has_data_model_path=data_model_path is not None,
                 remove_component_ids=remove_component_ids,
             )
             if commit is not None:

@@ -101,9 +101,13 @@ async def test_inline_shell_escape_and_read_only_guard(tmp_path: Path) -> None:
     app, seen = _make_app(tmp_path, permission_mode="auto")
     async with app.run_test() as pilot:
         await app._submit_user_input("!!echo display-only")
+        assert app._inline_shell_task is not None
+        await app._inline_shell_task
         assert app._pending_shell_context == []
 
         await app._submit_user_input("!echo hello-from-shell")
+        assert app._inline_shell_task is not None
+        await app._inline_shell_task
         assert len(app._pending_shell_context) == 1
         assert "hello-from-shell" in app._pending_shell_context[0]
 

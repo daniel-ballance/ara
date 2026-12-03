@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import quote, urlencode, urljoin, urlsplit
@@ -19,6 +19,7 @@ from ag_ui.core import (
     BaseEvent,
     Event,
     FunctionCall,
+    InputContent,
     MessagesSnapshotEvent,
     RunAgentInput,
     RunErrorEvent,
@@ -51,6 +52,7 @@ from ara.telemetry import (
     record_span_ok,
     start_active_span,
 )
+from ara.core.attachments import UserMessageContent
 from ara.core import (
     AraRuntime,
     CommandSpec,
@@ -83,9 +85,10 @@ class AGUITransport(Protocol):
 
     def stream_run(
         self,
-        prompt: str | None = None,
+        prompt: UserMessageContent | None = None,
         *,
         resume: list[InterruptDecision] | None = None,
+        forwarded_props: dict[str, Any] | None = None,
     ) -> AsyncIterator[BaseEvent]: ...
 
     def cancel(self) -> None: ...
@@ -117,10 +120,12 @@ class AGUITransport(Protocol):
     def dispatch_action(
         self,
         surface_id: str,
-        action_id: str,
+        action_name: str,
         *,
-        label: str = "",
-        payload: dict[str, Any] | None = None,
+        source_component_id: str = "root",
+        timestamp: str | None = None,
+        context: dict[str, Any] | None = None,
+        user_message: str | None = None,
     ) -> AsyncIterator[BaseEvent]: ...
 
     async def start(self) -> None: ...
@@ -203,13 +208,23 @@ class InProcessAGUITransport:
     def set_permission_mode(self, mode: PermissionMode) -> None:
         self.runtime.set_permission_mode(mode)
 
-    async def enqueue_prompt(self, text: str, *, kind: str = "steer") -> Any:
+    async def enqueue_prompt(
+        self,
+        text: str = "",
+        *,
+        kind: str = "steer",
+        content: Sequence[InputContent] | None = None,
+    ) -> Any:
         k = "steer" if kind == "steer" else "followUp"
-        return self.runtime.enqueue_prompt(self.runtime.thread_id, text, kind=k)  # type: ignore[arg-type]
+        return self.runtime.enqueue_prompt(
+            self.runtime.thread_id, text, kind=k, content=content  # type: ignore[arg-type]
+        )
 
-    def pop_next_queued(self) -> str | None:
+    def pop_next_queued(self) -> UserMessageContent | None:
         entry = self.runtime._pop_next_queued_prompt(self.runtime.thread_id)
-        return entry.text if entry is not None else None
+        if entry is None:
+            return None
+        return entry.content if entry.content else entry.text
 
     async def list_turns(self) -> list[Any]:
         return self.runtime.list_turns(self.runtime.thread_id)
@@ -256,11 +271,16 @@ class InProcessAGUITransport:
 
     def stream_run(
         self,
-        prompt: str | None = None,
+        prompt: UserMessageContent | None = None,
         *,
         resume: list[InterruptDecision] | None = None,
+        forwarded_props: dict[str, Any] | None = None,
     ) -> AsyncIterator[BaseEvent]:
-        return self.runtime.stream_run(prompt, resume=resume)
+        return self.runtime.stream_run(
+            prompt,
+            resume=resume,
+            forwarded_props=forwarded_props,
+        )
 
     async def start(self) -> None:
         await self.runtime.start()
@@ -271,16 +291,20 @@ class InProcessAGUITransport:
     def dispatch_action(
         self,
         surface_id: str,
-        action_id: str,
+        action_name: str,
         *,
-        label: str = "",
-        payload: dict[str, Any] | None = None,
+        source_component_id: str = "root",
+        timestamp: str | None = None,
+        context: dict[str, Any] | None = None,
+        user_message: str | None = None,
     ) -> AsyncIterator[BaseEvent]:
         return self.runtime.dispatch_action(
             surface_id,
-            action_id,
-            label=label,
-            payload=payload,
+            action_name,
+            source_component_id=source_component_id,
+            timestamp=timestamp,
+            context=context,
+            user_message=user_message,
             thread_id=self.runtime.thread_id,
         )
 
@@ -342,12 +366,15 @@ class InProcessAGUITransport:
         *,
         label: str = "",
         payload: dict[str, Any] | None = None,
+        source_component_id: str = "root",
+        timestamp: str | None = None,
+        user_message: str | None = None,
     ) -> dict[str, Any]:
         return await self.runtime.dispatch_model_surface_action(
             self.runtime.thread_id,
             instance_id,
             action_id,
-            label=label,
+            label=label or user_message or action_id,
             payload=payload,
             start_run=False,
         )
@@ -514,11 +541,7 @@ class HttpAGUITransport:
                 self._remote_model = data["model"]
             if isinstance(data.get("modelDisplayName"), str):
                 self._remote_model_display_name = data["modelDisplayName"]
-            if "reasoningEffort" in data:
-                eff = data.get("reasoningEffort")
-                self._remote_reasoning_effort = eff if isinstance(eff, str) else None
-            if data.get("permissionMode") in ("auto", "full", "read-only"):
-                self._remote_permission_mode = data["permissionMode"]
+            self.apply_runtime_settings(data)
             if isinstance(data.get("contextWindow"), int):
                 self._remote_context_window = data["contextWindow"]
             self._remote_commands = [
@@ -536,6 +559,16 @@ class HttpAGUITransport:
                 for c in (data.get("statusChips") or [])
                 if isinstance(c, dict)
             ]
+
+    def apply_runtime_settings(self, settings: Any) -> None:
+        if not isinstance(settings, dict):
+            return
+        effort = settings.get("reasoningEffort")
+        if "reasoningEffort" in settings:
+            self._remote_reasoning_effort = effort if isinstance(effort, str) else None
+        mode = settings.get("permissionMode")
+        if mode in ("auto", "full", "read-only"):
+            self._remote_permission_mode = mode
 
     def list_commands(self) -> list[CommandSpec]:
         return list(self._remote_commands)
@@ -637,8 +670,7 @@ class HttpAGUITransport:
             params["query"] = query.strip()
         suffix = f"sessions?{urlencode(params)}" if params else "sessions"
         resp = await self._client.get(urljoin(self._base_url, suffix), headers=self._headers)
-        if resp.status_code != 200:
-            return []
+        resp.raise_for_status()
         data = resp.json()
         sessions = [
             SessionSummary.model_validate(item)
@@ -782,14 +814,29 @@ class HttpAGUITransport:
         *,
         label: str = "",
         payload: dict[str, Any] | None = None,
+        source_component_id: str = "root",
+        timestamp: str | None = None,
+        user_message: str | None = None,
     ) -> dict[str, Any]:
+        from datetime import datetime, timezone
+
         encoded_tid = quote(self._thread_id, safe="")
+        action_obj: dict[str, Any] = {
+            "name": action_id,
+            "surfaceId": surface_id,
+            "sourceComponentId": source_component_id,
+            "timestamp": timestamp or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "context": dict(payload or {}),
+        }
+        if user_message:
+            action_obj["userMessage"] = user_message
         body = TypeAdapter(dict[str, Any]).dump_json(
             {
                 "instanceId": instance_id,
                 "surfaceId": surface_id,
+                "action": action_obj,
                 "actionId": action_id,
-                "label": label,
+                "label": label or user_message or action_id,
                 "payload": payload or {},
                 "startRun": False,
             }
@@ -812,9 +859,22 @@ class HttpAGUITransport:
             return None
         return await self.resume_session(sessions[0].session_id)
 
-    async def enqueue_prompt(self, text: str, *, kind: str = "steer") -> Any:
+    async def enqueue_prompt(
+        self,
+        text: str = "",
+        *,
+        kind: str = "steer",
+        content: Sequence[InputContent] | None = None,
+    ) -> Any:
         encoded = quote(self._thread_id, safe="")
-        payload = {"text": text, "kind": "steer" if kind == "steer" else "followUp"}
+        payload: dict[str, Any] = {
+            "text": text,
+            "kind": "steer" if kind == "steer" else "followUp",
+        }
+        if content:
+            payload["content"] = [
+                p.model_dump(mode="json", by_alias=True, exclude_none=True) for p in content
+            ]
         body = TypeAdapter(dict[str, Any]).dump_json(payload).decode("utf-8")
         headers = {"Content-Type": "application/json", **self._headers}
         inject_trace_headers(headers)
@@ -835,8 +895,7 @@ class HttpAGUITransport:
             urljoin(self._base_url, f"threads/{encoded}/turns"),
             headers=self._headers,
         )
-        if resp.status_code != 200:
-            return []
+        resp.raise_for_status()
         data = resp.json()
         raw_turns = data.get("turns") if isinstance(data, dict) else []
         return [TurnNode.model_validate(t) for t in raw_turns or ()]
@@ -883,8 +942,36 @@ class HttpAGUITransport:
         self._thread_id = str(uuid4())
 
     def cancel(self) -> None:
-        if self._active_task is not None and not self._active_task.done():
-            self._active_task.cancel()
+        if self._active_task is None or self._active_task.done():
+            return
+        reader = self._active_task
+        started, thread_id, run_id = self._active_request
+
+        async def _cancel_remote() -> None:
+            ready = asyncio.create_task(started.wait())
+            try:
+                await asyncio.wait({ready, reader}, return_when=asyncio.FIRST_COMPLETED)
+                if reader.done():
+                    return
+                encoded = quote(thread_id, safe="")
+                resp = await self._client.post(
+                    urljoin(self._base_url, f"threads/{encoded}/cancel"),
+                    params={"runId": run_id},
+                    headers=self._headers,
+                )
+                if resp.status_code in (404, 405):
+                    # External AG-UI servers may only support disconnect cancellation.
+                    reader.cancel()
+                else:
+                    resp.raise_for_status()
+            finally:
+                ready.cancel()
+                await asyncio.gather(ready, return_exceptions=True)
+
+        task = asyncio.create_task(_cancel_remote(), name="ara-tui-cancel-remote")
+        self._aux_tasks.add(task)
+        task.add_done_callback(self._aux_tasks.discard)
+        task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
 
     async def submit_ask_user_answer(
         self,
@@ -1017,18 +1104,29 @@ class HttpAGUITransport:
     async def dispatch_action(
         self,
         surface_id: str,
-        action_id: str,
+        action_name: str,
         *,
-        label: str = "",
-        payload: dict[str, Any] | None = None,
+        source_component_id: str = "root",
+        timestamp: str | None = None,
+        context: dict[str, Any] | None = None,
+        user_message: str | None = None,
     ) -> AsyncIterator[BaseEvent]:
+        from datetime import datetime, timezone
+
         url = urljoin(self._base_url, "a2ui/action")
+        action_obj: dict[str, Any] = {
+            "name": action_name,
+            "surfaceId": surface_id,
+            "sourceComponentId": source_component_id,
+            "timestamp": timestamp or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "context": dict(context or {}),
+        }
+        if user_message:
+            action_obj["userMessage"] = user_message
         body = TypeAdapter(dict[str, Any]).dump_json(
             {
-                "surfaceId": surface_id,
-                "actionId": action_id,
-                "label": label,
-                "payload": payload or {},
+                "version": "1.0",
+                "action": action_obj,
                 "threadId": self._thread_id,
             }
         ).decode("utf-8")
@@ -1037,11 +1135,13 @@ class HttpAGUITransport:
 
     async def stream_run(
         self,
-        prompt: str | None = None,
+        prompt: UserMessageContent | None = None,
         *,
         resume: list[InterruptDecision] | None = None,
+        forwarded_props: dict[str, Any] | None = None,
     ) -> AsyncIterator[BaseEvent]:
         run_id = str(uuid4())
+        history_start = len(self._messages)
         if prompt is not None:
             self._messages.append(
                 UserMessage(id=f"user-{uuid4().hex[:10]}", role="user", content=prompt)
@@ -1054,12 +1154,19 @@ class HttpAGUITransport:
             messages=list(self._messages),
             tools=[],
             context=[],
-            forwarded_props={},
+            forwarded_props=dict(forwarded_props or {}),
             resume=build_resume_entries(resume) if resume else None,
         )
         body = run_input.model_dump_json(by_alias=True, exclude_none=True)
-        async for ev in self._stream_sse(self._url, body=body, run_id=run_id, track_as_run=True):
-            yield ev
+        completed = False
+        try:
+            async for ev in self._stream_sse(self._url, body=body, run_id=run_id, track_as_run=True):
+                if isinstance(ev, RunFinishedEvent):
+                    completed = not isinstance(ev.outcome, RunFinishedCancelledOutcome)
+                yield ev
+        finally:
+            if not completed:
+                del self._messages[history_start:]
 
     async def _stream_sse(
         self,
@@ -1071,6 +1178,7 @@ class HttpAGUITransport:
     ) -> AsyncIterator[BaseEvent]:
         queue: asyncio.Queue[BaseEvent | None] = asyncio.Queue()
         recorder = _RemoteHistoryRecorder(self._messages)
+        started = asyncio.Event()
         path_label = urlsplit(url).path or "/ag-ui"
 
         async def _reader() -> None:
@@ -1119,6 +1227,7 @@ class HttpAGUITransport:
                                         ev = _AGUI_EVENT_ADAPTER.validate_json(payload)
                                         if isinstance(ev, RunStartedEvent):
                                             saw_run_started = True
+                                            started.set()
                                         elif isinstance(ev, RunErrorEvent):
                                             errored = True
                                             record_span_error(span, ev.message)
@@ -1170,6 +1279,7 @@ class HttpAGUITransport:
         reader_task = asyncio.create_task(_reader(), name=f"ara-tui-sse-{run_id[:8]}")
         if track_as_run:
             self._active_task = reader_task
+            self._active_request = (started, self._thread_id, run_id)
         try:
             while True:
                 ev = await queue.get()

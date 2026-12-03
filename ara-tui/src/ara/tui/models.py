@@ -23,6 +23,7 @@ from ara.core import (
 
 __all__ = [
     "A2UISurfaceItem",
+    "RemoveItemAction",
     "AppendItemAction",
     "AskUserOption",
     "AskUserPrompt",
@@ -46,6 +47,7 @@ __all__ = [
     "UpdateItemAction",
     "UsageTotals",
     "UsageUpdatedAction",
+    "UserAttachmentSummary",
     "UserPromptItem",
 ]
 
@@ -61,12 +63,22 @@ class UsageTotals(BaseModel):
     last_input_tokens: int = 0
 
 
+class UserAttachmentSummary(BaseModel):
+    """Display metadata for one attached screenshot or file on a user turn."""
+
+    kind: Literal["image", "text", "document", "audio", "video"] = "document"
+    name: str
+    mime_type: str = "application/octet-stream"
+    size_bytes: int | None = None
+
+
 class UserPromptItem(BaseModel):
     """One user prompt rendered in the transcript."""
 
     kind: Literal["user"] = "user"
     id: str
     text: str
+    attachments: list[UserAttachmentSummary] = Field(default_factory=list)
 
 
 class ReasoningItem(BaseModel):
@@ -154,10 +166,13 @@ class McpAppItem(BaseModel):
 
 
 class A2UISurfaceItem(BaseModel):
-    """Declarative A2UI surface carried over AG-UI `ACTIVITY_SNAPSHOT`/`ara.canvas.commit`."""
+    """Canonical A2UI v1.0 surface carried over AG-UI `ACTIVITY_SNAPSHOT` or `ara.canvas.commit`."""
 
     kind: Literal["a2ui"] = "a2ui"
     id: str
+    catalog_id: str = "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"
+    operations: list[dict[str, Any]] = Field(default_factory=list)
+    revision: int = 0
     surface_id: str | None = None
     instance_id: str | None = None
     placement: Literal["inline", "canvas", "removed"] = "inline"
@@ -165,9 +180,6 @@ class A2UISurfaceItem(BaseModel):
     stale: bool = False
     promoted: bool = False
     title: str | None = None
-    components: list[dict[str, Any]] = Field(default_factory=list)
-    data: dict[str, Any] = Field(default_factory=dict)
-    raw: dict[str, Any] = Field(default_factory=dict)
     last_interaction: dict[str, Any] | None = None
 
 
@@ -221,6 +233,11 @@ class UpdateItemAction:
 
 
 @dataclass(frozen=True, slots=True)
+class RemoveItemAction:
+    item_id: str
+
+
+@dataclass(frozen=True, slots=True)
 class RunStateChangedAction:
     running: bool
     run_id: str | None = None
@@ -266,6 +283,7 @@ class CanvasUpdatedAction:
 UIAction = (
     AppendItemAction
     | UpdateItemAction
+    | RemoveItemAction
     | RunStateChangedAction
     | UsageUpdatedAction
     | StatusChipsUpdatedAction

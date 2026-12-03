@@ -12,8 +12,11 @@ from copy import deepcopy
 from typing import Any
 from uuid import uuid4
 
+from pydantic_core import from_json
+
 from ag_ui.core import (
     ActivityDeltaEvent,
+    ActivityMessage,
     ActivitySnapshotEvent,
     AssistantMessage,
     BaseEvent,
@@ -47,13 +50,17 @@ from ag_ui.core import (
 )
 
 from ara.core import (
+    A2UI_ACTIVITY_TYPE,
+    A2UI_OPERATIONS_KEY,
     ASK_USER_EVENT_NAME,
     ASK_USER_RESOLVED_EVENT_NAME,
+    BASIC_CATALOG_ID,
     CANVAS_COMMIT_EVENT_NAME,
     NOTICE_EVENT_NAME,
     STATUS_ACTIVITY_TYPE,
     SURFACE_ACTION_EVENT_NAME,
     StatusChip,
+    build_create_surface,
 )
 from ara.tui.models import (
     A2UISurfaceItem,
@@ -69,6 +76,7 @@ from ara.tui.models import (
     McpAppItem,
     NoticeItem,
     ReasoningItem,
+    RemoveItemAction,
     RunStateChangedAction,
     StatusChipsUpdatedAction,
     ToolCallItem,
@@ -77,6 +85,7 @@ from ara.tui.models import (
     UpdateItemAction,
     UsageTotals,
     UsageUpdatedAction,
+    UserAttachmentSummary,
     UserPromptItem,
 )
 
@@ -112,9 +121,15 @@ class TranscriptState:
                 return item.text
         return None
 
-    def add_user_prompt(self, text: str, *, item_id: str | None = None) -> list[UIAction]:
+    def add_user_prompt(
+        self,
+        text: str,
+        *,
+        item_id: str | None = None,
+        attachments: list[UserAttachmentSummary] | None = None,
+    ) -> list[UIAction]:
         parsed = _parse_surface_action_prompt(text)
-        if parsed is not None:
+        if parsed is not None and not attachments:
             suffix = " (steer)" if parsed["mode"] == "steer" else ""
             return [
                 self._append(
@@ -125,7 +140,11 @@ class TranscriptState:
                     )
                 )
             ]
-        item = UserPromptItem(id=item_id or f"user-{uuid4().hex[:10]}", text=text)
+        item = UserPromptItem(
+            id=item_id or f"user-{uuid4().hex[:10]}",
+            text=text,
+            attachments=list(attachments or ()),
+        )
         return [self._append(item)]
 
     def add_notice(
@@ -155,13 +174,18 @@ class TranscriptState:
         self.clear_pending_ask_user()
         return [AskUserResolvedAction()]
 
-    def clear(self, *, keep_pending: bool = False) -> list[UIAction]:
+    def clear(self, *, keep_pending: bool = False, keep_active_text: bool = False) -> list[UIAction]:
+        active = self._by_id.get(self._active_text_id) if keep_active_text else None
         self.items.clear()
         self._by_id.clear()
+        if isinstance(active, AssistantMessageItem):
+            self.items.append(active)
+            self._by_id[active.id] = active
         if not keep_pending:
             self.pending_interrupts.clear()
             self.pending_ask_user = None
-        self._active_text_id = None
+        if active is None:
+            self._active_text_id = None
         self._active_reasoning_id = None
         self._active_tool_id = None
         return [ClearTranscriptAction(keep_active_card=keep_pending)]
@@ -185,6 +209,8 @@ class TranscriptState:
                 if event.usage:
                     self._accumulate_usage(event.usage)
                     actions.append(UsageUpdatedAction(usage=self.usage.model_copy()))
+                # A failed run never sends tool results; don't leave blocks amber forever.
+                actions.extend(self.settle_tools("Interrupted: the run failed"))
                 msg = f"Error ({event.code}): {event.message}" if event.code else f"Error: {event.message}"
                 actions.append(
                     self._append(NoticeItem(id=f"err-{uuid4().hex[:10]}", text=msg, level="error"))
@@ -311,22 +337,70 @@ class TranscriptState:
         actions = self.clear(keep_pending=False)
         for msg in event.messages:
             if isinstance(msg, UserMessage):
-                content = msg.content if isinstance(msg.content, str) else str(msg.content)
-                if content:
-                    parsed = _parse_surface_action_prompt(content)
-                    if parsed is not None:
-                        suffix = " (steer)" if parsed["mode"] == "steer" else ""
+                if isinstance(msg.content, str):
+                    if msg.content:
+                        parsed = _parse_surface_action_prompt(msg.content)
+                        if parsed is not None:
+                            suffix = " (steer)" if parsed["mode"] == "steer" else ""
+                            actions.append(
+                                self._append(
+                                    NoticeItem(
+                                        id=msg.id,
+                                        text=f"↳ {parsed['title']} · {parsed['label']}{suffix}",
+                                        level="info",
+                                    )
+                                )
+                            )
+                        else:
+                            actions.append(self._append(UserPromptItem(id=msg.id, text=msg.content)))
+                elif isinstance(msg.content, list):
+                    texts: list[str] = []
+                    att_summaries: list[UserAttachmentSummary] = []
+                    for part in msg.content:
+                        ptype = getattr(part, "type", None)
+                        if ptype == "text":
+                            t = getattr(part, "text", "")
+                            if isinstance(t, str) and t:
+                                texts.append(t)
+                        else:
+                            meta = getattr(part, "metadata", None)
+                            meta_dict = meta if isinstance(meta, dict) else {}
+                            src = getattr(part, "source", None)
+                            mime = str(
+                                getattr(src, "mime_type", None)
+                                or getattr(part, "mime_type", None)
+                                or "application/octet-stream"
+                            )
+                            kind = ptype if ptype in ("image", "audio", "video", "document") else "document"
+                            fname = (
+                                str(meta_dict.get("filename") or meta_dict.get("name") or "").strip()
+                                or f"{kind} ({mime})"
+                            )
+                            size_val = meta_dict.get("sizeBytes")
+                            size_bytes = int(size_val) if isinstance(size_val, int) else None
+                            if size_bytes is None and getattr(src, "type", None) == "data":
+                                val = getattr(src, "value", "")
+                                if isinstance(val, str) and val:
+                                    size_bytes = max(0, (len(val.strip()) * 3) // 4)
+                            att_summaries.append(
+                                UserAttachmentSummary(
+                                    kind=kind,  # type: ignore[arg-type]
+                                    name=fname,
+                                    mime_type=mime,
+                                    size_bytes=size_bytes,
+                                )
+                            )
+                    joined_text = "\n\n".join(texts)
+                    if joined_text or att_summaries:
                         actions.append(
                             self._append(
-                                NoticeItem(
+                                UserPromptItem(
                                     id=msg.id,
-                                    text=f"↳ {parsed['title']} · {parsed['label']}{suffix}",
-                                    level="info",
+                                    text=joined_text,
+                                    attachments=att_summaries,
                                 )
                             )
                         )
-                    else:
-                        actions.append(self._append(UserPromptItem(id=msg.id, text=content)))
             elif isinstance(msg, AssistantMessage):
                 for call in msg.tool_calls or ():
                     tool_item = ToolCallItem(
@@ -350,6 +424,13 @@ class TranscriptState:
                     existing.status = "error" if _looks_like_tool_error(existing.result) else "done"
                     actions.append(
                         UpdateItemAction(item_id=existing.id, item=existing, done=True, render_body=True)
+                    )
+            elif isinstance(msg, ActivityMessage) or getattr(msg, "activity_type", None) == A2UI_ACTIVITY_TYPE:
+                act_type = getattr(msg, "activity_type", None)
+                act_content = getattr(msg, "content", None)
+                if act_type == A2UI_ACTIVITY_TYPE and isinstance(act_content, dict):
+                    actions.extend(
+                        self._handle_a2ui_snapshot(msg.id, act_content, replace=True)
                     )
         return actions
 
@@ -453,6 +534,7 @@ class TranscriptState:
             self.pending_interrupts = prompts
             actions.append(InterruptRequestedAction(interrupts=prompts))
         elif isinstance(outcome, RunFinishedCancelledOutcome):
+            actions.extend(self.settle_tools("Cancelled by the user"))
             actions.append(
                 self._append(
                     NoticeItem(
@@ -464,6 +546,16 @@ class TranscriptState:
             )
 
         actions.append(RunStateChangedAction(running=False, run_id=None))
+        return actions
+
+    def settle_tools(self, reason: str) -> list[UIAction]:
+        actions = []
+        for item in self.items:
+            if isinstance(item, ToolCallItem) and item.status == "running":
+                item.status = "error"
+                item.args_complete = True
+                item.result = reason
+                actions.append(UpdateItemAction(item_id=item.id, item=item, done=True, render_body=True))
         return actions
 
     def _accumulate_usage(self, entries: list[Any]) -> None:
@@ -495,9 +587,8 @@ class TranscriptState:
             )
             return self._upsert_item(item, replace=event.replace)
 
-        if activity_type == "a2ui":
-            item = _build_a2ui_item(event.message_id, content)
-            return self._upsert_item(item, replace=event.replace)
+        if activity_type == A2UI_ACTIVITY_TYPE:
+            return self._handle_a2ui_snapshot(event.message_id, content, replace=event.replace)
 
         if activity_type == STATUS_ACTIVITY_TYPE:
             raw_chips = content.get("chips") if isinstance(content.get("chips"), list) else []
@@ -510,16 +601,62 @@ class TranscriptState:
             return self.add_notice(label, item_id=f"act-{event.message_id}")
         return []
 
-    def _handle_activity_delta(self, event: ActivityDeltaEvent) -> list[UIAction]:
-        existing = self._by_id.get(event.message_id)
+    def _handle_a2ui_snapshot(
+        self,
+        surface_id: str,
+        content: dict[str, Any],
+        *,
+        replace: bool,
+    ) -> list[UIAction]:
+        raw_ops = content.get(A2UI_OPERATIONS_KEY)
+        ops = [deepcopy(op) for op in raw_ops if isinstance(op, dict)] if isinstance(raw_ops, list) else []
+        if not ops:
+            return []
+
+        # Determine lifecycle state from the canonical A2UI v1.0 operation list.
+        last_create_idx = -1
+        last_delete_idx = -1
+        catalog_id = BASIC_CATALOG_ID
+        for idx, op in enumerate(ops):
+            if isinstance(op.get("createSurface"), dict):
+                last_create_idx = idx
+                cid = op["createSurface"].get("catalogId")
+                if isinstance(cid, str) and cid:
+                    catalog_id = cid
+            elif isinstance(op.get("deleteSurface"), dict):
+                last_delete_idx = idx
+
+        # Trailing deleteSurface removes the surface from the transcript.
+        if last_delete_idx > last_create_idx:
+            existing = self._by_id.pop(surface_id, None)
+            if existing is not None:
+                self.items = [it for it in self.items if it.id != surface_id]
+                return [RemoveItemAction(item_id=surface_id)]
+            return []
+
+        existing = self._by_id.get(surface_id)
         if isinstance(existing, A2UISurfaceItem):
-            patched = _apply_json_patch(existing.raw, event.patch)
-            updated = _build_a2ui_item(event.message_id, patched)
-            existing.title = updated.title
-            existing.components = updated.components
-            existing.data = updated.data
-            existing.raw = updated.raw
-            return [UpdateItemAction(item_id=existing.id, item=existing)]
+            if not replace and last_create_idx < 0:
+                # Preserve existing content per AG-UI `replace=False` if no createSurface;
+                # still support incremental op batches when sent explicitly.
+                existing.operations = [*existing.operations, *ops]
+                existing.revision += 1
+                return [UpdateItemAction(item_id=existing.id, item=existing)]
+            if not replace:
+                return []
+            next_rev = existing.revision + 1
+        else:
+            next_rev = 1
+
+        item = A2UISurfaceItem(
+            id=surface_id,
+            catalog_id=catalog_id,
+            operations=ops,
+            revision=next_rev,
+        )
+        return self._upsert_item(item, replace=True)
+
+    def _handle_activity_delta(self, event: ActivityDeltaEvent) -> list[UIAction]:
         return []
 
     def canvas_tiles(self) -> list[A2UISurfaceItem]:
@@ -658,9 +795,7 @@ def _parse_surface_action_prompt(content: str) -> dict[str, str] | None:
         return None
     raw_json = content[len(_SURFACE_ACTION_PREFIX) : end_idx].strip()
     try:
-        import json
-
-        parsed = json.loads(raw_json)
+        parsed = from_json(raw_json)
     except Exception:
         return None
     if not isinstance(parsed, dict):
@@ -678,8 +813,14 @@ def _parse_surface_action_prompt(content: str) -> dict[str, str] | None:
 
 def _surface_record_to_item(rec: dict[str, Any]) -> A2UISurfaceItem:
     payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
-    components = payload.get("components") if isinstance(payload.get("components"), list) else []
-    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    components = [c for c in (payload.get("components") or []) if isinstance(c, dict)]
+    data_model = (
+        payload.get("dataModel")
+        if isinstance(payload.get("dataModel"), dict)
+        else (payload.get("data") if isinstance(payload.get("data"), dict) else {})
+    )
+    catalog_id = str(payload.get("catalogId") or BASIC_CATALOG_ID)
+    send_data_model = bool(payload.get("sendDataModel"))
     title = payload.get("title")
     placement = str(rec.get("placement") or "inline")
     if placement not in ("inline", "canvas", "removed"):
@@ -689,36 +830,32 @@ def _surface_record_to_item(rec: dict[str, Any]) -> A2UISurfaceItem:
         size = "normal"
     instance_id = str(rec.get("instanceId") or "") or None
     surface_id = str(rec.get("surfaceId") or "") or None
+    effective_sid = surface_id or instance_id or "surface"
+    operations: list[dict[str, Any]] = []
+    if components:
+        operations.append(
+            build_create_surface(
+                effective_sid,
+                catalog_id=catalog_id,
+                components=deepcopy(components),
+                data_model=deepcopy(data_model) if data_model else None,
+                send_data_model=send_data_model,
+            )
+        )
+    rev_raw = rec.get("contentRev")
+    revision = int(rev_raw) if isinstance(rev_raw, int) and rev_raw > 0 else 1
     return A2UISurfaceItem(
-        id=instance_id or surface_id or "surface",
-        surface_id=surface_id,
+        id=instance_id or effective_sid,
+        catalog_id=catalog_id,
+        operations=operations,
+        revision=revision,
+        surface_id=effective_sid,
         instance_id=instance_id,
         placement=placement,  # type: ignore[arg-type]
         size=size,  # type: ignore[arg-type]
         stale=bool(rec.get("stale")),
         title=str(title) if title is not None else None,
-        components=[c for c in components if isinstance(c, dict)],
-        data=data,
-        raw=deepcopy(payload),
         last_interaction=rec.get("lastInteraction") if isinstance(rec.get("lastInteraction"), dict) else None,
-    )
-
-
-def _build_a2ui_item(item_id: str, content: dict[str, Any]) -> A2UISurfaceItem:
-    raw = deepcopy(content)
-    components = raw.get("components")
-    if not isinstance(components, list):
-        components = []
-    data = raw.get("data")
-    if not isinstance(data, dict):
-        data = {}
-    title = raw.get("title")
-    return A2UISurfaceItem(
-        id=item_id,
-        title=str(title) if title is not None else None,
-        components=[c for c in components if isinstance(c, dict)],
-        data=data,
-        raw=raw,
     )
 
 
@@ -739,59 +876,15 @@ def _format_activity_notice(activity_type: str, content: dict[str, Any]) -> str 
 
 def _looks_like_tool_error(content: str) -> bool:
     stripped = content.lstrip()
-    return stripped.startswith(("Error:", "ToolError:", "Denied:", "Cancelled"))
-
-
-def _apply_json_patch(doc: dict[str, Any], ops: list[Any]) -> dict[str, Any]:
-    """Minimal RFC 6902 patch applier (`add`, `replace`, `remove`) for A2UI deltas."""
-    result = deepcopy(doc)
-    for op_item in ops:
-        if hasattr(op_item, "model_dump"):
-            op_dict = op_item.model_dump()
-        elif isinstance(op_item, dict):
-            op_dict = op_item
-        else:
-            continue
-        op = op_dict.get("op")
-        path = op_dict.get("path", "")
-        if not isinstance(path, str) or not path.startswith("/"):
-            continue
-        tokens = [
-            seg.replace("~1", "/").replace("~0", "~")
-            for seg in path.lstrip("/").split("/")
-        ]
-        if not tokens:
-            continue
-        parent: Any = result
-        for seg in tokens[:-1]:
-            if isinstance(parent, dict):
-                parent = parent.setdefault(seg, {})
-            elif isinstance(parent, list) and seg.isdigit():
-                parent = parent[int(seg)]
-            else:
-                parent = None
-                break
-        if parent is None:
-            continue
-        leaf = tokens[-1]
-        value = deepcopy(op_dict.get("value"))
-        if op in ("add", "replace"):
-            if isinstance(parent, dict):
-                parent[leaf] = value
-            elif isinstance(parent, list):
-                if leaf == "-":
-                    parent.append(value)
-                elif leaf.isdigit():
-                    idx = int(leaf)
-                    if op == "add":
-                        parent.insert(idx, value)
-                    elif 0 <= idx < len(parent):
-                        parent[idx] = value
-        elif op == "remove":
-            if isinstance(parent, dict):
-                parent.pop(leaf, None)
-            elif isinstance(parent, list) and leaf.isdigit():
-                idx = int(leaf)
-                if 0 <= idx < len(parent):
-                    parent.pop(idx)
-    return result
+    if stripped.startswith((
+        "Error:", "ToolError:", "Denied:", "Cancelled", "RuntimeError:",
+        "Runtime error:", "Type error in code:", "Path not found:", "The tool call was interrupted",
+    )):
+        return True
+    if stripped.startswith("{"):
+        try:
+            result = from_json(stripped)
+        except ValueError:
+            return False
+        return isinstance(result, dict) and bool(result.get("exit_code"))
+    return False

@@ -18,7 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from ag_ui.core import BaseEvent, CustomEvent, ResumeEntry, RunAgentInput
+from ag_ui.core import BaseEvent, CustomEvent, InputContent, ResumeEntry, RunAgentInput
 from ag_ui.encoder import EventEncoder
 from pydantic import BaseModel, Field, ValidationError, field_validator
 from pydantic_core import to_json
@@ -68,10 +68,10 @@ class CommandRequest(BaseModel):
 
 
 class A2UIActionRequest(BaseModel):
-    surface_id: str = Field(alias="surfaceId")
-    action_id: str = Field(alias="actionId")
-    label: str = ""
-    payload: dict[str, Any] = Field(default_factory=dict)
+    """Canonical A2UI v1.0 renderer-to-agent `action` envelope for direct plugin dispatch."""
+
+    version: Literal["1.0"] = "1.0"
+    action: dict[str, Any]
     thread_id: str | None = Field(default=None, alias="threadId")
 
     model_config = {"populate_by_name": True}
@@ -95,6 +95,13 @@ class AskUserAnswerRequest(BaseModel):
     cancelled: bool = False
 
 
+class CreateSessionRequest(BaseModel):
+    session_id: str | None = Field(default=None, alias="sessionId")
+    title: str | None = None
+
+    model_config = {"populate_by_name": True}
+
+
 class ForkSessionRequest(BaseModel):
     session_id: str | None = None
     title: str | None = None
@@ -110,6 +117,7 @@ class SessionMetaPatchRequest(BaseModel):
 class StartThreadRunRequest(BaseModel):
     run_id: str | None = Field(default=None, alias="runId")
     prompt: str | None = None
+    content: list[InputContent] | None = None
     message_id: str | None = Field(default=None, alias="messageId")
     model: str | None = None
     reasoning_effort: str | None = Field(default=None, alias="reasoningEffort")
@@ -118,6 +126,7 @@ class StartThreadRunRequest(BaseModel):
     )
     queue_mode: Literal["steer", "followUp"] | None = Field(default=None, alias="queueMode")
     resume: list[ResumeEntry] | None = None
+    a2ui_action: dict[str, Any] | None = Field(default=None, alias="a2uiAction")
 
     model_config = {"populate_by_name": True}
 
@@ -128,9 +137,10 @@ class StartThreadRunRequest(BaseModel):
 
 
 class QueueCreateRequest(BaseModel):
-    text: str
+    text: str = ""
     kind: Literal["steer", "followUp"] = "followUp"
     attachments: list[str] = Field(default_factory=list)
+    content: list[InputContent] | None = None
 
 
 class QueuePatchRequest(BaseModel):
@@ -182,9 +192,11 @@ class SurfaceRestoreRequest(BaseModel):
 class SurfaceActionRequest(BaseModel):
     instance_id: str | None = Field(default=None, alias="instanceId")
     surface_id: str | None = Field(default=None, alias="surfaceId")
-    action_id: str = Field(alias="actionId")
+    action_id: str | None = Field(default=None, alias="actionId")
+    source_component_id: str | None = Field(default=None, alias="sourceComponentId")
     label: str = ""
     payload: dict[str, Any] = Field(default_factory=dict)
+    action: dict[str, Any] | None = None
     start_run: bool = Field(default=True, alias="startRun")
 
     model_config = {"populate_by_name": True}
@@ -390,6 +402,7 @@ def create_agui_app(
             "commands": [c.model_dump(mode="json") for c in runtime.list_commands()],
             "statusChips": [c.model_dump(mode="json") for c in runtime.status_chips()],
             "hubEnabled": hub is not None,
+            "multimodalInput": True,
         }
         if client_perf_enabled():
             payload["clientPerfVersion"] = 1
@@ -483,6 +496,23 @@ def create_agui_app(
         return JSONResponse(
             {"sessions": [s.model_dump(mode="json") for s in sessions]}
         )
+
+    async def create_session_endpoint(request: Request) -> JSONResponse:
+        raw = await request.body()
+        session_id: str | None = None
+        title: str | None = None
+        if raw.strip():
+            try:
+                req = CreateSessionRequest.model_validate_json(raw)
+                session_id = req.session_id
+                title = req.title
+            except ValidationError as exc:
+                return JSONResponse({"detail": exc.errors()}, status_code=422)
+        try:
+            summary = runtime.create_session(session_id=session_id, title=title)
+        except ValueError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
+        return JSONResponse({"summary": summary.model_dump(mode="json")}, status_code=201)
 
     async def get_session_endpoint(request: Request) -> JSONResponse:
         session_id = request.path_params["session_id"]
@@ -810,12 +840,18 @@ def create_agui_app(
         if media_type != "application/json":
             return JSONResponse({"detail": "Content-Type must be application/json"}, status_code=415)
         raw = await request.body()
+        from a2ui.core.schema.v1_0 import A2uiRendererAction
+
         try:
             action_req = A2UIActionRequest.model_validate_json(raw)
+            renderer_action = A2uiRendererAction.model_validate(action_req.action)
         except ValidationError as exc:
             return JSONResponse({"detail": exc.errors()}, status_code=422)
 
-        if ":" not in action_req.surface_id:
+        surface_id = renderer_action.surface_id
+        action_name = renderer_action.name
+
+        if ":" not in surface_id:
             return JSONResponse(
                 {"detail": "Only plugin-owned '<plugin>:<local>' surfaces support direct actions."},
                 status_code=400,
@@ -823,9 +859,10 @@ def create_agui_app(
 
         await runtime.start()
         try:
-            runtime.validate_extension_action(
-                action_req.surface_id,
-                action_req.action_id,
+            runtime.verify_action(
+                surface_id,
+                action_name,
+                source_component_id=renderer_action.source_component_id,
                 thread_id=action_req.thread_id,
             )
         except ValueError as exc:
@@ -838,10 +875,12 @@ def create_agui_app(
 
         async def _sse() -> AsyncIterator[str]:
             stream = runtime.dispatch_action(
-                action_req.surface_id,
-                action_req.action_id,
-                label=action_req.label,
-                payload=action_req.payload,
+                surface_id,
+                action_name,
+                source_component_id=renderer_action.source_component_id,
+                timestamp=renderer_action.timestamp,
+                context=dict(renderer_action.context or {}),
+                user_message=renderer_action.user_message,
                 thread_id=action_req.thread_id,
             )
             try:
@@ -981,15 +1020,19 @@ def create_agui_app(
             req = StartThreadRunRequest.model_validate_json(raw)
         except ValidationError as exc:
             return JSONResponse({"detail": exc.errors(include_context=False)}, status_code=422)
-        if req.prompt is None and not req.resume:
-            return JSONResponse({"detail": "Either `prompt` or `resume` is required."}, status_code=400)
+        if req.prompt is None and not req.content and not req.resume and not req.a2ui_action:
+            return JSONResponse(
+                {"detail": "Either `prompt`, `content`, `resume`, or `a2uiAction` is required."}, status_code=400
+            )
         try:
             info = runtime.start_thread_run(
                 thread_id,
                 prompt=req.prompt,
+                content=req.content,
                 run_id=req.run_id,
                 message_id=req.message_id,
                 resume=req.resume,
+                a2ui_action=req.a2ui_action,
                 model=req.model,
                 reasoning_effort=req.reasoning_effort,
                 permission_mode=req.permission_mode,
@@ -1003,6 +1046,9 @@ def create_agui_app(
 
     async def cancel_thread_run_endpoint(request: Request) -> JSONResponse:
         thread_id = request.path_params["thread_id"]
+        run_id = request.query_params.get("runId")
+        if run_id is not None and not runtime.is_active_run(thread_id, run_id):
+            return JSONResponse({"cancelled": False, "threadId": thread_id})
         runtime.cancel(thread_id=thread_id)
         return JSONResponse({"cancelled": True, "threadId": thread_id})
 
@@ -1025,10 +1071,11 @@ def create_agui_app(
                 req.text,
                 kind=req.kind,
                 attachments=req.attachments,
+                content=req.content,
             )
         except ValueError as exc:
             return JSONResponse({"detail": str(exc)}, status_code=400)
-        return JSONResponse({"entry": entry.model_dump(mode="json")}, status_code=201)
+        return JSONResponse({"entry": entry.model_dump(mode="json", by_alias=True)}, status_code=201)
 
     async def patch_thread_queue_endpoint(request: Request) -> JSONResponse:
         thread_id = request.path_params["thread_id"]
@@ -1268,6 +1315,8 @@ def create_agui_app(
         )
 
     async def thread_surface_action_endpoint(request: Request) -> JSONResponse:
+        from a2ui.core.schema.v1_0 import A2uiRendererAction
+
         ct_err = _require_json_content_type(request)
         if ct_err is not None:
             return ct_err
@@ -1280,9 +1329,32 @@ def create_agui_app(
             req = SurfaceActionRequest.model_validate_json(raw)
         except ValidationError as exc:
             return JSONResponse({"detail": exc.errors()}, status_code=422)
-        surface_ref = req.instance_id or req.surface_id or ""
-        if not surface_ref:
-            return JSONResponse({"detail": "instanceId or surfaceId is required."}, status_code=422)
+
+        source_component_id = req.source_component_id or "root"
+        timestamp: str | None = None
+        user_message: str | None = req.label or None
+        context: dict[str, Any] = dict(req.payload)
+        action_name = req.action_id or ""
+        req_surface_id = req.surface_id or ""
+
+        if req.action is not None:
+            try:
+                validated_act = A2uiRendererAction.model_validate(req.action)
+            except ValidationError as exc:
+                return JSONResponse({"detail": exc.errors()}, status_code=422)
+            action_name = validated_act.name
+            req_surface_id = req_surface_id or validated_act.surface_id
+            source_component_id = validated_act.source_component_id
+            timestamp = validated_act.timestamp
+            context = dict(validated_act.context or {})
+            user_message = validated_act.user_message or req.label or None
+
+        surface_ref = req.instance_id or req_surface_id
+        if not surface_ref or not action_name:
+            return JSONResponse(
+                {"detail": "instanceId/surfaceId and actionId (or canonical A2UI v1.0 action) are required."},
+                status_code=422,
+            )
 
         state = runtime.get_surface_state(thread_id, create_cache=False)
         rec = state.get_active(surface_ref)
@@ -1294,9 +1366,10 @@ def create_agui_app(
         if rec.owner_kind == "extension":
             await runtime.start()
             try:
-                runtime.validate_extension_action(
+                runtime.verify_action(
                     rec.instance_id,
-                    req.action_id,
+                    action_name,
+                    source_component_id=source_component_id,
                     thread_id=thread_id,
                 )
             except ValueError as exc:
@@ -1306,9 +1379,11 @@ def create_agui_app(
             handler_error: str | None = None
             async for ev in runtime.dispatch_action(
                 rec.instance_id,
-                req.action_id,
-                label=req.label,
-                payload=req.payload,
+                action_name,
+                source_component_id=source_component_id,
+                timestamp=timestamp,
+                context=context,
+                user_message=user_message,
                 thread_id=thread_id,
             ):
                 if (
@@ -1329,9 +1404,9 @@ def create_agui_app(
             result = await runtime.dispatch_model_surface_action(
                 thread_id,
                 rec.instance_id,
-                req.action_id,
-                label=req.label,
-                payload=req.payload,
+                action_name,
+                label=user_message or action_name,
+                payload=context,
                 start_run=req.start_run,
             )
         except LookupError as exc:
@@ -1355,6 +1430,7 @@ def create_agui_app(
         Route("/commands", run_command, methods=["POST"]),
         Route("/reload", reload_plugins, methods=["POST"]),
         Route("/sessions", list_sessions_endpoint, methods=["GET"]),
+        Route("/sessions", create_session_endpoint, methods=["POST"]),
         Route("/sessions/fork", fork_session_endpoint, methods=["POST"]),
         Route("/sessions/{session_id}", get_session_endpoint, methods=["GET"]),
         Route("/sessions/{session_id}", patch_session_endpoint, methods=["PATCH"]),

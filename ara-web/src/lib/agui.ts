@@ -14,6 +14,7 @@ import type {
   ThreadSnapshotResponse,
   ThreadSurfacesProjection,
   TileSize,
+  UserContentPart,
   WireMessage,
 } from './types';
 
@@ -101,6 +102,28 @@ export async function fetchSessions(
   if (!resp.ok) throw new Error(await readErrorDetail(resp));
   const data = (await resp.json()) as { sessions?: SessionSummary[] };
   return data.sessions ?? [];
+}
+
+export async function createSession(
+  opts: AGUIRequestOptions,
+  params?: { sessionId?: string; title?: string },
+): Promise<SessionSummary | null> {
+  const body: Record<string, unknown> = {};
+  if (params?.sessionId) body.sessionId = params.sessionId;
+  if (params?.title) body.title = params.title;
+  const resp = await fetch(buildUrl(opts.baseUrl ?? '', '/sessions'), {
+    method: 'POST',
+    headers: buildHeaders(opts.token, {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    }),
+    body: JSON.stringify(body),
+  });
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (resp.status === 404 || resp.status === 405) return null;
+  if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
+  const data = (await resp.json()) as { summary?: SessionSummary };
+  return data?.summary?.session_id ? data.summary : null;
 }
 
 export async function fetchSession(
@@ -245,6 +268,7 @@ export async function startThreadRun(
   threadId: string,
   payload: {
     prompt?: string;
+    content?: UserContentPart[];
     runId?: string;
     traceparent?: string;
     messageId?: string;
@@ -253,6 +277,17 @@ export async function startThreadRun(
     permissionMode?: PermissionMode;
     queueMode?: 'steer' | 'followUp';
     resume?: InterruptDecision[];
+    a2uiAction?: {
+      version: '1.0';
+      action: {
+        name: string;
+        surfaceId: string;
+        sourceComponentId: string;
+        timestamp: string;
+        context: Record<string, unknown>;
+        userMessage?: string;
+      };
+    };
   },
 ): Promise<{
   threadId: string;
@@ -265,11 +300,13 @@ export async function startThreadRun(
   const body: Record<string, unknown> = {};
   if (payload.runId) body.runId = payload.runId;
   if (payload.prompt !== undefined) body.prompt = payload.prompt;
+  if (payload.content && payload.content.length > 0) body.content = payload.content;
   if (payload.messageId) body.messageId = payload.messageId;
   if (payload.model) body.model = payload.model;
   if (payload.reasoningEffort !== undefined) body.reasoningEffort = payload.reasoningEffort;
   if (payload.permissionMode) body.permissionMode = payload.permissionMode;
   if (payload.queueMode) body.queueMode = payload.queueMode;
+  if (payload.a2uiAction) body.a2uiAction = payload.a2uiAction;
   if (payload.resume && payload.resume.length > 0) {
     body.resume = payload.resume.map((dec) => ({
       interruptId: dec.interrupt_id,
@@ -341,7 +378,10 @@ export async function enqueueThreadPrompt(
   threadId: string,
   text: string,
   kind: 'steer' | 'followUp' = 'followUp',
+  content?: UserContentPart[],
 ): Promise<QueuedPrompt> {
+  const payload: Record<string, unknown> = { text, kind };
+  if (content && content.length > 0) payload.content = content;
   const resp = await fetch(
     buildUrl(opts.baseUrl ?? '', `/threads/${encodeURIComponent(threadId)}/queue`),
     {
@@ -350,7 +390,7 @@ export async function enqueueThreadPrompt(
         'Content-Type': 'application/json',
         Accept: 'application/json',
       }),
-      body: JSON.stringify({ text, kind }),
+      body: JSON.stringify(payload),
     },
   );
   if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
@@ -859,10 +899,15 @@ export async function fetchCustomizationAsset(
 export async function* dispatchA2UIAction(
   opts: AGUIRequestOptions,
   payload: {
-    surfaceId: string;
-    actionId: string;
-    label?: string;
-    payload?: Record<string, unknown>;
+    version: '1.0';
+    action: {
+      name: string;
+      surfaceId: string;
+      sourceComponentId: string;
+      timestamp: string;
+      context: Record<string, unknown>;
+      userMessage?: string;
+    };
     threadId?: string | null;
   },
   signal?: AbortSignal,
@@ -1034,9 +1079,18 @@ export async function triggerThreadSurfaceAction(
   body: {
     instanceId?: string;
     surfaceId?: string;
-    actionId: string;
+    actionId?: string;
+    sourceComponentId?: string;
     label?: string;
     payload?: Record<string, unknown>;
+    action?: {
+      name: string;
+      surfaceId: string;
+      sourceComponentId: string;
+      timestamp: string;
+      context: Record<string, unknown>;
+      userMessage?: string;
+    };
   },
 ): Promise<{ ok: boolean; mode: 'extension' | 'steer' | 'turn'; instanceId: string; runId?: string | null; entryId?: string | null }> {
   const resp = await fetch(

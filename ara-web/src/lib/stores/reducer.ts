@@ -1,5 +1,11 @@
+import {
+  A2UI_ACTIVITY_TYPE,
+  A2UI_OPERATIONS_KEY,
+  applyA2UIOperations,
+  type A2UIMessage,
+} from '../a2ui';
+import { parseWireUserContent } from '../attachments';
 import type {
-  A2UIComponent,
   AGUIEvent,
   AskUserPrompt,
   CanvasCommitValue,
@@ -665,23 +671,35 @@ export function applyAguiEvent(
         return;
       }
 
-      if (activityType === 'a2ui') {
+      if (activityType === A2UI_ACTIVITY_TYPE) {
+        const rawOps = content[A2UI_OPERATIONS_KEY];
+        const ops = Array.isArray(rawOps)
+          ? (rawOps.filter((op) => op && typeof op === 'object') as A2UIMessage[])
+          : [];
+        if (ops.length === 0) return;
+
+        const idx = state.items.findIndex((it) => it.id === msgId && it.kind === 'a2ui');
+        const existing = idx >= 0 && state.items[idx].kind === 'a2ui' ? state.items[idx] : null;
+        const hasCreate = ops.some((op) => 'createSurface' in op && Boolean(op.createSurface));
+        // Per AG-UI schema, `replace === false` preserves an already-created surface when another
+        // `createSurface` arrives; incremental non-create batches still apply onto the live surface.
+        if (existing && ev.replace === false && hasCreate) return;
+        const baseSurface = existing && !hasCreate ? existing.surface : null;
+        const nextSurface = applyA2UIOperations(baseSurface, msgId, ops);
+
+        if (nextSurface.deleted) {
+          if (idx >= 0) state.items.splice(idx, 1);
+          return;
+        }
+
         const nextItem: TranscriptItem = {
           kind: 'a2ui',
           id: msgId,
-          title: typeof content.title === 'string' ? content.title : null,
-          components: Array.isArray(content.components)
-            ? (content.components as A2UIComponent[])
-            : [],
-          data:
-            content.data && typeof content.data === 'object'
-              ? (content.data as Record<string, unknown>)
-              : {},
-          raw: structuredClone(content),
+          surface: nextSurface,
+          patchedAtMs: existing ? now() : null,
         };
-        const idx = state.items.findIndex((it) => it.id === msgId);
         if (idx >= 0) {
-          if (ev.replace !== false) state.items[idx] = nextItem;
+          state.items[idx] = nextItem;
         } else {
           state.items.push(nextItem);
         }
@@ -719,22 +737,6 @@ export function applyAguiEvent(
     }
 
     case 'ACTIVITY_DELTA': {
-      const msgId = String(ev.messageId ?? '');
-      const existing = state.items.find((it) => it.id === msgId && it.kind === 'a2ui');
-      if (existing && existing.kind === 'a2ui' && Array.isArray(ev.patch)) {
-        const plainRaw = snapshotPlain(existing.raw) as Record<string, unknown>;
-        const patched = applyJsonPatch(plainRaw, ev.patch);
-        existing.raw = patched;
-        existing.title = typeof patched.title === 'string' ? patched.title : null;
-        existing.components = Array.isArray(patched.components)
-          ? (patched.components as A2UIComponent[])
-          : [];
-        existing.data =
-          patched.data && typeof patched.data === 'object'
-            ? (patched.data as Record<string, unknown>)
-            : {};
-        existing.patchedAtMs = now();
-      }
       return;
     }
 
@@ -747,16 +749,22 @@ export function applyAguiEvent(
       state.wireMessages = structuredClone(msgs);
       for (const msg of msgs) {
         if (msg.role === 'user' && msg.content) {
-          const text = String(msg.content);
-          const parsedAction = parseSurfaceActionPrompt(text);
+          const parsed = parseWireUserContent(msg.content);
+          const parsedAction =
+            parsed.attachments.length === 0 ? parseSurfaceActionPrompt(parsed.text) : null;
           if (parsedAction) {
             state.items.push({
               kind: 'surface-action',
               id: msg.id,
               ...parsedAction,
             });
-          } else {
-            state.items.push({ kind: 'user', id: msg.id, text });
+          } else if (parsed.text || parsed.attachments.length > 0) {
+            state.items.push({
+              kind: 'user',
+              id: msg.id,
+              text: parsed.text,
+              ...(parsed.attachments.length > 0 ? { attachments: parsed.attachments } : {}),
+            });
           }
         } else if (msg.role === 'assistant') {
           for (const tc of msg.toolCalls ?? []) {
@@ -786,6 +794,22 @@ export function applyAguiEvent(
             const res = String(msg.content ?? '');
             existing.result = res;
             existing.status = looksLikeToolError(res) ? 'error' : 'done';
+          }
+        } else {
+          const rec = msg as unknown as Record<string, unknown>;
+          const actType = rec.activityType ?? rec.activity_type;
+          if (actType === A2UI_ACTIVITY_TYPE && rec.content && typeof rec.content === 'object') {
+            const rawOps = (rec.content as Record<string, unknown>)[A2UI_OPERATIONS_KEY];
+            const ops = Array.isArray(rawOps)
+              ? (rawOps.filter((op) => op && typeof op === 'object') as A2UIMessage[])
+              : [];
+            if (ops.length > 0) {
+              const sid = String(rec.id ?? '');
+              const surface = applyA2UIOperations(null, sid, ops);
+              if (!surface.deleted) {
+                state.items.push({ kind: 'a2ui', id: sid, surface, patchedAtMs: null });
+              }
+            }
           }
         }
       }

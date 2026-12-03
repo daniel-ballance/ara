@@ -1,0 +1,1182 @@
+<script lang="ts">
+  import Self from './A2UINode.svelte';
+  import type {
+    A2UIAccessibility,
+    A2UIActionMessage,
+    A2UIComponentDef,
+    A2UISurfaceState,
+  } from '../lib/a2ui';
+  import {
+    MAX_SURFACE_DEPTH,
+    evaluateChecks,
+    isDataBinding,
+    resolveA2UIChildren,
+    resolveButtonAction,
+    resolveDynamicString,
+    resolveDynamicValue,
+    safeHref,
+    setJsonPointer,
+  } from '../lib/a2ui';
+  import type { CustomA2UIRenderer, CustomRendererCleanup } from '../lib/customizations.svelte';
+  import { safeMarkdown } from '../lib/markdown';
+
+  interface Props {
+    surface: A2UISurfaceState;
+    componentId: string;
+    basePath?: string;
+    itemIndex?: number;
+    depth?: number;
+    ancestors?: ReadonlySet<string>;
+    disabled?: boolean;
+    getCustomRenderer?: (kind: string) => CustomA2UIRenderer | undefined;
+    customVersion?: number;
+    onAction: (msg: A2UIActionMessage) => void;
+    onCopied?: (message: string) => void;
+    onDataChange: (nextDataModel: Record<string, unknown>) => void;
+  }
+
+  let {
+    surface,
+    componentId,
+    basePath = '',
+    itemIndex,
+    depth = 0,
+    ancestors = new Set<string>(),
+    disabled = false,
+    getCustomRenderer,
+    customVersion = 0,
+    onAction,
+    onDataChange,
+    onCopied,
+  }: Props = $props();
+
+  const uid = $props.id();
+
+  const comp = $derived<A2UIComponentDef | undefined>(
+    Object.prototype.hasOwnProperty.call(surface.components, componentId)
+      ? surface.components[componentId]
+      : undefined,
+  );
+  const isCycle = $derived(ancestors.has(componentId));
+  const withinBudget = $derived(Boolean(comp && !isCycle && depth <= MAX_SURFACE_DEPTH));
+  const nextAncestors = $derived.by(() => {
+    const s = new Set(ancestors);
+    s.add(componentId);
+    return s;
+  });
+  const kind = $derived(comp?.component ?? '');
+  const a11y = $derived<A2UIAccessibility | undefined>(
+    comp && typeof comp['@accessibility'] === 'object' && comp['@accessibility'] !== null
+      ? (comp['@accessibility'] as A2UIAccessibility)
+      : undefined,
+  );
+  const a11yLabel = $derived(
+    a11y?.label !== undefined
+      ? resolveDynamicString(a11y.label, surface.dataModel, basePath, itemIndex) || undefined
+      : undefined,
+  );
+  const a11yHidden = $derived(
+    a11y?.hidden !== undefined
+      ? Boolean(resolveDynamicValue(a11y.hidden, surface.dataModel, basePath, itemIndex))
+      : false,
+  );
+  const a11yLive = $derived(a11y?.live && a11y.live !== 'off' ? a11y.live : undefined);
+  const weightStyle = $derived(
+    typeof comp?.weight === 'number' && Number.isFinite(comp.weight)
+      ? `flex: ${comp.weight} 1 0%;`
+      : undefined,
+  );
+
+  // Local UI state for Tabs, Modal, ChoicePicker filter, and blurred validation.
+  let activeTab = $state(0);
+  let pickerFilter = $state('');
+  let touched = $state(false);
+  let dialogEl = $state<HTMLDialogElement | null>(null);
+
+  const ICON_GLYPHS: Record<string, string> = {
+    accountCircle: '◉',
+    add: '+',
+    arrowBack: '←',
+    arrowForward: '→',
+    attachFile: '📎',
+    calendarToday: '📅',
+    call: '☎',
+    camera: '📷',
+    check: '✓',
+    close: '✕',
+    delete: '⌫',
+    download: '↓',
+    edit: '✎',
+    error: '✗',
+    event: '◈',
+    fastForward: '⏩',
+    favorite: '♥',
+    favoriteOff: '♡',
+    folder: '📁',
+    help: '?',
+    home: '⌂',
+    info: 'ℹ',
+    locationOn: '📍',
+    lock: '🔒',
+    lockOpen: '🔓',
+    mail: '✉',
+    menu: '☰',
+    moreHoriz: '…',
+    moreVert: '⋮',
+    notifications: '🔔',
+    notificationsOff: '🔕',
+    pause: '⏸',
+    payment: '💳',
+    person: '●',
+    phone: '☎',
+    photo: '🖼',
+    play: '▶',
+    print: '🖨',
+    refresh: '↻',
+    rewind: '⏪',
+    search: '⌕',
+    send: '➤',
+    settings: '⚙',
+    share: '↗',
+    shoppingCart: '🛒',
+    skipNext: '⏭',
+    skipPrevious: '⏮',
+    star: '★',
+    starHalf: '⯪',
+    starOff: '☆',
+    stop: '■',
+    upload: '↑',
+    visibility: '👁',
+    visibilityOff: '⊘',
+    volumeDown: '🔉',
+    volumeMute: '🔇',
+    volumeOff: '🔇',
+    volumeUp: '🔊',
+    warning: '⚠',
+  };
+
+  const IMAGE_FITS: Record<string, string> = {
+    contain: 'contain',
+    cover: 'cover',
+    fill: 'fill',
+    none: 'none',
+    scaleDown: 'scale-down',
+  };
+
+  function customRendererFor(name: string): CustomA2UIRenderer | undefined {
+    void customVersion;
+    const lower = name.toLowerCase();
+    if (!getCustomRenderer || lower === 'button' || lower === 'action') return undefined;
+    return getCustomRenderer(lower);
+  }
+
+  interface MountCustomParams {
+    renderer: CustomA2UIRenderer;
+    comp: A2UIComponentDef;
+    surfaceId: string;
+    disabled: boolean;
+  }
+
+  function mountCustom(node: HTMLElement, initial: MountCustomParams) {
+    let cleanup: CustomRendererCleanup;
+    let currentRenderer = initial.renderer;
+
+    function runCleanup() {
+      try {
+        if (typeof cleanup === 'function') cleanup();
+        else if (cleanup && typeof cleanup === 'object' && typeof cleanup.destroy === 'function') {
+          cleanup.destroy();
+        }
+      } catch {
+        // ignore cleanup errors from custom renderers
+      }
+      cleanup = undefined;
+    }
+
+    function renderFallback(err: unknown, c: A2UIComponentDef) {
+      node.textContent = '';
+      const msg = document.createElement('p');
+      msg.className = 'a2ui-custom-error';
+      msg.textContent = `Custom renderer failed: ${err instanceof Error ? err.message : String(err)}`;
+      const pre = document.createElement('pre');
+      pre.className = 'code-scroll';
+      pre.textContent = JSON.stringify(c, null, 2);
+      node.append(msg, pre);
+    }
+
+    function mount(params: MountCustomParams) {
+      runCleanup();
+      node.textContent = '';
+      currentRenderer = params.renderer;
+      try {
+        cleanup = params.renderer(node, params.comp, {
+          surfaceId: params.surfaceId,
+          disabled: params.disabled,
+          onAction: (name, context, userMessage) =>
+            onAction({
+              version: '1.0',
+              action: {
+                name,
+                surfaceId: params.surfaceId,
+                sourceComponentId: params.comp.id,
+                timestamp: new Date().toISOString(),
+                context: context ?? {},
+                ...(userMessage ? { userMessage } : {}),
+              },
+            }),
+        });
+      } catch (err) {
+        renderFallback(err, params.comp);
+      }
+    }
+
+    mount(initial);
+
+    return {
+      update(next: MountCustomParams) {
+        if (
+          next.renderer === currentRenderer &&
+          cleanup &&
+          typeof cleanup === 'object' &&
+          typeof cleanup.update === 'function'
+        ) {
+          try {
+            cleanup.update(next.comp);
+            return;
+          } catch (err) {
+            renderFallback(err, next.comp);
+            return;
+          }
+        }
+        mount(next);
+      },
+      destroy() {
+        runCleanup();
+      },
+    };
+  }
+
+  function justifyToCss(val: unknown): string | undefined {
+    switch (val) {
+      case 'start':
+        return 'flex-start';
+      case 'center':
+        return 'center';
+      case 'end':
+        return 'flex-end';
+      case 'spaceBetween':
+        return 'space-between';
+      case 'spaceAround':
+        return 'space-around';
+      case 'spaceEvenly':
+        return 'space-evenly';
+      case 'stretch':
+        return 'stretch';
+      default:
+        return undefined;
+    }
+  }
+
+  function alignToCss(val: unknown): string | undefined {
+    switch (val) {
+      case 'start':
+        return 'flex-start';
+      case 'center':
+        return 'center';
+      case 'end':
+        return 'flex-end';
+      case 'stretch':
+        return 'stretch';
+      default:
+        return undefined;
+    }
+  }
+
+  function writeBoundValue(bindingDef: unknown, nextVal: unknown) {
+    if (!isDataBinding(bindingDef)) return;
+    const nextModel = setJsonPointer(surface.dataModel, bindingDef['@path'], nextVal, basePath);
+    onDataChange(nextModel);
+  }
+
+  function handleButtonClick() {
+    if (!comp || !checkResult.valid) return;
+    const resolved = resolveButtonAction(
+      surface.surfaceId,
+      comp.id,
+      comp.action,
+      surface.dataModel,
+      basePath,
+      itemIndex,
+    );
+    if (!resolved) return;
+    if (resolved.kind === 'openUrl') {
+      window.open(resolved.url, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    onAction(resolved.message);
+  }
+
+  function openModal() {
+    if (dialogEl && !dialogEl.open) {
+      dialogEl.showModal();
+    }
+  }
+
+  function closeModal() {
+    if (dialogEl && dialogEl.open) {
+      dialogEl.close();
+    }
+  }
+
+  // Fallback light-dismiss for browsers without native `<dialog closedby="any">` (Safari).
+  let pressedOutsideDialog = false;
+  function isOutsideDialog(e: PointerEvent, el: HTMLDialogElement): boolean {
+    const r = el.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  }
+  function handleDialogPointerDown(e: PointerEvent) {
+    if (!dialogEl || 'closedBy' in HTMLDialogElement.prototype) return;
+    pressedOutsideDialog = isOutsideDialog(e, dialogEl);
+  }
+  function handleDialogPointerUp(e: PointerEvent) {
+    if (!dialogEl || 'closedBy' in HTMLDialogElement.prototype) return;
+    if (pressedOutsideDialog && isOutsideDialog(e, dialogEl)) {
+      dialogEl.close();
+    }
+    pressedOutsideDialog = false;
+  }
+
+  const checkResult = $derived(
+    comp?.['@checks']
+      ? evaluateChecks(comp['@checks'], surface.dataModel, basePath, itemIndex)
+      : { valid: true, errors: [] as string[] },
+  );
+  const errId = `${uid}-err`;
+  const visibleErrors = $derived(touched ? checkResult.errors : []);
+</script>
+
+{#if comp && withinBudget && !a11yHidden}
+  {@const customRenderer = customRendererFor(kind)}
+  {#if customRenderer}
+    <div
+      class="a2ui-custom-host"
+      style={weightStyle}
+      aria-label={a11yLabel}
+      aria-live={a11yLive}
+      use:mountCustom={{
+        renderer: customRenderer,
+        comp,
+        surfaceId: surface.surfaceId,
+        disabled,
+      }}
+    ></div>
+
+  {:else if kind === 'Card'}
+    <div class="a2ui-card" style={weightStyle} aria-label={a11yLabel} aria-live={a11yLive}>
+      {#if typeof comp.child === 'string'}
+        <Self
+          {surface}
+          componentId={comp.child}
+          {basePath}
+          {itemIndex}
+          depth={depth + 1}
+          ancestors={nextAncestors}
+
+          {disabled}
+          {getCustomRenderer}
+          {customVersion}
+          {onAction}
+          {onDataChange}
+          {onCopied}
+        />
+      {/if}
+    </div>
+
+  {:else if kind === 'Column' || kind === 'Row' || kind === 'List'}
+    {@const isRow =
+      kind === 'Row' ||
+      (kind === 'List' &&
+        resolveDynamicString(comp.direction, surface.dataModel, basePath, itemIndex) === 'horizontal')}
+    {@const entries = resolveA2UIChildren(comp.children, surface.dataModel, basePath, itemIndex)}
+    {@const jc = justifyToCss(comp.justify)}
+    {@const ai = alignToCss(comp.align)}
+    <div
+      class={isRow ? 'a2ui-row' : 'a2ui-column'}
+      class:a2ui-list={kind === 'List'}
+      role={kind === 'List' && entries.length ? 'list' : undefined}
+      style="{weightStyle ?? ''}{jc ? `justify-content:${jc};` : ''}{ai ? `align-items:${ai};` : ''}"
+      aria-label={a11yLabel}
+      aria-live={a11yLive}
+    >
+      {#each entries as entry (entry.key)}
+        {#snippet child()}
+          <Self
+            {surface}
+            componentId={entry.id}
+            basePath={entry.childBasePath}
+            itemIndex={entry.childIndex}
+            depth={depth + 1}
+            ancestors={nextAncestors}
+  
+            {disabled}
+            {getCustomRenderer}
+            {customVersion}
+            {onAction}
+            {onDataChange}
+            {onCopied}
+          />
+        {/snippet}
+        {#if kind === 'List'}
+          <div role="listitem" class="a2ui-list-item">{@render child()}</div>
+        {:else}
+          {@render child()}
+        {/if}
+      {/each}
+    </div>
+
+  {:else if kind === 'Divider'}
+    {@const axis = resolveDynamicString(comp.axis, surface.dataModel, basePath, itemIndex) || 'horizontal'}
+    <hr
+      class="a2ui-divider"
+      data-axis={axis}
+      aria-orientation={axis === 'vertical' ? 'vertical' : 'horizontal'}
+    />
+
+  {:else if kind === 'Text'}
+    {@const txt = resolveDynamicString(comp.text, surface.dataModel, basePath, itemIndex)}
+    {@const variant = resolveDynamicString(comp.variant, surface.dataModel, basePath, itemIndex) || 'body'}
+    <div
+      class="a2ui-text markdown-body"
+      class:a2ui-caption={variant === 'caption'}
+      style={weightStyle}
+      aria-label={a11yLabel}
+      aria-live={a11yLive}
+      use:safeMarkdown={{ text: txt, onCopied }}
+    ></div>
+
+  {:else if kind === 'Icon'}
+    {@const iconVal = resolveDynamicValue(comp.name, surface.dataModel, basePath, itemIndex)}
+    <span class="a2ui-icon" aria-label={a11yLabel ?? (typeof iconVal === 'string' ? iconVal : 'icon')}>
+      {#if typeof iconVal === 'string'}
+        {ICON_GLYPHS[iconVal] ?? '◈'}
+      {:else if iconVal && typeof iconVal === 'object' && 'svgPath' in iconVal && typeof (iconVal as { svgPath: unknown }).svgPath === 'string'}
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+          <path d={(iconVal as { svgPath: string }).svgPath} fill="currentColor" />
+        </svg>
+      {:else}
+        ◈
+      {/if}
+    </span>
+
+  {:else if kind === 'Image'}
+    {@const href = safeHref(resolveDynamicValue(comp.url, surface.dataModel, basePath, itemIndex))}
+    {@const desc = resolveDynamicString(comp.description, surface.dataModel, basePath, itemIndex)}
+    {@const rawFit = resolveDynamicString(comp.fit, surface.dataModel, basePath, itemIndex) || 'fill'}
+    {@const cssFit = IMAGE_FITS[rawFit] ?? 'fill'}
+    {@const variant = resolveDynamicString(comp.variant, surface.dataModel, basePath, itemIndex) || 'mediumFeature'}
+    {#if href}
+      <img
+        class="a2ui-image"
+        data-variant={variant}
+        src={href}
+        alt={desc || a11yLabel || ''}
+        style="{weightStyle ?? ''}object-fit:{cssFit};"
+        loading="lazy"
+      />
+    {/if}
+
+  {:else if kind === 'Video'}
+    {@const href = safeHref(resolveDynamicValue(comp.url, surface.dataModel, basePath, itemIndex))}
+    {@const poster = safeHref(resolveDynamicValue(comp.posterUrl, surface.dataModel, basePath, itemIndex))}
+    {#if href}
+      <!-- svelte-ignore a11y_media_has_caption -->
+      <video class="a2ui-video" src={href} poster={poster ?? undefined} controls preload="metadata" style={weightStyle}></video>
+    {/if}
+
+  {:else if kind === 'AudioPlayer'}
+    {@const href = safeHref(resolveDynamicValue(comp.url, surface.dataModel, basePath, itemIndex))}
+    {@const desc = resolveDynamicString(comp.description, surface.dataModel, basePath, itemIndex)}
+    {#if href}
+      <div class="a2ui-audio" style={weightStyle}>
+        {#if desc}<span class="a2ui-field-label">{desc}</span>{/if}
+        <audio src={href} controls preload="metadata"></audio>
+      </div>
+    {/if}
+
+  {:else if kind === 'Button'}
+    {@const variant = resolveDynamicString(comp.variant, surface.dataModel, basePath, itemIndex) || 'default'}
+    {@const isBlocked = disabled || !checkResult.valid}
+    <button
+      type="button"
+      class={variant === 'primary'
+        ? 'btn btn-primary btn-sm a2ui-btn'
+        : variant === 'borderless'
+          ? 'btn btn-ghost btn-sm a2ui-btn'
+          : 'btn btn-secondary btn-sm a2ui-btn'}
+      style={weightStyle}
+      disabled={isBlocked}
+      aria-label={a11yLabel}
+      onclick={handleButtonClick}
+    >
+      {#if typeof comp.child === 'string'}
+        <Self
+          {surface}
+          componentId={comp.child}
+          {basePath}
+          {itemIndex}
+          depth={depth + 1}
+          ancestors={nextAncestors}
+
+          {disabled}
+          {getCustomRenderer}
+          {customVersion}
+          {onAction}
+          {onDataChange}
+          {onCopied}
+        />
+      {:else}
+        Action
+      {/if}
+    </button>
+
+  {:else if kind === 'TextField'}
+    {@const label = resolveDynamicString(comp.label, surface.dataModel, basePath, itemIndex)}
+    {@const placeholder = resolveDynamicString(comp.placeholder, surface.dataModel, basePath, itemIndex)}
+    {@const variant = resolveDynamicString(comp.variant, surface.dataModel, basePath, itemIndex) || 'shortText'}
+    {@const val = resolveDynamicString(comp.value, surface.dataModel, basePath, itemIndex)}
+    {@const inputId = `${uid}-tf`}
+    <div class="a2ui-field" style={weightStyle}>
+      {#if label}
+        <label class="a2ui-field-label" for={inputId}>{label}</label>
+      {/if}
+      {#if variant === 'longText'}
+        <textarea
+          id={inputId}
+          class="a2ui-input a2ui-textarea"
+          value={val}
+          {placeholder}
+          {disabled}
+          aria-invalid={visibleErrors.length > 0 ? 'true' : undefined}
+          aria-describedby={visibleErrors.length > 0 ? errId : undefined}
+          oninput={(e) => writeBoundValue(comp.value, e.currentTarget.value)}
+          onblur={() => {
+            touched = true;
+          }}
+        ></textarea>
+      {:else}
+        <input
+          id={inputId}
+          class="a2ui-input"
+          type={variant === 'obscured' ? 'password' : 'text'}
+          inputmode={variant === 'number' ? 'decimal' : undefined}
+          value={val}
+          {placeholder}
+          {disabled}
+          aria-invalid={visibleErrors.length > 0 ? 'true' : undefined}
+          aria-describedby={visibleErrors.length > 0 ? errId : undefined}
+          oninput={(e) => {
+            writeBoundValue(comp.value, e.currentTarget.value);
+          }}
+          onblur={() => {
+            touched = true;
+          }}
+        />
+      {/if}
+      {#if visibleErrors.length > 0}
+        <p id={errId} class="a2ui-validation-err" role="alert">{visibleErrors[0]}</p>
+      {/if}
+    </div>
+
+  {:else if kind === 'CheckBox'}
+    {@const label = resolveDynamicString(comp.label, surface.dataModel, basePath, itemIndex)}
+    {@const checked = Boolean(resolveDynamicValue(comp.value, surface.dataModel, basePath, itemIndex))}
+    {@const cbId = `${uid}-cb`}
+    <div class="a2ui-checkbox-row" style={weightStyle}>
+      <input
+        id={cbId}
+        aria-invalid={visibleErrors.length > 0 ? 'true' : undefined}
+        aria-describedby={visibleErrors.length > 0 ? errId : undefined}
+        type="checkbox"
+        class="a2ui-checkbox"
+        {checked}
+        {disabled}
+        onchange={(e) => {
+          touched = true;
+          writeBoundValue(comp.value, e.currentTarget.checked);
+        }}
+      />
+      <label class="a2ui-checkbox-label" for={cbId}>{label}</label>
+    </div>
+
+    {#if visibleErrors.length > 0}
+      <p id={errId} class="a2ui-validation-err" role="alert">{visibleErrors[0]}</p>
+    {/if}
+
+  {:else if kind === 'ChoicePicker'}
+    {@const label = resolveDynamicString(comp.label, surface.dataModel, basePath, itemIndex)}
+    {@const variant =
+      resolveDynamicString(comp.variant, surface.dataModel, basePath, itemIndex) ||
+      'mutuallyExclusive'}
+    {@const displayStyle =
+      resolveDynamicString(comp.displayStyle, surface.dataModel, basePath, itemIndex) || 'checkbox'}
+    {@const filterable = Boolean(comp.filterable)}
+    {@const rawOpts = Array.isArray(comp.options) ? comp.options : []}
+    {@const rawSelected = resolveDynamicValue(comp.value, surface.dataModel, basePath, itemIndex)}
+    {@const selected = Array.isArray(rawSelected) ? rawSelected.map(String) : []}
+    {@const needle = pickerFilter.trim().toLowerCase()}
+    {@const filteredOpts = rawOpts
+      .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === 'object'))
+      .map((o) => ({
+        label: resolveDynamicString(o.label, surface.dataModel, basePath, itemIndex) || String(o.value ?? ''),
+        value: String(o.value ?? ''),
+      }))
+      .filter((o) => !needle || o.label.toLowerCase().includes(needle) || o.value.toLowerCase().includes(needle))}
+    <fieldset
+      class="a2ui-fieldset"
+      style={weightStyle}
+      aria-describedby={visibleErrors.length > 0 ? errId : undefined}
+    >
+      {#if label}
+        <legend class="a2ui-legend">{label}</legend>
+      {/if}
+      {#if filterable}
+        <input
+          type="search"
+          class="a2ui-input a2ui-picker-search"
+          placeholder="Filter options…"
+          bind:value={pickerFilter}
+          aria-label={label ? `Filter ${label}` : 'Filter options'}
+        />
+      {/if}
+      <div class={displayStyle === 'chips' ? 'a2ui-row' : 'a2ui-choice-list'}>
+        {#each filteredOpts as opt, idx (`${opt.value}-${idx}`)}
+          {@const isSelected = selected.includes(opt.value)}
+          {@const optId = `${uid}-opt-${idx}`}
+          <label
+            class={displayStyle === 'chips'
+              ? `a2ui-choice-chip btn btn-sm ${isSelected ? 'btn-primary' : 'btn-secondary'}`
+              : 'a2ui-checkbox-row'}
+            for={optId}
+          >
+            <input
+              id={optId}
+              type={variant === 'mutuallyExclusive' ? 'radio' : 'checkbox'}
+              name={variant === 'mutuallyExclusive' ? `${uid}-radio` : undefined}
+              class={displayStyle === 'chips' ? 'sr-only' : 'a2ui-checkbox'}
+              aria-invalid={visibleErrors.length > 0 ? 'true' : undefined}
+              aria-describedby={visibleErrors.length > 0 ? errId : undefined}
+              checked={isSelected}
+              {disabled}
+              onchange={() => {
+                touched = true;
+                const next =
+                  variant === 'mutuallyExclusive'
+                    ? [opt.value]
+                    : isSelected
+                      ? selected.filter((v) => v !== opt.value)
+                      : [...selected, opt.value];
+                writeBoundValue(comp.value, next);
+              }}
+            />
+            <span class="a2ui-checkbox-label">{opt.label}</span>
+          </label>
+        {/each}
+      </div>
+      {#if visibleErrors.length > 0}
+        <p id={errId} class="a2ui-validation-err" role="alert">{visibleErrors[0]}</p>
+      {/if}
+    </fieldset>
+
+  {:else if kind === 'Slider'}
+    {@const label = resolveDynamicString(comp.label, surface.dataModel, basePath, itemIndex)}
+    {@const minV = Number.isFinite(Number(comp.min)) ? Number(comp.min) : 0}
+    {@const maxV = Number.isFinite(Number(comp.max)) ? Number(comp.max) : 100}
+    {@const stepsCount = comp.steps !== undefined ? Number(comp.steps) : NaN}
+    {@const stepV = Number.isFinite(stepsCount) && stepsCount >= 1 ? (maxV - minV) / stepsCount : undefined}
+    {@const curV = Number(resolveDynamicValue(comp.value, surface.dataModel, basePath, itemIndex) ?? minV)}
+    {@const slId = `${uid}-sl`}
+    <div class="a2ui-field" style={weightStyle}>
+      <div class="a2ui-slider-header">
+        {#if label}<label class="a2ui-field-label" for={slId}>{label}</label>{/if}
+        <span class="a2ui-slider-val mono">{Number.isFinite(curV) ? curV : minV}</span>
+      </div>
+      <input
+        id={slId}
+        aria-invalid={visibleErrors.length > 0 ? 'true' : undefined}
+        aria-describedby={visibleErrors.length > 0 ? errId : undefined}
+        type="range"
+        class="a2ui-range"
+        min={minV}
+        max={maxV}
+        step={stepV}
+        value={Number.isFinite(curV) ? curV : minV}
+        aria-label={label ? undefined : a11yLabel ?? 'Value'}
+        {disabled}
+        oninput={(e) => {
+          touched = true;
+          writeBoundValue(comp.value, Number(e.currentTarget.value));
+        }}
+      />
+      {#if visibleErrors.length > 0}
+        <p id={errId} class="a2ui-validation-err" role="alert">{visibleErrors[0]}</p>
+      {/if}
+    </div>
+
+  {:else if kind === 'DateTimeInput'}
+    {@const label = resolveDynamicString(comp.label, surface.dataModel, basePath, itemIndex)}
+    {@const enableDate = comp.enableDate !== undefined ? Boolean(comp.enableDate) : false}
+    {@const enableTime = comp.enableTime !== undefined ? Boolean(comp.enableTime) : false}
+    {@const inputType = enableDate && enableTime ? 'datetime-local' : enableTime ? 'time' : 'date'}
+    {@const val = resolveDynamicString(comp.value, surface.dataModel, basePath, itemIndex)}
+    {@const dtId = `${uid}-dt`}
+    <div class="a2ui-field" style={weightStyle}>
+      {#if label}<label class="a2ui-field-label" for={dtId}>{label}</label>{/if}
+      <input
+        id={dtId}
+        aria-invalid={visibleErrors.length > 0 ? 'true' : undefined}
+        aria-describedby={visibleErrors.length > 0 ? errId : undefined}
+        type={inputType}
+        class="a2ui-input"
+        value={val}
+        min={typeof comp.min === 'string' ? comp.min : undefined}
+        max={typeof comp.max === 'string' ? comp.max : undefined}
+        {disabled}
+        oninput={(e) => {
+          touched = true;
+          writeBoundValue(comp.value, e.currentTarget.value);
+        }}
+      />
+      {#if visibleErrors.length > 0}
+        <p id={errId} class="a2ui-validation-err" role="alert">{visibleErrors[0]}</p>
+      {/if}
+    </div>
+
+  {:else if kind === 'Tabs'}
+    {@const tabs = Array.isArray(comp.tabs) ? comp.tabs : []}
+    {@const safeIdx = activeTab < tabs.length ? activeTab : 0}
+    <div class="a2ui-tabs" style={weightStyle}>
+      <div class="a2ui-tablist" role="tablist" aria-label={a11yLabel ?? 'Tabs'}>
+        {#each tabs as tab, idx (`tab-${idx}`)}
+          {@const title =
+            tab && typeof tab === 'object'
+              ? resolveDynamicString((tab as Record<string, unknown>).title, surface.dataModel, basePath, itemIndex)
+              : `Tab ${idx + 1}`}
+          <button
+            type="button"
+            role="tab"
+            id="{uid}-tab-{idx}"
+            class="a2ui-tab"
+            aria-selected={idx === safeIdx}
+            aria-controls={idx === safeIdx ? `${uid}-panel-${idx}` : undefined}
+            tabindex={idx === safeIdx ? 0 : -1}
+            onkeydown={(event) => {
+              const next = {
+                ArrowRight: (idx + 1) % tabs.length,
+                ArrowLeft: (idx + tabs.length - 1) % tabs.length,
+                Home: 0,
+                End: tabs.length - 1,
+              }[event.key];
+              if (next === undefined) return;
+              event.preventDefault();
+              activeTab = next;
+              document.getElementById(`${uid}-tab-${next}`)?.focus();
+            }}
+            onclick={() => {
+              activeTab = idx;
+            }}
+          >
+            {title}
+          </button>
+        {/each}
+      </div>
+      {#if tabs[safeIdx] && typeof tabs[safeIdx] === 'object' && typeof (tabs[safeIdx] as Record<string, unknown>).child === 'string'}
+        <div
+          role="tabpanel"
+          id="{uid}-panel-{safeIdx}"
+          aria-labelledby="{uid}-tab-{safeIdx}"
+          class="a2ui-tabpanel"
+        >
+          <Self
+            {surface}
+            componentId={(tabs[safeIdx] as Record<string, unknown>).child as string}
+            {basePath}
+            {itemIndex}
+            depth={depth + 1}
+            ancestors={nextAncestors}
+
+            {disabled}
+            {getCustomRenderer}
+            {customVersion}
+            {onAction}
+            {onDataChange}
+            {onCopied}
+          />
+        </div>
+      {/if}
+    </div>
+
+  {:else if kind === 'Modal'}
+    {@const triggerId = typeof comp.trigger === 'string' ? comp.trigger : null}
+    {@const triggerComp =
+      triggerId && Object.prototype.hasOwnProperty.call(surface.components, triggerId)
+        ? surface.components[triggerId]
+        : undefined}
+    <div class="a2ui-modal-wrap" style={weightStyle}>
+      {#if triggerComp?.component === 'Button'}
+        <button
+          type="button"
+          class={resolveDynamicString(triggerComp.variant, surface.dataModel, basePath, itemIndex) === 'primary'
+            ? 'btn btn-primary btn-sm a2ui-btn'
+            : 'btn btn-secondary btn-sm a2ui-btn'}
+          {disabled}
+          onclick={openModal}
+        >
+          {#if typeof triggerComp.child === 'string'}
+            <Self
+              {surface}
+              componentId={triggerComp.child}
+              {basePath}
+              {itemIndex}
+              depth={depth + 1}
+              ancestors={nextAncestors}
+
+              {disabled}
+              {getCustomRenderer}
+              {customVersion}
+              {onAction}
+              {onDataChange}
+              {onCopied}
+            />
+          {:else}
+            Open
+          {/if}
+        </button>
+      {:else}
+        <button type="button" class="btn btn-secondary btn-sm" {disabled} onclick={openModal}>
+          {#if triggerId}
+            <Self
+              {surface}
+              componentId={triggerId}
+              {basePath}
+              {itemIndex}
+              depth={depth + 1}
+              ancestors={nextAncestors}
+
+              {disabled}
+              {getCustomRenderer}
+              {customVersion}
+              {onAction}
+              {onDataChange}
+              {onCopied}
+            />
+          {:else}
+            Open
+          {/if}
+        </button>
+      {/if}
+      <dialog
+        bind:this={dialogEl}
+        class="a2ui-dialog"
+        aria-label={a11yLabel ?? 'Details'}
+        {...({ closedby: 'any' } as Record<string, string>)}
+        onpointerdown={handleDialogPointerDown}
+        onpointerup={handleDialogPointerUp}
+      >
+        <div class="a2ui-dialog-inner">
+          <div class="a2ui-dialog-head">
+            <button type="button" class="btn btn-ghost btn-sm" onclick={closeModal} aria-label="Close dialog">
+              ✕
+            </button>
+          </div>
+          {#if typeof comp.content === 'string'}
+            <Self
+              {surface}
+              componentId={comp.content}
+              {basePath}
+              {itemIndex}
+              depth={depth + 1}
+              ancestors={nextAncestors}
+
+              {disabled}
+              {getCustomRenderer}
+              {customVersion}
+              {onAction}
+              {onDataChange}
+              {onCopied}
+            />
+          {/if}
+        </div>
+      </dialog>
+    </div>
+
+  {:else}
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+    <pre class="code-scroll" role="region" aria-label="A2UI component JSON" tabindex="0"><code>{JSON.stringify(comp, null, 2)}</code></pre>
+  {/if}
+{/if}
+
+<style>
+  .a2ui-card {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
+  }
+
+  .a2ui-column {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
+  }
+
+  .a2ui-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-2);
+    align-items: center;
+  }
+
+  .a2ui-divider {
+    border: 0;
+    border-block-start: 1px solid var(--border-faint);
+    margin: var(--sp-1) 0;
+  }
+
+  .a2ui-divider[data-axis='vertical'] {
+    border-block-start: 0;
+    border-inline-start: 1px solid var(--border-faint);
+    align-self: stretch;
+    margin: 0 var(--sp-1);
+  }
+
+  .a2ui-list-item { min-inline-size: 0; }
+
+  .a2ui-choice-chip:focus-within {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+
+  .a2ui-choice-chip:has(:disabled) {
+    cursor: default;
+    color: var(--text-muted);
+    background: var(--surface-raised);
+  }
+
+  .a2ui-choice-chip .a2ui-checkbox-label { color: inherit; }
+
+  .a2ui-text {
+    font-size: var(--text-sm);
+    color: var(--text);
+  }
+
+  .a2ui-text :global(> :first-child) {
+    margin-block-start: 0;
+  }
+
+  .a2ui-text :global(> :last-child) {
+    margin-block-end: 0;
+  }
+
+  .a2ui-caption {
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+  }
+
+  .a2ui-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--icon-muted);
+  }
+
+  .a2ui-image {
+    max-inline-size: 100%;
+    border-radius: var(--r-md);
+  }
+
+  .a2ui-image[data-variant='icon'] {
+    inline-size: 1.5rem;
+    block-size: 1.5rem;
+  }
+
+  .a2ui-image[data-variant='avatar'] {
+    inline-size: 2.5rem;
+    block-size: 2.5rem;
+    border-radius: var(--r-full);
+  }
+
+  .a2ui-video {
+    max-inline-size: 100%;
+    border-radius: var(--r-md);
+  }
+
+  .a2ui-audio {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-1);
+  }
+
+  .a2ui-btn :global(.a2ui-text) {
+    color: inherit;
+    font-size: inherit;
+  }
+
+  .a2ui-field {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-1);
+  }
+
+  .a2ui-field-label,
+  .a2ui-legend {
+    font-size: var(--text-xs);
+    font-weight: 500;
+    color: var(--text-muted);
+  }
+
+  .a2ui-input {
+    font: inherit;
+    font-size: max(0.875rem, 1em);
+    padding: var(--sp-1h) var(--sp-2);
+    border: 1px solid var(--border);
+    border-radius: var(--r-md);
+    background: var(--bg);
+    color: var(--text);
+    inline-size: 100%;
+    box-sizing: border-box;
+  }
+
+  .a2ui-input:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  .a2ui-textarea {
+    min-block-size: 4.5rem;
+    resize: vertical;
+  }
+
+  .a2ui-checkbox-row {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+  }
+
+  .a2ui-checkbox {
+    accent-color: var(--accent);
+    inline-size: 1rem;
+    block-size: 1rem;
+  }
+
+  .a2ui-checkbox-label {
+    font-size: var(--text-sm);
+    color: var(--text);
+  }
+
+  .a2ui-fieldset {
+    border: 0;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+  }
+
+  .a2ui-choice-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-1h);
+  }
+
+  .a2ui-picker-search {
+    max-inline-size: 18rem;
+  }
+
+  .a2ui-slider-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: var(--sp-2);
+  }
+
+  .a2ui-slider-val {
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+  }
+
+  .a2ui-range {
+    accent-color: var(--accent);
+    inline-size: 100%;
+  }
+
+  .a2ui-validation-err {
+    margin: 0;
+    font-size: var(--text-xs);
+    color: var(--err-text);
+  }
+
+  .a2ui-tabs {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+  }
+
+  .a2ui-tablist {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--sp-1);
+    border-block-end: 1px solid var(--border-faint);
+    padding-block-end: var(--sp-1);
+  }
+
+  .a2ui-tab {
+    font: inherit;
+    font-size: var(--text-xs);
+    font-weight: 500;
+    padding: var(--sp-1) var(--sp-2);
+    border: 0;
+    border-radius: var(--r-sm);
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+
+  .a2ui-tab[aria-selected='true'] {
+    background: var(--wash-hover);
+    color: var(--text);
+  }
+
+  .a2ui-tabpanel {
+    padding-block-start: var(--sp-1);
+  }
+
+  .a2ui-dialog {
+    border: 1px solid var(--border);
+    border-radius: var(--r-lg);
+    background: var(--surface);
+    color: var(--text);
+    padding: var(--sp-4);
+    max-inline-size: min(36rem, 92vw);
+    inline-size: 100%;
+  }
+
+  .a2ui-dialog:modal {
+    overscroll-behavior: contain;
+  }
+
+  .a2ui-dialog::backdrop {
+    background: rgba(0, 0, 0, 0.5);
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
+
+  .a2ui-dialog-inner {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
+  }
+
+  .a2ui-dialog-head {
+    display: flex;
+    justify-content: flex-end;
+  }
+</style>

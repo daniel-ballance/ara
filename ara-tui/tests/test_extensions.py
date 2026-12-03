@@ -45,8 +45,11 @@ def test_a2ui_capability_emits_snapshot_and_patch_through_agui(
                     "target": "canvas",
                     "title": "Build Pipeline",
                     "components": [
-                        {"id": "prog", "type": "progress", "label": "steps", "value": 1, "total": 2},
+                        {"id": "title", "component": "Text", "text": {"@path": "/title"}},
+                        {"id": "prog", "component": "Slider", "label": "steps", "min": 0, "max": 2, "value": {"@path": "/step"}},
+                        {"id": "root", "component": "Column", "children": ["title", "prog"]},
                     ],
+                    "data_model": {"title": "Build Pipeline", "step": 1},
                 }
             )
             yield {0: DeltaToolCall(name="render_surface", json_args=args, tool_call_id="tc1")}
@@ -57,9 +60,8 @@ def test_a2ui_capability_emits_snapshot_and_patch_through_agui(
                     "surface_id": "build-1",
                     "expected_content_rev": 1,
                     "title": "Build Complete",
-                    "set_components": {
-                        "prog": {"type": "progress", "label": "steps", "value": 2, "total": 2},
-                    },
+                    "data_model_path": "/",
+                    "data_model_value": {"title": "Build Complete", "step": 2},
                 }
             )
             yield {0: DeltaToolCall(name="update_surface", json_args=update_args, tool_call_id="tc2")}
@@ -88,7 +90,9 @@ def test_a2ui_capability_emits_snapshot_and_patch_through_agui(
         assert surf.surface_id == "build-1"
         assert surf.instance_id == surf.id
         assert surf.title == "Build Complete"
-        assert surf.components[0]["value"] == 2
+        assert len(surf.operations) == 1
+        assert surf.operations[0]["version"] == "1.0"
+        assert surf.operations[0]["createSurface"]["dataModel"] == {"title": "Build Complete", "step": 2}
         assert state.last_assistant_text == "Pipeline finished."
         await transport.aclose()
 
@@ -129,11 +133,15 @@ async def run_checks(host: Host, arg: str) -> None:
         host.state["chip"] = StatusChip(id="checks", label="checks:ok", tone="success")
     await host.surface(
         "checks-card",
-        title="Checks v1",
-        components=[
-            ui.Progress(label="tests", value=3, total=3),
-            {"type": "sparkline", "values": [1, 2, 3]},
-        ],
+        root=ui.Card(
+            child=ui.Column(
+                children=[
+                    ui.Text(text="### Checks v1"),
+                    ui.Slider(label="tests", min=0, max=3, value=3),
+                    ui.Icon(name="check"),
+                ]
+            )
+        ),
     )
     await host.refresh_status()
 """,
@@ -153,7 +161,7 @@ from rich.text import Text
 from textual.widgets import Static
 
 A2UI_COMPONENTS = {
-    "sparkline": lambda c: Static(Text(f"spark:{c.get('values')}")),
+    "icon": lambda c: Static(Text(f"custom-icon:{c.get('name')}")),
 }
 """,
         encoding="utf-8",
@@ -203,13 +211,19 @@ A2UI_COMPONENTS = {
             assert app.theme == "midnight"
 
             await app.execute_slash_command("/checks")
-            await pilot.pause(0.1)
+            for _ in range(40):
+                if app.query(A2UISurfaceBlock):
+                    break
+                await pilot.pause(0.05)
             assert footer.status_chips == (StatusChip(id="checks", label="checks:ok", tone="success"),)
-            assert app.query_one(A2UISurfaceBlock)._item.title == "Checks v1"
+            assert "Checks v1" in str(app.query_one(A2UISurfaceBlock)._item.operations)
 
             # Prompt template `/review` expands {{args}} and runs through ara-core.
             await app.execute_slash_command("/review src/ara/cli.py")
-            await pilot.pause(0.1)
+            for _ in range(40):
+                if app.state.last_assistant_text == "Reviewed!":
+                    break
+                await pilot.pause(0.05)
             assert any("Review this: src/ara/cli.py" in p for p in seen_prompts)
             assert app.state.last_assistant_text == "Reviewed!"
 
@@ -225,8 +239,11 @@ A2UI_COMPONENTS = {
             assert footer.status_chips == (StatusChip(id="checks", label="checks:v2", tone="muted"),)
 
             await app.execute_slash_command("/checks")
-            await pilot.pause(0.1)
-            assert app.query_one(A2UISurfaceBlock)._item.title == "Checks v2"
+            for _ in range(40):
+                if "Checks v2" in str(app.query_one(A2UISurfaceBlock)._item.operations):
+                    break
+                await pilot.pause(0.05)
+            assert "Checks v2" in str(app.query_one(A2UISurfaceBlock)._item.operations)
 
     asyncio.run(_run())
 
@@ -250,7 +267,17 @@ def _status(host: Host) -> list[StatusChip]:
 
 @ext.command("/ping", "Emit live pong surface")
 async def ping(host: Host, arg: str) -> None:
-    await host.surface("pong-1", title="Pong from ara serve", components=[ui.Text(text=arg or "ok")])
+    await host.surface(
+        "pong-1",
+        root=ui.Card(
+            child=ui.Column(
+                children=[
+                    ui.Text(text="### Pong from ara serve"),
+                    ui.Text(text=arg or "ok"),
+                ]
+            )
+        ),
+    )
 """,
         encoding="utf-8",
     )
@@ -286,8 +313,11 @@ async def ping(host: Host, arg: str) -> None:
 
             # Remote core plugin command streams A2UI surface over HTTP SSE!
             await app.execute_slash_command("/ping hi")
-            await pilot.pause(0.1)
-            assert app.query_one(A2UISurfaceBlock)._item.title == "Pong from ara serve"
+            for _ in range(40):
+                if app.query(A2UISurfaceBlock):
+                    break
+                await pilot.pause(0.05)
+            assert "Pong from ara serve" in str(app.query_one(A2UISurfaceBlock)._item.operations)
 
             # Regular prompt runs through POST /ag-ui SSE!
             await app._submit_user_input("Say hi")

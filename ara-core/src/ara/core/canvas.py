@@ -9,16 +9,28 @@ from __future__ import annotations
 
 import copy
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from pydantic_core import to_json
+
+from ara.core.a2ui import (
+    BASIC_CATALOG_ID,
+    build_create_surface,
+    build_update_data_model,
+    extract_button_actions,
+    extract_surface_summary,
+    scope_component_ids,
+    validate_a2ui_messages,
+    validate_surface_topology,
+)
 
 CANVAS_COMMIT_EVENT_NAME = "ara.canvas.commit"
 SURFACE_ACTION_EVENT_NAME = "ara.surface.action"
+_UNSET: Any = object()
 
 MAX_CANVAS_TILES = 24
 MAX_SURFACE_PAYLOAD_BYTES = 128 * 1024
@@ -87,11 +99,14 @@ class TranscriptAnchor(BaseModel):
 class ExtensionBinding(BaseModel):
     """Runtime/generation ownership binding for extension-authored surfaces."""
 
+    model_config = ConfigDict(populate_by_name=True)
+
     extension_name: str
     runtime_id: str
     ext_instance_uid: str
     generation_id: int
     declared_actions: list[str] = Field(default_factory=list)
+    button_actions: dict[str, str] = Field(default_factory=dict, alias="buttonActions")
 
 
 class SurfaceInteraction(BaseModel):
@@ -104,12 +119,16 @@ class SurfaceInteraction(BaseModel):
 
 
 class A2UIPayload(BaseModel):
-    """Declarative A2UI tile/card payload."""
+    """Official Google A2UI v1.0 Basic Catalog tile/card payload."""
+
+    model_config = ConfigDict(populate_by_name=True)
 
     kind: Literal["a2ui"] = "a2ui"
+    catalog_id: str = Field(default=BASIC_CATALOG_ID, alias="catalogId")
     title: str | None = None
     components: list[dict[str, Any]] = Field(default_factory=list)
-    data: dict[str, Any] | None = None
+    data_model: dict[str, Any] = Field(default_factory=dict, alias="dataModel")
+    send_data_model: bool = Field(default=False, alias="sendDataModel")
 
 
 class McpAppPayload(BaseModel):
@@ -207,8 +226,181 @@ class CanvasCommit(BaseModel):
 # ── Component ID Normalization & Server-Side Patching ────────────────────────
 
 
+def _build_validated_a2ui_payload(
+    surface_id: str,
+    *,
+    root: Any | None = None,
+    components: Sequence[Any] | None = None,
+    data_model: dict[str, Any] | None = None,
+    send_data_model: bool = False,
+    catalog_id: str = BASIC_CATALOG_ID,
+    title: str | None = None,
+    scope_prefix: str | None = None,
+) -> tuple[A2UIPayload, dict[str, str]]:
+    """Build and strictly validate a canonical A2UI v1.0 Basic Catalog payload."""
+    from a2ui.core.exceptions import A2uiError
+
+    try:
+        create_op = build_create_surface(
+            surface_id,
+            root=root,
+            components=components,
+            data_model=data_model,
+            send_data_model=send_data_model,
+            catalog_id=catalog_id,
+            validate=True,
+        )
+    except (A2uiError, ValidationError, ValueError, TypeError) as exc:
+        raise CanvasError(
+            "invalid_payload",
+            f"Invalid A2UI v1.0 payload ({type(exc).__name__}): {exc}",
+            hint=(
+                "Provide a flat adjacency list of official A2UI v1.0 Basic Catalog components "
+                "with unique string `id` values, PascalCase `component` names, and a `'root'` node."
+            ),
+        ) from exc
+
+    cs = create_op["createSurface"]
+    raw_comps: list[dict[str, Any]] = list(cs.get("components") or [])
+    if scope_prefix:
+        final_comps, button_actions = scope_component_ids(raw_comps, prefix=scope_prefix)
+    else:
+        final_comps = raw_comps
+        button_actions = extract_button_actions(final_comps)
+
+    final_dm = copy.deepcopy(cs.get("dataModel") or {})
+    if not isinstance(final_dm, dict):
+        final_dm = {}
+    resolved_title = title.strip() if isinstance(title, str) and title.strip() else None
+    if resolved_title is None:
+        resolved_title = extract_surface_summary([create_op])
+
+    payload = A2UIPayload(
+        catalog_id=str(cs.get("catalogId") or catalog_id),
+        title=resolved_title,
+        components=final_comps,
+        data_model=final_dm,
+        send_data_model=bool(cs.get("sendDataModel", False)),
+    )
+    return payload, button_actions
+
+
+def _apply_v1_data_model_update(
+    surface_id: str,
+    existing: A2UIPayload,
+    *,
+    path: str | None,
+    value: Any,
+) -> dict[str, Any]:
+    """Apply an official A2UI v1.0 `updateDataModel` operation transactionally via `MessageProcessor`."""
+    from a2ui.core.exceptions import A2uiError
+    from a2ui.core.processing import MessageProcessor
+    from ara.core.a2ui import get_basic_catalog
+
+    try:
+        create_op = build_create_surface(
+            surface_id,
+            components=existing.components,
+            data_model=existing.data_model or None,
+            send_data_model=existing.send_data_model,
+            catalog_id=existing.catalog_id,
+            validate=False,
+        )
+        upd_op = build_update_data_model(
+            surface_id,
+            path=path,
+            value=value,
+            catalog_id=existing.catalog_id,
+            validate=True,
+        )
+        proc = MessageProcessor([get_basic_catalog()])
+        try:
+            proc.process_messages([create_op, upd_op])
+            surf = proc.model.get_surface(surface_id)
+            raw_dm = surf.data_model.get("/") if surf is not None else {}
+            next_dm = copy.deepcopy(raw_dm) if isinstance(raw_dm, dict) else {}
+        finally:
+            proc.dispose()
+        validate_surface_topology(existing.components, next_dm)
+        return next_dm
+    except (A2uiError, ValidationError, ValueError, TypeError) as exc:
+        raise CanvasError(
+            "invalid_payload",
+            f"Invalid A2UI v1.0 dataModel update ({type(exc).__name__}): {exc}",
+        ) from exc
+
+
+def _merge_v1_components(
+    existing_components: Sequence[dict[str, Any]],
+    *,
+    root: Any | None = None,
+    upsert_components: Sequence[Any] | None = None,
+    remove_component_ids: Sequence[str] | None = None,
+    surface_id: str,
+    catalog_id: str,
+) -> list[dict[str, Any]]:
+    """Upsert and/or remove A2UI v1.0 components in an existing flat adjacency list."""
+    from a2ui.core.exceptions import A2uiError
+    from ara.core.a2ui import _normalize_components
+
+    comp_map: dict[str, dict[str, Any]] = {}
+    for c in existing_components:
+        if isinstance(c, Mapping) and isinstance(c.get("id"), str):
+            comp_map[c["id"]] = copy.deepcopy(dict(c))
+
+    if remove_component_ids:
+        for cid in remove_component_ids:
+            if cid not in comp_map:
+                raise CanvasError(
+                    "component_not_found",
+                    f"Component id {cid!r} not found in surface {surface_id!r}.",
+                    hint="Call `read_canvas(surface_id)` to inspect valid component IDs.",
+                    details={"valid_component_ids": list(comp_map.keys())},
+                )
+            if cid == "root":
+                raise CanvasError(
+                    "invalid_payload",
+                    "Cannot remove the `'root'` component from an A2UI v1.0 surface.",
+                )
+            comp_map.pop(cid, None)
+
+    if root is not None or upsert_components is not None:
+        try:
+            flat = _normalize_components(root=root, components=upsert_components)
+        except (A2uiError, ValidationError, ValueError, TypeError) as exc:
+            raise CanvasError(
+                "invalid_payload",
+                f"Invalid A2UI v1.0 components ({type(exc).__name__}): {exc}",
+            ) from exc
+        if flat:
+            for c in flat:
+                cid = c.get("id")
+                if not isinstance(cid, str) or not cid.strip():
+                    raise CanvasError("invalid_payload", "Every A2UI v1.0 component requires a non-empty string `id`.")
+                comp_map[cid] = copy.deepcopy(c)
+
+    merged = list(comp_map.values())
+    try:
+        validate_a2ui_messages(
+            [
+                build_create_surface(
+                    surface_id,
+                    components=merged,
+                    catalog_id=catalog_id,
+                    validate=False,
+                )
+            ]
+        )
+    except (A2uiError, ValidationError, ValueError, TypeError) as exc:
+        raise CanvasError(
+            "invalid_payload",
+            f"Updated A2UI v1.0 surface failed validation ({type(exc).__name__}): {exc}",
+        ) from exc
+    return merged
+
+
 def _check_payload_size(payload: SurfacePayload) -> None:
-    raw = to_json(payload.model_dump(mode="json", exclude_none=True))
+    raw = to_json(payload.model_dump(mode="json", by_alias=True, exclude_none=True))
     if len(raw) > MAX_SURFACE_PAYLOAD_BYTES:
         raise CanvasError(
             "payload_too_large",
@@ -529,7 +721,7 @@ def _surface_to_wire(rec: SurfaceRecord) -> dict[str, Any]:
         "placement": rec.placement,
         "contentRev": rec.content_rev,
         "size": rec.size,
-        "payload": rec.payload.model_dump(mode="json", exclude_none=True),
+        "payload": rec.payload.model_dump(mode="json", by_alias=True, exclude_none=True),
         "stale": rec.stale,
         "createdAt": rec.created_at.isoformat(),
         "updatedAt": rec.updated_at.isoformat(),
@@ -701,8 +893,12 @@ class ThreadSurfaceState(BaseModel):
         owner_kind: OwnerKind,
         actor: CommitActor,
         title: str | None = None,
-        components: Sequence[dict[str, Any]] | None = None,
-        data: dict[str, Any] | None = None,
+        root: Any | None = None,
+        components: Sequence[Any] | None = None,
+        data_model: dict[str, Any] | None = None,
+        send_data_model: bool = False,
+        catalog_id: str = BASIC_CATALOG_ID,
+        scope_prefix: str | None = None,
         payload_override: McpAppPayload | None = None,
         size: TileSize = "normal",
         after_id: str | None = None,
@@ -741,6 +937,7 @@ class ThreadSurfaceState(BaseModel):
                 return self, None, existing_rec, False
 
         ts = now or datetime.now(UTC)
+        button_actions: dict[str, str] = {}
         if payload_override is not None:
             payload: SurfacePayload = payload_override.model_copy(deep=True)
             if target != "canvas":
@@ -749,13 +946,22 @@ class ThreadSurfaceState(BaseModel):
                     "Executable MCP App tiles can only be rendered on Canvas.",
                 )
         else:
-            norm_components, _ = normalize_components(components or [])
-            payload = A2UIPayload(
+            payload, button_actions = _build_validated_a2ui_payload(
+                cleaned_id,
+                root=root,
+                components=components,
+                data_model=data_model,
+                send_data_model=send_data_model,
+                catalog_id=catalog_id,
                 title=title,
-                components=norm_components,
-                data=copy.deepcopy(data) if (data is not None and owner_kind == "extension") else None,
+                scope_prefix=scope_prefix,
             )
         _check_payload_size(payload)
+        resolved_binding = (
+            extension_binding.model_copy(update={"button_actions": dict(button_actions)})
+            if extension_binding is not None
+            else None
+        )
 
         existing_iid = self.active_by_name.get(cleaned_id)
         if existing_iid is not None:
@@ -823,8 +1029,8 @@ class ThreadSurfaceState(BaseModel):
             rec.payload = payload
             rec.content_rev += 1
             rec.stale = False
-            if extension_binding is not None:
-                rec.extension_binding = extension_binding.model_copy(deep=True)
+            if resolved_binding is not None:
+                rec.extension_binding = resolved_binding.model_copy(deep=True)
             rec.updated_at = ts
             nxt._archive_payload(rec.instance_id, rec.content_rev, payload)
             nxt.canvas_rev += 1
@@ -860,7 +1066,7 @@ class ThreadSurfaceState(BaseModel):
             size=size,
             payload=payload,
             anchor=anchor.model_copy(deep=True) if anchor is not None else None,
-            extension_binding=extension_binding.model_copy(deep=True) if extension_binding is not None else None,
+            extension_binding=resolved_binding.model_copy(deep=True) if resolved_binding is not None else None,
             stale=False,
             created_at=ts,
             updated_at=ts,
@@ -904,15 +1110,19 @@ class ThreadSurfaceState(BaseModel):
         extension_name: str | None = None,
         expected_content_rev: int | None = None,
         title: str | None = None,
-        components: Sequence[dict[str, Any]] | None = None,
-        set_components: dict[str, dict[str, Any]] | None = None,
+        root: Any | None = None,
+        components: Sequence[Any] | None = None,
         remove_component_ids: Sequence[str] | None = None,
-        patch: Sequence[dict[str, Any]] | None = None,
+        data_model: dict[str, Any] | None = None,
+        data_model_path: str | None = None,
+        data_model_value: Any = _UNSET,
         extension_binding: ExtensionBinding | None = None,
         reveal_hint: RevealHint = "none",
         now: datetime | None = None,
     ) -> tuple[ThreadSurfaceState, CanvasCommit, SurfaceRecord]:
-        """Update an existing Canvas tile's content in place (strictly forbidden on inline cards)."""
+        """Update an existing Canvas tile's A2UI v1.0 components or dataModel (forbidden on inline cards)."""
+        from a2ui.core.exceptions import A2uiError
+
         iid = self.resolve_instance_id(surface_ref)
         if iid is None or iid not in self.surfaces:
             raise CanvasError(
@@ -967,37 +1177,46 @@ class ThreadSurfaceState(BaseModel):
         rec = nxt.surfaces[iid]
         assert isinstance(rec.payload, A2UIPayload)
 
-        if patch is not None:
-            doc = rec.payload.model_dump(mode="json", exclude_none=True)
-            patched_doc = apply_rfc6902_patch(doc, patch)
-            raw_comps = patched_doc.get("components")
-            if raw_comps is not None and not isinstance(raw_comps, list):
-                raise CanvasError("invalid_patch", "Patched `components` must be a list.")
-            norm_comps, _ = normalize_components(raw_comps or [])
-            new_title = patched_doc.get("title")
-            if new_title is not None and not isinstance(new_title, str):
-                raise CanvasError("invalid_patch", "Patched `title` must be a string or null.")
-            new_data = patched_doc.get("data") if actor == "extension" else None
-            if new_data is not None and not isinstance(new_data, dict):
-                raise CanvasError("invalid_patch", "Patched `data` must be an object or null.")
-            new_payload = A2UIPayload(title=new_title, components=norm_comps, data=new_data)
-        else:
-            new_title = title if title is not None else rec.payload.title
-            if components is not None:
-                norm_comps, _ = normalize_components(components)
-            elif set_components is not None or remove_component_ids is not None:
-                norm_comps, _ = apply_component_updates(
-                    rec.payload.components,
-                    set_components=set_components,
-                    remove_component_ids=remove_component_ids,
-                )
-            else:
-                norm_comps = copy.deepcopy(rec.payload.components)
-            new_payload = A2UIPayload(
-                title=new_title,
-                components=norm_comps,
-                data=rec.payload.data,
+        new_title = title.strip() if isinstance(title, str) and title.strip() else rec.payload.title
+        new_comps = copy.deepcopy(rec.payload.components)
+        new_dm = copy.deepcopy(rec.payload.data_model)
+
+        if root is not None or components is not None or remove_component_ids is not None:
+            new_comps = _merge_v1_components(
+                new_comps,
+                root=root,
+                upsert_components=components,
+                remove_component_ids=remove_component_ids,
+                surface_id=rec.surface_id,
+                catalog_id=rec.payload.catalog_id,
             )
+
+        if data_model_value is not _UNSET:
+            temp_payload = rec.payload.model_copy(update={"components": new_comps, "data_model": new_dm})
+            new_dm = _apply_v1_data_model_update(
+                rec.surface_id,
+                temp_payload,
+                path=data_model_path,
+                value=data_model_value,
+            )
+        elif data_model is not None:
+            new_dm = copy.deepcopy(data_model)
+
+        try:
+            validate_surface_topology(new_comps, new_dm)
+        except (A2uiError, ValidationError, ValueError, TypeError) as exc:
+            raise CanvasError(
+                "invalid_payload",
+                f"Updated A2UI v1.0 surface failed topology check ({type(exc).__name__}): {exc}",
+            ) from exc
+
+        new_payload = A2UIPayload(
+            catalog_id=rec.payload.catalog_id,
+            title=new_title,
+            components=new_comps,
+            data_model=new_dm,
+            send_data_model=rec.payload.send_data_model,
+        )
 
         _check_payload_size(new_payload)
         ts = now or datetime.now(UTC)
@@ -1006,8 +1225,16 @@ class ThreadSurfaceState(BaseModel):
         rec.updated_at = ts
         if actor == "extension":
             rec.stale = False
+            btn_actions = extract_button_actions(new_comps)
             if extension_binding is not None:
-                rec.extension_binding = extension_binding.model_copy(deep=True)
+                rec.extension_binding = extension_binding.model_copy(
+                    deep=True,
+                    update={"button_actions": btn_actions},
+                )
+            elif rec.extension_binding is not None:
+                rec.extension_binding = rec.extension_binding.model_copy(
+                    update={"button_actions": btn_actions}
+                )
         nxt._archive_payload(rec.instance_id, rec.content_rev, new_payload)
         nxt.canvas_rev += 1
         commit = CanvasCommit(
@@ -1562,12 +1789,17 @@ class ThreadSurfaceState(BaseModel):
                 comp_summary = ""
                 if isinstance(rec.payload, A2UIPayload) and rec.payload.components:
                     preview = [
-                        f"{c.get('id', '?')}:{c.get('type', '?')}"
+                        f"{c.get('id', '?')}:{c.get('component', '?')}"
                         for c in rec.payload.components[:8]
                     ]
                     if len(rec.payload.components) > 8:
                         preview.append(f"+{len(rec.payload.components) - 8}")
-                    comp_summary = f" [{', '.join(preview)}]"
+                    dm_keys = (
+                        f" dataModel={list(rec.payload.data_model.keys())[:6]}"
+                        if rec.payload.data_model
+                        else ""
+                    )
+                    comp_summary = f" [{', '.join(preview)}]{dm_keys}"
                 lines.append(
                     f"- canvas[{idx}] id={rec.surface_id} ({', '.join(flags)}) {title!r}{comp_summary}"
                 )

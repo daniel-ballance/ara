@@ -12,7 +12,12 @@ from hypothesis import HealthCheck, given, settings, strategies as st
 from pydantic import ValidationError
 from pydantic_ai import ModelRetry
 
-from ara.core.a2ui import A2UICapability, Button, Card, Heading, dump_component
+from ara.core.a2ui import (
+    A2UICapability,
+    BASIC_CATALOG_ID,
+    build_create_surface,
+    ui,
+)
 from ara.settings import _PROTECTED_DOTENV_KEYS, load_dotenv_into_environ
 from ara.themes import BUILTIN_THEME_NAMES, HEX_COLOR_RE, THEME_SLUG_RE, AraTheme
 
@@ -44,18 +49,65 @@ def test_theme_slug_validation_strict_and_never_shadows_builtins(raw_name: str) 
 @bounded
 @given(
     st.text(alphabet="0123456789abcdefABCDEF#;{}() \n\r\"'/", max_size=24),
-    st.sampled_from(["background", "surface", "panel", "foreground", "primary", "accent", "success", "warning", "error"]),
+    st.sampled_from(["background", "surface", "panel", "foreground", "primary", "accent", "success", "warning", "error", "code_bg"]),
+    st.sampled_from(["flat", "dark", "light"]),
 )
-def test_theme_hex_color_validation_blocks_css_injection(raw_color: str, field_name: str) -> None:
+def test_theme_hex_color_validation_blocks_css_injection(
+    raw_color: str, field_name: str, placement: str
+) -> None:
     cleaned = raw_color.strip()
+    if placement == "flat":
+        kwargs: dict[str, object] = {field_name: raw_color}
+    elif placement == "dark":
+        kwargs = {"dark": {field_name: raw_color}, "light": {"background": "#ffffff"}}
+    else:
+        kwargs = {"light": {field_name: raw_color}, "dark": {"background": "#111111"}}
+
     if HEX_COLOR_RE.match(cleaned):
-        theme = AraTheme(name="custom-ok", **{field_name: raw_color})
+        theme = AraTheme(name="custom-ok", **kwargs)
         css = theme.to_web_css()
-        assert cleaned in css
         assert css.count("{") == css.count("}")
+        if field_name in {"background", "surface", "foreground", "accent", "success", "warning", "error", "code_bg"}:
+            assert cleaned in css
+        if placement != "flat":
+            assert theme.is_dual_mode
+            assert "light-dark(" in css
+            assert "color-scheme:" not in css
     else:
         with pytest.raises(ValidationError):
-            AraTheme(name="custom-ok", **{field_name: raw_color})
+            AraTheme(name="custom-ok", **kwargs)
+
+
+_HEX6 = st.from_regex(r"^#[0-9a-fA-F]{6}$", fullmatch=True)
+
+
+@bounded
+@given(_HEX6, _HEX6, _HEX6, _HEX6)
+def test_dual_mode_theme_emits_light_dark_css_and_both_textual_variants(
+    light_bg: str, dark_bg: str, light_accent: str, dark_accent: str
+) -> None:
+    theme = AraTheme(
+        name="dual-prop",
+        label="Dual Prop",
+        light={"background": light_bg, "accent": light_accent},
+        dark={"background": dark_bg, "accent": dark_accent},
+    )
+    assert theme.is_dual_mode
+    assert theme.supported_modes == ("light", "dark")
+    css = theme.to_web_css()
+    assert f"--canvas: light-dark({light_bg}, {dark_bg});" in css
+    assert f"--accent: light-dark({light_accent}, {dark_accent});" in css
+    assert "color-scheme:" not in css
+    assert css.count("{") == css.count("}")
+
+    meta = theme.to_web_metadata()
+    assert meta["modes"] == ["light", "dark"]
+    assert meta["seeds"]["--canvas"] == f"light-dark({light_bg}, {dark_bg})"
+
+    variants = theme.to_textual_variants()
+    assert [v["name"] for v in variants] == ["dual-prop-dark", "dual-prop-light"]
+    assert variants[0]["dark"] is True and variants[0]["background"] == dark_bg
+    assert variants[1]["dark"] is False and variants[1]["background"] == light_bg
 
 
 @bounded
@@ -71,8 +123,10 @@ def test_model_surface_ids_reject_colon_namespace_spoofing(surface_id: str) -> N
     cap = A2UICapability()
     toolset = cap.get_toolset()
     assert toolset is not None
-    render_fn = toolset.tools["render_surface"].function
-    patch_fn = toolset.tools["patch_surface"].function
+    create_fn = toolset.tools["a2ui_create_surface"].function
+    update_comp_fn = toolset.tools["a2ui_update_components"].function
+    update_data_fn = toolset.tools["a2ui_update_data_model"].function
+    delete_fn = toolset.tools["a2ui_delete_surface"].function
 
     class _FakeCtx:
         def __init__(self) -> None:
@@ -82,25 +136,44 @@ def test_model_surface_ids_reject_colon_namespace_spoofing(surface_id: str) -> N
             self.events.append(ev)
 
     ctx = _FakeCtx()
+    valid_components = [{"id": "root", "component": "Text", "text": "hi"}]
     if ":" in surface_id or not surface_id.strip():
         with pytest.raises(ModelRetry):
-            asyncio.run(render_fn(ctx, surface_id, components=[{"type": "text", "text": "hi"}]))
+            asyncio.run(create_fn(ctx, surface_id, components=valid_components))
         with pytest.raises(ModelRetry):
-            asyncio.run(patch_fn(ctx, surface_id, [{"op": "replace", "path": "/title", "value": "x"}]))
+            asyncio.run(update_comp_fn(ctx, surface_id, components=valid_components))
+        with pytest.raises(ModelRetry):
+            asyncio.run(update_data_fn(ctx, surface_id, value=1, path="/x"))
+        with pytest.raises(ModelRetry):
+            asyncio.run(delete_fn(ctx, surface_id))
     else:
-        res = asyncio.run(render_fn(ctx, surface_id, components=[{"type": "text", "text": "hi"}]))
-        assert surface_id in res
+        res = asyncio.run(create_fn(ctx, surface_id, components=valid_components))
+        assert surface_id in res.return_value
         assert len(ctx.events) == 1
 
-    # Typed components dump cleanly with camelCase actionId alias.
-    dumped = dump_component(
-        Card(
-            title=surface_id,
-            children=[Heading(text=surface_id), Button(label="Go", action_id="go")],
+    # Official Basic Catalog v1.0 builder produces spec-validated flat wire messages.
+    if surface_id.strip():
+        msg = build_create_surface(
+            surface_id.strip(),
+            root=ui.Card(
+                child=ui.Column(
+                    children=[
+                        ui.Text(text=surface_id or "hi"),
+                        ui.Button(
+                            child=ui.Text(text="Go"),
+                            action=ui.Action(event=ui.ActionEvent(name="go")),
+                        ),
+                    ]
+                )
+            ),
         )
-    )
-    assert dumped["type"] == "card"
-    assert dumped["children"][1]["actionId"] == "go"
+        assert msg["version"] == "1.0"
+        cs = msg["createSurface"]
+        assert cs["catalogId"] == BASIC_CATALOG_ID
+        by_id = {c["id"]: c for c in cs["components"]}
+        assert by_id["root"]["component"] == "Card"
+        btn = next(c for c in cs["components"] if c["component"] == "Button")
+        assert btn["action"]["event"]["name"] == "go"
 
 
 @bounded

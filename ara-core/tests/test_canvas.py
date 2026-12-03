@@ -47,26 +47,30 @@ _targets = st.sampled_from(["inline", "canvas"])
 _text_vals = st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789 _-.,!", min_size=1, max_size=40)
 
 
-def _comp_strategy() -> st.SearchStrategy[dict[str, Any]]:
-    return st.fixed_dictionaries(
-        {
-            "type": st.just("text"),
-            "text": _text_vals,
-        }
-    )
+def _v1_text(text: str, cid: str = "root") -> dict[str, Any]:
+    return {"id": cid, "component": "Text", "text": text}
+
+
+def _v1_column(texts: list[str]) -> list[dict[str, Any]]:
+    ids = [f"t{i}" for i in range(len(texts))]
+    return [
+        {"id": "root", "component": "Column", "children": ids},
+        *[{"id": cid, "component": "Text", "text": t} for cid, t in zip(ids, texts, strict=True)],
+    ]
 
 
 @settings(max_examples=100, derandomize=True)
 @given(
     sid=_surface_names,
     title=_text_vals,
-    comps=st.lists(_comp_strategy(), min_size=1, max_size=5),
+    texts=st.lists(_text_vals, min_size=1, max_size=5),
     new_title=_text_vals,
 )
 def test_property_inline_surfaces_are_strictly_immutable(
-    sid: str, title: str, comps: list[dict[str, Any]], new_title: str
+    sid: str, title: str, texts: list[str], new_title: str
 ) -> None:
     """Inline surfaces NEVER mutate content in place; update always fails with `inline_frozen`."""
+    comps = _v1_column(texts)
     state = ThreadSurfaceState(thread_id="t-prop")
     state, commit, rec, _ = state.render_surface(
         surface_id=sid,
@@ -133,7 +137,7 @@ def test_property_layout_order_is_exact_permutation_and_no_canvas_to_inline(ops:
                     owner_kind="model",
                     actor="model",
                     title=title,
-                    components=[{"type": "text", "text": title}],
+                    components=[_v1_text(title)],
                     size=size,
                 )
                 state = nxt
@@ -180,7 +184,8 @@ def test_property_layout_order_is_exact_permutation_and_no_canvas_to_inline(ops:
 
         # Invariant 2: no tile that ever reached Canvas ever returns to inline.
         for iid in ever_canvas:
-            assert state.surfaces[iid].placement != "inline"
+            if iid in state.surfaces:
+                assert state.surfaces[iid].placement != "inline"
 
 
 @settings(max_examples=100, derandomize=True)
@@ -217,7 +222,7 @@ def test_property_model_cannot_touch_extension_surfaces(prefix: str, local: str)
         owner_kind="extension",
         actor="extension",
         title="Legit",
-        components=[{"type": "text", "text": "ok"}],
+        components=[_v1_text("ok")],
         extension_binding=binding,
     )
 
@@ -257,7 +262,10 @@ def test_sidecar_persistence_and_turn_n_fork_fidelity(tmp_path: Path) -> None:
         owner_kind="model",
         actor="model",
         title="Plan v1",
-        components=[{"type": "text", "id": "p1", "text": "step 1"}],
+        components=[
+            {"id": "root", "component": "Column", "children": ["p1"]},
+            {"id": "p1", "component": "Text", "text": "step 1"},
+        ],
         anchor=TranscriptAnchor(tool_call_id="tc-0", ordinal=0, turn_index=0),
     )
     state = state.record_turn_checkpoint(0)
@@ -269,7 +277,7 @@ def test_sidecar_persistence_and_turn_n_fork_fidelity(tmp_path: Path) -> None:
         actor="model",
         expected_content_rev=1,
         title="Plan v2",
-        set_components={"p1": {"type": "text", "text": "step 2"}},
+        components=[{"id": "p1", "component": "Text", "text": "step 2"}],
     )
     state, _, rec1, _ = state.render_surface(
         surface_id="metrics",
@@ -277,7 +285,7 @@ def test_sidecar_persistence_and_turn_n_fork_fidelity(tmp_path: Path) -> None:
         owner_kind="model",
         actor="model",
         title="Metrics",
-        components=[{"type": "text", "text": "99%"}],
+        components=[_v1_text("99%")],
     )
     state = state.record_turn_checkpoint(1)
 
@@ -341,7 +349,10 @@ def test_runtime_canvas_tools_and_http_lifecycle(tmp_path: Path) -> None:
                             "surface_id": "brief",
                             "target": "inline",
                             "title": "Quick Brief",
-                            "components": [{"type": "text", "id": "t1", "text": "v1"}],
+                            "components": [
+                                {"id": "root", "component": "Column", "children": ["t1"]},
+                                {"id": "t1", "component": "Text", "text": "v1"},
+                            ],
                         }
                     ),
                     tool_call_id="tc-render-inline",
@@ -384,7 +395,7 @@ def test_runtime_canvas_tools_and_http_lifecycle(tmp_path: Path) -> None:
                             "surface_id": "brief",
                             "expected_content_rev": 1,
                             "title": "Live Brief",
-                            "set_components": {"t1": {"type": "text", "text": "v2 live"}},
+                            "components": [{"id": "t1", "component": "Text", "text": "v2 live"}],
                         }
                     ),
                     tool_call_id="tc-update-ok",
@@ -438,7 +449,8 @@ def test_runtime_canvas_tools_and_http_lifecycle(tmp_path: Path) -> None:
         rec = snap["surfaces"]["surfaces"][0]
         assert rec["anchor"]["toolCallId"] == "tc-render-inline"
         assert rec["payload"]["title"] == "Live Brief"
-        assert rec["payload"]["components"][0]["text"] == "v2 live"
+        t1_comp = next(c for c in rec["payload"]["components"] if c["id"] == "t1")
+        assert t1_comp["text"] == "v2 live"
 
         # HTTP Canvas routes: arrange (sets userArranged), dismiss + restore (undo), surface-action
         async with httpx2.AsyncClient(
@@ -522,7 +534,12 @@ ext = Extension(description="v1")
 
 @ext.command("/widget", "Show widget")
 async def _cmd(host: Host, _arg: str) -> None:
-    await host.surface("board", title="Widget v1", components=[ui.Button(label="Ping", action_id="ping")], target="canvas")
+    await host.surface(
+        "board",
+        title="Widget v1",
+        root=ui.Button(child=ui.Text(text="Ping"), action=ui.Action(event=ui.ActionEvent(name="ping"))),
+        target="canvas",
+    )
 
 @ext.action("ping")
 async def _ping(host: Host, event) -> None:
@@ -555,8 +572,22 @@ async def _ping(host: Host, event) -> None:
         rec_after_warm = rt.get_surface_state(rt.thread_id).get_active("widget:board")
         assert rec_after_warm is not None
         assert rec_after_warm.stale is False
-        pong_evs = [ev async for ev in rt.dispatch_action("widget:board", "ping")]
+        btn_id = next(
+            c["id"] for c in rec_after_warm.payload.components if c.get("component") == "Button"
+        )
+        pong_evs = [
+            ev async for ev in rt.dispatch_action("widget:board", "ping", source_component_id=btn_id)
+        ]
         assert any(isinstance(ev, CustomEvent) and "pong:v1" in str(ev.value) for ev in pong_evs)
+
+        # Forged source_component_id is strictly rejected!
+        with pytest.raises(LookupError):
+            _ = [
+                ev
+                async for ev in rt.dispatch_action(
+                    "widget:board", "ping", source_component_id="forged_btn"
+                )
+            ]
 
         # 2. Modify `widget.py` and reload -> new instance_uid -> old surface turns stale!
         ext_file.write_text(
@@ -568,7 +599,12 @@ async def _ping(host: Host, event) -> None:
         assert rec_after_change is not None
         assert rec_after_change.stale is True
         with pytest.raises(LookupError):
-            _ = [ev async for ev in rt.dispatch_action("widget:board", "ping")]
+            _ = [
+                ev
+                async for ev in rt.dispatch_action(
+                    "widget:board", "ping", source_component_id=btn_id
+                )
+            ]
 
         await rt.aclose()
 
@@ -601,7 +637,12 @@ ext = Extension(description="boom")
 
 @ext.command("/boom", "Show boom card")
 async def _cmd(host: Host, _arg: str) -> None:
-    await host.surface("card", title="Boom", components=[ui.Button(label="Fail", action_id="fail")], target="canvas")
+    await host.surface(
+        "card",
+        title="Boom",
+        root=ui.Button(child=ui.Text(text="Fail"), action=ui.Action(event=ui.ActionEvent(name="fail"))),
+        target="canvas",
+    )
 
 @ext.action("fail")
 async def _fail(host: Host, event) -> None:
@@ -659,7 +700,15 @@ async def _fail(host: Host, event) -> None:
                 owner_kind="model",
                 actor="model",
                 title="Plan",
-                components=[{"type": "button", "label": "Approve", "action_id": "approve"}],
+                components=[
+                    {
+                        "id": "root",
+                        "component": "Button",
+                        "child": "btn_txt",
+                        "action": {"event": {"name": "approve"}},
+                    },
+                    {"id": "btn_txt", "component": "Text", "text": "Approve"},
+                ],
             )
             runtime._thread_surfaces[tid] = st
 
@@ -669,8 +718,14 @@ async def _fail(host: Host, event) -> None:
                 json={
                     "instanceId": rec.instance_id,
                     "surfaceId": "plan",
-                    "actionId": "approve",
-                    "label": "Approve",
+                    "action": {
+                        "name": "approve",
+                        "surfaceId": "plan",
+                        "sourceComponentId": "root",
+                        "timestamp": "2026-01-01T00:00:00Z",
+                        "context": {},
+                        "userMessage": "Approve",
+                    },
                 },
             )
             assert r_act.status_code == 200
@@ -689,13 +744,21 @@ async def _fail(host: Host, event) -> None:
             _ = [ev async for ev in runtime.execute_command("/boom", thread_id=tid)]
             boom_rec = runtime.get_surface_state(tid).get_active("boom:card")
             assert boom_rec is not None
+            boom_btn_id = next(
+                c["id"] for c in boom_rec.payload.components if c.get("component") == "Button"
+            )
             r_boom = await client.post(
                 f"/threads/{tid}/surface-action",
                 json={
                     "instanceId": boom_rec.instance_id,
                     "surfaceId": "boom:card",
-                    "actionId": "fail",
-                    "label": "Fail",
+                    "action": {
+                        "name": "fail",
+                        "surfaceId": "boom:card",
+                        "sourceComponentId": boom_btn_id,
+                        "timestamp": "2026-01-01T00:00:00Z",
+                        "context": {},
+                    },
                 },
             )
             assert r_boom.status_code == 500
@@ -722,14 +785,17 @@ def test_revision_archive_pruning_and_compaction_rebase() -> None:
         owner_kind="model",
         actor="model",
         title="Live",
-        components=[{"type": "text", "id": "t", "text": "v1"}],
+        components=[
+            {"id": "root", "component": "Column", "children": ["t"]},
+            {"id": "t", "component": "Text", "text": "v1"},
+        ],
     )
     for rev in range(1, 10):
         st, _, rec = st.update_surface(
             surface_ref=rec.instance_id,
             actor="model",
             expected_content_rev=rev,
-            set_components={"t": {"type": "text", "text": f"v{rev + 1}"}},
+            components=[{"id": "t", "component": "Text", "text": f"v{rev + 1}"}],
         )
     # Without checkpoints referencing old revisions, revs 1..9 are pruned (only active rev 10 kept)!
     assert set(st.revision_archive.get(rec.instance_id, {}).keys()) == {"10"}
@@ -740,7 +806,7 @@ def test_revision_archive_pruning_and_compaction_rebase() -> None:
         surface_ref=rec.instance_id,
         actor="model",
         expected_content_rev=10,
-        set_components={"t": {"type": "text", "text": "v11"}},
+        components=[{"id": "t", "component": "Text", "text": "v11"}],
     )
     assert set(st.revision_archive.get(rec.instance_id, {}).keys()) == {"10", "11"}
 
@@ -780,7 +846,7 @@ ext = Extension(description="v1")
 
 @ext.command("/oldext", "Render")
 async def _cmd(host: Host, _arg: str) -> None:
-    await host.surface("s", title="v1", components=[ui.Text(text="v1")], target="canvas")
+    await host.surface("s", title="v1", root=ui.Text(text="v1"), target="canvas")
 """,
         encoding="utf-8",
     )
@@ -833,7 +899,10 @@ def test_canvas_tool_error_details_preserved_in_result(tmp_path: Path) -> None:
             surface_id="dash",
             target="canvas",
             title="Dash",
-            components=[{"type": "text", "id": "kpi", "text": "1"}],
+            components=[
+                {"id": "root", "component": "Column", "children": ["kpi"]},
+                {"id": "kpi", "component": "Text", "text": "1"},
+            ],
             size="normal",
             after_id=None,
             anchor=None,
@@ -846,26 +915,61 @@ def test_canvas_tool_error_details_preserved_in_result(tmp_path: Path) -> None:
             surface_id="dash",
             expected_content_rev=99,
             title=None,
-            components=None,
-            set_components={"kpi": {"type": "text", "text": "2"}},
+            components=[{"id": "kpi", "component": "Text", "text": "2"}],
             remove_component_ids=None,
         )
         assert res_stale.ok is False
         assert res_stale.code == "stale_revision"
         assert res_stale.current_content_rev == 1
 
-        # Unknown component id in remove_component_ids -> invalid_component_id with valid_component_ids
+        # Unknown component id in remove_component_ids -> component_not_found with valid_component_ids
         res_bad_id, _ = await cap.on_update(
             surface_id="dash",
             expected_content_rev=1,
             title=None,
             components=None,
-            set_components=None,
             remove_component_ids=["missing"],
         )
         assert res_bad_id.ok is False
         assert res_bad_id.code == "component_not_found"
-        assert res_bad_id.valid_component_ids == ["kpi"]
+        assert set(res_bad_id.valid_component_ids) == {"root", "kpi"}
+
+        # A2UI v1.0 reactive data_model_path update + explicit None deletion
+        res_dm_set, _ = await cap.on_update(
+            surface_id="dash",
+            expected_content_rev=1,
+            title=None,
+            data_model_path="/count",
+            data_model_value=42,
+            has_data_model_path=True,
+        )
+        assert res_dm_set.ok is True
+        assert rt.get_surface_state(tid).get_active("dash").payload.data_model == {"count": 42}
+
+        res_dm_del, _ = await cap.on_update(
+            surface_id="dash",
+            expected_content_rev=2,
+            title=None,
+            data_model_path="/count",
+            data_model_value=None,
+            has_data_model_path=True,
+        )
+        assert res_dm_del.ok is True
+        assert rt.get_surface_state(tid).get_active("dash").payload.data_model == {}
+
+        # Invalid Basic Catalog payload returns structured CanvasError (`invalid_payload`)
+        res_bad_v1, _ = await cap.on_render(
+            surface_id="bad-v1",
+            target="canvas",
+            title="Bad",
+            components=[{"id": "root", "component": "NotACatalogWidget"}],
+            size="normal",
+            after_id=None,
+            anchor=None,
+            op_id=None,
+        )
+        assert res_bad_v1.ok is False
+        assert res_bad_v1.code == "invalid_payload"
 
         await rt.aclose()
 

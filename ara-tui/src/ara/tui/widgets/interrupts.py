@@ -15,6 +15,7 @@ from textual.widgets import Button, Input, RadioButton, RadioSet, SelectionList,
 from textual.widgets.selection_list import Selection
 
 from ara.tui.models import AskUserPrompt, InterruptDecision, InterruptPrompt
+from ara.tui.terminal import sanitize_terminal
 
 
 class ApprovalSubmitted(Message):
@@ -75,19 +76,19 @@ class ApprovalCard(Vertical):
 
     def compose(self) -> ComposeResult:
         count = len(self._parsed_items)
-        title = escape(self._parsed_items[0][0]) if count == 1 else f"{count} tool calls"
+        title = escape(sanitize_terminal(self._parsed_items[0][0])) if count == 1 else f"{count} tool calls"
         yield Static(f"[$warning]Approve {title}?[/]", classes="interrupt-title")
         with VerticalScroll(classes="approval-details"):
             for tool_name, detail in self._parsed_items:
                 text = detail if count == 1 else f"{tool_name}  {detail}"
-                yield Static(Text(text), classes="interrupt-message")
+                yield Static(Text(sanitize_terminal(text)), classes="interrupt-message")
 
         yield self._reason_input
-        with Horizontal(classes="interrupt-actions"):
-            yield Button("y approve", id="approve-btn", disabled=not self._can_approve, classes="chip-btn chip-approve", compact=True)
+        with Horizontal(classes="interrupt-actions approval-actions"):
+            yield Button("y allow", id="approve-btn", disabled=not self._can_approve, classes="chip-btn chip-approve", compact=True)
             yield Button("n deny", id="deny-btn", classes="chip-btn chip-deny", compact=True)
             yield Button("r reason", id="reason-btn", classes="chip-btn", compact=True)
-            yield Button("esc cancel", id="cancel-btn", classes="chip-btn", compact=True)
+            yield Button("Esc stop", id="cancel-btn", classes="chip-btn", compact=True)
 
     def on_mount(self) -> None:
         self.query_one(".approval-details", VerticalScroll).focus()
@@ -172,6 +173,7 @@ class AskUserCard(Vertical):
 
     BINDINGS = [
         Binding("escape", "cancel", "Cancel", show=False),
+        Binding("enter", "submit", "Submit", show=False, priority=True),
     ]
 
     def __init__(self, prompt: AskUserPrompt) -> None:
@@ -186,7 +188,7 @@ class AskUserCard(Vertical):
     def compose(self) -> ComposeResult:
         for idx, q in enumerate(self._prompt.questions):
             yield Static(
-                f"[$accent]{escape(q.header)}[/]  {escape(q.question)}",
+                f"[$accent]{escape(sanitize_terminal(q.header))}[/]  {escape(sanitize_terminal(q.question))}",
                 classes="ask-question-label",
             )
             if q.options:
@@ -194,9 +196,9 @@ class AskUserCard(Vertical):
                     sel_list: SelectionList[str] = SelectionList(
                         *(
                             Selection(
-                                f"{opt.label} — {opt.description}"
-                                if opt.description
-                                else opt.label,
+                                Text(sanitize_terminal(
+                                    f"{opt.label} — {opt.description}" if opt.description else opt.label
+                                )),
                                 opt.label,
                             )
                             for opt in q.options
@@ -215,7 +217,9 @@ class AskUserCard(Vertical):
                 else:
                     buttons = [
                         RadioButton(
-                            f"{opt.label} — {opt.description}" if opt.description else opt.label,
+                            Text(sanitize_terminal(
+                                f"{opt.label} — {opt.description}" if opt.description else opt.label
+                            )),
                             value=(i == 0),
                             compact=True,
                         )
@@ -244,6 +248,13 @@ class AskUserCard(Vertical):
         if self._focus_order:
             self._focus_order[0].focus()
 
+    def action_submit(self) -> None:
+        focused = self.app.focused
+        self._submit(cancelled=getattr(focused, "id", None) == "ask-cancel-btn", use_highlight=True)
+
+    def allow_retry(self) -> None:
+        self._submitted = False
+
     def action_cancel(self) -> None:
         self._submit(cancelled=True)
 
@@ -258,7 +269,7 @@ class AskUserCard(Vertical):
         elif event.button.id == "ask-cancel-btn":
             self._submit(cancelled=True)
 
-    def _submit(self, *, cancelled: bool) -> None:
+    def _submit(self, *, cancelled: bool, use_highlight: bool = False) -> None:
         if self._submitted:
             return
         self._submitted = True
@@ -280,6 +291,10 @@ class AskUserCard(Vertical):
                 elif q.header in self._single_widgets:
                     radio = self._single_widgets[q.header]
                     idx = radio.pressed_index
+                    if use_highlight and radio.has_focus:
+                        highlighted = radio.query(RadioButton).filter(".-selected")
+                        if highlighted:
+                            idx = list(radio.children).index(highlighted.first())
                     if 0 <= idx < len(q.options):
                         label = q.options[idx].label
                         answers[q.header] = [label]

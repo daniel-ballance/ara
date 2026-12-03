@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { surfaceRecordToA2UIState, type A2UIActionMessage } from '../lib/a2ui';
   import type { CustomA2UIRenderer } from '../lib/customizations.svelte';
   import type { CanvasLayout, SurfaceRecord, TileSize } from '../lib/types';
   import A2UISurface from './A2UISurface.svelte';
@@ -18,13 +19,8 @@
     onResizeTile: (instanceId: string, size: TileSize) => void;
     onResetLayout: () => void;
     onDismissTile: (instanceId: string) => void;
-    onAction: (
-      instanceId: string,
-      surfaceId: string,
-      actionId: string,
-      label: string,
-      payload: Record<string, unknown>,
-    ) => void;
+    onAction: (instanceId: string, msg: A2UIActionMessage) => void;
+    onDataChange: (instanceId: string, nextDataModel: Record<string, unknown>) => void;
     onCopied?: (msg: string) => void;
   }
 
@@ -43,6 +39,7 @@
     onResetLayout,
     onDismissTile,
     onAction,
+    onDataChange,
     onCopied,
   }: Props = $props();
 
@@ -212,17 +209,16 @@
         <div class="stage-tile-body">
           {#if focusedTile.payload.kind === 'a2ui'}
             <A2UISurface
-              surfaceId={focusedTile.surfaceId}
+              surface={surfaceRecordToA2UIState(focusedTile)}
               instanceId={focusedTile.instanceId}
               title={focusedTile.payload.title ?? null}
-              components={focusedTile.payload.components}
-              raw={focusedTile.payload as unknown as Record<string, unknown>}
               stale={focusedTile.stale}
               embedded={true}
               lastInteraction={focusedTile.lastInteraction ?? null}
               {getCustomRenderer}
               {customVersion}
-              onAction={(sid, aid, lbl, pl) => onAction(focusedTile.instanceId, sid, aid, lbl, pl)}
+              onAction={(msg) => onAction(focusedTile.instanceId, msg)}
+              onDataChange={(_sid, nextModel) => onDataChange(focusedTile.instanceId, nextModel)}
               {onCopied}
             />
           {:else}
@@ -322,18 +318,17 @@
             <div class="stage-tile-body">
               {#if tile.payload.kind === 'a2ui'}
                 <A2UISurface
-                  surfaceId={tile.surfaceId}
+                  surface={surfaceRecordToA2UIState(tile)}
                   instanceId={tile.instanceId}
                   title={tile.payload.title ?? null}
-                  components={tile.payload.components}
-                  raw={tile.payload as unknown as Record<string, unknown>}
                   stale={tile.stale}
                   embedded={true}
                   compact={tile.size === 'compact'}
                   lastInteraction={tile.lastInteraction ?? null}
                   {getCustomRenderer}
                   {customVersion}
-                  onAction={(sid, aid, lbl, pl) => onAction(tile.instanceId, sid, aid, lbl, pl)}
+                  onAction={(msg) => onAction(tile.instanceId, msg)}
+                  onDataChange={(_sid, nextModel) => onDataChange(tile.instanceId, nextModel)}
                   {onCopied}
                 />
               {:else}

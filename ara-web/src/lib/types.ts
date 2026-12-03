@@ -37,6 +37,7 @@ export interface CustomThemeMeta {
   id: string;
   label: string;
   dark: boolean;
+  modes?: Array<'light' | 'dark'>;
   source: string;
   seeds: Record<string, string>;
   css: string;
@@ -96,6 +97,7 @@ export interface HealthResponse {
   commands: CommandSpec[];
   statusChips: StatusChip[];
   hubEnabled?: boolean;
+  multimodalInput?: boolean;
   primaryProjectId?: string;
   projects?: ProjectInfo[];
 }
@@ -128,11 +130,40 @@ export interface SessionSummary {
   branch?: string | null;
 }
 
+export interface InputContentDataSource {
+  type: 'data';
+  value: string;
+  mimeType: string;
+}
+
+export interface InputContentUrlSource {
+  type: 'url';
+  value: string;
+  mimeType?: string | null;
+}
+
+export type UserContentPart =
+  | { type: 'text'; text: string; metadata?: Record<string, unknown> }
+  | {
+      type: 'image' | 'audio' | 'video' | 'document';
+      source: InputContentDataSource | InputContentUrlSource;
+      metadata?: Record<string, unknown>;
+    };
+
+export interface UserAttachmentPreview {
+  kind: 'image' | 'audio' | 'video' | 'document';
+  name: string;
+  mimeType: string;
+  dataUrl?: string;
+  sizeBytes?: number;
+}
+
 export interface QueuedPrompt {
   id: string;
   text: string;
   kind: 'steer' | 'followUp';
   attachments: string[];
+  content?: UserContentPart[] | null;
   created_at: number;
 }
 
@@ -212,12 +243,12 @@ export interface AskUserPrompt {
   questions: AskUserQuestion[];
 }
 
-export interface A2UIComponent {
-  id?: string;
-  type?: string;
-  component?: string;
-  [key: string]: unknown;
-}
+import type {
+  A2UIComponentDef,
+  A2UISurfaceState,
+} from './a2ui';
+
+export type A2UIComponent = A2UIComponentDef;
 
 export type SurfacePlacement = 'inline' | 'canvas' | 'removed';
 export type TileSize = 'compact' | 'normal' | 'wide';
@@ -239,9 +270,11 @@ export interface SurfaceInteraction {
 
 export interface A2UISurfacePayload {
   kind: 'a2ui';
+  catalogId?: string;
   title?: string | null;
-  components: A2UIComponent[];
-  data?: Record<string, unknown> | null;
+  components: A2UIComponentDef[];
+  dataModel?: Record<string, unknown>;
+  sendDataModel?: boolean;
 }
 
 export interface McpAppSurfacePayload {
@@ -310,7 +343,7 @@ export interface CanvasCommitValue {
 export type NoticeCategory = 'system' | 'subagent' | 'compaction';
 
 export type TranscriptItem =
-  | { kind: 'user'; id: string; text: string }
+  | { kind: 'user'; id: string; text: string; attachments?: UserAttachmentPreview[] }
   | {
       kind: 'surface-action';
       id: string;
@@ -345,10 +378,7 @@ export type TranscriptItem =
   | {
       kind: 'a2ui';
       id: string;
-      title: string | null;
-      components: A2UIComponent[];
-      data: Record<string, unknown>;
-      raw: Record<string, unknown>;
+      surface: A2UISurfaceState;
       patchedAtMs?: number | null;
     }
   | {
@@ -379,7 +409,7 @@ export interface WireToolCall {
 export interface WireMessage {
   id: string;
   role: 'user' | 'assistant' | 'tool' | 'system' | 'developer';
-  content?: string | null;
+  content?: string | UserContentPart[] | null;
   toolCalls?: WireToolCall[];
   toolCallId?: string;
 }

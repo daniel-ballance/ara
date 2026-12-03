@@ -1,33 +1,80 @@
-"""Pi-inspired composer bar and live activity strip above it."""
+"""Pi-inspired composer bar, attachment strip, context menu, and live activity strip."""
 
 from __future__ import annotations
 
 import re
 import time
+from collections.abc import Sequence
+from pathlib import Path
 from typing import Literal
 
+from rich.markup import escape
 from textual import events
 from textual.app import ComposeResult
-from textual.containers import Horizontal
+from textual.containers import Horizontal, Vertical
 from textual.message import Message
 from textual.reactive import reactive
-from textual.widgets import Static, TextArea
+from textual.widgets import Button, Static, TextArea
+
+from ara.core.attachments import MAX_ATTACHMENTS_PER_MESSAGE
+from ara.tui.clipboard import ClipboardAttachment, parse_pasted_file_paths
 
 _SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 _PASTE_FOLD_LINES = 10
 _PASTE_FOLD_CHARS = 1000
 _PASTE_MARKER_RE = re.compile(r"\[Pasted #\d+ \+\d+ lines\]")
 
-ComposerMode = Literal["idle", "running", "approval"]
+ComposerMode = Literal["idle", "running", "approval", "question"]
+ContextMenuAction = Literal["paste", "copy", "cut", "clear_attachments"]
 
 
 class PromptSubmitted(Message):
     """Posted when the user presses Enter (`steer`) or Alt+Enter (`followUp`) in the composer."""
 
-    def __init__(self, text: str, *, mode: Literal["steer", "followUp"] = "steer") -> None:
+    def __init__(
+        self,
+        text: str,
+        *,
+        mode: Literal["steer", "followUp"] = "steer",
+        attachments: Sequence[ClipboardAttachment] = (),
+    ) -> None:
         super().__init__()
         self.text = text
         self.mode = mode
+        self.attachments = list(attachments)
+
+
+class ClipboardPasteRequested(Message):
+    """Posted when the user triggers OS clipboard paste (`Ctrl+V`, `Cmd+V`, empty paste, or menu)."""
+
+    def __init__(self, *, allow_text_fallback: bool = True) -> None:
+        super().__init__()
+        self.allow_text_fallback = allow_text_fallback
+
+
+class FilesPasted(Message):
+    """Posted when terminal bracketed paste delivers local file path(s) / `file://` URI(s)."""
+
+    def __init__(self, paths: Sequence[Path]) -> None:
+        super().__init__()
+        self.paths = list(paths)
+
+
+class ComposerContextMenuRequested(Message):
+    """Posted on right-click (`button == 3`) to open the Paste/Copy/Cut context menu."""
+
+    def __init__(self, screen_x: int, screen_y: int) -> None:
+        super().__init__()
+        self.screen_x = screen_x
+        self.screen_y = screen_y
+
+
+class ContextMenuActionSelected(Message):
+    """Posted when the user chooses an action from `ComposerContextMenu`."""
+
+    def __init__(self, action: ContextMenuAction) -> None:
+        super().__init__()
+        self.action = action
 
 
 class WithdrawQueuedRequested(Message):
@@ -92,8 +139,11 @@ class ActivityBar(Horizontal):
         self._frame = (self._frame + 1) % len(_SPINNER_FRAMES)
         elapsed = int(time.monotonic() - self._started_at)
         dur = f" {elapsed}s" if elapsed >= 1 else ""
+        if 0 < self.size.width < 64:
+            self._left.update(f"[$accent]{_SPINNER_FRAMES[self._frame]}[/] [dim]working{dur}[/dim]")
+            return
         self._left.update(
-            f"[$accent]{_SPINNER_FRAMES[self._frame]}[/] [dim]working{dur} · enter steers · alt+enter queues · esc stops[/dim]"
+            f"[$accent]{_SPINNER_FRAMES[self._frame]}[/] [dim]working{dur} · enter steers · ctrl+q queues · esc stops[/dim]"
         )
 
     def _sync_visibility(self) -> None:
@@ -102,7 +152,7 @@ class ActivityBar(Horizontal):
 
 
 class PromptTextArea(TextArea):
-    """Multi-line editor supporting Enter/Alt+Enter, paste folding, Shift+Tab, Alt+Up, Ctrl+G."""
+    """Multi-line editor supporting Enter/Alt+Enter, paste folding, OS clipboard paste, Shift+Tab, Alt+Up, Ctrl+G."""
 
     def __init__(self, **kwargs: object) -> None:
         super().__init__(
@@ -120,6 +170,13 @@ class PromptTextArea(TextArea):
         self._paste_seq: int = 0
         self._last_folded: tuple[str, str, tuple[int, int], tuple[int, int]] | None = None
         self.suggestions_open: bool = False
+        self.suggestion_text = ""
+
+    def _composer_owner(self) -> Composer | None:
+        for ancestor in self.ancestors:
+            if isinstance(ancestor, Composer):
+                return ancestor
+        return None
 
     def expand_text(self, raw: str | None = None) -> str:
         """Expand any folded `[Pasted #N +M lines]` markers back into their original text."""
@@ -144,12 +201,12 @@ class PromptTextArea(TextArea):
         self._history_index = None
         self._draft = ""
 
-    def _on_paste(self, event: events.Paste) -> None:
-        pasted = event.text or ""
+    def insert_pasted_text(self, pasted: str) -> None:
+        """Insert pasted text into the editor, folding large blocks cleanly."""
+        if not pasted:
+            return
         line_count = len(pasted.splitlines())
         if line_count >= _PASTE_FOLD_LINES or len(pasted) >= _PASTE_FOLD_CHARS:
-            event.prevent_default()
-            event.stop()
             # Hitting paste twice in a row with the same large payload unfolds it in place.
             if self._last_folded is not None:
                 marker, last_text, start_loc, end_loc = self._last_folded
@@ -173,12 +230,54 @@ class PromptTextArea(TextArea):
             return
 
         self._last_folded = None
+        self.insert(pasted)
+
+    def _on_paste(self, event: events.Paste) -> None:
+        pasted = event.text or ""
+        # Empty bracketed paste is sent by several terminals when pasting an image/screenshot.
+        if not pasted:
+            event.prevent_default()
+            event.stop()
+            self.post_message(ClipboardPasteRequested(allow_text_fallback=False))
+            return
+
+        # Detect pasted local file paths / `file://` URIs (e.g. Shift+Right-Click > Paste or drag-drop).
+        file_paths = parse_pasted_file_paths(pasted)
+        if file_paths:
+            event.prevent_default()
+            event.stop()
+            self.post_message(FilesPasted(file_paths))
+            return
+
+        line_count = len(pasted.splitlines())
+        if line_count >= _PASTE_FOLD_LINES or len(pasted) >= _PASTE_FOLD_CHARS:
+            event.prevent_default()
+            event.stop()
+            self.insert_pasted_text(pasted)
+            return
+
+        self._last_folded = None
+
+    def _on_mouse_down(self, event: events.MouseDown) -> None:
+        if event.button == 3:
+            event.prevent_default()
+            event.stop()
+            self.focus()
+            self.post_message(ComposerContextMenuRequested(event.screen_x, event.screen_y))
+            return
 
     async def _on_key(self, event: events.Key) -> None:
-        if self.suggestions_open and event.key in ("up", "down", "tab", "enter", "escape"):
+        if self.suggestions_open and self.text == self.suggestion_text and event.key in ("up", "down", "tab", "enter", "escape"):
             event.prevent_default()
             event.stop()
             self.post_message(ComposerKeyNavigation(event.key))  # type: ignore[arg-type]
+            return
+
+        # OS paste shortcuts: read screenshots, files, or text directly from the OS clipboard.
+        if event.key in ("ctrl+v", "super+v", "ctrl+shift+v"):
+            event.prevent_default()
+            event.stop()
+            self.post_message(ClipboardPasteRequested(allow_text_fallback=True))
             return
 
         if event.key == "shift+tab":
@@ -199,18 +298,29 @@ class PromptTextArea(TextArea):
             self.post_message(WithdrawQueuedRequested())
             return
 
-        if event.key in ("enter", "alt+enter"):
+        if event.key == "backspace" and not self.text:
+            owner = self._composer_owner()
+            if owner is not None and owner.attachments:
+                event.prevent_default()
+                event.stop()
+                owner.pop_last_attachment()
+                return
+
+        if event.key in ("enter", "alt+enter", "ctrl+q"):
             event.prevent_default()
             event.stop()
             expanded = self.expand_text().strip()
-            if expanded:
-                self.record_history(expanded)
+            owner = self._composer_owner()
+            staged = owner.take_attachments() if owner is not None else []
+            if expanded or staged:
+                if expanded:
+                    self.record_history(expanded)
                 self.clear()
                 self.clear_pasted_blocks()
                 mode: Literal["steer", "followUp"] = (
-                    "followUp" if event.key == "alt+enter" else "steer"
+                    "followUp" if event.key in ("alt+enter", "ctrl+q") else "steer"
                 )
-                self.post_message(PromptSubmitted(expanded, mode=mode))
+                self.post_message(PromptSubmitted(expanded, mode=mode, attachments=staged))
             return
 
         if event.key in ("shift+enter", "ctrl+j"):
@@ -250,33 +360,208 @@ class PromptTextArea(TextArea):
         await super()._on_key(event)
 
 
-class Composer(Horizontal):
-    """Minimal horizontal-ruled prompt bar with state-tinted rules and border-title queue."""
+class _AttachmentChip(Button):
+    """Clickable 1-row attachment chip in the composer strip (click to remove)."""
+
+    DEFAULT_CLASSES = "chip-btn composer-attachment-chip"
+
+    def __init__(self, attachment: ClipboardAttachment) -> None:
+        icon = "🖼" if attachment.kind == "image" else "📎"
+        label = f"{icon} {escape(attachment.display_label)} ×"
+        super().__init__(label)
+        self.attachment_id = attachment.id
+        self.can_focus = False
+
+
+class ComposerContextMenu(Vertical):
+    """Minimal floating right-click context menu for Paste / Copy / Cut in the TUI."""
+
+    DEFAULT_CLASSES = "context-menu"
+
+    def __init__(self) -> None:
+        super().__init__(id="composer-context-menu")
+        self._is_open = False
+        self.display = False
+
+    @property
+    def is_open(self) -> bool:
+        return self._is_open
+
+    def open_menu(
+        self,
+        *,
+        x: int,
+        y: int,
+        has_selection: bool = False,
+        has_attachments: bool = False,
+    ) -> None:
+        items: list[tuple[ContextMenuAction, str]] = [("paste", "Paste")]
+        if has_selection:
+            items.append(("copy", "Copy"))
+            items.append(("cut", "Cut"))
+        if has_attachments:
+            items.append(("clear_attachments", "Clear attachments"))
+
+        self.remove_children()
+        buttons: list[Button] = []
+        for action, label in items:
+            btn = Button(label, id=f"ctx-{action}", classes="context-menu-item")
+            buttons.append(btn)
+            self.mount(btn)
+
+        menu_width = 22
+        menu_height = len(items) + 2
+        screen_w = max(menu_width, self.screen.size.width)
+        screen_h = max(menu_height, self.screen.size.height)
+        clamped_x = max(0, min(x, screen_w - menu_width))
+        clamped_y = max(0, min(y, screen_h - menu_height))
+        self.styles.offset = (clamped_x, clamped_y)
+        self._is_open = True
+        self.display = True
+        if buttons:
+            self.call_after_refresh(buttons[0].focus)
+
+    def close_menu(self) -> None:
+        if not self._is_open:
+            return
+        self._is_open = False
+        self.display = False
+        self.remove_children()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        btn_id = event.button.id or ""
+        action_raw = btn_id.removeprefix("ctx-")
+        self.close_menu()
+        if action_raw in ("paste", "copy", "cut", "clear_attachments"):
+            self.post_message(ContextMenuActionSelected(action_raw))  # type: ignore[arg-type]
+
+    def on_key(self, event: events.Key) -> None:
+        if not self._is_open:
+            return
+        if event.key == "escape":
+            event.prevent_default()
+            event.stop()
+            self.close_menu()
+            return
+        buttons = list(self.query(Button))
+        if not buttons:
+            return
+        if event.key in ("down", "up"):
+            event.prevent_default()
+            event.stop()
+            focused = self.app.focused
+            idx = buttons.index(focused) if isinstance(focused, Button) and focused in buttons else 0
+            nxt = (idx + (1 if event.key == "down" else -1)) % len(buttons)
+            buttons[nxt].focus()
+
+
+class Composer(Vertical):
+    """Minimal horizontal-ruled prompt bar with attachment strip, state-tinted rules, and queue badge."""
 
     DEFAULT_CLASSES = "composer-bar"
 
     def __init__(self) -> None:
         super().__init__()
+        self._attachments: list[ClipboardAttachment] = []
+        self._attachment_strip = Horizontal(
+            id="composer-attachments", classes="composer-attachments"
+        )
+        self._attachment_strip.display = False
         self._glyph = Static("›", classes="composer-glyph")
         self.editor = PromptTextArea(id="composer-input")
 
+    @property
+    def attachments(self) -> list[ClipboardAttachment]:
+        return list(self._attachments)
+
     def compose(self) -> ComposeResult:
-        yield self._glyph
-        yield self.editor
+        yield self._attachment_strip
+        with Horizontal(classes="composer-row"):
+            yield self._glyph
+            yield self.editor
+
+    def _refresh_attachment_strip(self) -> None:
+        if not self.is_mounted:
+            return
+        self._attachment_strip.remove_children()
+        for att in self._attachments:
+            self._attachment_strip.mount(_AttachmentChip(att))
+        self._attachment_strip.display = bool(self._attachments)
+
+    def add_attachments(self, items: Sequence[ClipboardAttachment]) -> tuple[int, int]:
+        """Stage attachments up to `MAX_ATTACHMENTS_PER_MESSAGE`; return `(added, skipped)`."""
+        added = 0
+        skipped = 0
+        for item in items:
+            if len(self._attachments) >= MAX_ATTACHMENTS_PER_MESSAGE:
+                skipped += 1
+                continue
+            self._attachments.append(item)
+            added += 1
+        if added > 0:
+            self._refresh_attachment_strip()
+        return added, skipped
+
+    def remove_attachment(self, attachment_id: str) -> bool:
+        before = len(self._attachments)
+        self._attachments = [a for a in self._attachments if a.id != attachment_id]
+        if len(self._attachments) != before:
+            self._refresh_attachment_strip()
+            return True
+        return False
+
+    def pop_last_attachment(self) -> ClipboardAttachment | None:
+        if not self._attachments:
+            return None
+        removed = self._attachments.pop()
+        self._refresh_attachment_strip()
+        return removed
+
+    def take_attachments(self) -> list[ClipboardAttachment]:
+        if not self._attachments:
+            return []
+        items = list(self._attachments)
+        self._attachments.clear()
+        self._refresh_attachment_strip()
+        return items
+
+    def clear_attachments(self) -> None:
+        if not self._attachments:
+            return
+        self._attachments.clear()
+        self._refresh_attachment_strip()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if isinstance(event.button, _AttachmentChip):
+            event.stop()
+            self.remove_attachment(event.button.attachment_id)
+            self.editor.focus()
+
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        if event.button == 3:
+            event.prevent_default()
+            event.stop()
+            self.editor.focus()
+            self.post_message(ComposerContextMenuRequested(event.screen_x, event.screen_y))
 
     def set_queue_count(self, count: int) -> None:
         self.border_title = f" {count} queued (Alt+↑ recalls) " if count > 0 else ""
 
     def set_mode(self, mode: ComposerMode, *, permission_mode: str = "auto") -> None:
         self.set_class(mode == "running", "-running")
-        self.set_class(mode == "approval" or permission_mode == "read-only", "-warning")
-        self._glyph.set_class(mode == "approval", "-dimmed")
-        if mode == "approval":
+        self.set_class(mode in ("approval", "question") or permission_mode == "read-only", "-warning")
+        self._glyph.set_class(mode in ("approval", "question"), "-dimmed")
+        if mode == "question":
+            self.editor.placeholder = "answer the question above — esc to cancel"
+        elif mode == "approval":
             self.editor.placeholder = "waiting for approval — y / n / r / esc"
         elif mode == "running":
-            self.editor.placeholder = "Enter steers mid-run · Alt+Enter queues follow-up · Alt+↑ recalls"
+            self.editor.placeholder = "Enter steers mid-run · Ctrl+Q queues follow-up · Alt+↑ recalls"
         else:
-            self.editor.placeholder = "Ask anything (!cmd runs shell · Shift+Tab effort · Ctrl+G editor)"
+            self.editor.placeholder = (
+                "Ask anything (Ctrl+V / right-click pastes files · !cmd shell · Shift+Tab effort)"
+            )
 
     def insert_text(self, text: str) -> None:
         self.editor.insert(text)

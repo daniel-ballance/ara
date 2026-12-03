@@ -172,7 +172,7 @@ Managed via `pydantic-settings` with precedence `env > .env > ./.ara.toml > ~/.c
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `ARA_AGENT` | `ara` | Default YAML spec stem in `ara-core/src/ara/agents/` |
+| `ARA_AGENT` | `ara` | Default agent YAML spec name (built-in, trusted workspace, user, or package; see `ara list`) |
 | `ARA_MODEL` | `None` | Default model override |
 | `ARA_CONFIG_DIR` | `~/.config/ara` | Per-user config & credential fallback directory |
 | `ARA_TUI_THEME` | `ara` | Default TUI theme name |

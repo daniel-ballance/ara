@@ -40,22 +40,11 @@ from ara.tui.models import (
     UserPromptItem,
 )
 
+from ara.tui.terminal import sanitize_terminal
+
 _MAX_EXPANDED_LINES = 14
 _MAX_RESULT_CHARS = 8_000
 
-# Strip OSC (`\x1b]...\x07`/`\x1b\\`), DCS/APC/PM/SOS, non-SGR CSI (`\x1b[2J`, `\x1b[H`, etc.),
-# single-char ESC commands, and raw C0/C1 controls other than `\t`/`\n`, preserving safe SGR colors (`\x1b[...m`).
-_OSC_OR_DCS_RE = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\)")
-_NON_SGR_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
-_OTHER_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
-_RAW_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1a\x1c-\x1f\x7f-\x9f]")
-
-
-def _strip_unsafe_terminal_escapes(text: str) -> str:
-    cleaned = _OSC_OR_DCS_RE.sub("", text)
-    cleaned = _NON_SGR_CSI_RE.sub(lambda m: m.group(0) if m.group(0).endswith("m") else "", cleaned)
-    cleaned = _OTHER_ESC_RE.sub("", cleaned)
-    return _RAW_CTRL_RE.sub("", cleaned)
 
 
 class WelcomeBlock(Vertical):
@@ -77,7 +66,8 @@ class WelcomeBlock(Vertical):
         return format_model_display_name(label)
 
     def update_metadata(self, agent: str | None, model: str, display_name: str | None) -> None:
-        self._agent = agent or "ara"
+        if agent is not None:
+            self._agent = agent
         self._model = display_name or self._model_name(model)
         self.query_one(".welcome-title", Static).update(self._title())
 
@@ -106,7 +96,17 @@ class UserPromptBlock(Vertical):
         self._item = item
 
     def compose(self) -> ComposeResult:
-        yield Markdown(self._item.text, classes="user-markdown")
+        if self._item.attachments:
+            from ara.core.attachments import format_byte_size
+
+            badges: list[str] = []
+            for att in self._item.attachments:
+                icon = "🖼" if att.kind == "image" else "📎"
+                size_part = f" ({format_byte_size(att.size_bytes)})" if att.size_bytes else ""
+                badges.append(f"[bold][$accent]{icon}[/] {escape(sanitize_terminal(att.name))}[dim]{escape(size_part)}[/dim]")
+            yield Static("  ·  ".join(badges), classes="user-attachments")
+        if self._item.text.strip():
+            yield Markdown(sanitize_terminal(self._item.text), classes="user-markdown")
 
 
 class _MeasuredMarkdown(Markdown):
@@ -153,9 +153,9 @@ class AssistantMarkdownBlock(Vertical):
         super().__init__(id=widget_id)
         self._item = item
         self._markdown = (
-            _MeasuredMarkdown(item.text, on_start=on_update_start, on_complete=on_update_complete)
+            _MeasuredMarkdown(sanitize_terminal(item.text), on_start=on_update_start, on_complete=on_update_complete)
             if on_update_start is not None and on_update_complete is not None
-            else Markdown(item.text, classes="assistant-markdown")
+            else Markdown(sanitize_terminal(item.text), classes="assistant-markdown")
         )
         self._stream: MarkdownStream | None = None
 
@@ -170,9 +170,12 @@ class AssistantMarkdownBlock(Vertical):
         if not delta:
             return
         if self._stream is not None:
-            await self._stream.write(delta)
+            await self._stream.write(sanitize_terminal(delta))
         else:
-            await self._markdown.update(self._item.text)
+            await self._markdown.update(sanitize_terminal(self._item.text))
+
+    async def on_unmount(self) -> None:
+        await self.finish()
 
     async def finish(self) -> None:
         if self._stream is not None:
@@ -255,13 +258,13 @@ class ReasoningBlock(Vertical):
                 "",
             )
             if last_line:
-                peek = f"  [dim italic]{escape(_truncate(last_line, 64))}[/dim italic]"
+                peek = f"  [dim italic]{escape(_truncate(sanitize_terminal(last_line), 64))}[/dim italic]"
         left = f"[dim]∴[/dim] [dim italic]{label}[/dim italic]{peek}"
         return left, ""
 
     def _render_body(self) -> Text:
         text = self._item.text.strip() or "(empty)"
-        return Text(_clamp_lines(text, _MAX_EXPANDED_LINES), style="dim italic")
+        return Text(_clamp_lines(sanitize_terminal(text), _MAX_EXPANDED_LINES), style="dim italic")
 
 
 class ToolCallBlock(Vertical):
@@ -329,14 +332,14 @@ class ToolCallBlock(Vertical):
         left = Text()
         left.append(glyph, style=glyph_style)
         left.append(" ")
-        left.append(self._item.name)
+        left.append(sanitize_terminal(self._item.name))
         if arg_preview:
             left.append("  ")
-            left.append(arg_preview, style="dim")
+            left.append(sanitize_terminal(arg_preview), style="dim")
 
         right = Text()
         if self._item.result and not self._expanded:
-            peek = _tool_result_peek(self._item.result)
+            peek = _tool_result_peek(sanitize_terminal(self._item.result))
             if peek:
                 right.append(
                     peek,
@@ -348,7 +351,7 @@ class ToolCallBlock(Vertical):
         parts: list[Any] = []
         parsed = self._item.parsed_args
         if self._item.name == "run_code" and parsed and isinstance(parsed.get("code"), str):
-            code = _clamp_lines(parsed["code"].rstrip(), _MAX_EXPANDED_LINES)
+            code = _clamp_lines(sanitize_terminal(parsed["code"]).rstrip(), _MAX_EXPANDED_LINES)
             parts.append(
                 Syntax(
                     code,
@@ -361,10 +364,10 @@ class ToolCallBlock(Vertical):
         elif self._item.name == "edit_file" and parsed and (diff_lines := _build_edit_file_diff(parsed)):
             path_label = str(parsed.get("path") or parsed.get("file_path") or "")
             if path_label:
-                parts.append(Text(path_label, style="bold"))
-            parts.append(_render_unified_diff(_clamp_lines("\n".join(diff_lines), _MAX_EXPANDED_LINES)))
+                parts.append(Text(sanitize_terminal(path_label), style="bold"))
+            parts.append(_render_unified_diff(_clamp_lines(sanitize_terminal("\n".join(diff_lines)), _MAX_EXPANDED_LINES)))
         elif self._item.name == "shell" and parsed and isinstance(parsed.get("command"), str):
-            cmd = _clamp_lines(f"$ {parsed['command'].strip()}", _MAX_EXPANDED_LINES)
+            cmd = _clamp_lines(sanitize_terminal(f"$ {parsed['command'].strip()}"), _MAX_EXPANDED_LINES)
             parts.append(Text(cmd, style="bold"))
         elif self._item.args_raw.strip():
             formatted_args = (
@@ -374,7 +377,7 @@ class ToolCallBlock(Vertical):
             )
             parts.append(
                 Syntax(
-                    _clamp_lines(formatted_args, _MAX_EXPANDED_LINES),
+                    _clamp_lines(sanitize_terminal(formatted_args), _MAX_EXPANDED_LINES),
                     "json",
                     word_wrap=True,
                     theme="ansi_dark",
@@ -393,8 +396,8 @@ class ToolCallBlock(Vertical):
                 )
             if parts:
                 parts.append(Text("╌" * 24, style="dim"))
-            clamped_result = _strip_unsafe_terminal_escapes(
-                _clamp_lines(result_text, _MAX_EXPANDED_LINES)
+            clamped_result = sanitize_terminal(
+                _clamp_lines(result_text, _MAX_EXPANDED_LINES), allow_sgr=True
             )
             if _looks_like_unified_diff(result_text):
                 parts.append(_render_unified_diff(clamped_result))
@@ -460,7 +463,7 @@ class McpAppBlock(Vertical):
 
     def _format_header(self) -> tuple[str, str]:
         srv = self._item.server_id or "mcp"
-        left = f"[$primary]◈[/] [$text]{escape(srv)}[/]  [dim]{escape(self._item.resource_uri)}[/dim]"
+        left = f"[$primary]◈[/] [$text]{escape(sanitize_terminal(srv))}[/]  [dim]{escape(sanitize_terminal(self._item.resource_uri))}[/dim]"
         right = "[dim]web app[/dim]" if not self._expanded else ""
         return left, right
 
@@ -498,7 +501,7 @@ class NoticeBlock(Static):
             "warning": "[$warning]![/]",
             "error": "[$error]✗[/]",
         }[self._item.level]
-        self.update(f"{glyph} {escape(self._item.text)}")
+        self.update(f"{glyph} {escape(sanitize_terminal(self._item.text))}")
 
 
 _MAX_DIFF_SIDE_CHARS = 32_000
@@ -618,14 +621,19 @@ def _render_unified_diff(diff_text: str) -> Text:
 def _tool_arg_preview(item: ToolCallItem) -> str:
     parsed = item.parsed_args if item.args_complete else None
     if parsed is not None:
-        if item.name == "render_surface" and isinstance(parsed.get("surface_id"), str):
-            title = parsed.get("title")
-            suffix = f" · {title}" if isinstance(title, str) and title else ""
-            return _truncate(f"{parsed['surface_id']}{suffix}", 56)
-        if item.name == "patch_surface" and isinstance(parsed.get("surface_id"), str):
-            ops = parsed.get("patch")
-            n = len(ops) if isinstance(ops, list) else 0
-            return _truncate(f"{parsed['surface_id']} · {n} ops", 56)
+        if item.name == "a2ui_create_surface" and isinstance(parsed.get("surface_id"), str):
+            comps = parsed.get("components")
+            n = len(comps) if isinstance(comps, list) else 0
+            return _truncate(f"{parsed['surface_id']} · {n} components", 56)
+        if item.name == "a2ui_update_components" and isinstance(parsed.get("surface_id"), str):
+            comps = parsed.get("components")
+            n = len(comps) if isinstance(comps, list) else 0
+            return _truncate(f"{parsed['surface_id']} · +{n} components", 56)
+        if item.name == "a2ui_update_data_model" and isinstance(parsed.get("surface_id"), str):
+            path = parsed.get("path") or "/"
+            return _truncate(f"{parsed['surface_id']} · {path}", 56)
+        if item.name == "a2ui_delete_surface" and isinstance(parsed.get("surface_id"), str):
+            return _truncate(f"{parsed['surface_id']} · delete", 56)
         if item.name == "shell" and isinstance(parsed.get("command"), str):
             first = _first_nonempty_line(parsed["command"])
             return _truncate(f"$ {first}", 62)

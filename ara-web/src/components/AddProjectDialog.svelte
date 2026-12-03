@@ -440,7 +440,7 @@
   .primary-btn {
     background: var(--accent);
     border-color: var(--accent);
-    color: var(--accent-contrast, #fff);
+    color: var(--accent-ink);
   }
 
   .primary-btn:disabled {

@@ -269,7 +269,7 @@
 
   .btn-badge {
     position: absolute;
-    inset-block-start: -3px;
+    inset-block-start: 0;
     inset-inline-end: -4px;
     min-inline-size: 1rem;
     block-size: 1rem;
