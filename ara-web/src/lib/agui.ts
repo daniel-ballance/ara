@@ -18,6 +18,12 @@ export interface AGUIRequestOptions {
   token?: string | null;
 }
 
+export class HttpStatusError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
 export class UnauthorizedError extends Error {
   constructor(message = 'Authentication required') {
     super(message);
@@ -624,7 +630,7 @@ export async function submitAskUserAnswer(
     },
   );
   if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
-  if (!resp.ok) throw new Error(await readErrorDetail(resp));
+  if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
 }
 
 export async function reloadPlugins(opts: AGUIRequestOptions): Promise<Record<string, unknown>> {

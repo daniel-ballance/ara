@@ -56,6 +56,8 @@
     onOpenSettings,
   }: Props = $props();
 
+  const activityLabel = $derived(attentionCount > 0 ? `, ${attentionCount} awaiting input`
+    : runningCount > 0 ? `, ${runningCount} running` : '');
   const monogram = $derived(isScratch ? '✦' : makeMonogram(workspaceName));
 </script>
 
@@ -65,7 +67,7 @@
       type="button"
       class="icon-btn mobile-only badge-anchor"
       onclick={onOpenMobileDrawer}
-      aria-label="Open projects and threads"
+      aria-label={`Open projects and threads${activityLabel}`}
       title="Projects & threads"
     >
       <Icon name="panel-left" size={17} />
@@ -81,7 +83,7 @@
         type="button"
         class="expand-sidebar-btn desktop-only badge-anchor"
         onclick={onToggleDesktopSidebar}
-        aria-label="Expand sidebar"
+        aria-label={`${monogram}${attentionCount > 0 ? ` ${attentionCount} awaiting input` : ''}, Expand sidebar`}
         title="Expand sidebar (⌘B)"
       >
         <span class="mini-monogram" aria-hidden="true">{monogram}</span>
@@ -125,7 +127,7 @@
         class="files-trigger"
         data-active={filesDrawerOpen}
         onclick={onToggleFilesDrawer}
-        aria-label="Toggle changed files drawer"
+        aria-label={`${changedFileCount} changed files, toggle drawer`}
         title="Changed files ({changedFileCount})"
       >
         <Icon name="file-diff" size={14} />
@@ -164,7 +166,7 @@
       type="button"
       class="palette-trigger"
       onclick={onOpenPalette}
-      aria-label="Open command palette"
+      aria-label="⌘K Open command palette"
       title="Command palette (⌘K)"
     >
       <Icon name="search" size={14} />
@@ -216,13 +218,13 @@
   }
 
   .btn-badge.attention {
-    background: #f59e0b;
-    color: #111;
+    background: var(--warning-surface);
+    color: var(--warn-text);
   }
 
   .btn-badge.running {
     background: var(--accent);
-    color: var(--accent-contrast, #fff);
+    color: var(--accent-ink);
   }
 
   .expand-sidebar-btn {
@@ -294,8 +296,8 @@
     font-weight: 600;
     padding: 0.1rem 0.5rem;
     border-radius: var(--r-full);
-    background: rgba(245, 158, 11, 0.16);
-    color: #f59e0b;
+    background: var(--warning-surface);
+    color: var(--warn-text);
     flex-shrink: 0;
   }
 

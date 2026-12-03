@@ -149,6 +149,8 @@ def test_remote_ask_user_roundtrip_and_404(tmp_path: Path) -> None:
                     ),
                 ),
             )
+            events = []
+            runtime.add_event_listener(events.append)
             waiter = asyncio.create_task(runtime._answer_ask_user(ask_req))
             await asyncio.sleep(0.02)
 
@@ -157,6 +159,9 @@ def test_remote_ask_user_roundtrip_and_404(tmp_path: Path) -> None:
             )
             assert resolved is True and status_ok == 200
             answer = await asyncio.wait_for(waiter, timeout=2.0)
+            assert [(e.name, e.value["request_id"]) for e in events] == [
+                (ASK_USER_EVENT_NAME, ask_req.id), ("ara.ask_user_resolved", ask_req.id),
+            ]
             assert answer.cancelled is False
             assert answer.answers[0].header == "Env"
             assert answer.answers[0].selected == ("staging",)
@@ -845,3 +850,111 @@ def test_permission_mode_files_session_effort_persistence_and_concurrent_threads
         await rt.aclose()
 
     asyncio.run(_run())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("ara_server", [True, False])
+async def test_remote_welcome_uses_health_metadata(tmp_path: Path, ara_server: bool) -> None:
+    from textual.widgets import Static
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/health" and ara_server:
+            return httpx2.Response(200, json={
+                "agentName": "py",
+                "model": "chatgpt:gpt-6-luna",
+                "modelDisplayName": "GPT-6 Luna (ChatGPT)",
+            })
+        return httpx2.Response(404)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as client:
+        transport = HttpAGUITransport("http://testserver/ag-ui", client=client)
+        app = AraTuiApp(transport, workspace_dir=tmp_path)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            title = str(app.query_one(".welcome-title", Static).content)
+            if ara_server:
+                assert "[bold]py[/bold]" in title and "GPT-6 Luna (ChatGPT)" in title
+            else:
+                assert "http://testserver/ag-ui" in title
+
+
+@pytest.mark.anyio
+async def test_stale_answer_404_preserves_replacement_card(tmp_path: Path) -> None:
+    from ara.tui.widgets.interrupts import ApprovalCard, AskUserSubmitted
+
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/ask-user/first":
+            started.set()
+            await release.wait()
+        return httpx2.Response(404)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as client:
+        app = AraTuiApp(HttpAGUITransport("http://test/ag-ui", client=client), workspace_dir=tmp_path)
+        async with app.run_test():
+            async def show(request_id: str) -> None:
+                await app._apply_actions(app.state.apply(CustomEvent(name=ASK_USER_EVENT_NAME, value={
+                    "request_id": request_id, "approval_tool": "shell",
+                    "questions": [{"header": "Approval", "question": request_id}],
+                })))
+
+            await show("first")
+            post = asyncio.create_task(app.on_ask_user_submitted(AskUserSubmitted(
+                request_id="first", answers={}, custom_answers={}, cancelled=True,
+            )))
+            await asyncio.wait_for(started.wait(), 2)
+            await show("second")
+            release.set()
+            await post
+            assert app.state.pending_ask_user.request_id == "second"
+            assert len(app.query(ApprovalCard)) == 1
+
+
+@pytest.mark.anyio
+async def test_in_process_welcome_uses_agent_name(tmp_path: Path) -> None:
+    from textual.widgets import Static
+
+    agent = Agent("test", name="py")
+    app = AraTuiApp(InProcessAGUITransport(agent, workspace_dir=tmp_path), workspace_dir=tmp_path)
+    async with app.run_test():
+        assert "[bold]py[/bold]" in str(app.query_one(".welcome-title", Static).content)
+
+
+@pytest.mark.anyio
+async def test_resolution_before_http_success_keeps_receipt(tmp_path: Path, monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+    from ara.tui.widgets.composer import Composer
+    from ara.tui.widgets.interrupts import AskUserSubmitted
+
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/ask-user/one":
+            started.set()
+            await release.wait()
+            return httpx2.Response(200, json={"ok": True})
+        return httpx2.Response(404)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(respond)) as client:
+        app = AraTuiApp(HttpAGUITransport("http://test/ag-ui", client=client), workspace_dir=tmp_path)
+        async with app.run_test() as pilot:
+            await app._apply_actions(app.state.apply(CustomEvent(name=ASK_USER_EVENT_NAME, value={
+                "request_id": "one", "approval_tool": "shell", "questions": [],
+            })))
+            post = asyncio.create_task(app.on_ask_user_submitted(AskUserSubmitted(
+                request_id="one", answers={}, custom_answers={}, cancelled=True, receipt="cancelled · shell",
+            )))
+            await asyncio.wait_for(started.wait(), 2)
+            await app._apply_actions(app.state.apply(CustomEvent(
+                name="ara.ask_user_resolved", value={"request_id": "one"},
+            )))
+            await pilot.pause()
+            assert app.query_one(Composer).editor.has_focus
+            drain = AsyncMock()
+            monkeypatch.setattr(app, "_drain_queue_if_ready", drain)
+            release.set()
+            await post
+            drain.assert_awaited_once()
+            assert app.query_one(Composer).editor.has_focus
+            assert any(getattr(item, "text", "") == "cancelled · shell" for item in app.state.items)

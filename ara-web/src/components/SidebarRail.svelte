@@ -652,7 +652,7 @@
     block-size: 1.2rem;
     border-radius: var(--r-xs);
     background: var(--accent-surface);
-    color: var(--accent-text);
+    color: var(--text);
     display: grid;
     place-items: center;
     font-size: 0.62rem;
@@ -662,23 +662,18 @@
 
   .project-monogram[data-color='amber'] {
     background: rgba(245, 158, 11, 0.16);
-    color: #f59e0b;
   }
   .project-monogram[data-color='emerald'] {
     background: rgba(16, 185, 129, 0.16);
-    color: #10b981;
   }
   .project-monogram[data-color='violet'] {
     background: rgba(139, 92, 246, 0.16);
-    color: #a78bfa;
   }
   .project-monogram[data-color='rose'] {
     background: rgba(244, 63, 94, 0.16);
-    color: #fb7185;
   }
   .project-monogram[data-color='cyan'] {
     background: rgba(6, 182, 212, 0.16);
-    color: #22d3ee;
   }
 
   .project-title {
@@ -709,8 +704,8 @@
   }
 
   .proj-badge.attention {
-    background: rgba(245, 158, 11, 0.22);
-    color: #f59e0b;
+    background: var(--warning-surface);
+    color: var(--warn-text);
   }
 
   .proj-badge.running {

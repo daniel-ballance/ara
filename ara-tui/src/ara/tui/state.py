@@ -46,12 +46,13 @@ from ag_ui.core import (
     UserMessage,
 )
 
-from ara.core import ASK_USER_EVENT_NAME, NOTICE_EVENT_NAME, STATUS_ACTIVITY_TYPE, StatusChip
+from ara.core import ASK_USER_EVENT_NAME, ASK_USER_RESOLVED_EVENT_NAME, NOTICE_EVENT_NAME, STATUS_ACTIVITY_TYPE, StatusChip
 from ara.tui.models import (
     A2UISurfaceItem,
     AppendItemAction,
     AskUserPrompt,
     AskUserRequestedAction,
+    AskUserResolvedAction,
     AssistantMessageItem,
     ClearTranscriptAction,
     InterruptPrompt,
@@ -122,6 +123,12 @@ class TranscriptState:
     def clear_pending_ask_user(self) -> None:
         self.pending_ask_user = None
 
+    def _resolve_prompt(self) -> list[UIAction]:
+        if self.pending_ask_user is None:
+            return []
+        self.clear_pending_ask_user()
+        return [AskUserResolvedAction()]
+
     def clear(self, *, keep_pending: bool = False) -> list[UIAction]:
         self.items.clear()
         self._by_id.clear()
@@ -148,7 +155,7 @@ class TranscriptState:
             case RunErrorEvent():
                 self.is_running = False
                 self.active_run_id = None
-                actions: list[UIAction] = []
+                actions = self._resolve_prompt()
                 if event.usage:
                     self._accumulate_usage(event.usage)
                     actions.append(UsageUpdatedAction(usage=self.usage.model_copy()))
@@ -385,7 +392,7 @@ class TranscriptState:
     def _handle_run_finished(self, event: RunFinishedEvent) -> list[UIAction]:
         self.is_running = False
         self.active_run_id = None
-        actions: list[UIAction] = []
+        actions = self._resolve_prompt()
 
         if event.usage:
             self._accumulate_usage(event.usage)
@@ -481,6 +488,9 @@ class TranscriptState:
             prompt = AskUserPrompt.model_validate(event.value)
             self.pending_ask_user = prompt
             return [AskUserRequestedAction(prompt=prompt)]
+        if event.name == ASK_USER_RESOLVED_EVENT_NAME and isinstance(event.value, dict):
+            if self.pending_ask_user and event.value.get("request_id") == self.pending_ask_user.request_id:
+                return self._resolve_prompt()
         if event.name == NOTICE_EVENT_NAME and isinstance(event.value, dict):
             text = str(event.value.get("text") or "").strip()
             level = str(event.value.get("level") or "info")

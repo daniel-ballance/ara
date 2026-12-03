@@ -1,4 +1,5 @@
 import {
+  HttpStatusError,
   UnauthorizedError,
   addProject,
   browseDirectories,
@@ -964,8 +965,7 @@ export class WorkbenchStore {
   async hydrateThread(projectId: string, threadId: string): Promise<void> {
     const thread = this.ensureThread(projectId, threadId);
     try {
-      const snap = await fetchThreadSnapshot(this.reqOptsFor(projectId), threadId);
-      thread.hydrateFromSnapshot(snap);
+      await thread.hydrate(fetchThreadSnapshot(this.reqOptsFor(projectId), threadId));
       this.syncThreadStatus(projectId, threadId, thread.status);
     } catch {
       // Thread may be brand new and unpersisted yet — keep local state.
@@ -1317,12 +1317,14 @@ export class WorkbenchStore {
   }
 
   answerAskUser(
-    _requestId: string,
+    requestId: string,
     answers: Record<string, string[]>,
     customAnswers: Record<string, string>,
     cancelled = false,
   ) {
-    return this.submitAskUser(answers, customAnswers, cancelled);
+    if (requestId === this.pendingAskUser?.request_id) {
+      return this.submitAskUser(answers, customAnswers, cancelled);
+    }
   }
 
   async reloadServerPlugins() {
@@ -1486,6 +1488,7 @@ export class WorkbenchStore {
     const projectId = this.activeProjectId;
     const thread = this.activeThread;
     const key = threadKey(projectId, thread.id);
+    thread.pendingAskUser = null;
     const fallback = this.fallbackRunAborts.get(key);
     if (fallback) {
       fallback.abort();
@@ -1497,6 +1500,9 @@ export class WorkbenchStore {
       // ignore if already finished
     }
     thread.settle();
+    thread.isRunning = false;
+    thread.activeRunId = null;
+    thread.runStartedAtMs = null;
     thread.status = 'idle';
     this.syncThreadStatus(projectId, thread.id, 'idle');
     this.announce('Run cancelled');
@@ -1536,25 +1542,42 @@ export class WorkbenchStore {
   ) {
     const thread = this.activeThread;
     const pending = thread.pendingAskUser;
-    if (!pending) return;
-    thread.pendingAskUser = null;
-    if (thread.isRunning) {
-      thread.status = 'running';
-      this.syncThreadStatus(this.activeProjectId, thread.id, 'running');
-    }
+    if (!pending || thread.submittingRequestId === pending.request_id) return;
+    thread.submittingRequestId = pending.request_id;
     try {
       await submitAskUserAnswer(this.reqOpts, pending.request_id, {
         answers,
         custom_answers: customAnswers,
         cancelled,
       });
-      this.announce(cancelled ? 'Dismissed question' : 'Submitted answer');
+      if (thread.pendingAskUser?.request_id === pending.request_id) {
+        thread.pendingAskUser = null;
+        if (thread.isRunning) {
+          thread.status = 'running';
+          this.syncThreadStatus(thread.projectId, thread.id, 'running');
+        }
+      }
+      if (pending.approval_tool) {
+        const action = cancelled ? 'Dismissed approval for' : answers.Approval?.[0] === 'Approve' ? 'Approved' : 'Denied';
+        this.announce(`${action} ${pending.approval_tool}`);
+      } else {
+        this.announce(cancelled ? 'Dismissed question' : 'Submitted answer');
+      }
     } catch (err) {
       if (err instanceof UnauthorizedError) {
         this.authRequired = true;
         return;
       }
-      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+      if (thread.pendingAskUser?.request_id !== pending.request_id) return;
+      if (err instanceof HttpStatusError && err.status === 404) {
+        thread.pendingAskUser = null;
+        this.showToast('Prompt expired on server.', 'warning');
+        await this.hydrateThread(thread.projectId, thread.id);
+      } else {
+        this.showToast(err instanceof Error ? err.message : String(err), 'error');
+      }
+    } finally {
+      if (thread.submittingRequestId === pending.request_id) thread.submittingRequestId = null;
     }
   }
 

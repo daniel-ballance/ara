@@ -285,6 +285,7 @@ export function applyAguiEvent(
       return;
 
     case 'RUN_FINISHED': {
+      state.pendingAskUser = null;
       state.isRunning = false;
       state.runStartedAtMs = null;
       flushAssistantWireTurn(state, makeId);
@@ -314,6 +315,7 @@ export function applyAguiEvent(
     }
 
     case 'RUN_ERROR': {
+      state.pendingAskUser = null;
       state.isRunning = false;
       state.hasError = true;
       state.runStartedAtMs = null;
@@ -650,9 +652,10 @@ export function applyAguiEvent(
     case 'CUSTOM': {
       if (ev.name === 'ara.ask_user' && ev.value && typeof ev.value === 'object') {
         state.pendingAskUser = ev.value as AskUserPrompt;
-        cb.onAnnounce?.('Ara asked a question');
+        cb.onAnnounce?.(state.pendingAskUser.approval_tool ? 'Tool approval requested' : 'Ara asked a question');
       } else if (ev.name === 'ara.ask_user_resolved') {
-        state.pendingAskUser = null;
+        const id = (ev.value as { request_id?: string } | null)?.request_id;
+        if (id && state.pendingAskUser?.request_id === id) state.pendingAskUser = null;
       } else if (ev.name === 'ara.notice' && ev.value && typeof ev.value === 'object') {
         const val = ev.value as Record<string, unknown>;
         const text = String(val.text ?? '').trim();

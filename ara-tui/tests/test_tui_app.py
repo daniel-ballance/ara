@@ -17,6 +17,7 @@ from ag_ui.core import (
     ReasoningMessageEndEvent,
     ReasoningMessageStartEvent,
     ReasoningStartEvent,
+    RunErrorEvent,
     RunFinishedEvent,
     RunFinishedInterruptOutcome,
     RunFinishedSuccessOutcome,
@@ -52,6 +53,7 @@ class FakeAGUITransport:
 
     def __init__(self, turns: list[list[BaseEvent]]) -> None:
         self._turns = list(turns)
+        self._answered = asyncio.Event()
         self.received_prompts: list[str | None] = []
         self.received_resumes: list[list[InterruptDecision] | None] = []
         self.ask_user_answers: list[tuple[str, dict[str, list[str]], dict[str, str] | None, bool]] = []
@@ -80,7 +82,12 @@ class FakeAGUITransport:
         self.received_resumes.append(resume)
         events = self._turns.pop(0) if self._turns else []
         for ev in events:
+            asking = isinstance(ev, CustomEvent) and ev.name == ASK_USER_EVENT_NAME
+            if asking:
+                self._answered.clear()
             yield ev
+            if asking:
+                await self._answered.wait()
             await asyncio.sleep(0)
 
     def cancel(self) -> None:
@@ -95,6 +102,7 @@ class FakeAGUITransport:
         cancelled: bool = False,
     ) -> None:
         self.ask_user_answers.append((request_id, answers, custom_answers, cancelled))
+        self._answered.set()
 
     def set_model(self, model_ref: str) -> str:
         self._model = model_ref
@@ -562,3 +570,79 @@ def test_tui_user_markdown_rendering_effort_picker_and_pretty_footer(tmp_path: P
 
     asyncio.run(_run())
 
+
+
+@pytest.mark.anyio
+async def test_nested_approval_uses_live_answer_channel(tmp_path: Path) -> None:
+    transport = FakeAGUITransport(turns=[[CustomEvent(
+        name=ASK_USER_EVENT_NAME,
+        value={
+            "request_id": "req-shell",
+            "approval_tool": "shell",
+            "questions": [{"header": "Approval", "question": 'Approve shell({"command":"rm -rf build"})?'}],
+        },
+    )]])
+    app = AraTuiApp(transport, workspace_dir=tmp_path)
+    async with app.run_test() as pilot:
+        await app._submit_user_input("Clean build")
+        await pilot.pause()
+        assert len(app.query(ApprovalCard)) == 1
+        await pilot.press("n")
+        await pilot.pause()
+        assert transport.ask_user_answers == [("req-shell", {"Approval": ["Deny"]}, {}, False)]
+        assert transport.received_resumes == [None]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("end", ["resolved", "finished", "error"])
+async def test_long_approval_scrolls_and_clears(tmp_path: Path, end: str) -> None:
+    from textual.containers import VerticalScroll
+    from textual.widgets import Static
+
+    args = '{"path":"out","content":"' + "full contents " * 400 + 'END"}'
+    app = AraTuiApp(FakeAGUITransport([]), workspace_dir=tmp_path)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await app._apply_actions(app.state.apply(CustomEvent(name=ASK_USER_EVENT_NAME, value={
+            "request_id": "req", "approval_tool": "write_file",
+            "questions": [{"header": "Approval", "question": f"Approve write_file({args})?"}],
+        })))
+        await pilot.pause()
+        details = app.query_one(".approval-details", VerticalScroll)
+        assert str(details.query_one(Static).content) == args
+        assert details.max_scroll_y > 0
+        await pilot.press("pagedown")
+        await pilot.pause()
+        assert details.scroll_y > 0
+        details.scroll_end(animate=False)
+        await pilot.pause()
+        assert details.scroll_y == details.max_scroll_y
+        await app._apply_actions(app.state.apply(CustomEvent(
+            name="ara.ask_user_resolved", value={"request_id": "older"},
+        )))
+        assert len(app.query(ApprovalCard)) == 1
+        event = {
+            "resolved": CustomEvent(name="ara.ask_user_resolved", value={"request_id": "req"}),
+            "finished": RunFinishedEvent(thread_id="t", run_id="r", outcome=RunFinishedSuccessOutcome()),
+            "error": RunErrorEvent(message="Stopped"),
+        }[end]
+        await app._apply_actions(app.state.apply(event))
+        assert app.state.pending_ask_user is None
+        assert not app.query(ApprovalCard)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("key,cancelled", [("n", False), ("escape", True)])
+async def test_empty_approval_allows_only_denial(tmp_path: Path, key: str, cancelled: bool) -> None:
+    from textual.widgets import Button
+
+    transport = FakeAGUITransport([])
+    app = AraTuiApp(transport, workspace_dir=tmp_path)
+    async with app.run_test() as pilot:
+        await app._apply_actions(app.state.apply(CustomEvent(name=ASK_USER_EVENT_NAME, value={
+            "request_id": "empty", "approval_tool": "shell", "questions": [],
+        })))
+        assert app.query_one("#approve-btn", Button).disabled
+        await pilot.press("y")
+        assert not transport.ask_user_answers
+        await pilot.press(key)
+        assert transport.ask_user_answers == [("empty", {"Approval": ["Deny"]}, {}, cancelled)]

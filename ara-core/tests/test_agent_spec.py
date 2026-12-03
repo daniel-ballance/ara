@@ -313,3 +313,145 @@ def test_review_yaml_enforces_hard_read_only(
     assert not ({"write_file", "edit_file", "create_directory"} & set(fs.tools))
     assert "CodeMode" in by_type
     assert "PromptInjectionDefender" in by_type
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("spec", "decision"), [
+    ("py", "Approve"), ("py", "Deny"), ("py", "timeout"), ("py", "cancel"), ("ara", "Deny"),
+])
+async def test_code_mode_shell_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spec: str, decision: str
+) -> None:
+    from ara.core.session import ASK_USER_EVENT_NAME, AraRuntime
+
+    monkeypatch.chdir(tmp_path)
+    marker = tmp_path / "build"
+    marker.mkdir()
+    command = "rm -rf build"
+
+    async def stream(messages, info):
+        if len(messages) == 1:
+            yield {
+                0: DeltaToolCall(
+                    name="run_code",
+                    tool_call_id="sandbox",
+                    json_args=json.dumps({"code": f"await shell(command={command!r})"}),
+                )
+            }
+        else:
+            yield "Finished"
+
+    runtime = AraRuntime(
+        load_agent(AGENTS_DIR / f"{spec}.yaml"),
+        model=FunctionModel(stream_function=stream),
+        workspace_dir=tmp_path,
+        ask_user_timeout=0.02 if decision == "timeout" else 300,
+    )
+    prompts = []
+    resolved = []
+    completed = False
+    try:
+        async with asyncio.timeout(15):
+            async for event in runtime.stream_run("Remove the build directory"):
+                if getattr(event, "delta", None) == "Finished":
+                    completed = True
+                if getattr(event, "name", None) == ASK_USER_EVENT_NAME:
+                    prompts.append(event.value)
+                    assert runtime.thread_status(runtime.thread_id) == "needs_approval"
+                    assert event.value["approval_tool"] == "shell"
+                    assert marker.is_dir()
+                    assert command in event.value["questions"][0]["question"]
+                    if decision == "cancel":
+                        runtime.cancel(thread_id=runtime.thread_id)
+                    elif decision != "timeout":
+                        assert runtime.answer_ask_user(event.value["request_id"], {"Approval": [decision]})
+                if getattr(event, "name", None) == "ara.ask_user_resolved":
+                    resolved.append(event.value)
+        assert completed or decision == "cancel"
+        assert len(prompts) == 1
+        assert resolved == [{"request_id": prompts[0]["request_id"]}]
+        records, gap = runtime.journal_since(thread_id=runtime.thread_id)
+        assert not gap
+        assert [r.event["value"] for r in records if r.event.get("name") == "ara.ask_user_resolved"] == resolved
+        assert runtime.get_thread_snapshot(runtime.thread_id)["pendingAskUser"] is None
+        assert marker.exists() == (decision != "Approve")
+    finally:
+        await runtime.aclose()
+
+
+@pytest.mark.anyio
+async def test_top_level_shell_approval_remains_resumable(tmp_path: Path) -> None:
+    from ag_ui.core import RunFinishedEvent, RunFinishedInterruptOutcome
+    from pydantic_ai import Agent
+    from pydantic_ai_harness import Shell
+
+    from ara.core.session import AraRuntime
+
+    async def stream(messages, info):
+        yield {0: DeltaToolCall(name="shell", json_args='{"command":"rm -rf build"}', tool_call_id="cmd")}
+
+    agent = Agent(FunctionModel(stream_function=stream), capabilities=[Shell(denied_commands=[], tools=["shell"])])
+    runtime = AraRuntime(agent, workspace_dir=tmp_path)
+    try:
+        async with asyncio.timeout(5):
+            events = [event async for event in runtime.stream_run("Clean build")]
+        finished = next(event for event in events if isinstance(event, RunFinishedEvent))
+        assert isinstance(finished.outcome, RunFinishedInterruptOutcome)
+        assert finished.outcome.interrupts[0].tool_call_id == "cmd"
+    finally:
+        await runtime.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("json_events", [False, True])
+async def test_headless_nested_approval_reports_denial(tmp_path: Path, json_events: bool) -> None:
+    from io import StringIO
+    from ara.core.headless import stream_headless_runtime
+    from ara.core.session import AraRuntime
+
+    async def stream(messages, info):
+        if len(messages) == 1:
+            yield {0: DeltaToolCall(name="run_code", json_args=json.dumps({
+                "code": "write_file(path='out', content='example')"
+            }))}
+        else:
+            yield "Finished"
+
+    runtime = AraRuntime(load_agent(AGENTS_DIR / "py.yaml"), model=FunctionModel(stream_function=stream),
+                         workspace_dir=tmp_path, permission_mode="read-only", enable_ask_user=False)
+    out, err = StringIO(), StringIO()
+    try:
+        code = await stream_headless_runtime(runtime, "Write file", json_events=json_events, stdout=out, stderr=err)
+        assert code == 2
+        assert "Denied write_file: approval requires an interactive session" in (out if json_events else err).getvalue()
+        assert not (tmp_path / "out").exists()
+    finally:
+        await runtime.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("enable_permissions", [True, False])
+async def test_nested_non_permissions_approval_denied(tmp_path: Path, enable_permissions: bool) -> None:
+    from pydantic_ai import Agent, ApprovalRequired
+    from pydantic_ai_harness import CodeMode
+    from ara.core.session import AraRuntime
+
+    async def stream(messages, info):
+        if len(messages) == 1:
+            yield {0: DeltaToolCall(name="run_code", json_args='{"code":"await restricted()"}')}
+        else:
+            yield "Finished"
+
+    agent = Agent(FunctionModel(stream_function=stream), capabilities=[CodeMode()])
+
+    @agent.tool_plain
+    def restricted() -> str:
+        raise ApprovalRequired()
+
+    runtime = AraRuntime(agent, workspace_dir=tmp_path, enable_permissions=enable_permissions)
+    try:
+        events = [event async for event in runtime.stream_run("Run restricted")]
+        assert any("nested approval is outside Ara Permissions" in str(getattr(e, "content", "")) for e in events), events
+        assert any(getattr(e, "delta", None) == "Finished" for e in events)
+    finally:
+        await runtime.aclose()

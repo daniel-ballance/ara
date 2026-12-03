@@ -29,6 +29,7 @@ from ara.core.plugins import (
 )
 lazy from ara.core.session import (
     ASK_USER_EVENT_NAME,
+    ASK_USER_RESOLVED_EVENT_NAME,
     NOTICE_EVENT_NAME,
     REASONING_EFFORT_LEVELS,
     WAKEUP_EVENT_NAME,
@@ -58,6 +59,7 @@ lazy from ara.core.mcp_plugin import (
 
 __all__ = [
     "ASK_USER_EVENT_NAME",
+    "ASK_USER_RESOLVED_EVENT_NAME",
     "NOTICE_EVENT_NAME",
     "REASONING_EFFORT_LEVELS",
     "WAKEUP_EVENT_NAME",

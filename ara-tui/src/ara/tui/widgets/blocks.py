@@ -46,17 +46,31 @@ class WelcomeBlock(Vertical):
 
     DEFAULT_CLASSES = "welcome-block"
 
-    def __init__(self, *, model_label: str, branch: str | None, cwd_label: str) -> None:
+    def __init__(self, *, model_label: str, branch: str | None, cwd_label: str, agent_name: str | None = None) -> None:
         super().__init__()
-        self._model_label = model_label
+        self._model = self._model_name(model_label)
+        self._agent = agent_name or "ara"
         self._branch = branch
         self._cwd_label = cwd_label
 
-    def compose(self) -> ComposeResult:
+    @staticmethod
+    def _model_name(label: str) -> str:
+        if label.startswith("remote:"):
+            return label.removeprefix("remote:")
+        return format_model_display_name(label)
+
+    def update_metadata(self, agent: str | None, model: str, display_name: str | None) -> None:
+        self._agent = agent or "ara"
+        self._model = display_name or self._model_name(model)
+        self.query_one(".welcome-title", Static).update(self._title())
+
+    def _title(self) -> str:
         loc = f"{self._branch}  ·  {self._cwd_label}" if self._branch else self._cwd_label
-        pretty_model = format_model_display_name(self._model_label)
+        return f"[bold]{escape(self._agent)}[/bold]  [dim]·  {escape(self._model)}  ·  {escape(loc)}[/dim]"
+
+    def compose(self) -> ComposeResult:
         yield Static(
-            f"[bold]ara[/bold]  [dim]·  {escape(pretty_model)}  ·  {escape(loc)}[/dim]",
+            self._title(),
             classes="welcome-title",
         )
         yield Static(

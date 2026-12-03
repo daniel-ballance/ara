@@ -125,6 +125,11 @@
     void store.connect();
 
     // Coalesced visualViewport handling for iOS virtual keyboard when an input is focused
+    const desktop = window.matchMedia('(min-width: 60rem)');
+    const onLayoutChange = () => {
+      if (desktop.matches) closeMobileDrawer();
+    };
+    desktop.addEventListener('change', onLayoutChange);
     const vv = window.visualViewport;
     let vvRaf: number | null = null;
 
@@ -138,7 +143,7 @@
     const syncViewport = () => {
       vvRaf = null;
       if (!vv) return;
-      const mobile = window.matchMedia('(max-width: 59.99rem)').matches;
+      const mobile = !desktop.matches;
       const unzoomed = Math.abs(vv.scale - 1) < 0.05;
       const keyboardOpen = vv.height < window.innerHeight - 80;
       if (mobile && unzoomed && isEditableFocused() && keyboardOpen) {
@@ -162,6 +167,7 @@
     document.addEventListener('focusout', scheduleViewportSync);
 
     return () => {
+      desktop.removeEventListener('change', onLayoutChange);
       if (vvRaf !== null) cancelAnimationFrame(vvRaf);
       vv?.removeEventListener('resize', scheduleViewportSync);
       vv?.removeEventListener('scroll', scheduleViewportSync);
@@ -375,7 +381,7 @@
             void store.startNewThreadInProject(proj.id);
           }}
           title={proj.name}
-          aria-label="Switch to {proj.name}"
+          aria-label="{makeMonogram(proj.name)} Switch to {proj.name}"
         >
           <span>{makeMonogram(proj.name)}</span>
         </button>
@@ -652,6 +658,7 @@
         contextWindow={store.contextWindow}
         interrupts={store.pendingInterrupts}
         askUser={store.pendingAskUser}
+        submittingRequestId={store.activeThread.submittingRequestId}
         queue={store.activeQueue}
         onDraftChange={(next) => {
           store.composerDraft = next;

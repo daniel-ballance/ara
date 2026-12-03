@@ -7,6 +7,7 @@
     askUser: AskUserPrompt | null;
     isRunning?: boolean;
     onInterruptDecision: (decisions: InterruptDecision[]) => void;
+    submittingRequestId?: string | null;
     onAskUserSubmit: (
       requestId: string,
       answers: Record<string, string[]>,
@@ -20,6 +21,7 @@
     askUser,
     isRunning = false,
     onInterruptDecision,
+    submittingRequestId = null,
     onAskUserSubmit,
   }: Props = $props();
 
@@ -54,7 +56,16 @@
     }
   }
 
+  const submitting = $derived(Boolean(askUser && submittingRequestId === askUser.request_id));
+  const approvalItems = $derived(askUser?.approval_tool
+    ? [{ id: askUser.request_id, message: askUser.questions?.[0]?.question || `Approval requested for ${askUser.approval_tool}`, reason: askUser.approval_tool }]
+    : interrupts);
+
   function approveAll(approved: boolean) {
+    if (askUser?.approval_tool) {
+      onAskUserSubmit(askUser.request_id, { Approval: [approved ? 'Approve' : 'Deny'] }, {}, false);
+      return;
+    }
     onInterruptDecision(
       interrupts.map((intr) => ({
         interrupt_id: intr.id,
@@ -79,32 +90,35 @@
   }
 </script>
 
-{#if interrupts.length > 0}
+{#if approvalItems.length > 0}
   <section class="tray-card" aria-label="Tool approval required">
     <div class="tray-header">
       <span class="tray-icon" data-tone="warn">
         <Icon name="shield-alert" size={15} />
       </span>
       <h2>Approval required</h2>
-      <span class="tray-count">{interrupts.length} pending</span>
+      <span class="tray-count">{approvalItems.length} pending</span>
     </div>
 
-    <ul class="interrupt-list">
-      {#each interrupts as intr}
-        <li>
-          <div class="interrupt-msg">{intr.message}</div>
-          {#if intr.reason}
-            <p class="interrupt-reason">{intr.reason}</p>
-          {/if}
-        </li>
-      {/each}
-    </ul>
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users scroll long approval details here.) -->
+    <section class="interrupt-list" aria-label="Approval details" tabindex="0">
+      <ul>
+        {#each approvalItems as intr}
+          <li>
+            <div class="interrupt-msg">{intr.message}</div>
+            {#if intr.reason}
+              <p class="interrupt-reason">{intr.reason}</p>
+            {/if}
+          </li>
+        {/each}
+      </ul>
+    </section>
 
     <div class="tray-actions">
       <button
         type="button"
         class="btn btn-ghost btn-sm"
-        disabled={isRunning}
+        disabled={submitting || (isRunning && !askUser?.approval_tool)}
         onclick={() => approveAll(false)}
       >
         Deny
@@ -112,7 +126,7 @@
       <button
         type="button"
         class="btn btn-primary btn-sm"
-        disabled={isRunning}
+        disabled={submitting || (askUser?.approval_tool ? !askUser.questions?.[0]?.question : isRunning)}
         onclick={() => approveAll(true)}
       >
         Approve
@@ -121,7 +135,7 @@
   </section>
 {/if}
 
-{#if askUser}
+{#if askUser && !askUser.approval_tool}
   <!-- AskUser remains answerable while a run is live (the server awaits this POST). -->
   <section class="tray-card" aria-label="Question from Ara">
     <div class="tray-header">
@@ -190,11 +204,12 @@
         <button
           type="button"
           class="btn btn-ghost btn-sm"
+          disabled={submitting}
           onclick={() => onAskUserSubmit(askUser.request_id, {}, {}, true)}
         >
           Dismiss
         </button>
-        <button type="submit" class="btn btn-primary btn-sm">Submit</button>
+        <button type="submit" disabled={submitting} class="btn btn-primary btn-sm">Submit</button>
       </div>
     </form>
   </section>
@@ -246,12 +261,16 @@
   }
 
   .interrupt-list {
+    max-block-size: 22dvh;
+    overflow-y: auto;
+  }
+
+  .interrupt-list ul {
+    display: grid;
+    gap: var(--sp-2);
     list-style: none;
     margin: 0;
     padding: 0;
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-2);
   }
 
   .interrupt-msg {

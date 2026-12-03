@@ -104,6 +104,14 @@ async def stream_headless_runtime(
                     err.flush()
                 continue
 
+            if (
+                isinstance(ev, CustomEvent)
+                and ev.name == NOTICE_EVENT_NAME
+                and isinstance(ev.value, dict)
+                and ev.value.get("code") == "approval_unavailable"
+            ):
+                exit_code = 2
+
             if json_events:
                 out.write(ev.model_dump_json(by_alias=True, exclude_none=True) + "\n")
                 out.flush()

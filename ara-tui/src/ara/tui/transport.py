@@ -156,6 +156,10 @@ class InProcessAGUITransport:
             raise ValueError("Pass either `agent` or `runtime` to InProcessAGUITransport.")
 
     @property
+    def agent_name(self) -> str:
+        return self.runtime.agent_name
+
+    @property
     def thread_id(self) -> str:
         return self.runtime.thread_id
 
@@ -391,6 +395,7 @@ class HttpAGUITransport:
         self._client = client if client is not None else create_async_http_client(timeout=None)
         self._active_task: asyncio.Task[None] | None = None
         self._aux_tasks: set[asyncio.Task[Any]] = set()
+        self.agent_name: str | None = None
         self._remote_model: str | None = None
         self._remote_model_display_name: str | None = None
         self._remote_reasoning_effort: str | None = None
@@ -437,6 +442,8 @@ class HttpAGUITransport:
         except Exception:
             return
         if isinstance(data, dict):
+            if isinstance(data.get("agentName"), str):
+                self.agent_name = data["agentName"]
             if isinstance(data.get("model"), str):
                 self._remote_model = data["model"]
             if isinstance(data.get("modelDisplayName"), str):

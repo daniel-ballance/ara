@@ -39,8 +39,8 @@ from ag_ui.core import (
     UserMessage,
 )
 from pydantic import BaseModel, Field
-from pydantic_ai import Agent, CancellationToken, DeferredToolRequests
-from pydantic_ai.capabilities import Hooks
+from pydantic_ai import Agent, CancellationToken, DeferredToolRequests, DeferredToolResults, RunContext, ToolDenied
+from pydantic_ai.capabilities import HandleDeferredToolCalls, Hooks
 from pydantic_ai.exceptions import RunCancelled
 from pydantic_ai.messages import CapabilityEvent, ModelMessage
 from pydantic_ai.models import Model, infer_model, infer_model_profile
@@ -53,7 +53,9 @@ from pydantic_ai_harness.ask_user import (
     AskUserRequest,
     AskUserResponse,
 )
-from pydantic_ai_harness.permissions import PermissionMode, Permissions
+from pydantic_ai_harness.permissions import (
+    PermissionDecision, PermissionMode, PermissionRequest, Permissions, ask_permissions,
+)
 
 from ara.providers import (
     PROVIDER_SETTINGS_FAMILY,
@@ -107,6 +109,7 @@ lazy from ara.core.mcp_plugin import (
 logger = logging.getLogger("ara.core.session")
 
 ASK_USER_EVENT_NAME = "ara.ask_user"
+ASK_USER_RESOLVED_EVENT_NAME = "ara.ask_user_resolved"
 NOTICE_EVENT_NAME = "ara.notice"
 WAKEUP_EVENT_NAME = "ara.wakeup"
 QUEUE_UPDATED_EVENT_NAME = "ara.queue.updated"
@@ -301,6 +304,7 @@ class AskUserPrompt(BaseModel):
     """Interactive question prompt raised mid-run via `CustomEvent(name='ara.ask_user')`."""
 
     request_id: str
+    approval_tool: str | None = None
     questions: list[AskUserQuestion] = Field(default_factory=list)
 
 
@@ -453,6 +457,7 @@ class AraRuntime:
         enable_workspace: bool = True,
         enable_permissions: bool = True,
         enable_ask_user: bool = True,
+        ask_user_timeout: float = 300.0,
         enable_a2ui: bool = True,
         thread_id: str | None = None,
     ) -> None:
@@ -462,6 +467,7 @@ class AraRuntime:
         self._enable_workspace = enable_workspace
         self._enable_permissions = enable_permissions
         self._enable_ask_user = enable_ask_user
+        self._ask_user_timeout = ask_user_timeout
         self._enable_a2ui = enable_a2ui
         self._thread_id = thread_id or str(uuid4())
         self.message_history: list[ModelMessage] = []
@@ -597,8 +603,8 @@ class AraRuntime:
             )
 
     def thread_status(self, thread_id: str) -> ThreadStatus:
-        if thread_id in self._thread_pending_ask:
-            return "needs_answer"
+        if prompt := self._thread_pending_ask.get(thread_id):
+            return "needs_approval" if prompt.get("approval_tool") else "needs_answer"
         if self._thread_pending_interrupts.get(thread_id):
             return "needs_approval"
         if self._is_thread_running(thread_id):
@@ -1679,12 +1685,6 @@ class AraRuntime:
     async def _answer_ask_user(
         self, request: AskUserRequest, *, thread_id: str | None = None
     ) -> AskUserResponse:
-        if not self._enable_ask_user:
-            return AskUserResponse(cancelled=True)
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[AskUserResponse] = loop.create_future()
-        self._pending_ask_futures[request.id] = (thread_id, fut)
-
         prompt = AskUserPrompt(
             request_id=request.id,
             questions=[
@@ -1700,10 +1700,19 @@ class AraRuntime:
                 for q in request.questions
             ],
         )
-        prompt_payload = prompt.model_dump(mode="json")
+        return await self._wait_for_answer(prompt, thread_id)
+
+    async def _wait_for_answer(
+        self, prompt: AskUserPrompt, thread_id: str | None
+    ) -> AskUserResponse:
+        if not self._enable_ask_user:
+            return AskUserResponse(cancelled=True)
+        fut: asyncio.Future[AskUserResponse] = asyncio.get_running_loop().create_future()
+        self._pending_ask_futures[prompt.request_id] = (thread_id, fut)
+        prompt_payload = prompt.model_dump(mode="json", exclude_unset=True)
         if thread_id is not None:
             self._thread_pending_ask[thread_id] = prompt_payload
-            self._set_thread_status(thread_id, "needs_answer")
+            self._set_thread_status(thread_id, self.thread_status(thread_id))
         ask_event = CustomEvent(
             name=ASK_USER_EVENT_NAME,
             value=prompt_payload,
@@ -1712,15 +1721,40 @@ class AraRuntime:
             self._record_journal_event(thread_id, ask_event)
         self.publish_event(ask_event, thread_id=thread_id)
         try:
-            return await asyncio.wait_for(fut, timeout=300.0)
+            return await asyncio.wait_for(fut, timeout=self._ask_user_timeout)
         except TimeoutError:
             return AskUserResponse(cancelled=True)
         finally:
-            self._pending_ask_futures.pop(request.id, None)
+            self._pending_ask_futures.pop(prompt.request_id, None)
+            resolved = CustomEvent(
+                name=ASK_USER_RESOLVED_EVENT_NAME, value={"request_id": prompt.request_id}
+            )
             if thread_id is not None:
-                self._thread_pending_ask.pop(thread_id, None)
+                if self._thread_pending_ask.get(thread_id) is prompt_payload:
+                    self._thread_pending_ask.pop(thread_id)
+                self._record_journal_event(thread_id, resolved)
                 if self._is_thread_running(thread_id):
-                    self._set_thread_status(thread_id, "running")
+                    self._set_thread_status(thread_id, self.thread_status(thread_id))
+            self.publish_event(resolved, thread_id=thread_id)
+
+    async def _approve_nested_call(
+        self, request: PermissionRequest, thread_id: str | None
+    ) -> PermissionDecision:
+        call = request.call
+        question = AskUserQuestion(
+            header="Approval",
+            question=f"Approve {call.tool_name}({call.args_as_json_str()})?",
+            options=[AskUserOption(label="Deny"), AskUserOption(label="Approve")],
+        )
+        response = await self._wait_for_answer(
+            AskUserPrompt(request_id=str(uuid4()), approval_tool=call.tool_name, questions=[question]),
+            thread_id,
+        )
+        answer = next((a for a in response.answers if a.header == question.header), None)
+        return PermissionDecision(
+            approved=bool(not response.cancelled and answer and answer.selected == ("Approve",)),
+            reason=answer.custom_answer if answer else None,
+        )
 
     async def execute_command(
         self, raw: str, *, thread_id: str | None = None
@@ -1813,10 +1847,48 @@ class AraRuntime:
                 capabilities.append(Permissions(mode=permission_mode))
             elif self._permissions_cap is not None:
                 capabilities.append(self._permissions_cap)
+        # Both clients present one interactive card per thread at a time.
+        prompt_lock = asyncio.Lock()
         if self._enable_ask_user:
-            capabilities.append(
-                AskUser(answerer=partial(self._answer_ask_user, thread_id=thread_id))
-            )
+            async def answer(request: AskUserRequest) -> AskUserResponse:
+                async with prompt_lock:
+                    return await self._answer_ask_user(request, thread_id=thread_id)
+
+            capabilities.append(AskUser(answerer=answer))
+
+        async def resolve_nested(
+            ctx: RunContext[Any], requests: DeferredToolRequests
+        ) -> DeferredToolResults | None:
+            # A nested manager carries the enclosing tool's context. Top-level
+            # calls keep their standard AG-UI run-finished interrupt and resume.
+            if ctx.tool_call_id is None or not requests.approvals:
+                return None
+            if not self._enable_ask_user:
+                results = DeferredToolResults()
+                for call in requests.approvals:
+                    reason = f"Denied {call.tool_name}: approval requires an interactive session."
+                    results.approvals[call.tool_call_id] = ToolDenied(reason)
+                    self.publish_event(
+                        CustomEvent(name=NOTICE_EVENT_NAME, value={"text": reason, "code": "approval_unavailable"}),
+                        thread_id=thread_id,
+                    )
+                return results
+            results = None
+            if self._enable_permissions:
+                async with prompt_lock:
+                    results = await ask_permissions(
+                        requests, partial(self._approve_nested_call, thread_id=thread_id)
+                    )
+
+            results = results or DeferredToolResults()
+            for call in requests.approvals:
+                if call.tool_call_id not in results.approvals:
+                    results.approvals[call.tool_call_id] = ToolDenied(
+                        f"Denied {call.tool_name}: nested approval is outside Ara Permissions."
+                    )
+            return results
+
+        capabilities.append(HandleDeferredToolCalls(handler=resolve_nested))
         if self._a2ui_cap is not None:
             capabilities.append(self._a2ui_cap)
         if thread_id is not None:

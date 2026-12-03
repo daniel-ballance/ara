@@ -54,9 +54,11 @@ from ara.tui.models import (
     A2UISurfaceItem,
     AppendItemAction,
     AskUserRequestedAction,
+    AskUserResolvedAction,
     AssistantMessageItem,
     ClearTranscriptAction,
     InterruptDecision,
+    InterruptPrompt,
     InterruptRequestedAction,
     McpAppItem,
     NoticeItem,
@@ -316,6 +318,7 @@ class AraTuiApp(App[None]):
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="transcript"):
             self._welcome = WelcomeBlock(
+                agent_name=getattr(self.transport, "agent_name", None),
                 model_label=self.transport.model_label,
                 branch=detect_git_branch(self.workspace_dir),
                 cwd_label=short_project_name(self.workspace_dir),
@@ -342,6 +345,12 @@ class AraTuiApp(App[None]):
         self._sync_composer_mode()
         if isinstance(self.transport, HttpAGUITransport):
             await self.transport.sync_metadata()
+            if self._welcome is not None:
+                self._welcome.update_metadata(
+                    self.transport.agent_name,
+                    self.transport.model_label,
+                    self.transport.model_display_name,
+                )
             footer = self.query_one(StatusFooter)
             footer.model_label = self.transport.model_label
             footer.reasoning_effort = self.transport.reasoning_effort
@@ -1045,8 +1054,21 @@ class AraTuiApp(App[None]):
                 case InterruptRequestedAction(interrupts=interrupts):
                     await self._mount_interrupt_card(ApprovalCard(interrupts))
 
+                case AskUserResolvedAction():
+                    await self._remove_active_card()
+                    self.query_one(Composer).editor.focus()
+
                 case AskUserRequestedAction(prompt=prompt):
-                    await self._mount_interrupt_card(AskUserCard(prompt))
+                    if prompt.approval_tool:
+                        detail = prompt.questions[0].question if prompt.questions else ""
+                        intr = InterruptPrompt(
+                            id=prompt.request_id,
+                            reason=prompt.approval_tool,
+                            message=detail or "Approval details unavailable.",
+                        )
+                        await self._mount_interrupt_card(ApprovalCard([intr], inline=True, can_approve=bool(detail)))
+                    else:
+                        await self._mount_interrupt_card(AskUserCard(prompt))
 
                 case ClearTranscriptAction(keep_active_card=keep_active_card):
                     for child in list(transcript.children):
@@ -1088,22 +1110,17 @@ class AraTuiApp(App[None]):
 
     async def _remove_active_card(self) -> None:
         if self._active_interrupt_card is not None:
-            await self._active_interrupt_card.remove()
+            card = self._active_interrupt_card
             self._active_interrupt_card = None
+            await card.remove()
             self._sync_composer_mode()
 
     async def _cancel_active_run(self) -> None:
-        if self._active_interrupt_card is not None:
-            if isinstance(self._active_interrupt_card, AskUserCard) and self.state.pending_ask_user:
-                self.transport.answer_ask_user(
-                    self.state.pending_ask_user.request_id,
-                    {},
-                    {},
-                    cancelled=True,
-                )
-            self.state.clear_pending_ask_user()
-            self.state.clear_pending_interrupts()
-            await self._remove_active_card()
+        if pending := self.state.pending_ask_user:
+            self.transport.answer_ask_user(pending.request_id, {}, {}, cancelled=True)
+        self.state.clear_pending_ask_user()
+        self.state.clear_pending_interrupts()
+        await self._remove_active_card()
 
         task = self._active_run_task
         if task is not None and not task.done():
@@ -1128,6 +1145,9 @@ class AraTuiApp(App[None]):
         await self._start_run(prompt=None, resume=message.decisions)
 
     async def on_ask_user_submitted(self, message: AskUserSubmitted) -> None:
+        pending = self.state.pending_ask_user
+        if pending is None or pending.request_id != message.request_id:
+            return
         if isinstance(self.transport, HttpAGUITransport):
             try:
                 ok, status, detail = await self.transport.submit_ask_user_answer(
@@ -1146,8 +1166,10 @@ class AraTuiApp(App[None]):
                 return
             if not ok:
                 if status == 404:
-                    await self._remove_active_card()
+                    if self.state.pending_ask_user is not pending:
+                        return
                     self.state.clear_pending_ask_user()
+                    await self._remove_active_card()
                     await self._apply_actions(
                         self.state.add_notice("Question expired on server.", level="warning")
                     )
@@ -1168,11 +1190,13 @@ class AraTuiApp(App[None]):
                 cancelled=message.cancelled,
             )
 
-        await self._remove_active_card()
-        self.state.clear_pending_ask_user()
+        if self.state.pending_ask_user is pending:
+            self.state.clear_pending_ask_user()
+            await self._remove_active_card()
         if message.receipt:
             await self._apply_actions(self.state.add_notice(message.receipt))
-        self.query_one(Composer).editor.focus()
+        if self._active_interrupt_card is None:
+            self.query_one(Composer).editor.focus()
         await self._drain_queue_if_ready()
 
     @on(A2UIActionTriggered)

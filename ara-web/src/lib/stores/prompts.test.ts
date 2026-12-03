@@ -1,0 +1,100 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import { ThreadStore } from './thread.svelte';
+import { WorkbenchStore } from './workbench.svelte';
+import type { ThreadSnapshotResponse } from '../types';
+
+const prompt = { request_id: 'new', approval_tool: 'shell', questions: [] };
+const ask = { type: 'CUSTOM', name: 'ara.ask_user', value: prompt, seq: 4 };
+const resolve = { type: 'CUSTOM', name: 'ara.ask_user_resolved', value: { request_id: 'new' }, seq: 5 };
+
+afterEach(() => vi.unstubAllGlobals());
+
+it.each(['RUN_FINISHED', 'RUN_ERROR', 'idle', 'error'])('keeps the current prompt until %s', (end) => {
+  const thread = new ThreadStore('project', 'thread');
+  thread.applyEvent(ask);
+  thread.applyEvent({ type: 'CUSTOM', name: 'ara.thread.status', value: { status: 'running' } });
+  thread.applyEvent({ ...resolve, seq: undefined, value: { request_id: 'old' } });
+  expect(thread.pendingAskUser).toEqual(prompt);
+  thread.applyEvent(end.startsWith('RUN_') ? { type: end } :
+    { type: 'CUSTOM', name: 'ara.thread.status', value: { status: end } });
+  expect(thread.pendingAskUser).toBeNull();
+});
+
+it('replays resolution received during hydration and ignores the earlier prompt on reconnect', async () => {
+  const thread = new ThreadStore('project', 'thread');
+  const snap: ThreadSnapshotResponse = {
+    threadId: thread.id, summary: null, snapshot: { type: 'MESSAGES_SNAPSHOT', messages: [] },
+    status: 'needs_approval', activeRunId: 'run', lastSeq: 4, pendingAskUser: prompt,
+    queue: [], liveEvents: [ask], pendingInterrupts: [],
+  };
+  const loading = thread.hydrate(Promise.resolve(snap));
+  thread.applyEvent(resolve);
+  await loading;
+  thread.applyEvent(ask);
+  expect(thread.pendingAskUser).toBeNull();
+});
+
+it.each(['Approve', 'Deny'])('submits %s only once and announces the approval decision', async (decision) => {
+  let finish!: (response: Response) => void;
+  const post = vi.fn(() => new Promise<Response>(resolve => { finish = resolve; }));
+  vi.stubGlobal('fetch', post);
+  const store = new WorkbenchStore();
+  store.activeThread.applyEvent(ask);
+  const answers = { Approval: [decision] };
+  const first = store.answerAskUser('new', answers, {});
+  await store.answerAskUser('new', answers, {});
+  expect(store.activeThread.submittingRequestId).toBe('new');
+  expect(post).toHaveBeenCalledTimes(1);
+  finish(new Response());
+  await first;
+  expect(store.pendingAskUser).toBeNull();
+  expect(store.activeThread.submittingRequestId).toBeNull();
+  expect(store.liveAnnouncement).toBe(decision === 'Approve' ? 'Approved shell' : 'Denied shell');
+});
+
+it('clears a pending question immediately on local cancel', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => new Response()));
+  const store = new WorkbenchStore();
+  store.activeThread.applyEvent(ask);
+  const cancelled = store.cancelActiveRun();
+  expect(store.pendingAskUser).toBeNull();
+  await cancelled;
+});
+
+it.each([404, 503])('handles HTTP %i when answering the current prompt', async (status) => {
+  const store = new WorkbenchStore();
+  store.activeThread.applyEvent(ask);
+  const replacement = { ...prompt, request_id: 'replacement' };
+  const fetch = vi.fn().mockResolvedValueOnce(new Response('Answer rejected', { status }))
+    .mockResolvedValueOnce(Response.json({
+      status: 'needs_approval', lastSeq: 6, pendingAskUser: replacement, queue: [],
+    }));
+  vi.stubGlobal('fetch', fetch);
+  await store.answerAskUser('new', {}, {});
+  if (status === 404) {
+    expect(store.toast).toMatchObject({ tone: 'warning', text: 'Prompt expired on server.' });
+    expect(fetch.mock.calls[1][0]).toContain('/snapshot');
+    expect(store.pendingAskUser).toEqual(replacement);
+  } else {
+    expect(store.toast?.tone).toBe('error');
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(store.pendingAskUser).toEqual(prompt);
+  }
+  expect(store.activeThread.submittingRequestId).toBeNull();
+});
+
+it('ignores a late 404 for an earlier prompt', async () => {
+  const store = new WorkbenchStore();
+  let finish!: (response: Response) => void;
+  const fetch = vi.fn(() => new Promise<Response>(resolve => { finish = resolve; }));
+  vi.stubGlobal('fetch', fetch);
+  store.activeThread.applyEvent(ask);
+  const answer = store.answerAskUser('new', {}, {});
+  const next = { ...prompt, request_id: 'next' };
+  store.activeThread.applyEvent({ ...ask, seq: 5, value: next });
+  finish(new Response('', { status: 404 }));
+  await answer;
+  expect(store.pendingAskUser).toEqual(next);
+  expect(store.toast).toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(1);
+});

@@ -198,6 +198,11 @@ MarkdownFence {
     margin: 0;
 }
 
+.approval-details {
+    height: auto;
+    max-height: 8;
+}
+
 .interrupt-message {
     color: $text;
     margin: 0;

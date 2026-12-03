@@ -44,10 +44,10 @@
     --code-bg: light-dark(#f6f6f8, #111215);
 
     /* WCAG-verified contrast knobs (% of ink mixed into canvas) */
-    --k-muted-l: 66%;
-    --k-muted-d: 64%;
-    --k-faint-l: 48%;
-    --k-faint-d: 44%;
+    --k-muted-l: 76%;
+    --k-muted-d: 74%;
+    --k-faint-l: 70%;
+    --k-faint-d: 65%;
     --k-icon-l: 54%;
     --k-icon-d: 50%;
 
@@ -212,9 +212,9 @@
     --err: light-dark(#8c4351, #f7768e);
     --code-bg: light-dark(#dcdee6, #13141c);
     --k-muted-l: 82%;
-    --k-muted-d: 72%;
-    --k-faint-l: 60%;
-    --k-faint-d: 50%;
+    --k-muted-d: 84%;
+    --k-faint-l: 81%;
+    --k-faint-d: 70%;
     --k-icon-l: 66%;
     --k-icon-d: 55%;
     --border-strong: light-dark(color-mix(in oklab, var(--ink) 22%, transparent), #414868);
@@ -231,10 +231,10 @@
     --warn: light-dark(#8a6100, #d9b061);
     --err: light-dark(#b3352b, #e8776a);
     --code-bg: light-dark(#f3f0e8, #151311);
-    --k-muted-l: 72%;
-    --k-muted-d: 66%;
-    --k-faint-l: 52%;
-    --k-faint-d: 45%;
+    --k-muted-l: 77%;
+    --k-muted-d: 81%;
+    --k-faint-l: 70%;
+    --k-faint-d: 66%;
     --k-icon-l: 58%;
     --k-icon-d: 50%;
   }

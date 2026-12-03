@@ -58,6 +58,7 @@
     onRemoveQueueItem?: (entryId: string) => void;
     onWithdrawLastQueueItem?: () => void;
     onInterruptDecision: (decisions: InterruptDecision[]) => void;
+    submittingRequestId?: string | null;
     onAskUserSubmit: (
       requestId: string,
       answers: Record<string, string[]>,
@@ -93,6 +94,7 @@
     onRemoveQueueItem,
     onWithdrawLastQueueItem,
     onInterruptDecision,
+    submittingRequestId = null,
     onAskUserSubmit,
   }: Props = $props();
 
@@ -694,6 +696,7 @@
     {askUser}
     {isRunning}
     {onInterruptDecision}
+    {submittingRequestId}
     {onAskUserSubmit}
   />
 

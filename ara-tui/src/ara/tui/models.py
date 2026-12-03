@@ -28,6 +28,7 @@ __all__ = [
     "AskUserPrompt",
     "AskUserQuestion",
     "AskUserRequestedAction",
+    "AskUserResolvedAction",
     "AssistantMessageItem",
     "ClearTranscriptAction",
     "InterruptDecision",
@@ -234,6 +235,11 @@ class InterruptRequestedAction:
 
 
 @dataclass(frozen=True, slots=True)
+class AskUserResolvedAction:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
 class AskUserRequestedAction:
     prompt: AskUserPrompt
 
@@ -250,6 +256,7 @@ UIAction = (
     | UsageUpdatedAction
     | StatusChipsUpdatedAction
     | InterruptRequestedAction
+    | AskUserResolvedAction
     | AskUserRequestedAction
     | ClearTranscriptAction
 )

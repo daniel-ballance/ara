@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import json
 import re
-from typing import Any
 
 from rich.markup import escape
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
 from textual.widget import Widget
 from textual.widgets import Button, Input, RadioButton, RadioSet, SelectionList, Static
@@ -61,9 +59,11 @@ class ApprovalCard(Vertical):
         Binding("escape", "cancel_or_back", "Cancel", show=False),
     ]
 
-    def __init__(self, interrupts: list[InterruptPrompt]) -> None:
+    def __init__(self, interrupts: list[InterruptPrompt], *, inline: bool = False, can_approve: bool = True) -> None:
         super().__init__()
         self._interrupts = interrupts
+        self._can_approve = can_approve
+        self._inline = inline
         self._submitted = False
         self._reason_input = Input(
             placeholder="Reason for denying (Enter to deny, Esc to go back)…",
@@ -74,33 +74,23 @@ class ApprovalCard(Vertical):
         self._parsed_items = [_parse_interrupt_display(intr) for intr in interrupts]
 
     def compose(self) -> ComposeResult:
-        if len(self._parsed_items) == 1:
-            tool_name, detail = self._parsed_items[0]
-            yield Static(
-                f"[$warning]Approve {escape(tool_name)}?[/]",
-                classes="interrupt-title",
-            )
-            yield Static(Text(detail), classes="interrupt-message")
-        else:
-            yield Static(
-                f"[$warning]Approve {len(self._parsed_items)} tool calls?[/]",
-                classes="interrupt-title",
-            )
+        count = len(self._parsed_items)
+        title = escape(self._parsed_items[0][0]) if count == 1 else f"{count} tool calls"
+        yield Static(f"[$warning]Approve {title}?[/]", classes="interrupt-title")
+        with VerticalScroll(classes="approval-details"):
             for tool_name, detail in self._parsed_items:
-                yield Static(
-                    f"[bold]{escape(tool_name)}[/bold]  {escape(detail)}",
-                    classes="interrupt-message",
-                )
+                text = detail if count == 1 else f"{tool_name}  {detail}"
+                yield Static(Text(text), classes="interrupt-message")
 
         yield self._reason_input
         with Horizontal(classes="interrupt-actions"):
-            yield Button("y approve", id="approve-btn", classes="chip-btn chip-approve", compact=True)
+            yield Button("y approve", id="approve-btn", disabled=not self._can_approve, classes="chip-btn chip-approve", compact=True)
             yield Button("n deny", id="deny-btn", classes="chip-btn chip-deny", compact=True)
             yield Button("r reason", id="reason-btn", classes="chip-btn", compact=True)
             yield Button("esc cancel", id="cancel-btn", classes="chip-btn", compact=True)
 
     def on_mount(self) -> None:
-        self.focus()
+        self.query_one(".approval-details", VerticalScroll).focus()
 
     def action_approve(self) -> None:
         if self._reason_input.has_focus:
@@ -121,7 +111,7 @@ class ApprovalCard(Vertical):
     def action_cancel_or_back(self) -> None:
         if self._reason_input.display and self._reason_input.has_focus:
             self._reason_input.display = False
-            self.focus()
+            self.query_one(".approval-details", VerticalScroll).focus()
             return
         self._submit(approved=False, cancelled=True)
 
@@ -142,9 +132,10 @@ class ApprovalCard(Vertical):
             self._submit(approved=False, cancelled=True)
 
     def _submit(self, *, approved: bool, cancelled: bool = False) -> None:
-        if self._submitted:
+        if self._submitted or (approved and not self._can_approve):
             return
-        self._submitted = True
+        # A live HTTP answer can fail and leave this card available for retry.
+        self._submitted = not self._inline
         reason = self._reason_input.value.strip() or None
         decisions = [
             InterruptDecision(
@@ -155,14 +146,23 @@ class ApprovalCard(Vertical):
             )
             for intr in self._interrupts
         ]
-        summary = self._parsed_items[0][1] if len(self._parsed_items) == 1 else f"{len(self._parsed_items)} calls"
+        summary = self._parsed_items[0][0] if len(self._parsed_items) == 1 else f"{len(self._parsed_items)} calls"
         if cancelled:
             receipt = f"cancelled · {summary}"
         elif approved:
             receipt = f"approved · {summary}"
         else:
             receipt = f"denied · {summary}" + (f" ({reason})" if reason else "")
-        self.post_message(ApprovalSubmitted(decisions, receipt=receipt))
+        if self._inline:
+            self.post_message(AskUserSubmitted(
+                request_id=self._interrupts[0].id,
+                answers={"Approval": ["Approve" if approved else "Deny"]},
+                custom_answers={"Approval": reason} if reason and not approved else {},
+                cancelled=cancelled,
+                receipt=receipt,
+            ))
+        else:
+            self.post_message(ApprovalSubmitted(decisions, receipt=receipt))
 
 
 class AskUserCard(Vertical):
@@ -305,19 +305,4 @@ def _parse_interrupt_display(intr: InterruptPrompt) -> tuple[str, str]:
     if not m:
         return intr.reason or "tool call", msg
     tool_name, raw_args = m.group(1), m.group(2).strip()
-    parsed: Any = None
-    try:
-        parsed = json.loads(raw_args)
-    except json.JSONDecodeError:
-        pass
-    if isinstance(parsed, dict):
-        if tool_name == "shell" and isinstance(parsed.get("command"), str):
-            return tool_name, f"$ {parsed['command'].strip()}"
-        if tool_name == "run_code" and isinstance(parsed.get("code"), str):
-            first = next((ln.strip() for ln in parsed["code"].splitlines() if ln.strip()), "")
-            return tool_name, first or raw_args
-        for key in ("path", "command", "url", "target"):
-            val = parsed.get(key)
-            if isinstance(val, str) and val.strip():
-                return tool_name, val.strip()
     return tool_name, raw_args or msg

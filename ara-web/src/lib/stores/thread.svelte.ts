@@ -40,6 +40,7 @@ export class ThreadStore implements ReducerState {
   worktreePath = $state<string | null>(null);
   branch = $state<string | null>(null);
   pendingInterrupts = $state<InterruptPrompt[]>([]);
+  submittingRequestId = $state<string | null>(null);
   pendingAskUser = $state<AskUserPrompt | null>(null);
   queue = $state<QueuedPrompt[]>([]);
   statusChips = $state<StatusChip[]>([]);
@@ -64,6 +65,9 @@ export class ThreadStore implements ReducerState {
   streamToolCalls: Map<string, { id: string; name: string; args: string }> = new Map();
   streamAssistantText = '';
   streamAssistantMsgId: string | null = null;
+
+  private lastAppliedSeq = 0;
+  private hydrationEvents: AGUIEvent[] | null = null;
 
   constructor(projectId: string, threadId: string) {
     this.projectId = projectId;
@@ -96,6 +100,11 @@ export class ThreadStore implements ReducerState {
   }
 
   applyEvent(ev: AGUIEvent, opts?: { isActive?: boolean; onNotice?: (text: string) => void }): void {
+    if (typeof ev.seq === 'number') {
+      if (ev.seq <= this.lastAppliedSeq) return;
+      this.lastAppliedSeq = ev.seq;
+    }
+    this.hydrationEvents?.push(ev);
     const type = String(ev.type || '');
     this.lastActivityAt = Date.now();
 
@@ -128,13 +137,16 @@ export class ThreadStore implements ReducerState {
       if (name === 'ara.thread.status') {
         const st = val.status as ThreadStatus | undefined;
         if (st) {
+          // A late status from a second stream can arrive after the prompt itself.
+          if (st === 'running' && this.pendingAskUser) return;
           this.status = st;
-          this.isRunning = st === 'running' || st === 'needs_answer';
+          this.isRunning = st === 'running' || st === 'needs_answer' ||
+            (st === 'needs_approval' && this.activeRunId !== null);
+          if (st === 'idle' || st === 'error') this.pendingAskUser = null;
           if (st === 'running' && this.runStartedAtMs === null) {
             this.runStartedAtMs = Date.now();
           }
-          if (st === 'idle' || st === 'error' || st === 'needs_approval') {
-            this.isRunning = false;
+          if (!this.isRunning) {
             this.runStartedAtMs = null;
           }
         }
@@ -142,11 +154,15 @@ export class ThreadStore implements ReducerState {
       }
     }
 
+    const previousPrompt = this.pendingAskUser;
     applyAguiEvent(this, ev, {
       onAnnounce: opts?.onNotice,
       snapshotPlain: (v) => $state.snapshot(v) as typeof v,
     });
 
+    if (ev.name === 'ara.ask_user_resolved' && previousPrompt && !this.pendingAskUser && this.isRunning) {
+      this.status = 'running';
+    }
     if (type === 'RUN_STARTED') {
       this.status = 'running';
       if (typeof ev.runId === 'string') this.activeRunId = ev.runId;
@@ -163,12 +179,28 @@ export class ThreadStore implements ReducerState {
       this.status = 'error';
       if (!opts?.isActive) this.unread = true;
     } else if (type === 'CUSTOM' && String(ev.name || '') === 'ara.ask_user') {
-      this.status = 'needs_answer';
+      this.isRunning = true;
+      this.status = this.pendingAskUser?.approval_tool ? 'needs_approval' : 'needs_answer';
       if (!opts?.isActive) this.unread = true;
     }
   }
 
-  hydrateFromSnapshot(snap: ThreadSnapshotResponse): void {
+  async hydrate(snapshot: Promise<ThreadSnapshotResponse>): Promise<void> {
+    const events: AGUIEvent[] = [];
+    this.hydrationEvents = events;
+    try {
+      const snap = await snapshot;
+      if (this.hydrationEvents !== events) return;
+      this.hydrationEvents = null;
+      this.hydrateFromSnapshot(snap);
+      for (const event of events) this.applyEvent(event, { isActive: true });
+    } finally {
+      if (this.hydrationEvents === events) this.hydrationEvents = null;
+    }
+  }
+
+  private hydrateFromSnapshot(snap: ThreadSnapshotResponse): void {
+    this.lastAppliedSeq = 0;
     this.items = [];
     this.wireMessages = [];
     this.pendingInterrupts = [];
@@ -190,7 +222,8 @@ export class ThreadStore implements ReducerState {
     }
 
     this.status = snap.status || 'idle';
-    this.isRunning = snap.status === 'running' || snap.status === 'needs_answer';
+    this.isRunning = snap.status === 'running' || snap.status === 'needs_answer' ||
+      (snap.status === 'needs_approval' && Boolean(snap.pendingAskUser?.approval_tool));
     this.activeRunId = snap.activeRunId ?? null;
     if (this.isRunning && this.runStartedAtMs === null) {
       this.runStartedAtMs = Date.now();
@@ -213,7 +246,7 @@ export class ThreadStore implements ReducerState {
     if (snap.permissionMode) this.permissionMode = snap.permissionMode;
     if (snap.contextWindow !== undefined) this.contextWindow = snap.contextWindow ?? null;
     if (Array.isArray(snap.queue)) this.queue = snap.queue;
-    if (snap.pendingAskUser) this.pendingAskUser = snap.pendingAskUser;
+    this.pendingAskUser = snap.pendingAskUser ?? null;
     if (Array.isArray(snap.pendingInterrupts) && snap.pendingInterrupts.length > 0) {
       this.pendingInterrupts = snap.pendingInterrupts.map((intr, idx) => ({
         id: String(intr.id ?? intr.interruptId ?? `intr-${idx}`),
@@ -231,6 +264,7 @@ export class ThreadStore implements ReducerState {
             : null,
       }));
     }
+    this.lastAppliedSeq = snap.lastSeq;
     this.hydrated = true;
   }
 

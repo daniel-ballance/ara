@@ -170,6 +170,7 @@ export interface AskUserQuestion {
 }
 
 export interface AskUserPrompt {
+  approval_tool?: string;
   request_id: string;
   questions: AskUserQuestion[];
 }
