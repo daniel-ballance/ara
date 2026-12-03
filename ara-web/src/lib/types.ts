@@ -37,6 +37,7 @@ export interface CustomThemeMeta {
   id: string;
   label: string;
   dark: boolean;
+  modes?: Array<'light' | 'dark'>;
   source: string;
   seeds: Record<string, string>;
   css: string;

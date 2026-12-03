@@ -610,10 +610,13 @@ export class WorkbenchStore {
   applyThemeAttribute(opts?: { forceSeedSync?: boolean }) {
     if (typeof document === 'undefined') return;
     const root = document.documentElement;
+    const meta = document.querySelector('meta[name="color-scheme"]');
     if (this.theme === 'system') {
       root.removeAttribute('data-theme');
+      meta?.setAttribute('content', 'light dark');
     } else {
       root.setAttribute('data-theme', this.theme);
+      meta?.setAttribute('content', this.theme);
     }
     if (this.preset === 't3-slate') {
       root.removeAttribute('data-preset');
@@ -632,9 +635,17 @@ export class WorkbenchStore {
     const customTheme = this.customizations.themes.find((t) => t.id === this.preset);
     try {
       if (customTheme) {
+        const modes = Array.isArray(customTheme.modes)
+          ? customTheme.modes
+          : [customTheme.dark ? 'dark' : 'light'];
         localStorage.setItem(
           CUSTOM_SEEDS_STORAGE_KEY,
-          JSON.stringify({ id: customTheme.id, dark: customTheme.dark, seeds: customTheme.seeds }),
+          JSON.stringify({
+            id: customTheme.id,
+            dark: customTheme.dark,
+            modes,
+            seeds: customTheme.seeds,
+          }),
         );
       } else {
         localStorage.removeItem(CUSTOM_SEEDS_STORAGE_KEY);

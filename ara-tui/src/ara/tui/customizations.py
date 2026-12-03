@@ -188,7 +188,10 @@ class TuiCustomizations:
             include_packages=self._load_entry_points,
         )
         for t in discovered_themes.values():
-            themes[t.name] = Theme(**t.to_textual_kwargs())
+            for variant in t.to_textual_variants():
+                vname = str(variant["name"])
+                if vname not in BUILTIN_THEME_NAMES:
+                    themes[vname] = Theme(**variant)
         for src, msg in theme_errs:
             errors.append(CustomizationError(source=src, error=msg))
 

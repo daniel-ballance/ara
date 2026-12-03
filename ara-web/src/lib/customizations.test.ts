@@ -290,4 +290,92 @@ describe('Idle ask_user status & global journal broadcasts', () => {
 
     wb.disconnect();
   });
+
+  it('caches dual-mode custom theme modes and light-dark seeds and switches light/dark/system cleanly', async () => {
+    const attrs = new Map<string, string>();
+    const styles = new Map<string, string>();
+    const metaAttrs = new Map<string, string>([['content', 'light dark']]);
+    const storage = new Map<string, string>();
+
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storage.set(k, v);
+      },
+      removeItem: (k: string) => {
+        storage.delete(k);
+      },
+    });
+    vi.stubGlobal('document', {
+      documentElement: {
+        setAttribute: (k: string, v: string) => attrs.set(k, v),
+        removeAttribute: (k: string) => attrs.delete(k),
+        style: {
+          removeProperty: (k: string) => styles.delete(k),
+          setProperty: (k: string, v: string) => styles.set(k, v),
+        },
+      },
+      head: {
+        appendChild: () => {},
+      },
+      createElement: () => ({
+        setAttribute: () => {},
+        remove: () => {},
+        textContent: '',
+      }),
+      querySelector: (sel: string) =>
+        sel === 'meta[name="color-scheme"]'
+          ? {
+              setAttribute: (k: string, v: string) => metaAttrs.set(k, v),
+            }
+          : null,
+    });
+
+    const fetchMock = vi.fn<typeof fetch>(async (input) => {
+      if (String(input).endsWith('/customizations')) {
+        return Response.json({
+          revision: 'rev-dual-1',
+          themes: [
+            {
+              id: 'atom-one',
+              label: 'Atom One',
+              dark: true,
+              modes: ['light', 'dark'],
+              source: 'workspace',
+              seeds: { '--canvas': 'light-dark(#fafafa, #282c34)' },
+              css: "@layer presets { :root[data-preset='atom-one'], [data-preset='atom-one'] { --canvas: light-dark(#fafafa, #282c34); } }",
+            },
+          ],
+          styles: [],
+          scripts: [],
+          untrusted: [],
+        });
+      }
+      return new Response('not found', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const wb = new WorkbenchStore();
+    await wb.customizations.loadForProject('default', { baseUrl: '', token: null });
+    wb.setPreset('atom-one');
+    expect(attrs.get('data-preset')).toBe('atom-one');
+    const cached = JSON.parse(storage.get('ara.web.customThemeSeeds') ?? '{}');
+    expect(cached.id).toBe('atom-one');
+    expect(cached.modes).toEqual(['light', 'dark']);
+    expect(cached.seeds['--canvas']).toBe('light-dark(#fafafa, #282c34)');
+
+    wb.setTheme('light');
+    expect(attrs.get('data-theme')).toBe('light');
+    expect(metaAttrs.get('content')).toBe('light');
+
+    wb.setTheme('dark');
+    expect(attrs.get('data-theme')).toBe('dark');
+    expect(metaAttrs.get('content')).toBe('dark');
+
+    wb.setTheme('system');
+    expect(attrs.has('data-theme')).toBe(false);
+    expect(metaAttrs.get('content')).toBe('light dark');
+
+    wb.disconnect();
+  });
 });

@@ -8,6 +8,7 @@
   import { attachBackdropLightDismiss, formatRelativeTime } from '../lib/timeline';
   import type {
     CommandSpec,
+    CustomThemeMeta,
     ModelChoice,
     PermissionMode,
     PresetChoice,
@@ -48,6 +49,7 @@
     reasoningEffort: ReasoningEffort | null;
     permissionMode: PermissionMode;
     commands: CommandSpec[];
+    customThemes?: CustomThemeMeta[];
     sidebarCollapsed: boolean;
     filesDrawerOpen: boolean;
     allWorkExpanded: boolean;
@@ -90,6 +92,7 @@
     reasoningEffort,
     permissionMode,
     commands,
+    customThemes = [],
     sidebarCollapsed,
     filesDrawerOpen,
     allWorkExpanded,
@@ -381,16 +384,31 @@
       });
     }
 
-    const presets: Array<{ id: PresetChoice; label: string }> = [
+    const presets: Array<{ id: PresetChoice; label: string; subtitle?: string }> = [
       { id: 't3-slate', label: 'Preset: T3 Slate' },
       { id: 'omarchy', label: 'Preset: Omarchy (Tokyo Night)' },
       { id: 'paper', label: 'Preset: Paper' },
+      ...customThemes.map((t) => {
+        const modes = Array.isArray(t.modes) && t.modes.length > 0 ? t.modes : [t.dark ? 'dark' : 'light'];
+        const modeLabel =
+          modes.includes('light') && modes.includes('dark')
+            ? 'Light & dark'
+            : modes[0] === 'dark'
+              ? 'Dark only'
+              : 'Light only';
+        return {
+          id: t.id,
+          label: `Preset: ${t.label}`,
+          subtitle: t.source ? `${t.source} · ${modeLabel}` : modeLabel,
+        };
+      }),
     ];
     for (const p of presets) {
       entries.push({
         id: `preset-${p.id}`,
         group: 'Appearance',
         label: p.label,
+        subtitle: p.subtitle,
         icon: 'layout-dashboard',
         run: () => onSetPreset(p.id),
       });

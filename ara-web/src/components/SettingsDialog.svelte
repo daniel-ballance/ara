@@ -61,14 +61,32 @@
     { id: 'paper', label: 'Paper', note: 'Warm ink' },
   ];
 
+  function customThemeModes(t: CustomThemeMeta): Array<'light' | 'dark'> {
+    if (Array.isArray(t.modes) && t.modes.length > 0) return t.modes;
+    return [t.dark ? 'dark' : 'light'];
+  }
+
+  function customThemeNote(t: CustomThemeMeta): string {
+    const modes = customThemeModes(t);
+    if (modes.includes('light') && modes.includes('dark')) return 'Light & dark';
+    return modes[0] === 'dark' ? 'Dark only' : 'Light only';
+  }
+
   const allPresets = $derived([
     ...BUILTIN_PRESETS,
     ...customThemes.map((t) => ({
       id: t.id,
       label: t.label,
-      note: t.source || (t.dark ? 'Custom dark' : 'Custom light'),
+      note: customThemeNote(t),
     })),
   ]);
+
+  const activeSingleModeTheme = $derived.by(() => {
+    const match = customThemes.find((t) => t.id === preset);
+    if (!match) return null;
+    const modes = customThemeModes(match);
+    return modes.length === 1 ? { label: match.label, mode: modes[0] } : null;
+  });
 
   $effect(() => {
     if (!dialogEl) return;
@@ -135,6 +153,11 @@
           </label>
         {/each}
       </div>
+      {#if activeSingleModeTheme}
+        <p class="hint">
+          {activeSingleModeTheme.label} only defines a {activeSingleModeTheme.mode} palette.
+        </p>
+      {/if}
     </fieldset>
 
     <fieldset class="section fieldset-reset">
@@ -162,6 +185,11 @@
           </label>
         {/each}
       </div>
+      {#if activeSingleModeTheme}
+        <p class="hint">
+          {activeSingleModeTheme.label} only defines a {activeSingleModeTheme.mode} palette.
+        </p>
+      {/if}
     </fieldset>
 
     <form class="section" onsubmit={handleTokenSubmit}>
@@ -303,6 +331,10 @@
   }
 
   .preset-card {
+    --text: var(--ink);
+    --text-muted: color-mix(in oklab, var(--ink) 74%, var(--canvas));
+    --border: color-mix(in oklab, var(--ink) 14%, transparent);
+    --border-faint: color-mix(in oklab, var(--ink) 8%, transparent);
     display: flex;
     flex-direction: column;
     align-items: flex-start;

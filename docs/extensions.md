@@ -134,22 +134,41 @@ Workspace `.ara.toml` and `.env` can never self-trust a repository or override `
 
 ## Unified Themes (`.ara/themes/*.toml`)
 
-A single flat TOML file styles both `ara-tui` and `ara-web`:
+A single TOML file styles both `ara-tui` and `ara-web`, and supports **both dark and light modes** via `[dark]` and `[light]` palette tables:
 
 ```toml
-name = "nord-frost"
-label = "Nord Frost"
-dark = true
-background = "#2e3440"
-surface = "#3b4252"
-foreground = "#eceff4"
-accent = "#88c0d0"
-success = "#a3be8c"
-warning = "#ebcb8b"
-error = "#bf616a"
+name = "atom-one"
+label = "Atom One"
+
+[dark]
+background = "#282c34"
+surface = "#21252b"
+panel = "#2c313a"
+foreground = "#abb2bf"
+primary = "#61afef"
+accent = "#528bff"
+accent_ink = "#ffffff"
+success = "#98c379"
+warning = "#e5c07b"
+error = "#e06c75"
+
+[light]
+background = "#fafafa"
+surface = "#f0f0f1"
+panel = "#e5e5e6"
+foreground = "#383a42"
+primary = "#4078f2"
+accent = "#526fff"
+accent_ink = "#ffffff"
+success = "#50a14f"
+warning = "#c18401"
+error = "#e45649"
 ```
 
-Every slug (`^[a-z0-9][a-z0-9-]{0,47}$`) and hex color is strictly validated before compiling to Textual `Theme` and Web `@layer presets` CSS.
+- **Dual-mode (`[dark]` + `[light]`):** `ara-web` compiles one preset using CSS `light-dark(...)` so the System / Light / Dark switch flips seamlessly between both palettes. `ara-tui` registers `<slug>-dark` and `<slug>-light` (and `/theme <slug>` resolves automatically).
+- **Single-mode:** Defining only `[dark]`, only `[light]`, or legacy flat top-level color fields with `dark = true|false` is also supported.
+- **Allowed palette keys:** `background`, `surface`, `panel`, `foreground`, `primary`, `secondary`, `accent`, `accent_ink`, `success`, `warning`, `error`, `code_bg`.
+- Every slug (`^[a-z0-9][a-z0-9-]{0,47}$`) and hex color (`#RGB`, `#RRGGBB`, `#RRGGBBAA`) is strictly validated before compiling to Textual `Theme` and Web `@layer presets` CSS.
 
 ---
 

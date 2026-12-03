@@ -775,6 +775,7 @@
   reasoningEffort={store.reasoningEffort}
   permissionMode={store.permissionMode}
   commands={store.commands}
+  customThemes={store.customThemes}
   sidebarCollapsed={store.sidebarCollapsed}
   filesDrawerOpen={store.filesDrawerOpen}
   {allWorkExpanded}

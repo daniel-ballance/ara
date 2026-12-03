@@ -684,6 +684,7 @@ for entry in payload["sys_path"]:
 
 from ara.core.plugins import PluginRegistry, _load_extension_from_file, _extract_static_tool_names, LoadedExtension
 from ara.packages import BUILTIN_AGENTS_DIR, list_installed_packages
+from ara.themes import discover_themes, load_theme_file
 
 ws = Path(payload["workspace_dir"])
 target = Path(payload["target_path"]) if payload.get("target_path") else None
@@ -700,32 +701,40 @@ except Exception:
 
 errors = []
 loaded = []
+themes = []
 untrusted_workspace = False
 untrusted_items = []
 
 if target is not None:
     if target.is_file():
-        try:
-            ext, content_hash = _load_extension_from_file(target, name=target.stem)
-            cap = ext.materialize_capability(target.stem)
-            hooks = ext.materialize_hooks(target.stem)
-            entry = LoadedExtension(
-                name=target.stem,
-                extension=ext,
-                source="workspace",
-                source_label=str(target),
-                fingerprint=content_hash,
-                config_fingerprint="",
-                config_value=None,
-                capability=cap,
-                hooks=hooks,
-            )
-            clash = [t for t in _extract_static_tool_names(entry) if t in base_tools]
-            if clash:
-                raise ValueError(f"Duplicate tool name(s) {clash} collide with built-in agent tools")
-            loaded.append(target.stem)
-        except BaseException as exc:
-            errors.append({"source": str(target), "error": f"{type(exc).__name__}: {exc}"})
+        if target.suffix.lower() == ".toml":
+            try:
+                theme = load_theme_file(target, source="workspace")
+                themes.append(theme.name)
+            except BaseException as exc:
+                errors.append({"source": str(target), "error": f"{type(exc).__name__}: {exc}"})
+        else:
+            try:
+                ext, content_hash = _load_extension_from_file(target, name=target.stem)
+                cap = ext.materialize_capability(target.stem)
+                hooks = ext.materialize_hooks(target.stem)
+                entry = LoadedExtension(
+                    name=target.stem,
+                    extension=ext,
+                    source="workspace",
+                    source_label=str(target),
+                    fingerprint=content_hash,
+                    config_fingerprint="",
+                    config_value=None,
+                    capability=cap,
+                    hooks=hooks,
+                )
+                clash = [t for t in _extract_static_tool_names(entry) if t in base_tools]
+                if clash:
+                    raise ValueError(f"Duplicate tool name(s) {clash} collide with built-in agent tools")
+                loaded.append(target.stem)
+            except BaseException as exc:
+                errors.append({"source": str(target), "error": f"{type(exc).__name__}: {exc}"})
     elif target.is_dir():
         reg = PluginRegistry(
             workspace_dir=ws,
@@ -736,6 +745,10 @@ if target is not None:
         _gen, res = reg.prepare(base_tool_names=base_tools)
         loaded = list(res.loaded)
         errors = [e.model_dump(mode="json") for e in res.errors]
+        t_map, t_errs = discover_themes(None, extra_dirs=[target], include_packages=False)
+        themes = sorted(t_map.keys())
+        for src, msg in t_errs:
+            errors.append({"source": src, "error": msg})
     else:
         errors.append({"source": str(target), "error": "Target path does not exist"})
 else:
@@ -745,11 +758,16 @@ else:
     errors = [e.model_dump(mode="json") for e in res.errors]
     untrusted_workspace = bool(res.untrusted_workspace)
     untrusted_items = list(res.untrusted_items)
+    t_map, t_errs = discover_themes(ws)
+    themes = sorted(t_map.keys())
+    for src, msg in t_errs:
+        errors.append({"source": src, "error": msg})
 
 pkgs = [p.to_dict() for p in list_installed_packages(ws)]
 out = {
     "ok": len(errors) == 0,
     "loaded": loaded,
+    "themes": themes,
     "errors": errors,
     "untrusted_workspace": untrusted_workspace,
     "untrusted_items": untrusted_items,

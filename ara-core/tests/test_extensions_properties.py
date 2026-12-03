@@ -44,18 +44,65 @@ def test_theme_slug_validation_strict_and_never_shadows_builtins(raw_name: str) 
 @bounded
 @given(
     st.text(alphabet="0123456789abcdefABCDEF#;{}() \n\r\"'/", max_size=24),
-    st.sampled_from(["background", "surface", "panel", "foreground", "primary", "accent", "success", "warning", "error"]),
+    st.sampled_from(["background", "surface", "panel", "foreground", "primary", "accent", "success", "warning", "error", "code_bg"]),
+    st.sampled_from(["flat", "dark", "light"]),
 )
-def test_theme_hex_color_validation_blocks_css_injection(raw_color: str, field_name: str) -> None:
+def test_theme_hex_color_validation_blocks_css_injection(
+    raw_color: str, field_name: str, placement: str
+) -> None:
     cleaned = raw_color.strip()
+    if placement == "flat":
+        kwargs: dict[str, object] = {field_name: raw_color}
+    elif placement == "dark":
+        kwargs = {"dark": {field_name: raw_color}, "light": {"background": "#ffffff"}}
+    else:
+        kwargs = {"light": {field_name: raw_color}, "dark": {"background": "#111111"}}
+
     if HEX_COLOR_RE.match(cleaned):
-        theme = AraTheme(name="custom-ok", **{field_name: raw_color})
+        theme = AraTheme(name="custom-ok", **kwargs)
         css = theme.to_web_css()
-        assert cleaned in css
         assert css.count("{") == css.count("}")
+        if field_name in {"background", "surface", "foreground", "accent", "success", "warning", "error", "code_bg"}:
+            assert cleaned in css
+        if placement != "flat":
+            assert theme.is_dual_mode
+            assert "light-dark(" in css
+            assert "color-scheme:" not in css
     else:
         with pytest.raises(ValidationError):
-            AraTheme(name="custom-ok", **{field_name: raw_color})
+            AraTheme(name="custom-ok", **kwargs)
+
+
+_HEX6 = st.from_regex(r"^#[0-9a-fA-F]{6}$", fullmatch=True)
+
+
+@bounded
+@given(_HEX6, _HEX6, _HEX6, _HEX6)
+def test_dual_mode_theme_emits_light_dark_css_and_both_textual_variants(
+    light_bg: str, dark_bg: str, light_accent: str, dark_accent: str
+) -> None:
+    theme = AraTheme(
+        name="dual-prop",
+        label="Dual Prop",
+        light={"background": light_bg, "accent": light_accent},
+        dark={"background": dark_bg, "accent": dark_accent},
+    )
+    assert theme.is_dual_mode
+    assert theme.supported_modes == ("light", "dark")
+    css = theme.to_web_css()
+    assert f"--canvas: light-dark({light_bg}, {dark_bg});" in css
+    assert f"--accent: light-dark({light_accent}, {dark_accent});" in css
+    assert "color-scheme:" not in css
+    assert css.count("{") == css.count("}")
+
+    meta = theme.to_web_metadata()
+    assert meta["modes"] == ["light", "dark"]
+    assert meta["seeds"]["--canvas"] == f"light-dark({light_bg}, {dark_bg})"
+
+    variants = theme.to_textual_variants()
+    assert [v["name"] for v in variants] == ["dual-prop-dark", "dual-prop-light"]
+    assert variants[0]["dark"] is True and variants[0]["background"] == dark_bg
+    assert variants[1]["dark"] is False and variants[1]["background"] == light_bg
 
 
 @bounded

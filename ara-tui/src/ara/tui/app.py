@@ -397,10 +397,30 @@ class AraTuiApp(App[None]):
             permission_mode=self._permission_mode,
         )
 
+    def _resolve_theme_name(self, raw: str) -> str | None:
+        cleaned = raw.strip()
+        if not cleaned:
+            return None
+        if cleaned in self.available_themes:
+            return cleaned
+        parts = cleaned.split()
+        if len(parts) == 2 and parts[1].lower() in ("dark", "light"):
+            candidate = f"{parts[0]}-{parts[1].lower()}"
+            if candidate in self.available_themes:
+                return candidate
+        prefer_dark = getattr(self.current_theme, "dark", True)
+        order = ("dark", "light") if prefer_dark else ("light", "dark")
+        for suffix in order:
+            candidate = f"{cleaned}-{suffix}"
+            if candidate in self.available_themes:
+                return candidate
+        return None
+
     async def on_mount(self) -> None:
         self.customizations.apply_to_app(self)
-        if self._theme_name in self.available_themes:
-            self.theme = self._theme_name
+        resolved_theme = self._resolve_theme_name(self._theme_name)
+        if resolved_theme is not None:
+            self.theme = resolved_theme
         transcript = self.query_one("#transcript", VerticalScroll)
         transcript.anchor()
         self.watch(transcript, "scroll_y", self._on_transcript_scroll_y)
@@ -1567,13 +1587,14 @@ class AraTuiApp(App[None]):
                     self.state.add_notice(f"Active theme: {self.theme}\n  Available: {names}")
                 )
                 return
-            if arg not in self.available_themes:
+            resolved = self._resolve_theme_name(arg)
+            if resolved is None:
                 await self._apply_actions(
                     self.state.add_notice(f"Unknown theme: {arg}", level="error")
                 )
                 return
-            self.theme = arg
-            await self._apply_actions(self.state.add_notice(f"Switched theme to {arg}"))
+            self.theme = resolved
+            await self._apply_actions(self.state.add_notice(f"Switched theme to {resolved}"))
             return
 
         if cmd == "/reload":

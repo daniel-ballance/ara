@@ -28,7 +28,7 @@ def test_theme_validation_rejects_css_injection_and_builtin_shadowing(tmp_path: 
     themes_dir = tmp_path / ".ara" / "themes"
     themes_dir.mkdir(parents=True)
 
-    # 1. Valid theme compiles cleanly to Web CSS and Textual kwargs.
+    # 1. Valid single-mode theme compiles cleanly to Web CSS and Textual kwargs.
     valid = themes_dir / "nord-frost.toml"
     valid.write_text(
         'name = "nord-frost"\nlabel = "Nord Frost"\ndark = true\n'
@@ -36,11 +36,48 @@ def test_theme_validation_rejects_css_injection_and_builtin_shadowing(tmp_path: 
         encoding="utf-8",
     )
     t = load_theme_file(valid, source="workspace")
+    assert not t.is_dual_mode
+    assert t.supported_modes == ("dark",)
     css = t.to_web_css()
     assert "@layer presets" in css
     assert ":root[data-preset='nord-frost']" in css
+    assert "color-scheme: dark;" in css
     assert "--canvas: #2e3440;" in css
     assert t.to_textual_kwargs()["background"] == "#2e3440"
+    assert [v["name"] for v in t.to_textual_variants()] == ["nord-frost"]
+
+    # 1b. Dual-mode theme (`[dark]` + `[light]`) compiles to CSS `light-dark(...)` and two Textual variants.
+    dual = themes_dir / "atom-one.toml"
+    dual.write_text(
+        'name = "atom-one"\nlabel = "Atom One"\n\n'
+        '[dark]\nbackground = "#282c34"\nsurface = "#21252b"\nforeground = "#abb2bf"\naccent = "#528bff"\n\n'
+        '[light]\nbackground = "#fafafa"\nsurface = "#f0f0f1"\nforeground = "#383a42"\naccent = "#526fff"\n',
+        encoding="utf-8",
+    )
+    td = load_theme_file(dual, source="workspace")
+    assert td.is_dual_mode
+    assert td.supported_modes == ("light", "dark")
+    dual_css = td.to_web_css()
+    assert "color-scheme:" not in dual_css
+    assert "--canvas: light-dark(#fafafa, #282c34);" in dual_css
+    assert "--accent: light-dark(#526fff, #528bff);" in dual_css
+    dual_meta = td.to_web_metadata()
+    assert dual_meta["modes"] == ["light", "dark"]
+    assert dual_meta["seeds"]["--canvas"] == "light-dark(#fafafa, #282c34)"
+    variants = td.to_textual_variants()
+    assert [(v["name"], v["dark"], v["background"]) for v in variants] == [
+        ("atom-one-dark", True, "#282c34"),
+        ("atom-one-light", False, "#fafafa"),
+    ]
+
+    # 1c. Invalid dual-mode injection inside `[light]` MUST be rejected.
+    evil_dual = themes_dir / "evil-dual.toml"
+    evil_dual.write_text(
+        'name = "evil-dual"\n[dark]\nbackground = "#111111"\n[light]\nbackground = "#fff; } body { color: red }"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(Exception):
+        load_theme_file(evil_dual)
 
     # 2. CSS injection in color value MUST be rejected.
     inject_color = themes_dir / "evil-color.toml"
@@ -143,11 +180,19 @@ def setup(app):
         'name = "sunset"\nbackground = "#1a1015"\nsurface = "#26161d"\naccent = "#ff7b54"\n',
         encoding="utf-8",
     )
+    (themes_dir / "atom-one.toml").write_text(
+        'name = "atom-one"\nlabel = "Atom One"\n'
+        '[dark]\nbackground = "#282c34"\nsurface = "#21252b"\naccent = "#528bff"\n'
+        '[light]\nbackground = "#fafafa"\nsurface = "#f0f0f1"\naccent = "#526fff"\n',
+        encoding="utf-8",
+    )
 
     # 1. Untrusted workspace MUST NOT load `.ara/tui/*.py` or `.tcss` (but pure TOML themes load).
     untrusted_cust = TuiCustomizations.for_workspace(proj)
     res_untrusted = untrusted_cust.reload()
     assert "sunset" in res_untrusted.themes
+    assert "atom-one-dark" in res_untrusted.themes
+    assert "atom-one-light" in res_untrusted.themes
     assert not res_untrusted.styles
     assert res_untrusted.keybindings == 0
     assert "kaboom" not in res_untrusted.components
@@ -206,6 +251,12 @@ def setup(app):
             k2b = app._bindings.key_to_bindings
             assert "ctrl+k" in k2b and "ctrl+j" in k2b
             assert "sunset" in app.available_themes
+            assert "atom-one-dark" in app.available_themes
+            assert "atom-one-light" in app.available_themes
+            await app.execute_slash_command("/theme atom-one")
+            assert app.theme == "atom-one-dark"
+            await app.execute_slash_command("/theme atom-one light")
+            assert app.theme == "atom-one-light"
             await app.execute_slash_command("/theme sunset")
             assert app.theme == "sunset"
 
@@ -241,6 +292,7 @@ def setup(app):
             (tui_dir / "custom.tcss").unlink()
             (tui_dir / "ext_tui.py").unlink()
             (themes_dir / "sunset.toml").unlink()
+            (themes_dir / "atom-one.toml").unlink()
             await app.execute_slash_command("/reload")
             await pilot.pause(0.1)
 
@@ -250,6 +302,8 @@ def setup(app):
             assert "ctrl+j" not in app._bindings.key_to_bindings
             assert not any("custom.tcss" in str(k) for k in app.stylesheet.source)
             assert "sunset" not in app.available_themes
+            assert "atom-one-dark" not in app.available_themes
+            assert "atom-one-light" not in app.available_themes
             assert app.theme == "ara"
 
     asyncio.run(_run())
