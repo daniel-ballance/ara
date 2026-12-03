@@ -10,7 +10,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import quote, urlencode, urljoin, urlsplit
 from uuid import uuid4
 
@@ -37,9 +37,11 @@ from ag_ui.core import (
     UserMessage,
 )
 from pydantic import TypeAdapter
-from pydantic_ai import Agent
-from pydantic_ai.models import Model
-from pydantic_ai_harness.permissions import PermissionMode
+
+if TYPE_CHECKING:
+    from pydantic_ai import Agent
+    from pydantic_ai.models import Model
+    from pydantic_ai_harness.permissions import PermissionMode
 
 from ara.providers._http import create_async_http_client
 from ara.telemetry import (
@@ -111,6 +113,17 @@ class AGUITransport(Protocol):
     def status_chips(self) -> list[StatusChip]: ...
 
     def execute_command(self, raw: str) -> AsyncIterator[BaseEvent]: ...
+
+    def dispatch_action(
+        self,
+        surface_id: str,
+        action_id: str,
+        *,
+        label: str = "",
+        payload: dict[str, Any] | None = None,
+    ) -> AsyncIterator[BaseEvent]: ...
+
+    async def start(self) -> None: ...
 
     async def reload_plugins(self) -> ReloadResult: ...
 
@@ -249,11 +262,30 @@ class InProcessAGUITransport:
     ) -> AsyncIterator[BaseEvent]:
         return self.runtime.stream_run(prompt, resume=resume)
 
+    async def start(self) -> None:
+        await self.runtime.start()
+
     def execute_command(self, raw: str) -> AsyncIterator[BaseEvent]:
         return self.runtime.execute_command(raw)
 
+    def dispatch_action(
+        self,
+        surface_id: str,
+        action_id: str,
+        *,
+        label: str = "",
+        payload: dict[str, Any] | None = None,
+    ) -> AsyncIterator[BaseEvent]:
+        return self.runtime.dispatch_action(
+            surface_id,
+            action_id,
+            label=label,
+            payload=payload,
+            thread_id=self.runtime.thread_id,
+        )
+
     async def reload_plugins(self) -> ReloadResult:
-        return self.runtime.reload_plugins()
+        return await self.runtime.request_reload()
 
     async def list_sessions(
         self,
@@ -850,9 +882,35 @@ class HttpAGUITransport:
         await self.sync_metadata()
         return ReloadResult.model_validate(data)
 
+    async def start(self) -> None:
+        return None
+
     async def execute_command(self, raw: str) -> AsyncIterator[BaseEvent]:
         url = urljoin(self._base_url, "commands")
-        body = TypeAdapter(dict[str, str]).dump_json({"command": raw}).decode("utf-8")
+        body = TypeAdapter(dict[str, Any]).dump_json(
+            {"command": raw, "threadId": self._thread_id}
+        ).decode("utf-8")
+        async for ev in self._stream_sse(url, body=body, run_id=str(uuid4()), track_as_run=False):
+            yield ev
+
+    async def dispatch_action(
+        self,
+        surface_id: str,
+        action_id: str,
+        *,
+        label: str = "",
+        payload: dict[str, Any] | None = None,
+    ) -> AsyncIterator[BaseEvent]:
+        url = urljoin(self._base_url, "a2ui/action")
+        body = TypeAdapter(dict[str, Any]).dump_json(
+            {
+                "surfaceId": surface_id,
+                "actionId": action_id,
+                "label": label,
+                "payload": payload or {},
+                "threadId": self._thread_id,
+            }
+        ).decode("utf-8")
         async for ev in self._stream_sse(url, body=body, run_id=str(uuid4()), track_as_run=False):
             yield ev
 

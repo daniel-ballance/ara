@@ -10,6 +10,7 @@ import {
   deleteProject,
   deleteSession,
   deleteThreadQueueItem,
+  dispatchA2UIAction,
   enqueueThreadPrompt,
   exportThreadBlob,
   fetchHealth,
@@ -33,17 +34,20 @@ import {
   type AGUIRequestOptions,
 } from '../agui';
 import * as clientPerf from '../client-perf';
+import { CustomizationManager } from '../customizations.svelte';
 import { formatEffortLabel, formatPermissionMode, formatPrettyModel } from '../format';
 import type {
   AGUIEvent,
   AskUserPrompt,
   CommandSpec,
+  CustomThemeMeta,
   DirectoryListing,
   HealthResponse,
   InterruptDecision,
   InterruptPrompt,
   ModelChoice,
   PermissionMode,
+  PluginLoadError,
   PluginSummary,
   PresetChoice,
   ProjectInfo,
@@ -70,8 +74,10 @@ const JOURNAL_BOOKKEEPING = new Set([
 const TOKEN_STORAGE_KEY = 'ara.web.authToken';
 const THEME_STORAGE_KEY = 'ara.web.theme';
 const PRESET_STORAGE_KEY = 'ara.web.preset';
+const CUSTOM_SEEDS_STORAGE_KEY = 'ara.web.customThemeSeeds';
 const SIDEBAR_STORAGE_KEY = 'ara.web.sidebarCollapsed';
 const SCRATCH_EXPANDED_KEY = 'ara.web.scratchExpanded';
+const PRESET_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,47}$/;
 
 const EFFORT_CYCLE: Array<ReasoningEffort | null> = [
   null,
@@ -104,7 +110,7 @@ function readStoredTheme(): ThemeChoice {
 function readStoredPreset(): PresetChoice {
   try {
     const val = localStorage.getItem(PRESET_STORAGE_KEY);
-    if (val === 't3-slate' || val === 'omarchy' || val === 'paper') return val;
+    if (val && PRESET_SLUG_RE.test(val)) return val;
   } catch {
     // ignore
   }
@@ -187,7 +193,27 @@ export class WorkbenchStore {
   private beforeUnloadListener: ((e: BeforeUnloadEvent) => void) | null = null;
   private versionCounter = $state(0);
 
+  readonly customizations: CustomizationManager;
+
   constructor() {
+    this.customizations = new CustomizationManager({
+      runCommand: async (raw) => {
+        const cleaned = raw.trim();
+        await this.handleSlashCommand(cleaned.startsWith('/') ? cleaned : `/${cleaned}`);
+      },
+      sendPrompt: async (text) => {
+        await this.sendPrompt(text);
+      },
+      toast: (text, tone = 'info') => {
+        this.showToast(text, tone);
+      },
+      onAuthRequired: () => {
+        this.authRequired = true;
+      },
+      onThemesChanged: () => {
+        this.applyThemeAttribute();
+      },
+    });
     this.ensureThread(this.activeProjectId, this.activeThreadId);
   }
 
@@ -341,11 +367,27 @@ export class WorkbenchStore {
   }
 
   get commands(): CommandSpec[] {
-    return this.projectHealth[this.activeProjectId]?.commands ?? [];
+    const core = this.projectHealth[this.activeProjectId]?.commands ?? [];
+    const web = this.customizations.listCommands();
+    if (web.length === 0) return core;
+    const seen = new Set(core.map((c) => c.name.toLowerCase()));
+    return [...core, ...web.filter((c) => !seen.has(c.name.toLowerCase()))];
   }
 
   get plugins(): PluginSummary[] {
     return this.projectHealth[this.activeProjectId]?.plugins ?? [];
+  }
+
+  get pluginErrors(): PluginLoadError[] {
+    return this.projectHealth[this.activeProjectId]?.pluginErrors ?? [];
+  }
+
+  get untrustedItems(): string[] {
+    return this.projectHealth[this.activeProjectId]?.untrustedItems ?? this.customizations.untrusted;
+  }
+
+  get customThemes(): CustomThemeMeta[] {
+    return this.customizations.themes;
   }
 
   get statusChips(): StatusChip[] {
@@ -535,7 +577,7 @@ export class WorkbenchStore {
     } catch {
       // ignore
     }
-    this.applyThemeAttribute();
+    this.applyThemeAttribute({ forceSeedSync: true });
   }
 
   toggleSidebar() {
@@ -565,17 +607,40 @@ export class WorkbenchStore {
     }
   }
 
-  applyThemeAttribute() {
+  applyThemeAttribute(opts?: { forceSeedSync?: boolean }) {
     if (typeof document === 'undefined') return;
+    const root = document.documentElement;
     if (this.theme === 'system') {
-      document.documentElement.removeAttribute('data-theme');
+      root.removeAttribute('data-theme');
     } else {
-      document.documentElement.setAttribute('data-theme', this.theme);
+      root.setAttribute('data-theme', this.theme);
     }
     if (this.preset === 't3-slate') {
-      document.documentElement.removeAttribute('data-preset');
+      root.removeAttribute('data-preset');
     } else {
-      document.documentElement.setAttribute('data-preset', this.preset);
+      root.setAttribute('data-preset', this.preset);
+    }
+    // Keep pre-paint inline seed overrides & localStorage cache intact until customizations load
+    // (or user explicitly switches presets), preventing FOUC on reload!
+    if (!this.customizations.loaded && !opts?.forceSeedSync) {
+      return;
+    }
+    root.style.removeProperty('color-scheme');
+    for (const k of ['--canvas', '--sidebar', '--ink', '--accent', '--accent-ink', '--ok', '--warn', '--err', '--code-bg']) {
+      root.style.removeProperty(k);
+    }
+    const customTheme = this.customizations.themes.find((t) => t.id === this.preset);
+    try {
+      if (customTheme) {
+        localStorage.setItem(
+          CUSTOM_SEEDS_STORAGE_KEY,
+          JSON.stringify({ id: customTheme.id, dark: customTheme.dark, seeds: customTheme.seeds }),
+        );
+      } else {
+        localStorage.removeItem(CUSTOM_SEEDS_STORAGE_KEY);
+      }
+    } catch {
+      // ignore
     }
   }
 
@@ -687,6 +752,7 @@ export class WorkbenchStore {
       }
 
       this.installWindowListeners();
+      void this.loadActiveCustomizations(targetProject, true);
       this.syncDocumentTitle();
       this.announce(`Connected to ${this.workspaceName}`);
       return true;
@@ -843,6 +909,57 @@ export class WorkbenchStore {
       return;
     }
 
+    // Handle project-wide broadcasts BEFORE `if (!tid) return;`!
+    if (type === 'CUSTOM' && String(ev.name || '') === 'ara.plugins.reloaded') {
+      const val = (ev.value ?? {}) as Record<string, unknown>;
+      const health = this.projectHealth[projectId];
+      if (health) {
+        this.projectHealth = {
+          ...this.projectHealth,
+          [projectId]: {
+            ...health,
+            plugins: Array.isArray(val.plugins) ? (val.plugins as PluginSummary[]) : health.plugins,
+            pluginErrors: Array.isArray(val.errors) ? (val.errors as PluginLoadError[]) : health.pluginErrors,
+            untrustedWorkspace:
+              typeof val.untrusted_workspace === 'boolean'
+                ? val.untrusted_workspace
+                : health.untrustedWorkspace,
+            untrustedItems: Array.isArray(val.untrusted_items)
+              ? (val.untrusted_items as string[])
+              : health.untrustedItems,
+          },
+        };
+      }
+      void fetchHealth(this.reqOptsFor(projectId))
+        .then((h) => this.applyProjectHealth(projectId, h))
+        .catch(() => {});
+      if (projectId === this.activeProjectId) {
+        void this.loadActiveCustomizations(projectId, true);
+      }
+      this.customizations.dispatchEvent(projectId, ev);
+      return;
+    }
+
+    if (type === 'ACTIVITY_SNAPSHOT' && String(ev.activityType ?? '') === 'ara.status') {
+      const chips = Array.isArray((ev.content as Record<string, unknown> | undefined)?.chips)
+        ? ((ev.content as Record<string, unknown>).chips as StatusChip[])
+        : [];
+      const health = this.projectHealth[projectId];
+      if (health) {
+        this.projectHealth = {
+          ...this.projectHealth,
+          [projectId]: { ...health, statusChips: chips },
+        };
+      }
+      if (projectId === this.activeProjectId) {
+        this.activeThread.statusChips = chips;
+      }
+      this.customizations.dispatchEvent(projectId, ev);
+      return;
+    }
+
+    this.customizations.dispatchEvent(projectId, ev);
+
     const tid =
       typeof ev.threadId === 'string' && ev.threadId
         ? ev.threadId
@@ -881,6 +998,7 @@ export class WorkbenchStore {
   }
 
   disconnect() {
+    this.customizations.dispose();
     clientPerf.resetQueueForAuthChange();
     for (const st of this.projectInternal.values()) {
       st.streamAbort?.abort();
@@ -1022,7 +1140,21 @@ export class WorkbenchStore {
     }
   }
 
+  private async loadActiveCustomizations(projectId: string, force = false): Promise<void> {
+    try {
+      await this.customizations.loadForProject(projectId, this.reqOptsFor(projectId), { force });
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+      }
+    }
+  }
+
   async selectThread(projectId: string, threadId: string): Promise<void> {
+    const projectChanged = projectId !== this.activeProjectId;
+    if (projectChanged) {
+      void this.loadActiveCustomizations(projectId);
+    }
     if (!this.projectHealth[projectId] && this.hubEnabled) {
       await this.connectProject(projectId);
     }
@@ -1043,6 +1175,10 @@ export class WorkbenchStore {
   }
 
   async startNewThreadInProject(projectId: string): Promise<string> {
+    const projectChanged = projectId !== this.activeProjectId;
+    if (projectChanged) {
+      void this.loadActiveCustomizations(projectId);
+    }
     if (!this.projectHealth[projectId] && this.hubEnabled) {
       await this.connectProject(projectId);
     }
@@ -1389,12 +1525,22 @@ export class WorkbenchStore {
           ...this.projectHealth,
           [projectId]: {
             ...health,
+            plugins: Array.isArray(data.plugins) ? (data.plugins as PluginSummary[]) : health.plugins,
+            pluginErrors: Array.isArray(data.errors) ? (data.errors as PluginLoadError[]) : health.pluginErrors,
+            untrustedWorkspace:
+              typeof data.untrusted_workspace === 'boolean'
+                ? data.untrusted_workspace
+                : health.untrustedWorkspace,
+            untrustedItems: Array.isArray(data.untrusted_items)
+              ? (data.untrusted_items as string[])
+              : health.untrustedItems,
             commands: Array.isArray(data.commands) ? (data.commands as CommandSpec[]) : health.commands,
             statusChips: Array.isArray(data.statusChips) ? (data.statusChips as StatusChip[]) : health.statusChips,
           },
         };
       }
-      this.showToast('Reloaded core plugins & prompt templates', 'info');
+      await this.loadActiveCustomizations(projectId, true);
+      this.showToast('Reloaded extensions & customizations', 'info');
     } catch (err) {
       if (err instanceof UnauthorizedError) {
         this.authRequired = true;
@@ -1717,6 +1863,38 @@ export class WorkbenchStore {
   }
 
   async triggerA2UIAction(surfaceId: string, actionId: string, label: string, payload?: unknown) {
+    // Plugin-owned namespaced surfaces (`<plugin>:<local>`) dispatch directly (0 LLM tokens).
+    if (surfaceId.includes(':')) {
+      const thread = this.activeThread;
+      const objPayload =
+        payload && typeof payload === 'object' && !Array.isArray(payload)
+          ? (payload as Record<string, unknown>)
+          : {};
+      try {
+        for await (const ev of dispatchA2UIAction(this.reqOpts, {
+          surfaceId,
+          actionId,
+          label,
+          payload: objPayload,
+          threadId: thread.id,
+        })) {
+          thread.applyEvent(ev, { isActive: true });
+          this.syncThreadStatus(thread.projectId, thread.id, thread.status);
+        }
+      } catch (err) {
+        if (err instanceof UnauthorizedError) {
+          this.authRequired = true;
+          return;
+        }
+        if (err instanceof HttpStatusError && err.status === 409) {
+          this.showToast(err.message || 'Surface expired after reload; re-run command.', 'warning');
+          return;
+        }
+        this.showToast(err instanceof Error ? err.message : String(err), 'error');
+      }
+      return;
+    }
+
     const detail = payload !== undefined ? ` payload=${JSON.stringify(payload)}` : '';
     const prompt = `[A2UI surface=${surfaceId} action=${actionId}] ${label}${detail}`;
     await this.sendPrompt(prompt);
@@ -1777,11 +1955,26 @@ export class WorkbenchStore {
       return;
     }
 
+    // Core commands ALWAYS take precedence over web-registered commands.
+    const coreCommands = this.projectHealth[this.activeProjectId]?.commands ?? [];
+    const slashCmd = `/${cmd}`;
+    const isCoreCmd = coreCommands.some((c) => c.name.toLowerCase() === slashCmd);
+    const webCmd = !isCoreCmd ? this.customizations.getCommand(slashCmd) : undefined;
+    if (webCmd) {
+      try {
+        await webCmd.run(rest);
+      } catch (err) {
+        this.showToast(err instanceof Error ? err.message : String(err), 'error');
+      }
+      return;
+    }
+
     // Core plugin command / prompt template
     const thread = this.activeThread;
     try {
       for await (const ev of streamCommand(this.reqOpts, trimmed.slice(1), undefined, thread.id)) {
         thread.applyEvent(ev, { isActive: true });
+        this.syncThreadStatus(thread.projectId, thread.id, thread.status);
       }
       await this.refreshSessions();
     } catch (err) {

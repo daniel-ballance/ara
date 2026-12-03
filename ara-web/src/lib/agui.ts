@@ -824,6 +824,60 @@ export async function* streamCommand(
   yield* parseSseStream(resp, signal);
 }
 
+export async function fetchCustomizations(
+  opts: AGUIRequestOptions,
+  signal?: AbortSignal,
+): Promise<import('./types').CustomizationsManifest> {
+  const resp = await fetch(buildUrl(opts.baseUrl ?? '', '/customizations'), {
+    method: 'GET',
+    headers: buildHeaders(opts.token, { Accept: 'application/json' }),
+    signal,
+  });
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
+  return (await resp.json()) as import('./types').CustomizationsManifest;
+}
+
+export async function fetchCustomizationAsset(
+  opts: AGUIRequestOptions,
+  assetPath: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  const resp = await fetch(buildUrl(opts.baseUrl ?? '', assetPath), {
+    method: 'GET',
+    headers: buildHeaders(opts.token),
+    signal,
+  });
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
+  return await resp.text();
+}
+
+export async function* dispatchA2UIAction(
+  opts: AGUIRequestOptions,
+  payload: {
+    surfaceId: string;
+    actionId: string;
+    label?: string;
+    payload?: Record<string, unknown>;
+    threadId?: string | null;
+  },
+  signal?: AbortSignal,
+): AsyncGenerator<AGUIEvent> {
+  const resp = await fetch(buildUrl(opts.baseUrl ?? '', '/a2ui/action'), {
+    method: 'POST',
+    headers: buildHeaders(opts.token, {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+    }),
+    body: JSON.stringify(payload),
+    signal,
+  });
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
+  yield* parseSseStream(resp, signal);
+}
+
 export async function* streamBackgroundEvents(
   opts: AGUIRequestOptions,
   threadId: string,

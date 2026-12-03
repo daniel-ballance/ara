@@ -1,4 +1,4 @@
-@layer reset, tokens, presets, base, layout, components, overlays, motion;
+@layer reset, tokens, presets, base, layout, components, overlays, motion, customizations;
 
 @layer reset {
   *,
@@ -198,7 +198,19 @@
 }
 
 @layer presets {
-  /* t3-slate uses :root defaults */
+  /* Explicit t3-slate rules so preset swatch cards stay isolated even when a custom theme is active on :root */
+  :root[data-preset='t3-slate'],
+  [data-preset='t3-slate'] {
+    --canvas: light-dark(#ffffff, #17181c);
+    --sidebar: light-dark(#f5f5f7, #111215);
+    --ink: light-dark(#1b1c21, #e6e7eb);
+    --accent: light-dark(#3b5bdb, #8aa4ff);
+    --accent-ink: light-dark(#ffffff, #0e1220);
+    --ok: light-dark(#1a7f4b, #5fcf8b);
+    --warn: light-dark(#8f5f00, #e5b454);
+    --err: light-dark(#c9304a, #f47983);
+    --code-bg: light-dark(#f6f6f8, #111215);
+  }
 
   :root[data-preset='omarchy'],
   [data-preset='omarchy'] {

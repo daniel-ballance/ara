@@ -13,7 +13,23 @@
         var t = localStorage.getItem('ara.web.theme');
         var p = localStorage.getItem('ara.web.preset');
         if (t === 'light' || t === 'dark') d.dataset.theme = t;
-        if (p && p !== 't3-slate') d.dataset.preset = p;
+        if (p && p !== 't3-slate') {
+          d.dataset.preset = p;
+          var rawSeeds = localStorage.getItem('ara.web.customThemeSeeds');
+          if (rawSeeds) {
+            var cached = JSON.parse(rawSeeds);
+            if (cached && cached.id === p && cached.seeds) {
+              if (cached.dark === true || cached.dark === false) {
+                d.style.colorScheme = cached.dark ? 'dark' : 'light';
+              }
+              for (var k in cached.seeds) {
+                if (k.indexOf('--') === 0 && typeof cached.seeds[k] === 'string') {
+                  d.style.setProperty(k, cached.seeds[k]);
+                }
+              }
+            }
+          }
+        }
       } catch (e) {}
     </script>
     <title>Ara</title>

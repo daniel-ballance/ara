@@ -1,7 +1,7 @@
 export type StatusTone = 'muted' | 'info' | 'accent' | 'success' | 'warning' | 'error';
 
 export type ThemeChoice = 'system' | 'light' | 'dark';
-export type PresetChoice = 't3-slate' | 'omarchy' | 'paper';
+export type PresetChoice = string;
 export type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export type PermissionMode = 'auto' | 'full' | 'read-only';
 export type ThreadStatus = 'idle' | 'running' | 'needs_approval' | 'needs_answer' | 'error';
@@ -20,10 +20,41 @@ export interface CommandSpec {
 
 export interface PluginSummary {
   name: string;
-  version?: string | null;
+  description?: string;
   source?: string | null;
   commands?: string[];
-  has_capability?: boolean;
+  capability_count?: number;
+  has_status_chips?: boolean;
+  actions?: string[];
+}
+
+export interface PluginLoadError {
+  source: string;
+  error: string;
+}
+
+export interface CustomThemeMeta {
+  id: string;
+  label: string;
+  dark: boolean;
+  source: string;
+  seeds: Record<string, string>;
+  css: string;
+}
+
+export interface WebAssetMeta {
+  id: string;
+  name: string;
+  source: string;
+  url: string;
+}
+
+export interface CustomizationsManifest {
+  revision: string;
+  themes: CustomThemeMeta[];
+  styles: WebAssetMeta[];
+  scripts: WebAssetMeta[];
+  untrusted: string[];
 }
 
 export interface ProjectInfo {
@@ -59,6 +90,9 @@ export interface HealthResponse {
   agentName?: string | null;
   gitBranch?: string | null;
   plugins: PluginSummary[];
+  pluginErrors?: PluginLoadError[];
+  untrustedWorkspace?: boolean;
+  untrustedItems?: string[];
   commands: CommandSpec[];
   statusChips: StatusChip[];
   hubEnabled?: boolean;

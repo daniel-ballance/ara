@@ -65,6 +65,16 @@ class CommandRequest(BaseModel):
     model_config = {"populate_by_name": True}
 
 
+class A2UIActionRequest(BaseModel):
+    surface_id: str = Field(alias="surfaceId")
+    action_id: str = Field(alias="actionId")
+    label: str = ""
+    payload: dict[str, Any] = Field(default_factory=dict)
+    thread_id: str | None = Field(default=None, alias="threadId")
+
+    model_config = {"populate_by_name": True}
+
+
 class ModelSwitchRequest(BaseModel):
     model: str
 
@@ -289,10 +299,23 @@ def create_agui_app(
     hub: Any | None = None,
 ) -> Any:
     """Create a Starlette ASGI app serving `runtime` with optional Bearer auth, CORS, Hub, and OTel."""
+    from ara.core.assets import WebAssetIndex
+
     shutdown_event = asyncio.Event()
+    asset_index = WebAssetIndex(
+        runtime.workspace_dir,
+        allow_extensions=getattr(runtime, "_allow_extensions", True),
+        load_packages=getattr(runtime.plugins, "_load_entry_points", True),
+    )
+
+    def _refresh_assets(_result: Any = None) -> None:
+        asset_index.refresh()
+
+    runtime.add_reload_listener(_refresh_assets)
 
     async def health(_request: Request) -> JSONResponse:
         workspace_name, git_branch = _resolve_git_metadata(runtime.workspace_dir)
+        untrusted_ws, untrusted_items = runtime.untrusted_workspace_items()
         payload: dict[str, Any] = {
             "status": "ok",
             "threadId": runtime.thread_id,
@@ -309,6 +332,9 @@ def create_agui_app(
             "agentName": runtime.agent_name,
             "gitBranch": git_branch,
             "plugins": [p.model_dump(mode="json") for p in runtime.describe_plugins()],
+            "pluginErrors": [e.model_dump(mode="json") for e in runtime.describe_plugin_errors()],
+            "untrustedWorkspace": untrusted_ws,
+            "untrustedItems": untrusted_items,
             "commands": [c.model_dump(mode="json") for c in runtime.list_commands()],
             "statusChips": [c.model_dump(mode="json") for c in runtime.status_chips()],
             "hubEnabled": hub is not None,
@@ -560,16 +586,17 @@ def create_agui_app(
         def _push_event(ev: BaseEvent) -> None:
             _enqueue(ev)
 
-        def _push_wakeup(prompt: str, target_thread_id: str | None = None) -> None:
+        def _push_wakeup(prompt: str, target_thread_id: str | None = None) -> bool:
             # Scope wakeups to the subscribed conversation thread when specified.
             if want_thread and target_thread_id and target_thread_id != want_thread:
-                return
+                return False
             _enqueue(
                 CustomEvent(
                     name=WAKEUP_EVENT_NAME,
                     value={"prompt": prompt, "thread_id": target_thread_id},
                 )
             )
+            return True
 
         async def _sse() -> AsyncIterator[str]:
             runtime.add_event_listener(_push_event)
@@ -723,8 +750,80 @@ def create_agui_app(
 
         return StreamingResponse(_sse(), media_type=encoder.get_content_type())
 
+    async def a2ui_action_endpoint(request: Request) -> Response:
+        media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if media_type != "application/json":
+            return JSONResponse({"detail": "Content-Type must be application/json"}, status_code=415)
+        raw = await request.body()
+        try:
+            action_req = A2UIActionRequest.model_validate_json(raw)
+        except ValidationError as exc:
+            return JSONResponse({"detail": exc.errors()}, status_code=422)
+
+        if ":" not in action_req.surface_id:
+            return JSONResponse(
+                {"detail": "Only plugin-owned '<plugin>:<local>' surfaces support direct actions."},
+                status_code=400,
+            )
+
+        await runtime.start()
+        plugin_name, _local = action_req.surface_id.split(":", 1)
+        gen = runtime.plugins.current
+        issued = runtime._issued_surfaces.get(action_req.surface_id)
+        if issued is None or issued != (plugin_name, gen.generation_id):
+            return JSONResponse(
+                {"detail": f"Surface {action_req.surface_id!r} is stale or unknown."},
+                status_code=409,
+            )
+        if gen.resolve_action(plugin_name, action_req.action_id) is None:
+            return JSONResponse(
+                {"detail": f"Action {action_req.action_id!r} not found on {plugin_name!r}."},
+                status_code=409,
+            )
+
+        accept = request.headers.get("accept", "text/event-stream")
+        encoder = EventEncoder(accept=accept)
+
+        async def _sse() -> AsyncIterator[str]:
+            stream = runtime.dispatch_action(
+                action_req.surface_id,
+                action_req.action_id,
+                label=action_req.label,
+                payload=action_req.payload,
+                thread_id=action_req.thread_id,
+            )
+            try:
+                async for ev in stream:
+                    yield encoder.encode(ev)
+            finally:
+                aclose = getattr(stream, "aclose", None)
+                if callable(aclose):
+                    await aclose()
+
+        return StreamingResponse(_sse(), media_type=encoder.get_content_type())
+
+    async def customizations_endpoint(_request: Request) -> JSONResponse:
+        return JSONResponse(
+            asset_index.manifest(),
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def ext_asset_endpoint(request: Request) -> Response:
+        asset_id = request.path_params["asset_id"]
+        asset = asset_index.get_asset(asset_id)
+        if asset is None:
+            return JSONResponse({"detail": f"Asset not found: {asset_id}"}, status_code=404)
+        return Response(
+            content=asset.content,
+            media_type=asset.media_type,
+            headers={
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
     async def reload_plugins(_request: Request) -> JSONResponse:
-        result = runtime.reload_plugins()
+        result = await runtime.request_reload()
         return JSONResponse(
             {
                 **result.model_dump(mode="json"),
@@ -968,10 +1067,12 @@ def create_agui_app(
 
     @asynccontextmanager
     async def _lifespan(_app: Starlette) -> AsyncIterator[None]:
+        await runtime.start()
         try:
             yield
         finally:
             shutdown_event.set()
+            runtime.remove_reload_listener(_refresh_assets)
             if hub is not None:
                 await hub.aclose()
             await runtime.aclose()
@@ -979,10 +1080,13 @@ def create_agui_app(
 
     routes: list[Any] = [
         Route("/health", health, methods=["GET"]),
+        Route("/customizations", customizations_endpoint, methods=["GET"]),
+        Route("/ext/{asset_id}", ext_asset_endpoint, methods=["GET"]),
         Route("/telemetry/client", client_perf, methods=["POST"]),
         Route("/debug/perf", debug_perf, methods=["GET"]),
         Route("/events", background_events_endpoint, methods=["GET"]),
         Route("/ag-ui", agui_run, methods=["POST"]),
+        Route("/a2ui/action", a2ui_action_endpoint, methods=["POST"]),
         Route("/ask-user/{request_id}", answer_ask_user_endpoint, methods=["POST"]),
         Route("/commands", run_command, methods=["POST"]),
         Route("/reload", reload_plugins, methods=["POST"]),
@@ -1197,9 +1301,9 @@ def serve_agui(
     from typing import cast
     from pydantic_ai_harness.permissions import PermissionMode
 
-    from ara._shims.main._spec import AGENTS_DIR
     from ara.core.hub import ProjectHub
     from ara.main import load_agent
+    from ara.packages import resolve_agent_spec
     from ara.settings import get_settings, load_dotenv_into_environ
 
     load_dotenv_into_environ()
@@ -1229,14 +1333,12 @@ def serve_agui(
         )
         sys.stderr.flush()
 
-    spec_path = AGENTS_DIR / f"{resolved_agent}.yaml"
-    if not spec_path.is_file():
-        raise FileNotFoundError(f"Agent spec not found: {spec_path}")
+    workspace_root = Path.cwd().resolve()
+    spec_path = resolve_agent_spec(resolved_agent, workspace_dir=workspace_root)
 
     configure_telemetry(service_name="ara-core", settings=settings.telemetry)
     try:
         selected_model = model_override or settings.model
-        workspace_root = Path.cwd().resolve()
         agent = load_agent(spec_path, model=selected_model)
         runtime = AraRuntime(
             agent,

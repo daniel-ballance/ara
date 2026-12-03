@@ -1,7 +1,13 @@
 <script lang="ts">
   import type { IconName } from '../lib/icons';
   import { attachBackdropLightDismiss } from '../lib/timeline';
-  import type { PluginSummary, PresetChoice, ThemeChoice } from '../lib/types';
+  import type {
+    CustomThemeMeta,
+    PluginLoadError,
+    PluginSummary,
+    PresetChoice,
+    ThemeChoice,
+  } from '../lib/types';
   import Icon from './Icon.svelte';
 
   interface Props {
@@ -10,8 +16,11 @@
     authRequired: boolean;
     theme: ThemeChoice;
     preset: PresetChoice;
+    customThemes?: CustomThemeMeta[];
     permissionMode: string;
     plugins: PluginSummary[];
+    pluginErrors?: PluginLoadError[];
+    untrustedItems?: string[];
     onClose: () => void;
     onSaveToken: (token: string) => void;
     onThemeChange: (theme: ThemeChoice) => void;
@@ -25,8 +34,11 @@
     authRequired,
     theme,
     preset,
+    customThemes = [],
     permissionMode,
     plugins,
+    pluginErrors = [],
+    untrustedItems = [],
     onClose,
     onSaveToken,
     onThemeChange,
@@ -43,11 +55,20 @@
     { id: 'dark', label: 'Dark', icon: 'moon' },
   ];
 
-  const PRESETS: Array<{ id: PresetChoice; label: string; note: string }> = [
+  const BUILTIN_PRESETS: Array<{ id: PresetChoice; label: string; note: string }> = [
     { id: 't3-slate', label: 'T3 Slate', note: 'Neutral crisp' },
     { id: 'omarchy', label: 'Omarchy', note: 'Tokyo Night' },
     { id: 'paper', label: 'Paper', note: 'Warm ink' },
   ];
+
+  const allPresets = $derived([
+    ...BUILTIN_PRESETS,
+    ...customThemes.map((t) => ({
+      id: t.id,
+      label: t.label,
+      note: t.source || (t.dark ? 'Custom dark' : 'Custom light'),
+    })),
+  ]);
 
   $effect(() => {
     if (!dialogEl) return;
@@ -119,8 +140,8 @@
     <fieldset class="section fieldset-reset">
       <legend class="field-label">Theme preset</legend>
       <div class="preset-grid">
-        {#each PRESETS as p}
-          <label class="preset-card" data-preset={p.id === 't3-slate' ? undefined : p.id}>
+        {#each allPresets as p}
+          <label class="preset-card" data-preset={p.id}>
             <input
               type="radio"
               class="visually-hidden"
@@ -184,6 +205,16 @@
             </li>
           {/each}
         </ul>
+      {/if}
+      {#if pluginErrors.length > 0}
+        <p class="hint" role="alert">
+          {pluginErrors.length} extension error(s): {pluginErrors[0].source} — {pluginErrors[0].error}
+        </p>
+      {/if}
+      {#if untrustedItems.length > 0}
+        <p class="hint">
+          Untrusted workspace items gated ({untrustedItems.join(', ')}). Run <code>/trust</code> to approve.
+        </p>
       {/if}
     </div>
   </div>

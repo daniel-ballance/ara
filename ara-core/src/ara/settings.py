@@ -26,11 +26,9 @@ from pydantic_settings import (
 
 
 class _HostEnvSettings(BaseSettings):
-    """Non-`ARA_` host environment variables read by Ara."""
+    """Non-`ARA_` host environment variables read by Ara (never reads workspace `.env`)."""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
-        env_file_encoding="utf-8",
         extra="ignore",
     )
 
@@ -413,6 +411,7 @@ class AraSettings(_AraBaseSettings):
         "server",
         "tui",
         "telemetry",
+        "plugins",
     )
 
     model_config = SettingsConfigDict(
@@ -426,6 +425,7 @@ class AraSettings(_AraBaseSettings):
     agent: str = "ara"
     model: str | None = None
     config_dir: Path | None = None
+    no_overlay: bool = False
     trust_project_mcp: bool = False
     xdg_config_home: Path | None = Field(default=None, validation_alias="XDG_CONFIG_HOME")
     chatgpt: ChatGPTProviderSettings = Field(default_factory=ChatGPTProviderSettings)
@@ -445,13 +445,40 @@ class AraSettings(_AraBaseSettings):
         return base / "ara"
 
 
+_PROTECTED_DOTENV_KEYS: frozenset[str] = frozenset(
+    {
+        "ARA_TRUST_PROJECT",
+        "ARA_TRUST_PROJECT_MCP",
+        "ARA_CONFIG_DIR",
+        "XDG_CONFIG_HOME",
+        "ARA_NO_OVERLAY",
+        "ARA_SERVER_TOKEN",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+    }
+)
+
+
 def load_dotenv_into_environ() -> Path | None:
-    """Load the nearest `.env` file into `os.environ` for API-key provider SDKs."""
-    from dotenv import find_dotenv, load_dotenv
+    """Load the nearest `.env` file into `os.environ` for API-key provider SDKs.
+
+    Never allows workspace `.env` to inject trust, config-dir, auth-token,
+    Python import-path, or `UV_*` host control variables.
+    """
+    import os
+
+    from dotenv import dotenv_values, find_dotenv
 
     dotenv_path = find_dotenv(usecwd=True)
     if dotenv_path and Path(dotenv_path).is_file():
-        load_dotenv(dotenv_path)
+        values = dotenv_values(dotenv_path)
+        for key, value in values.items():
+            if not key or value is None:
+                continue
+            upper = key.upper()
+            if upper in _PROTECTED_DOTENV_KEYS or upper.startswith("UV_"):
+                continue
+            os.environ.setdefault(key, value)
         return Path(dotenv_path)
     return None
 

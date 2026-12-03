@@ -144,11 +144,12 @@ _OTEL_DIAGNOSTIC_LOGGERS: tuple[str, ...] = (
 )
 
 _STATIC_HTTP_PATHS = frozenset({
-    "/", "/index.html", "/health", "/events", "/ag-ui", "/commands", "/reload",
-    "/sessions", "/sessions/fork", "/threads/events", "/models", "/model",
+    "/", "/index.html", "/health", "/events", "/ag-ui", "/commands", "/a2ui/action", "/reload",
+    "/customizations", "/sessions", "/sessions/fork", "/threads/events", "/models", "/model",
     "/reasoning", "/permission-mode", "/files", "/projects", "/fs/dirs", "/debug/perf", "/telemetry/client",
 })
 _DYNAMIC_HTTP_ROUTES = (
+    "/ext/{asset_id}",
     "/sessions/{session_id}",
     "/sessions/{session_id}/resume",
     "/threads/{thread_id}",

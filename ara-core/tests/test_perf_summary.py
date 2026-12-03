@@ -17,7 +17,7 @@ from pydantic_ai.models.test import TestModel as LocalTestModel
 from typer.testing import CliRunner
 
 from ara.cli import app
-from ara.core.plugins import AraPlugin, PluginRegistry, SlashCommand
+from ara.core.plugins import Extension, Host, PluginRegistry
 from ara.core.server import create_agui_app
 from ara.core.session import NOTICE_EVENT_NAME, AraRuntime
 from ara.perf_summary import (
@@ -179,15 +179,18 @@ def test_bounded_jsonl_scan_handles_rotation_and_out_of_order_records(tmp_path, 
     assert read_log_perf(report.query, log_file=path).summary == report.summary
 
 
-class NoticePlugin(AraPlugin):
-    name = "test"
-    description = "Test notice"
+def _notice_extension() -> Extension[Any]:
+    ext: Extension[Any] = Extension(name="test", description="Test notice")
 
-    def commands(self):
-        async def notice(ctx, arg):
-            await ctx.notify(f"PLUGIN {arg}")
+    @ext.command("Greet", "Greet")
+    async def greet(host: Host[Any], arg: str) -> None:
+        await host.notify(f"PLUGIN {arg}")
 
-        return [SlashCommand("Greet", "Greet", notice), SlashCommand("perf", "Shadow", notice)]
+    @ext.command("perf", "Shadow")
+    async def shadow_perf(host: Host[Any], arg: str) -> None:
+        await host.notify(f"PLUGIN {arg}")
+
+    return ext
 
 
 @pytest.mark.anyio
@@ -210,9 +213,10 @@ async def test_perf_slash_and_slashless_plugin_commands(tmp_path, monkeypatch) -
         assert "is disabled" in await notice("/perf")
         assert "[telemetry] perf_local=true" in await notice("PERF slow")
         assert await notice("/perf invalid") == "Usage: /perf [slow]"
-        rt.reload_plugins()
-        assert [(c.name, c.source) for c in rt.list_commands()] == [("/perf", "core")]
-        assert not rt.describe_plugins()
+        await rt.request_reload()
+        cmd_map = {c.name: c.source for c in rt.list_commands()}
+        assert cmd_map["/perf"] == "ara"
+        assert [p.name for p in rt.describe_plugins()] == ["ara"]
 
         unsubscribe = rt.perf.subscribe(lambda _: None)
         _ = [e async for e in rt.stream_run("hello")]
@@ -224,10 +228,12 @@ async def test_perf_slash_and_slashless_plugin_commands(tmp_path, monkeypatch) -
         unsubscribe()
         await rt.aclose()
 
-    registry = PluginRegistry(load_entry_points=False, builtins=[NoticePlugin()])
+    registry = PluginRegistry(load_entry_points=False, builtins=[_notice_extension()])
     rt = _runtime(tmp_path, registry)
     try:
-        assert {c.name: c.source for c in rt.list_commands()} == {"/greet": "test", "/perf": "core"}
+        cmd_map = {c.name: c.source for c in rt.list_commands()}
+        assert cmd_map["/greet"] == "test"
+        assert cmd_map["/perf"] == "ara"
         async with httpx2.AsyncClient(
             transport=httpx2.ASGITransport(app=create_agui_app(rt, serve_web=False)), base_url="http://test",
         ) as client:

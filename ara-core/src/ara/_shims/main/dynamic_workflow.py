@@ -93,9 +93,9 @@ def _build_workflow_agent(entry: dict[str, Any]) -> tuple[Any, bool]:
 
     spec_ref = entry.get("spec")
     if spec_ref is not None:
-        spec_path = Path(spec_ref)
-        if not spec_path.is_file():
-            spec_path = AGENTS_DIR / f"{spec_ref}.yaml"
+        from ara.packages import resolve_agent_spec
+
+        spec_path = resolve_agent_spec(spec_ref, workspace_dir=Path.cwd())
         spec = load_agent_spec(spec_path)
         lazy_agent = _LazyWorkflowAgent(spec, model_spec=model_spec, model_settings=model_settings)
         return WorkflowAgent(cast(Any, lazy_agent), name=name, description=description), read_only

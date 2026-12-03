@@ -978,8 +978,8 @@ async def run_eval_suite(
     configure_otel: bool = True,
 ) -> EvalRunReport:
     """Run an evaluation matrix across `agents x models` and optionally publish to Phoenix."""
-    from ara._shims.main._spec import AGENTS_DIR
     from ara.main import load_agent
+    from ara.packages import resolve_agent_spec
 
     load_dotenv_into_environ()
     os.environ["PYDANTIC_AI_NO_BANNER"] = "1"
@@ -1019,9 +1019,7 @@ async def run_eval_suite(
                     def _factory(a_name: str = agent_name, m_ref: str | None = model_ref) -> Any:
                         if agent_loader is not None:
                             return agent_loader(a_name, m_ref)
-                        spec_path = AGENTS_DIR / f"{a_name}.yaml"
-                        if not spec_path.is_file():
-                            raise FileNotFoundError(f"Agent spec not found: {spec_path}")
+                        spec_path = resolve_agent_spec(a_name, workspace_dir=Path.cwd())
                         return load_agent(spec_path, model=m_ref or settings.model)
 
                     res = await run_single_eval_case(

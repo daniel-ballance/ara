@@ -11,6 +11,7 @@ the `ag_ui.core.BaseEvent` stream `AraRuntime` yields.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 import logging
 import os
@@ -22,6 +23,8 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Literal, cast
 from uuid import uuid4
+
+import anyio
 
 from ag_ui.core import (
     ActivityDeltaEvent,
@@ -77,11 +80,29 @@ from ara.core.a2ui import (
     STATUS_ACTIVITY_TYPE,
     STATUS_MESSAGE_ID,
     A2UICapability,
+    ActionEvent,
+    ComponentLike,
     StatusChip,
+    dump_components,
+    ui,
 )
 from ara.core.plugins import (
-    CommandSpec, PluginContext, PluginRegistry, PluginSummary, ReloadResult, SlashCommand,
+    CommandSpec,
+    Extension,
+    Host,
+    LifespanHandle,
+    LoadedExtension,
+    PluginGeneration,
+    PluginLoadError,
+    PluginRegistry,
+    PluginSummary,
+    ReloadResult,
+    SlashCommand,
+    bind_active_hosts,
+    reset_active_hosts,
 )
+from ara.plugin_config import set_plugin_enabled
+from ara.trust import is_workspace_trusted, trust_workspace
 from ara.core.sessions import (
     SessionStore,
     SessionSummary,
@@ -125,10 +146,16 @@ ASK_USER_EVENT_NAME = "ara.ask_user"
 ASK_USER_RESOLVED_EVENT_NAME = "ara.ask_user_resolved"
 NOTICE_EVENT_NAME = "ara.notice"
 WAKEUP_EVENT_NAME = "ara.wakeup"
+PLUGINS_RELOADED_EVENT_NAME = "ara.plugins.reloaded"
 QUEUE_UPDATED_EVENT_NAME = "ara.queue.updated"
 STEER_DELIVERED_EVENT_NAME = "ara.steer.delivered"
 THREAD_STATUS_EVENT_NAME = "ara.thread.status"
 JOURNAL_GAP_EVENT_NAME = "ara.journal.gap"
+
+# Active live command/action stream: `(thread_id_or_None, queue)`.
+_ACTIVE_STREAM_VAR: contextvars.ContextVar[
+    tuple[str | None, asyncio.Queue[BaseEvent | None]] | None
+] = contextvars.ContextVar("ara_active_stream", default=None)
 
 ThreadStatus = Literal["idle", "running", "needs_approval", "needs_answer", "error"]
 
@@ -416,73 +443,180 @@ def build_resume_entries(decisions: Sequence[InterruptDecision]) -> list[ResumeE
     ]
 
 
-class _RuntimePluginContext:
-    """`PluginContext` implementation emitting pure AG-UI events into a command stream."""
+class _RuntimeHost:
+    """Thread- and worktree-aware `Host` bound to one `(AraRuntime, LoadedExtension)`."""
 
-    def __init__(self, runtime: AraRuntime, emitted: list[BaseEvent]) -> None:
+    def __init__(
+        self,
+        runtime: AraRuntime,
+        loaded: LoadedExtension,
+        generation_id: int,
+    ) -> None:
         self._runtime = runtime
-        self._emitted = emitted
-        self.queued_prompts: list[str] = []
+        self._loaded = loaded
+        self._generation_id = generation_id
+
+    @property
+    def name(self) -> str:
+        return self._loaded.name
+
+    @property
+    def project_dir(self) -> Path:
+        return self._runtime.workspace_dir
 
     @property
     def workspace_dir(self) -> Path:
-        return self._runtime.workspace_dir
+        return self._runtime.workspace_for(self.thread_id)
 
-    async def emit_surface(
+    @property
+    def thread_id(self) -> str | None:
+        from ara.telemetry import _THREAD_ID_VAR
+
+        tid = _THREAD_ID_VAR.get()
+        if tid:
+            return tid
+        stream = _ACTIVE_STREAM_VAR.get()
+        if stream is not None and stream[0] is not None:
+            return stream[0]
+        return None
+
+    @property
+    def config(self) -> Any:
+        return self._loaded.config_value
+
+    @property
+    def state(self) -> Any:
+        if self._loaded.lifespan is not None:
+            return self._loaded.lifespan.state
+        return None
+
+    @property
+    def can_ask_user(self) -> bool:
+        return self._runtime._enable_ask_user
+
+    def _namespaced_surface_id(self, local_id: str) -> str:
+        cleaned = local_id.strip()
+        if not cleaned or ":" in cleaned:
+            raise ValueError(
+                f"Extension surface local_id {local_id!r} must be non-empty and must not contain `:`."
+            )
+        return f"{self._loaded.name}:{cleaned}"
+
+    def _emit_scoped(self, event: BaseEvent, *, thread_id: str | None = None) -> None:
+        target_tid = thread_id if thread_id is not None else self.thread_id
+        if target_tid is not None:
+            self._runtime._record_journal_event(target_tid, event)
+        stream = _ACTIVE_STREAM_VAR.get()
+        if stream is not None and (stream[0] is None or target_tid == stream[0]):
+            stream[1].put_nowait(event)
+            return
+        self._runtime.publish_event(event, thread_id=target_tid)
+
+    async def surface(
         self,
-        surface_id: str,
+        local_id: str,
         *,
         title: str | None = None,
-        components: list[dict[str, Any]] | None = None,
+        components: Sequence[ComponentLike] | None = None,
         data: dict[str, Any] | None = None,
         replace: bool = True,
-    ) -> None:
+        thread_id: str | None = None,
+    ) -> str:
+        surface_id = self._namespaced_surface_id(local_id)
         content: dict[str, Any] = {}
         if title is not None:
             content["title"] = title
         if components is not None:
-            content["components"] = components
+            content["components"] = dump_components(components)
         if data is not None:
             content["data"] = data
-        self._emitted.append(
+        self._runtime._register_issued_surface(surface_id, self._loaded.name, self._generation_id)
+        self._emit_scoped(
             ActivitySnapshotEvent(
                 message_id=surface_id,
                 activity_type="a2ui",
                 content=content,
                 replace=replace,
-            )
+            ),
+            thread_id=thread_id,
         )
+        return surface_id
 
-    async def patch_surface(self, surface_id: str, patch: list[dict[str, Any]]) -> None:
-        self._emitted.append(
+    async def patch_surface(
+        self,
+        local_id: str,
+        patch: list[dict[str, Any]],
+        *,
+        thread_id: str | None = None,
+    ) -> None:
+        surface_id = self._namespaced_surface_id(local_id)
+        self._emit_scoped(
             ActivityDeltaEvent(
                 message_id=surface_id,
                 activity_type="a2ui",
                 patch=patch,  # type: ignore[arg-type]
-            )
+            ),
+            thread_id=thread_id,
         )
 
-    async def publish_status(self) -> None:
-        self._emitted.append(self._runtime.status_snapshot_event())
-
-    async def notify(self, text: str, *, level: str = "info") -> None:
-        self._emitted.append(
+    async def notify(
+        self,
+        text: str,
+        *,
+        level: str = "info",
+        thread_id: str | None = None,
+    ) -> None:
+        self._emit_scoped(
             CustomEvent(
                 name=NOTICE_EVENT_NAME,
-                value={"text": text, "level": level},
-            )
+                value={"id": f"notice-{uuid4().hex[:10]}", "text": text, "level": level},
+            ),
+            thread_id=thread_id,
         )
 
-    async def send_prompt(self, prompt: str) -> None:
-        self.queued_prompts.append(prompt)
+    async def refresh_status(self) -> None:
+        self._runtime.broadcast_event(self._runtime.status_snapshot_event())
+
+    async def ask_user(
+        self,
+        request: Any,
+        *,
+        thread_id: str | None = None,
+    ) -> AskUserResponse:
+        target_tid = thread_id if thread_id is not None else self.thread_id
+        return await self._runtime._answer_ask_user(request, thread_id=target_tid)
+
+    async def send_prompt(
+        self,
+        text: str,
+        *,
+        thread_id: str | None = None,
+    ) -> None:
+        target_tid = thread_id if thread_id is not None else self.thread_id
+        await self._runtime._dispatch_extension_prompt(text, thread_id=target_tid)
+
+    async def request_reload(self) -> ReloadResult:
+        return await self._runtime.request_reload()
+
+
+def _iter_capabilities_recursive(cap: Any) -> list[Any]:
+    """Flatten nested `CombinedCapability` trees so safety checks cannot miss nested `Shell`."""
+    if cap is None:
+        return []
+    nested = getattr(cap, "capabilities", None)
+    if isinstance(nested, Sequence):
+        out: list[Any] = []
+        for child in nested:
+            out.extend(_iter_capabilities_recursive(child))
+        return out
+    return [cap]
 
 
 def _is_hard_read_only_agent(agent: Agent[Any, Any]) -> bool:
     """Return True when `agent` is a read-only spec (FileSystem(read_only=True) and no Shell)."""
     root_cap = getattr(agent, "_root_capability", None)
-    caps = getattr(root_cap, "capabilities", None) or ()
     has_ro_fs = False
-    for cap in caps:
+    for cap in _iter_capabilities_recursive(root_cap):
         name = (
             cap.get_serialization_name()
             if callable(getattr(cap, "get_serialization_name", None))
@@ -500,6 +634,28 @@ def _is_hard_read_only_agent(agent: Agent[Any, Any]) -> bool:
     return has_ro_fs
 
 
+def _collect_agent_tool_names(agent: Agent[Any, Any]) -> set[str]:
+    """Collect statically declared tool names on `agent` for extension collision validation."""
+    names: set[str] = set()
+    fn_ts = getattr(agent, "_function_toolset", None)
+    if fn_ts is not None and isinstance(getattr(fn_ts, "tools", None), dict):
+        names.update(fn_ts.tools.keys())
+    root_cap = getattr(agent, "_root_capability", None)
+    for cap in _iter_capabilities_recursive(root_cap):
+        raw_tools = getattr(cap, "tools", None)
+        if isinstance(raw_tools, Sequence) and not isinstance(raw_tools, (str, bytes)):
+            for item in raw_tools:
+                if isinstance(item, str):
+                    names.add(item)
+        try:
+            ts = cap.get_toolset()
+        except Exception:
+            ts = None
+        if ts is not None and isinstance(getattr(ts, "tools", None), dict):
+            names.update(ts.tools.keys())
+    return names
+
+
 class AraRuntime:
     """UI-framework-free `ara-core` runtime speaking AG-UI 1.0."""
 
@@ -512,6 +668,7 @@ class AraRuntime:
         permission_mode: PermissionMode = "auto",
         plugins: PluginRegistry | None = None,
         mcp_servers: Sequence[MCPServerConfig] | None = None,
+        allow_extensions: bool | None = None,
         session_store: SessionStore | None = None,
         enable_persistence: bool = False,
         enable_workspace: bool = True,
@@ -538,33 +695,52 @@ class AraRuntime:
         )
         self._event_listeners: list[Callable[[BaseEvent], Any]] = []
         self._wakeup_listeners: list[Callable[..., Any]] = []
+        self._reload_listeners: list[Callable[[ReloadResult], Any]] = []
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._thread_locks: dict[str, asyncio.Lock] = {}
         self._is_read_only_agent = _is_hard_read_only_agent(agent)
+        self._allow_extensions = (
+            allow_extensions if allow_extensions is not None else (not self._is_read_only_agent)
+        )
+        self._base_agent_tool_names = _collect_agent_tool_names(agent)
+        self._core_extension = self._build_core_extension()
+        self._explicit_mcp_servers: list[MCPServerConfig] | None = (
+            list(mcp_servers) if mcp_servers is not None else None
+        )
+        self._owns_registry = plugins is None
+        self._reload_lock = asyncio.Lock()
+        self._start_lock = asyncio.Lock()
+        self._started = False
+        self._retired_generations: dict[int, PluginGeneration] = {}
+        self._issued_surfaces: dict[str, tuple[str, int]] = {}
+        self._extension_help_cap: Any | None = (
+            self._build_extension_help_capability()
+            if (self._allow_extensions and self._enable_ask_user)
+            else None
+        )
 
         if plugins is not None:
             self.plugins = plugins
-        elif self._is_read_only_agent and mcp_servers is None:
-            # Hard read-only specs (e.g. `review.yaml`) must not inherit arbitrary
-            # workspace/user plugins or mutating MCP servers by default.
-            self.plugins = PluginRegistry(load_entry_points=False)
-        else:
-            if mcp_servers is not None:
-                resolved_mcp = list(mcp_servers)
-                untrusted = False
-            else:
-                resolved_mcp = load_mcp_server_configs(self.workspace_dir)
-                untrusted = has_untrusted_project_mcp(self.workspace_dir)
-            builtins = (
-                [AraMCPPlugin(resolved_mcp, untrusted_project_file=untrusted)]
-                if (resolved_mcp or untrusted)
-                else []
+            # Always ensure core `ara` extension (`/perf`, `/plugins`, `/trust`) is present.
+            existing_builtins = list(self.plugins._builtins)
+            if not any(b.name == "ara" for b in existing_builtins):
+                self.plugins.set_builtins([self._core_extension, *existing_builtins])
+        elif not self._allow_extensions:
+            # Hard read-only specs (e.g. `review.yaml`) stay strictly isolated from
+            # workspace/user/package plugins and MCP servers (even if `mcp_servers=[]`).
+            self.plugins = PluginRegistry(
+                workspace_dir=self.workspace_dir,
+                builtins=[self._core_extension],
+                load_entry_points=False,
+                allow_project_code=False,
             )
+        else:
+            builtins = self._build_managed_builtins()
             self.plugins = PluginRegistry.for_workspace(
                 self.workspace_dir, builtins=builtins
             )
-        self.plugins.reload()
-        self._attach_plugins()
+        self.plugins.reload(base_tool_names=self._base_agent_tool_names)
+        self._bind_generation_hosts(self.plugins.current)
 
         self._model_override: Model | None = None
         self._model_label: str = "default"
@@ -679,7 +855,8 @@ class AraRuntime:
             return "needs_approval"
         if self._is_thread_running(thread_id):
             return "running"
-        return self._thread_status.get(thread_id, "idle")
+        stored = self._thread_status.get(thread_id, "idle")
+        return "idle" if stored in ("needs_answer", "needs_approval", "running") else stored
 
     def thread_statuses(self) -> dict[str, ThreadStatus]:
         ids = (
@@ -907,15 +1084,418 @@ class AraRuntime:
         return cached, model_ref
 
     def _spawn_bg_task(self, coro: Any) -> None:
-        task = asyncio.get_running_loop().create_task(coro)
+        task = asyncio.create_task(coro, context=contextvars.Context())
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
 
-    def _attach_plugins(self) -> None:
-        for plugin in self.plugins.plugins:
-            on_attach = getattr(plugin, "on_attach", None)
-            if callable(on_attach):
-                on_attach(self)
+    def workspace_for(self, thread_id: str | None) -> Path:
+        """Return the active thread's git worktree path when present, else project root."""
+        if thread_id is not None:
+            wt = self._thread_worktrees.get(thread_id)
+            if wt is not None and wt[0].is_dir():
+                return wt[0]
+        return self.workspace_dir
+
+    def _register_issued_surface(self, surface_id: str, extension_name: str, generation_id: int) -> None:
+        self._issued_surfaces[surface_id] = (extension_name, generation_id)
+
+    def _build_managed_builtins(self) -> list[Extension[Any]]:
+        builtins: list[Extension[Any]] = [self._core_extension]
+        if self._explicit_mcp_servers is not None:
+            resolved_mcp = list(self._explicit_mcp_servers)
+            untrusted = False
+        else:
+            resolved_mcp = load_mcp_server_configs(self.workspace_dir)
+            untrusted = has_untrusted_project_mcp(self.workspace_dir)
+        if resolved_mcp or untrusted:
+            builtins.append(AraMCPPlugin(resolved_mcp, untrusted_project_file=untrusted))
+        return builtins
+
+    def _build_core_extension(self) -> Extension[Any]:
+        """Built-in reserved `ara` extension owning `/perf`, `/plugins`, and `/trust`."""
+        ext: Extension[Any] = Extension(
+            name="ara",
+            description="Core Ara management commands (/plugins, /perf, /trust)",
+        )
+
+        @ext.command("/perf", "Show recent runtime performance")
+        async def _cmd_perf(host: Host[Any], arg: str) -> None:
+            await self._perf_command(host, arg)
+
+        async def _render_plugins_card(host: Host[Any]) -> None:
+            gen = self.plugins.current
+            rows: list[list[str]] = []
+            for summary in gen.summaries():
+                cmds = ", ".join(summary.commands) or "—"
+                rows.append([summary.name, summary.source or "builtin", cmds, summary.description or "—"])
+
+            components: list[Any] = []
+            if rows:
+                components.append(
+                    ui.Table(columns=["Extension", "Source", "Commands", "Description"], rows=rows)
+                )
+            else:
+                components.append(ui.Text(text="No core extensions loaded."))
+
+            if gen.prompts:
+                components.append(
+                    ui.KeyValue(
+                        items={"prompts": ", ".join(f"/{n}" for n in sorted(gen.prompts))}
+                    )
+                )
+
+            if gen.errors:
+                err_lines = "\n".join(f"• {e.source}: {e.error}" for e in gen.errors)
+                components.append(ui.Callout(text=f"Load errors:\n{err_lines}", level="error"))
+
+            if gen.untrusted_workspace and gen.untrusted_items:
+                preview = ", ".join(gen.untrusted_items[:8])
+                if len(gen.untrusted_items) > 8:
+                    preview += f" (+{len(gen.untrusted_items) - 8} more)"
+                components.append(
+                    ui.Callout(
+                        text=(
+                            f"Untrusted project items gated in {host.project_dir.name}: {preview}. "
+                            "Run /trust or ara trust to approve project plugins, MCP, TUI, and Web code."
+                        ),
+                        level="warning",
+                    )
+                )
+
+            buttons: list[Any] = [ui.Button(label="Reload", action_id="reload")]
+            if gen.untrusted_workspace and gen.untrusted_items:
+                buttons.append(ui.Button(label="Trust workspace", action_id="trust"))
+            for summary in gen.summaries():
+                if summary.name in ("ara", "mcp"):
+                    continue
+                buttons.append(
+                    ui.Button(
+                        label=f"Disable {summary.name}",
+                        action_id="disable",
+                        payload={"name": summary.name},
+                    )
+                )
+            components.append(ui.Row(children=buttons))
+
+            await host.surface("plugins", title="Core Extensions", components=components, replace=True)
+
+        @ext.command("/plugins", "Inspect and manage loaded extensions, prompts, and trust")
+        async def _cmd_plugins(host: Host[Any], arg: str) -> None:
+            parts = arg.strip().split()
+            if len(parts) >= 2 and parts[0].lower() in ("enable", "disable"):
+                target = parts[1]
+                enabling = parts[0].lower() == "enable"
+                if target == "ara":
+                    await host.notify("Cannot disable core extension 'ara'.", level="warning")
+                    return
+                _written, warn = set_plugin_enabled(
+                    target, enabling, project_dir=host.project_dir
+                )
+                if warn:
+                    await host.notify(warn, level="warning")
+                await self.request_reload()
+                await host.notify(
+                    f"{'Enabled' if enabling else 'Disabled'} extension {target!r}.", level="info"
+                )
+                await _render_plugins_card(host)
+                return
+            await _render_plugins_card(host)
+
+        @ext.command("/trust", "Approve project-local extensions, MCP, TUI, and Web code for this workspace")
+        async def _cmd_trust(host: Host[Any], _arg: str) -> None:
+            if not self._allow_extensions:
+                await host.notify("Read-only agent cannot load project extensions.", level="warning")
+                return
+            trust_workspace(host.project_dir)
+            await self.request_reload()
+            await host.notify(
+                f"Trusted workspace {host.project_dir} (plugins, MCP, TUI, Web).", level="info"
+            )
+            await _render_plugins_card(host)
+
+        @ext.action("reload")
+        async def _act_reload(host: Host[Any], _event: ActionEvent) -> None:
+            res = await self.request_reload()
+            if res.errors:
+                await host.notify(
+                    f"Reloaded with {len(res.errors)} error(s): {res.errors[0].error}",
+                    level="warning",
+                )
+            else:
+                await host.notify(f"Reloaded extensions ({len(res.loaded)} loaded).", level="info")
+            await _render_plugins_card(host)
+
+        @ext.action("trust")
+        async def _act_trust(host: Host[Any], _event: ActionEvent) -> None:
+            await _cmd_trust(host, "")
+
+        @ext.action("disable")
+        async def _act_disable(host: Host[Any], event: ActionEvent) -> None:
+            target = str(event.payload.get("name") or "").strip()
+            if not target or target == "ara":
+                return
+            _written, warn = set_plugin_enabled(target, False, project_dir=host.project_dir)
+            if warn:
+                await host.notify(warn, level="warning")
+            await self.request_reload()
+            await host.notify(f"Disabled extension {target!r}.", level="info")
+            await _render_plugins_card(host)
+
+        @ext.action("enable")
+        async def _act_enable(host: Host[Any], event: ActionEvent) -> None:
+            target = str(event.payload.get("name") or "").strip()
+            if not target:
+                return
+            _written, warn = set_plugin_enabled(target, True, project_dir=host.project_dir)
+            if warn:
+                await host.notify(warn, level="warning")
+            await self.request_reload()
+            await host.notify(f"Enabled extension {target!r}.", level="info")
+            await _render_plugins_card(host)
+
+        return ext
+
+    def _build_extension_help_capability(self) -> Any:
+        """Deferred `ara-extensions` capability (zero turn-0 schema cost) for agent self-extension."""
+        from pydantic_ai.capabilities import Capability
+
+        instructions = (
+            "Ara Extension Authoring Guide:\n"
+            "- Core plugins (UI-free Python): place `.py` files in `.ara/plugins/` (workspace, requires `ara trust`) "
+            "or `~/.ara/plugins/` (user). Export `ext = Extension(description=..., config=MyBaseModel)` "
+            "(or `create_extension()` or a single `AbstractCapability` subclass).\n"
+            "- Decorators on `ext`: `@ext.tool`, `@ext.tool_plain`, `@ext.instructions`, `@ext.hooks.on.<hook>`, "
+            "`ext.use(cap_or_factory)`, `@ext.command('/name', 'desc')` `(host, arg)`, "
+            "`@ext.action('id')` `(host, event)`, `@ext.status` `(host)` -> `list[StatusChip]`, "
+            "`@ext.lifespan` `(host)` async generator.\n"
+            "- Inside tools use `host = ext.host(ctx)`. Host provides `project_dir`, `workspace_dir`, "
+            "`thread_id`, `config`, `state`, `surface(local_id, title=..., components=[ui.Text(...), ui.Button(...)])`, "
+            "`patch_surface(...)`, `notify(...)`, `refresh_status()`, `ask_user(...)`, `send_prompt(...)`, `request_reload()`.\n"
+            "- Unified themes: `.ara/themes/<slug>.toml` (strict slug & hex colors; built-ins `ara`, `t3-slate`, `omarchy`, `paper` are reserved).\n"
+            "- TUI customizations: `.ara/tui/*.{py,tcss}` (`A2UI_COMPONENTS`, `THEMES`, `CSS`, `KEYBINDINGS`, `setup(app)`).\n"
+            "- Web customizations: `.ara/web/*.{css,js,mjs}` (`export function activate(api) { ... }` with `registerComponent`, `registerCommand`, `onEvent`, `runCommand`, `sendPrompt`, `toast`).\n"
+            "- Packages & validation via shell: `ara pkg check [path] --json`, `ara pkg list --json`, "
+            "`ara pkg install <spec> [-e]`, `ara pkg enable|disable <name> [--workspace]`, `ara trust`.\n"
+            "- After writing or editing an extension, run `ara pkg check --json` to verify syntax and tool collisions, "
+            "then call `reload_extensions()` to activate changes."
+        )
+
+        async def reload_extensions() -> dict[str, Any]:
+            """Hot-reload Ara core extensions, prompts, themes, and web/TUI assets."""
+            res = await self.request_reload()
+            return res.model_dump(mode="json")
+
+        return Capability(
+            id="ara-extensions",
+            description="Author, validate, and hot-reload Ara extensions, themes, and interface customizations.",
+            instructions=instructions,
+            tools=[reload_extensions],
+            defer_loading=True,
+        )
+
+    def _bind_generation_hosts(self, generation: PluginGeneration) -> None:
+        """Bind `_RuntimeHost` instances to newly admitted extensions (preserving reused ones)."""
+        for loaded in generation.extensions:
+            if loaded.host is None:
+                loaded.host = _RuntimeHost(self, loaded, generation.generation_id)
+            else:
+                # Update generation id on reused host so newly emitted surfaces match current generation.
+                loaded.host._generation_id = generation.generation_id
+
+    async def _start_generation(
+        self, generation: PluginGeneration
+    ) -> tuple[PluginGeneration, list[PluginLoadError]]:
+        """Start lifespans and resolve `ext.use(factory)` for not-yet-started extensions."""
+        self._bind_generation_hosts(generation)
+        start_errors: list[PluginLoadError] = []
+        surviving: list[LoadedExtension] = []
+
+        for loaded in generation.extensions:
+            if loaded.started:
+                surviving.append(loaded)
+                continue
+            try:
+                if loaded.extension._lifespan_factory is not None:
+                    handle = LifespanHandle(
+                        loaded.name,
+                        loaded.extension._lifespan_factory,
+                        loaded.host,
+                    )
+                    await handle.start()
+                    loaded.lifespan = handle
+                resolved_uses: list[Any] = []
+                for item in loaded.extension._uses:
+                    cap = item(loaded.host) if callable(item) else item
+                    if cap is not None:
+                        resolved_uses.append(cap)
+                loaded.resolved_uses = resolved_uses
+                loaded.started = True
+                surviving.append(loaded)
+            except BaseException as exc:
+                if isinstance(exc, KeyboardInterrupt):
+                    raise
+                if loaded.lifespan is not None:
+                    await loaded.lifespan.stop()
+                    loaded.lifespan = None
+                start_errors.append(
+                    PluginLoadError(
+                        source=loaded.source_label,
+                        error=f"Lifespan/startup failed: {type(exc).__name__}: {exc}",
+                    )
+                )
+
+        if not start_errors:
+            return generation, []
+        cleaned = PluginGeneration(
+            generation_id=generation.generation_id,
+            extensions=tuple(surviving),
+            prompts=dict(generation.prompts),
+            errors=(*generation.errors, *start_errors),
+            untrusted_workspace=generation.untrusted_workspace,
+            untrusted_items=generation.untrusted_items,
+        )
+        return cleaned, start_errors
+
+    async def _stop_generation_unshared(
+        self,
+        old_gen: PluginGeneration,
+        keep_extensions: set[int],
+    ) -> None:
+        """Stop lifespans on `old_gen` that are not reused by the new generation."""
+        for loaded in old_gen.extensions:
+            if id(loaded) in keep_extensions:
+                continue
+            if loaded.lifespan is not None:
+                try:
+                    await loaded.lifespan.stop()
+                except Exception:
+                    pass
+                loaded.lifespan = None
+            loaded.started = False
+
+    def _schedule_generation_retire(
+        self, old_gen: PluginGeneration, new_gen: PluginGeneration
+    ) -> None:
+        keep_ids = {id(ext) for ext in new_gen.extensions}
+        old_gen.mark_retired()
+        self._retired_generations[old_gen.generation_id] = old_gen
+
+        async def _retire() -> None:
+            try:
+                await old_gen.wait_drained()
+                await self._stop_generation_unshared(old_gen, keep_ids)
+            finally:
+                self._retired_generations.pop(old_gen.generation_id, None)
+
+        self._spawn_bg_task(_retire())
+
+    def _register_issued_surface(
+        self, surface_id: str, plugin_name: str, generation_id: int
+    ) -> None:
+        self._issued_surfaces[surface_id] = (plugin_name, generation_id)
+        if len(self._issued_surfaces) > 1024:
+            oldest = next(iter(self._issued_surfaces))
+            self._issued_surfaces.pop(oldest, None)
+
+    async def start(self) -> None:
+        """Start initial extension lifespans (idempotent; safe for server lifespan & TUI mount)."""
+        if self._started:
+            return
+        async with self._start_lock:
+            if self._started:
+                return
+            started_gen, start_errors = await self._start_generation(self.plugins.current)
+            if start_errors:
+                self.plugins.commit(started_gen)
+            self._started = True
+
+    async def request_reload(self) -> ReloadResult:
+        """Reload extensions, prompts, and MCP servers using refcounted generation snapshots.
+
+        Never holds `_reload_lock` across lifespan `start()`/`stop()` so lifespans
+        or hooks cannot deadlock on reload. Active turns/commands keep their leased
+        generation until they finish; new turns/commands immediately see the new generation.
+        """
+        async with self._reload_lock:
+            builtins_override = (
+                self._build_managed_builtins()
+                if (self._owns_registry and self._allow_extensions)
+                else None
+            )
+            candidate, _ = self.plugins.prepare(
+                base_tool_names=self._base_agent_tool_names,
+                builtins_override=builtins_override,
+            )
+
+        # Start only new/changed lifespans outside `_reload_lock`.
+        started_gen, _start_errors = await self._start_generation(candidate)
+
+        old_gen: PluginGeneration | None = None
+        async with self._reload_lock:
+            if self.plugins.current.generation_id > started_gen.generation_id:
+                # A newer reload already committed; clean up unshared lifespans on ours.
+                keep_ids = {id(ext) for ext in self.plugins.current.extensions}
+                active_gen = self.plugins.current
+                cleanup_loser = started_gen
+            else:
+                if builtins_override is not None:
+                    self.plugins.set_builtins(builtins_override)
+                old_gen = self.plugins.commit(started_gen)
+                self._started = True
+                active_gen = started_gen
+                cleanup_loser = None
+                # Prune surfaces issued by retired generations.
+                stale_ids = [
+                    sid
+                    for sid, (_pname, gid) in self._issued_surfaces.items()
+                    if gid != active_gen.generation_id
+                ]
+                for sid in stale_ids:
+                    self._issued_surfaces.pop(sid, None)
+
+        if cleanup_loser is not None:
+            await self._stop_generation_unshared(cleanup_loser, keep_ids)
+        elif old_gen is not None:
+            self._schedule_generation_retire(old_gen, active_gen)
+
+        result = ReloadResult(
+            loaded=[e.name for e in active_gen.extensions],
+            plugins=active_gen.summaries(),
+            prompts=sorted(active_gen.prompts.keys()),
+            errors=list(active_gen.errors),
+            untrusted_workspace=active_gen.untrusted_workspace,
+            untrusted_items=list(active_gen.untrusted_items),
+            applies_next_turn=bool(self._active_queues),
+        )
+
+        # Notify reload listeners (e.g. WebAssetIndex) before broadcasting to clients.
+        for cb in list(self._reload_listeners):
+            try:
+                res = cb(result)
+                if inspect.isawaitable(res):
+                    await res
+            except Exception:
+                pass
+
+        self.broadcast_event(
+            CustomEvent(
+                name=PLUGINS_RELOADED_EVENT_NAME,
+                value=result.model_dump(mode="json"),
+            )
+        )
+        self.broadcast_event(self.status_snapshot_event())
+        return result
+
+    def add_reload_listener(self, callback: Callable[[ReloadResult], Any]) -> None:
+        """Register a listener invoked whenever `request_reload()` swaps generations."""
+        if callback not in self._reload_listeners:
+            self._reload_listeners.append(callback)
+
+    def remove_reload_listener(self, callback: Callable[[ReloadResult], Any]) -> None:
+        try:
+            self._reload_listeners.remove(callback)
+        except ValueError:
+            pass
 
     def add_event_listener(self, callback: Callable[[BaseEvent], Any]) -> None:
         """Subscribe to background AG-UI events published outside an active turn."""
@@ -957,6 +1537,21 @@ class AraRuntime:
         """Thread IDs currently executing a turn inside this runtime."""
         return list(self._active_queues.keys())
 
+    def broadcast_event(self, event: BaseEvent) -> None:
+        """Broadcast a project-wide event to BOTH `_journal` (global) and all `_event_listeners`.
+
+        Unlike `publish_event()`, global broadcasts are never swallowed by an
+        active command sink or single turn queue.
+        """
+        self._record_journal_event("", event)
+        for cb in list(self._event_listeners):
+            try:
+                res = cb(event)
+                if inspect.isawaitable(res):
+                    self._spawn_bg_task(res)
+            except Exception:
+                pass
+
     def publish_event(self, event: BaseEvent, *, thread_id: str | None = None) -> None:
         """Emit an AG-UI event into the matching active turn queue or to background listeners."""
         active_q: asyncio.Queue[BaseEvent | None] | None = None
@@ -975,11 +1570,29 @@ class AraRuntime:
             except Exception:
                 pass
 
-    def trigger_wakeup(self, prompt: str, *, thread_id: str | None = None) -> None:
-        """Deliver a background wakeup prompt scoped to `thread_id` (or active thread)."""
+    async def _dispatch_extension_prompt(
+        self, prompt: str, *, thread_id: str | None = None
+    ) -> None:
+        """Single-owner prompt submission for extensions (commands, actions, and MCP push wakes)."""
+        target_tid = thread_id or self._thread_id
+        # If an interactive client (local or remote TUI) owns `target_tid`, let it submit once.
+        if self._wakeup_listeners and self.trigger_wakeup(prompt, thread_id=target_tid):
+            return
+        if self._is_thread_running(target_tid):
+            self.enqueue_prompt(target_tid, prompt, kind="followUp")
+        else:
+            self.start_thread_run(target_tid, prompt=prompt)
+
+    def trigger_wakeup(self, prompt: str, *, thread_id: str | None = None) -> bool:
+        """Deliver a background wakeup prompt scoped to `thread_id` (or active thread).
+
+        Returns True when at least one listener accepted the wakeup (listeners may
+        return `False` explicitly to indicate the thread did not match their filter).
+        """
         from ara.telemetry import _THREAD_ID_VAR
 
         target_thread = thread_id or _THREAD_ID_VAR.get() or self._thread_id
+        delivered = False
         for cb in list(self._wakeup_listeners):
             try:
                 params = inspect.signature(cb).parameters
@@ -987,10 +1600,14 @@ class AraRuntime:
                     p.kind == inspect.Parameter.VAR_POSITIONAL for p in params.values()
                 )
                 res = cb(prompt, target_thread) if accepts_two else cb(prompt)
+                if res is False:
+                    continue
+                delivered = True
                 if inspect.isawaitable(res):
                     self._spawn_bg_task(res)
             except Exception:
                 pass
+        return delivered
 
     @property
     def thread_id(self) -> str:
@@ -1083,12 +1700,6 @@ class AraRuntime:
         self._model_label = model_ref
         self._context_window = _resolve_context_window(resolved, model_ref)
         return self._model_label
-
-    def reload_plugins(self) -> ReloadResult:
-        """Hot-reload `.ara/plugins/*.py` and `.ara/prompts/*.md` in place."""
-        result = self.plugins.reload()
-        self._attach_plugins()
-        return result
 
     @property
     def session_store(self) -> SessionStore | None:
@@ -1741,25 +2352,17 @@ class AraRuntime:
         return "/" + parts[0].removeprefix("/").lower(), parts[1] if len(parts) > 1 else ""
 
     def commands(self) -> dict[str, SlashCommand]:
-        return {
-            **self.plugins.commands(),
-            "/perf": SlashCommand("/perf", "Show recent runtime performance", self._perf_command),
-        }
+        return self.plugins.commands()
 
     def list_commands(self) -> list[CommandSpec]:
-        sources = {spec.name: spec.source for spec in self.plugins.command_specs()}
-        sources["/perf"] = "core"
-        return [
-            CommandSpec(name=name, description=command.description, source=sources.get(name, ""))
-            for name, command in self.commands().items()
-        ]
+        return self.plugins.command_specs()
 
-    async def _perf_command(self, ctx: PluginContext, arg: str) -> None:
+    async def _perf_command(self, host: Host[Any], arg: str) -> None:
         from ara.perf_summary import PerfQuery, from_sample, summarize
 
         sub = arg.strip().lower()
         if sub not in ("", "slow"):
-            await ctx.notify("Usage: /perf [slow]")
+            await host.notify("Usage: /perf [slow]")
             return
 
         snapshot = self.perf.snapshot()
@@ -1791,10 +2394,17 @@ class AraRuntime:
                 "Set ARA_OTEL_PERF_LOCAL=true or [telemetry] perf_local=true and restart Ara "
                 "to collect subsequent turns."
             )
-        await ctx.notify("\n".join(lines))
+        await host.notify("\n".join(lines))
 
     def describe_plugins(self) -> list[PluginSummary]:
         return self.plugins.summaries()
+
+    def describe_plugin_errors(self) -> list[PluginLoadError]:
+        return list(self.plugins.errors)
+
+    def untrusted_workspace_items(self) -> tuple[bool, list[str]]:
+        gen = self.plugins.current
+        return gen.untrusted_workspace, list(gen.untrusted_items)
 
     def reset(self) -> None:
         self._thread_pending_interrupts.pop(self._thread_id, None)
@@ -1881,6 +2491,14 @@ class AraRuntime:
         prompt_payload = prompt.model_dump(mode="json", exclude_unset=True)
         turn = self._perf.turn_for_thread(thread_id) if thread_id is not None else None
         end_wait = turn.begin_human_wait() if turn is not None else None
+
+        def _emit_ask(ev: BaseEvent) -> None:
+            stream = _ACTIVE_STREAM_VAR.get()
+            if stream is not None and (stream[0] is None or thread_id == stream[0]):
+                stream[1].put_nowait(ev)
+                return
+            self.publish_event(ev, thread_id=thread_id)
+
         try:
             if thread_id is not None:
                 self._thread_pending_ask[thread_id] = prompt_payload
@@ -1891,7 +2509,7 @@ class AraRuntime:
             )
             if thread_id is not None:
                 self._record_journal_event(thread_id, ask_event)
-            self.publish_event(ask_event, thread_id=thread_id)
+            _emit_ask(ask_event)
             return await asyncio.wait_for(fut, timeout=self._ask_user_timeout)
         except TimeoutError:
             return AskUserResponse(cancelled=True)
@@ -1906,9 +2524,9 @@ class AraRuntime:
                 if self._thread_pending_ask.get(thread_id) is prompt_payload:
                     self._thread_pending_ask.pop(thread_id)
                 self._record_journal_event(thread_id, resolved)
-                if self._is_thread_running(thread_id):
-                    self._set_thread_status(thread_id, self.thread_status(thread_id))
-            self.publish_event(resolved, thread_id=thread_id)
+                # Always restore status (including `"idle"` for idle-thread command/action asks).
+                self._set_thread_status(thread_id, self.thread_status(thread_id))
+            _emit_ask(resolved)
 
     async def _approve_nested_call(
         self, request: PermissionRequest, thread_id: str | None
@@ -1929,50 +2547,130 @@ class AraRuntime:
             reason=answer.custom_answer if answer else None,
         )
 
+    async def _stream_handler_events(
+        self,
+        *,
+        generation: PluginGeneration,
+        thread_id: str | None,
+        runner: Callable[[], Any],
+    ) -> AsyncIterator[BaseEvent]:
+        """Run a command or A2UI action handler in a child task, streaming AG-UI events live."""
+        generation.acquire()
+        queue: asyncio.Queue[BaseEvent | None] = asyncio.Queue()
+        err_box: list[BaseException] = []
+
+        async def _worker() -> None:
+            t_tok = set_thread_id_context(thread_id) if thread_id is not None else None
+            s_tok = _ACTIVE_STREAM_VAR.set((thread_id, queue))
+            try:
+                with bind_active_hosts(generation.hosts_map()):
+                    outcome = runner()
+                    if inspect.isawaitable(outcome):
+                        await outcome
+            except BaseException as exc:
+                err_box.append(exc)
+            finally:
+                _ACTIVE_STREAM_VAR.reset(s_tok)
+                if t_tok is not None:
+                    reset_thread_id_context(t_tok)
+                queue.put_nowait(None)
+
+        task = asyncio.create_task(_worker(), name="ara-ext-handler")
+        try:
+            while (ev := await queue.get()) is not None:
+                yield ev
+            await task
+            if err_box:
+                exc = err_box[0]
+                if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                    raise exc
+                yield CustomEvent(
+                    name=NOTICE_EVENT_NAME,
+                    value={"text": f"Extension error: {type(exc).__name__}: {exc}", "level": "error"},
+                )
+            yield self.status_snapshot_event()
+        finally:
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except BaseException:
+                    pass
+            with anyio.CancelScope(shield=True):
+                generation.release()
+
     async def execute_command(
         self, raw: str, *, thread_id: str | None = None
     ) -> AsyncIterator[BaseEvent]:
-        """Execute a core plugin command or prompt template, yielding pure AG-UI events."""
+        """Execute a core extension command or prompt template, streaming AG-UI events live."""
+        await self.start()
         cmd_name, arg = self.resolve_command(raw)
-        cmds = self.commands()
+        gen = self.plugins.current
+        cmds = gen.commands()
         if cmd_name not in cmds:
             raise KeyError(cmd_name)
 
-        emitted: list[BaseEvent] = []
-        ctx = _RuntimePluginContext(self, emitted)
-        outcome = cmds[cmd_name].handler(ctx, arg)
-        if inspect.isawaitable(outcome):
-            await outcome
+        cmd = cmds[cmd_name]
+        owner = gen.get(cmd.extension_name) if cmd.extension_name else None
+        if owner is None or owner.host is None:
+            owner = gen.get("ara")
+        if owner is None or owner.host is None:
+            raise KeyError(cmd_name)
+        host = owner.host
+        target_tid = thread_id or self._thread_id
 
-        for ev in emitted:
+        async for ev in self._stream_handler_events(
+            generation=gen,
+            thread_id=target_tid,
+            runner=lambda: cmd.handler(host, arg),
+        ):
             yield ev
-        # Always sync latest status chips after a command completes.
-        yield self.status_snapshot_event()
 
-        for prompt_text in ctx.queued_prompts:
-            if thread_id is not None:
-                req = RunAgentInput(
-                    thread_id=thread_id,
-                    run_id=str(uuid4()),
-                    protocol_version="1.0",
-                    state={},
-                    messages=[
-                        UserMessage(
-                            id=f"user-{uuid4().hex[:10]}",
-                            role="user",
-                            content=prompt_text,
-                        )
-                    ],
-                    tools=[],
-                    context=[],
-                    forwarded_props={},
-                    resume=None,
-                )
-                async for ev in self.stream_run(run_input=req):
-                    yield ev
-            else:
-                async for ev in self.stream_run(prompt_text):
-                    yield ev
+    async def dispatch_action(
+        self,
+        surface_id: str,
+        action_id: str,
+        *,
+        label: str = "",
+        payload: dict[str, Any] | None = None,
+        thread_id: str | None = None,
+    ) -> AsyncIterator[BaseEvent]:
+        """Directly dispatch an A2UI action for a plugin-owned `plugin:local` surface (0 LLM tokens).
+
+        Raises:
+            ValueError: if `surface_id` is not namespaced (`plugin:local`).
+            LookupError: if `surface_id` was not issued by the current generation or the action is unregistered.
+        """
+        await self.start()
+        if ":" not in surface_id:
+            raise ValueError("Direct A2UI actions require a plugin-owned '<plugin>:<local>' surfaceId.")
+        plugin_name, local_id = surface_id.split(":", 1)
+        gen = self.plugins.current
+        issued = self._issued_surfaces.get(surface_id)
+        if issued is None or issued != (plugin_name, gen.generation_id):
+            raise LookupError(f"Surface {surface_id!r} is stale or not owned by an active extension.")
+        resolved = gen.resolve_action(plugin_name, action_id)
+        if resolved is None:
+            raise LookupError(f"Action {action_id!r} is not registered on extension {plugin_name!r}.")
+        loaded, handler = resolved
+        if loaded.host is None:
+            raise LookupError(f"Extension {plugin_name!r} has no active host.")
+        target_tid = thread_id or self._thread_id
+        event = ActionEvent(
+            surface_id=surface_id,
+            local_id=local_id,
+            action_id=action_id,
+            label=label,
+            payload=dict(payload or {}),
+            thread_id=target_tid,
+        )
+
+        async for ev in self._stream_handler_events(
+            generation=gen,
+            thread_id=target_tid,
+            runner=lambda: handler(loaded.host, event),
+        ):
+            yield ev
 
     def list_workspace_files(self, *, query: str | None = None, limit: int = 200) -> list[str]:
         """List workspace-relative file paths for `@file` autocomplete (strictly inside `workspace_dir`)."""
@@ -2010,8 +2708,10 @@ class AraRuntime:
         *,
         thread_id: str | None = None,
         permission_mode: PermissionMode | None = None,
+        generation: PluginGeneration | None = None,
     ) -> list[Any]:
         capabilities: list[Any] = []
+        effective_mode: PermissionMode = permission_mode or self._permission_mode
         if self._enable_permissions:
             if permission_mode is not None and permission_mode != self._permission_mode:
                 capabilities.append(Permissions(mode=permission_mode))
@@ -2063,7 +2763,11 @@ class AraRuntime:
             capabilities.append(self._a2ui_cap)
         if thread_id is not None:
             capabilities.append(self._build_steering_hook(thread_id))
-        capabilities.extend(self.plugins.capabilities())
+        if self._allow_extensions and effective_mode != "read-only":
+            active_gen = generation or self.plugins.current
+            capabilities.extend(active_gen.capabilities())
+            if self._enable_ask_user and self._extension_help_cap is not None:
+                capabilities.append(self._extension_help_cap)
         return capabilities
 
     async def stream_run(
@@ -2167,7 +2871,13 @@ class AraRuntime:
             if timing is not None:
                 contexts.enter_context(timing.activate())
 
+            active_gen: PluginGeneration | None = None
             try:
+                await self.start()
+                active_gen = self.plugins.current
+                active_gen.acquire()
+                contexts.enter_context(bind_active_hosts(active_gen.hosts_map()))
+
                 self._active_tokens[thread_id] = token
                 self._active_queues[thread_id] = queue
                 self._thread_active_runs[thread_id] = run_id
@@ -2276,6 +2986,7 @@ class AraRuntime:
                 capabilities = self.runtime_capabilities(
                     thread_id=thread_id,
                     permission_mode=run_permission_mode,
+                    generation=active_gen,
                 )
                 wt_entry = self._thread_worktrees.get(thread_id)
                 run_workspace_dir = (
@@ -2436,6 +3147,9 @@ class AraRuntime:
                 self._record_journal_event(thread_id, err_ev, run_id=run_id)
                 queue.put_nowait(err_ev)
             finally:
+                if active_gen is not None:
+                    with anyio.CancelScope(shield=True):
+                        active_gen.release()
                 outcome: Outcome = (
                     "error" if error else "cancelled" if cancelled
                     else "interrupt" if interrupted else "ok"
@@ -2486,15 +3200,29 @@ class AraRuntime:
         self._client_perf_runs.clear()
         self._thread_pending_interrupts.clear()
         self._thread_interrupt_ended_at.clear()
-        for plugin in self.plugins.plugins:
-            close_fn = getattr(plugin, "aclose", None)
-            if callable(close_fn):
-                try:
-                    res = close_fn()
-                    if inspect.isawaitable(res):
-                        await res
-                except Exception:
-                    pass
+        # Stop all current and retired extension lifespans cleanly.
+        all_gens = [self.plugins.current, *list(self._retired_generations.values())]
+        seen_ext_ids: set[int] = set()
+        for gen in all_gens:
+            for loaded in gen.extensions:
+                if id(loaded) in seen_ext_ids:
+                    continue
+                seen_ext_ids.add(id(loaded))
+                if loaded.lifespan is not None:
+                    try:
+                        await loaded.lifespan.stop()
+                    except Exception:
+                        pass
+                    loaded.lifespan = None
+                loaded.started = False
+        self._retired_generations.clear()
+        self._issued_surfaces.clear()
+        if self._bg_tasks:
+            for task in list(self._bg_tasks):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
+            self._bg_tasks.clear()
         # Cleanly close stateful subprocess-backed models (e.g. `claude:`, `google-ai:`)
         # before event-loop shutdown so async generators never tear down cross-task.
         candidates: list[Any] = [

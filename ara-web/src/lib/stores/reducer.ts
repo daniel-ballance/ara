@@ -678,7 +678,19 @@ export function applyAguiEvent(
         const text = String(val.text ?? '').trim();
         const lvl = String(val.level ?? 'info');
         const level = lvl === 'warning' || lvl === 'error' ? lvl : 'info';
-        if (text) addNotice(state, text, level, 'system', makeId);
+        const noticeId = typeof val.id === 'string' && val.id.trim() ? val.id.trim() : null;
+        if (text) {
+          if (noticeId && state.items.some((it) => it.kind === 'notice' && it.id === noticeId)) {
+            return;
+          }
+          state.items.push({
+            kind: 'notice',
+            id: noticeId ?? makeId('notice'),
+            text,
+            level,
+            category: 'system',
+          });
+        }
       }
       return;
     }

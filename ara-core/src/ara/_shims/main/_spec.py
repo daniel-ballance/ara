@@ -6,6 +6,7 @@ so `_shims/main/` modules never need circular back-imports into `ara.main`.
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 import logging
 import time
 from pathlib import Path
@@ -23,6 +24,7 @@ from ara.perf import measure_operation
 from ara.providers import is_ara_model, resolve_model
 
 AGENTS_DIR = Path(__file__).parents[2] / "agents"
+_SPEC_READ_ONLY_VAR: ContextVar[bool] = ContextVar("_ara_spec_read_only", default=False)
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +47,23 @@ def load_agent_spec(path: Path) -> AgentSpec:
                 raise UserError(f"Agent spec must parse to an object, got {type(data).__name__}")
             return AgentSpec.from_dict(data)
     return AgentSpec.from_file(path)
+
+
+def _spec_is_hard_read_only(spec: AgentSpec) -> bool:
+    """Return True when `spec` declares read-only `FileSystem` and omits `Shell`."""
+    has_ro_fs = False
+    for cap in spec.capabilities:
+        if cap.name == "Shell":
+            return False
+        if cap.name == "FileSystem":
+            args = cap.arguments if isinstance(cap.arguments, dict) else {}
+            if not args.get("read_only", False):
+                return False
+            tools = set(args.get("tools") or ())
+            if tools & {"write_file", "edit_file", "create_directory"}:
+                return False
+            has_ro_fs = True
+    return has_ro_fs
 
 
 def build_agent_from_spec(
@@ -93,9 +112,13 @@ def _build_agent_from_spec(
         else requested_model
     )
 
-    return Agent.from_spec(
-        spec,
-        custom_capability_types=custom,
-        model=resolved_model,
-        capabilities=[AraModelResolver()],
-    )
+    ro_tok = _SPEC_READ_ONLY_VAR.set(_spec_is_hard_read_only(spec))
+    try:
+        return Agent.from_spec(
+            spec,
+            custom_capability_types=custom,
+            model=resolved_model,
+            capabilities=[AraModelResolver()],
+        )
+    finally:
+        _SPEC_READ_ONLY_VAR.reset(ro_tok)

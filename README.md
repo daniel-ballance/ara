@@ -1,6 +1,6 @@
 # Ara
 
-Minimal, YAML-driven [Pydantic AI](https://ai.pydantic.dev/) agents with [Pydantic AI Harness](https://github.com/pydantic/pydantic-ai) capabilities, **Code Mode** (eager + speculative execution), a standalone Pi-inspired **Textual AG-UI 1.0 TUI** (`ara-tui`), a UI-free **AG-UI 1.0 server** (`ara serve`), and cleanly separated subscription vs. API-key providers.
+Minimal, YAML-driven [Pydantic AI](https://ai.pydantic.dev/) agents with [Pydantic AI Harness](https://github.com/pydantic/pydantic-ai) capabilities, **Code Mode** (eager + speculative execution), a standalone Pi-inspired **Textual AG-UI 1.0 TUI** (`ara-tui`), a **Svelte 5 AG-UI 1.0 + A2UI Web UI** (`ara-web`), a UI-free **AG-UI 1.0 server & multi-project hub** (`ara serve`), a portable **Extension / `uv` Overlay Package / Unified Theme** system, and cleanly separated subscription vs. API-key providers.
 
 ## Requirements
 
@@ -103,6 +103,14 @@ make dev                                             # run ara serve + Vite HMR 
 uv run ara serve --host 127.0.0.1 --port 8000 --token "$ARA_SERVER_TOKEN"
 # Open http://127.0.0.1:8000/ in your browser (run `make help` for all Makefile targets)
 
+# Extensions, packages & workspace trust
+uv run ara pkg install <spec> [-e]                   # install a package into ~/.config/ara/overlay/
+uv run ara pkg list [--json]                         # list installed overlay packages & entry points
+uv run ara pkg check [path] [--json]                 # validate workspace/user extensions without starting a session
+uv run ara pkg enable|disable <name> [--workspace]   # toggle an extension in user or workspace config
+uv run ara pkg update|remove <name>                  # update or remove an overlay package
+uv run ara trust [path] [--revoke]                   # approve or revoke operator trust for workspace code
+
 # Sessions, logs, evals, agents, and providers
 uv run ara sessions [--all] [-q <query>]             # list or search saved sessions
 uv run ara sessions show <id>                        # inspect session metadata & transcript
@@ -111,12 +119,12 @@ uv run ara sessions delete <id>                      # delete a saved session
 uv run ara logs [-n 30] [--level ERROR] [--trace id] # merged correlated JSONL logs
 uv run ara perf [--since 24h] [--url ...] [--json]   # summarize turn latency, TTFT, loop lag & spawns
 uv run ara eval -a py -m chatgpt:gpt-6.2-sol --phoenix  # run coding evals & publish to Phoenix
-uv run ara list                                      # list YAML agent specs in ara-core/src/ara/agents/
+uv run ara list                                      # list built-in, user, package & trusted workspace agent specs
 uv run ara providers [--models]                      # show provider status & live catalogs
 uv run ara login <chatgpt|x|claude|google-ai>        # sign in to a subscription provider
 ```
 
-In-TUI slash commands include `/model`, `/resume`, `/fork`, `/sessions`, `/mcp`, `/trace`, `/logs`, `/perf`, `/mode`, `/theme`, `/tools`, `/thinking`, `/plugins`, `/reload`, `/copy`, `/clear`, and live `/` + `@file` autocomplete.
+In-TUI and Web slash commands include `/model`, `/resume`, `/fork`, `/sessions`, `/mcp`, `/trace`, `/logs`, `/perf`, `/mode`, `/theme`, `/tools`, `/thinking`, `/plugins`, `/trust`, `/reload`, `/copy`, `/clear`, and live `/` + `@file` autocomplete.
 
 ## Unified Logging, OpenTelemetry GenAI, Performance & Arize Phoenix
 
@@ -138,9 +146,19 @@ uv run ara run -a py -m chatgpt:gpt-6.2-sol "Summarize pyproject.toml"
 uv run ara eval -a py -m chatgpt:gpt-6.2-sol --phoenix
 ```
 
-## Extensions & Customizations
+## Extensions, Packages, Unified Themes & Customizations
 
-Ara separates **portable Core Plugins** (tools, capabilities, hooks, slash commands, prompt templates, live A2UI surfaces & status chips — usable across TUI, web, and headless `ara serve`) from **interface-only TUI Customizations** (custom Textual A2UI renderers and `.toml` themes). See [docs/extensions.md](docs/extensions.md) for full examples.
+Ara separates **portable Core Extensions** (`Extension`, `Host`, typed Pydantic `ui.*` A2UI components, zero-token direct actions, refcounted hot-reload, prompt templates, skills, and `uv` overlay packages via `ara pkg`) from **unified TOML themes** (`.ara/themes/*.toml` shared by both `ara-tui` and `ara-web`) and **interface-only customizations** (`.ara/tui/` Textual renderers/styles and `.ara/web/` Bearer-authenticated CSS & ESM modules). Project-local executable surfaces are protected by operator-owned workspace trust (`ara trust` / `/trust`). See [docs/extensions.md](docs/extensions.md) for the complete authoring guide.
+
+## Formal Verification & Testing
+
+Ara pairs TLA+ / TLC model checking for async concurrency protocols (`ProjectHub` worker lifecycle and `FastMCPToolBridge` tool handoff) with Hypothesis (Python) and `fast-check` (TypeScript) property suites. See [verification/README.md](verification/README.md) for details:
+
+```bash
+uv run pytest                                        # Python unit, integration & Hypothesis property suites
+(cd ara-web && npm run check && npm test)            # Svelte typecheck, unit & fast-check property suites
+./verification/run-tla.sh                            # TLA+ / TLC deadlock & safety invariant checks
+```
 
 ## Configuration
 
@@ -173,8 +191,11 @@ Managed via `pydantic-settings` with precedence `env > .env > ./.ara.toml > ~/.c
 | `ARA_OTEL_PERF_LOCAL` | `false` | Collect local runtime/TUI timing, loop-lag & RSS metrics into JSONL + `/debug/perf` without OTel |
 | `ARA_OTEL_LOOP_LAG_INTERVAL_MS` | `100` | Sampling interval (ms) for active-turn asyncio event-loop lag monitoring |
 | `ARA_OTEL_CLIENT_PERF` | `false` | Enable `POST /telemetry/client` browser beacons and `ara.web.turn` root spans in Phoenix |
+| `ARA_OTEL_EXPORT_METRICS` | `false` | Export OTLP `MeterProvider` histograms/counters (for Grafana LGTM / Prometheus / Logfire; leave `false` for Phoenix) |
 | `ARA_LOG_LEVEL` / `ARA_LOG_FILE` | `INFO` / `~/.config/ara/logs/<svc>.jsonl` | Unified JSONL logging level and optional path override |
-| `ARA_TRUST_PROJECT_MCP` | `false` | Auto-connect project `.mcp.json` servers without `/mcp trust` |
+| `ARA_NO_OVERLAY` | `false` | Disable Ara's user-level `uv` package overlay (`~/.config/ara/overlay/`) |
+| `ARA_TRUST_PROJECT` | `false` | Process-env override approving workspace code without `ara trust` *(blocked in workspace `.env` / `.ara.toml`)* |
+| `ARA_TRUST_PROJECT_MCP` | `false` | Legacy MCP-only approval for project `.mcp.json` *(never upgrades to Python/TUI/Web trust)* |
 | `ARA_CHATGPT_CODEX_HOME` / `CODEX_HOME` | `~/.codex` | Codex CLI credential directory fallback for `chatgpt:` |
 | `ARA_X_AUTH_URL` | `https://auth.x.ai` | OAuth issuer for `x:` |
 | `ARA_X_CLIENT_ID` | *(public xAI CLI ID)* | OAuth client ID for `x:` |
@@ -220,19 +241,27 @@ ara/
 │   └── src/ara/
 │       ├── settings.py             # pydantic-settings typed config (ARA_*)
 │       ├── telemetry.py            # Unified redacted JSONL logging & OTel GenAI tracing
+│       ├── perf.py                 # Local runtime timing, active-turn loop-lag & RSS sampling
+│       ├── perf_summary.py         # Bounded rotated-log & live `/debug/perf` summaries
+│       ├── client_perf.py          # Browser performance beacon schemas (`POST /telemetry/client`)
+│       ├── trust.py                # Operator-owned workspace trust (`trusted_workspaces.json`)
+│       ├── plugin_config.py        # Layered `[plugins.<name>]` TOML config loader
+│       ├── packages.py             # User-level `uv` overlay (`ara pkg`) & resource/agent discovery
+│       ├── themes.py               # Strictly validated flat TOML themes shared by TUI & Web
 │       ├── main.py                 # YAML-driven Agent loader
-│       ├── cli.py                  # Typer + Rich CLI (`ara`, `run`, `serve`, `sessions`, `logs`, `eval`, `list`, `providers`, `login`)
+│       ├── cli.py                  # Typer + Rich CLI (`ara`, `run`, `serve`, `pkg`, `trust`, `sessions`, `logs`, `perf`, `eval`, `list`, `providers`, `login`)
 │       ├── core/                   # UI-framework-free AG-UI 1.0 runtime
-│       │   ├── session.py          # AraRuntime, AraAGUIAdapter, AraAGUIEventStream
+│       │   ├── session.py          # AraRuntime, AraAGUIAdapter, refcounted reload & core `ara` extension
 │       │   ├── sessions.py         # Atomic JSONL session persistence (`-c`, `--resume`, `/fork`)
 │       │   ├── headless.py         # UI-free streaming runner for `ara run`
-│       │   ├── mcp_plugin.py       # Portable Core Plugin for `.mcp.json` / MCP 2.0 servers
+│       │   ├── mcp_plugin.py       # Portable Core Extension for `.mcp.json` / MCP 2.0 servers
 │       │   ├── evals.py            # Coding-agent eval harness & Phoenix dataset/annotation publisher
-│       │   ├── server.py           # Starlette AG-UI 1.0 HTTP SSE server (`ara serve`, `/events`, `/ask-user`)
+│       │   ├── server.py           # Starlette AG-UI 1.0 HTTP SSE server (`/ag-ui`, `/a2ui/action`, `/customizations`, `/ext/*`, `/debug/perf`, `/events`, `/ask-user`)
+│       │   ├── assets.py           # Content-addressed, trust-gated Web CSS/ESM & theme asset index
 │       │   ├── projects.py         # Multi-project registry & built-in Scratch workspace
 │       │   ├── hub.py              # Multi-project hub reverse-proxying isolated child workers
-│       │   ├── a2ui.py             # A2UI custom events & StatusChip capability
-│       │   └── plugins.py          # Portable Core Plugins & prompt templates
+│       │   ├── a2ui.py             # Typed Pydantic `ui.*` A2UI components, `ActionEvent` & `StatusChip`
+│       │   └── plugins.py          # Declarative `Extension` / `Host` contract, prompt templates & refcounted reload
 │       ├── _shims/                 # Quarantined upstream compatibility shims (`make shims`)
 │       │   ├── main/               # Harness YAML-spec adapters (1 module per gap)
 │       │   └── mcp/                # MCP 2.0 client/host shims (events, elicitation, skills, resources/prompts)
@@ -257,14 +286,17 @@ ara/
 │       ├── app.py                  # AraTuiApp, pickers, `/`/`@` autocomplete & launch_tui()
 │       ├── state.py                # AG-UI event reducer & A2UI surface store
 │       ├── transport.py            # InProcessAGUITransport & HttpAGUITransport
-│       ├── customizations.py       # Interface-only A2UI widget renderers & themes
+│       ├── customizations.py       # Interface-only A2UI widget renderers, CSS, keybindings & unified themes
 │       └── widgets/                # Transcript blocks (+ inline diffs), A2UI surfaces, composer, footer, interrupts
 ├── ara-web/                        # Svelte 5 + Vite + TypeScript AG-UI 1.0 + A2UI web client
 │   ├── package.json
-│   └── src/
-└── ara-mcp/                        # Standalone FastMCP 4 (MCP 2.0) servers (zero ara-core deps)
-    ├── pyproject.toml
-    ├── tests/
-    └── src/ara/mcp/
-        └── workbench.py            # Pure FastMCP 4 reference server (`ara-mcp-workbench`)
+│   └── src/                        # Stores, components, A2UI surfaces & trust-gated Web customizations (`customizations.svelte.ts`)
+├── ara-mcp/                        # Standalone FastMCP 4 (MCP 2.0) servers (zero ara-core deps)
+│   ├── pyproject.toml
+│   ├── tests/
+│   └── src/ara/mcp/
+│       └── workbench.py            # Pure FastMCP 4 reference server (`ara-mcp-workbench`)
+├── benchmarks/                     # Offline cold-start, YAML, persistence, SSE, web & gzip regression suite
+├── verification/                   # TLA+ / TLC models (`hub_workers`, `mcp_bridge`) & deterministic runner
+└── docs/                           # Extension authoring (`extensions.md`) & performance (`performance.md`) guides
 ```

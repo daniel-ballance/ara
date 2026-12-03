@@ -57,7 +57,9 @@ class A2UISurfaceBlock(Vertical):
         super().__init__(id=widget_id)
         self._item = item
         self._custom_renderers: dict[str, Callable[[dict[str, Any]], Widget]] = {
-            k.lower(): v for k, v in (custom_renderers or {}).items()
+            k.lower(): v
+            for k, v in (custom_renderers or {}).items()
+            if k.lower() not in ("button", "action")
         }
         self._action_meta: dict[str, tuple[str, str, dict[str, Any]]] = {}
 
@@ -73,12 +75,27 @@ class A2UISurfaceBlock(Vertical):
         if item is not None:
             self._item = item
         if custom_renderers is not None:
-            self._custom_renderers = {k.lower(): v for k, v in custom_renderers.items()}
+            self._custom_renderers = {
+                k.lower(): v
+                for k, v in custom_renderers.items()
+                if k.lower() not in ("button", "action")
+            }
+        had_focus = False
+        try:
+            focused = self.app.focused
+            if focused is not None and (focused is self or self in focused.ancestors):
+                had_focus = True
+        except Exception:
+            had_focus = False
         await self.remove_children()
         self._action_meta.clear()
         children = list(self._build_children())
         if children:
             await self.mount(*children)
+        if had_focus:
+            btns = list(self.query(Button))
+            if btns:
+                btns[0].focus()
 
     def _build_children(self) -> list[Widget]:
         widgets: list[Widget] = []
@@ -105,11 +122,17 @@ class A2UISurfaceBlock(Vertical):
     def _render_component(self, comp: dict[str, Any], *, path: str) -> Widget:
         kind = str(comp.get("type") or comp.get("component") or "").lower()
 
-        if kind in self._custom_renderers:
-            rendered = self._custom_renderers[kind](comp)
-            if isinstance(rendered, Widget):
-                return rendered
-            return Static(str(rendered), classes="a2ui-custom")
+        if kind in self._custom_renderers and kind not in ("button", "action"):
+            try:
+                rendered = self._custom_renderers[kind](comp)
+                if isinstance(rendered, Widget):
+                    return rendered
+                return Static(str(rendered), classes="a2ui-custom")
+            except Exception as exc:
+                return Static(
+                    Text(f"[custom renderer {kind!r} failed: {type(exc).__name__}: {exc}]", style="dim"),
+                    classes="a2ui-fallback a2ui-custom-error",
+                )
 
         if kind in ("heading", "title"):
             text = str(comp.get("text") or comp.get("label") or "")
@@ -196,7 +219,9 @@ class A2UISurfaceBlock(Vertical):
 
         if kind in ("button", "action"):
             label = str(comp.get("label") or comp.get("text") or "Run")
-            action_id = str(comp.get("actionId") or comp.get("action") or f"action-{path}")
+            action_id = str(
+                comp.get("actionId") or comp.get("action_id") or comp.get("action") or f"action-{path}"
+            )
             payload = comp.get("payload") if isinstance(comp.get("payload"), dict) else {}
             btn_id = f"a2ui-btn-{self._item.id}-{path}".replace(":", "-")
             self._action_meta[btn_id] = (action_id, label, payload)
@@ -205,6 +230,7 @@ class A2UISurfaceBlock(Vertical):
         if kind == "choice":
             prompt = comp.get("prompt") or comp.get("label")
             options = comp.get("options") or []
+            choice_action_id = comp.get("actionId") or comp.get("action_id")
             children: list[Widget] = []
             if prompt:
                 children.append(Static(Text(str(prompt), style="bold"), classes="a2ui-choice-prompt"))
@@ -212,11 +238,13 @@ class A2UISurfaceBlock(Vertical):
             for i, opt in enumerate(options):
                 if isinstance(opt, dict):
                     label = str(opt.get("label") or opt.get("value") or f"Option {i + 1}")
-                    action_id = str(opt.get("value") or opt.get("actionId") or label)
+                    action_id = str(
+                        choice_action_id or opt.get("actionId") or opt.get("action_id") or opt.get("value") or label
+                    )
                     payload = dict(opt)
                 else:
                     label = str(opt)
-                    action_id = label
+                    action_id = str(choice_action_id or label)
                     payload = {"value": label}
                 btn_id = f"a2ui-choice-{self._item.id}-{path}-{i}".replace(":", "-")
                 self._action_meta[btn_id] = (action_id, label, payload)

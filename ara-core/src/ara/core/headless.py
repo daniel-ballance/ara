@@ -215,8 +215,8 @@ async def run_headless(
     stderr: TextIO | None = None,
 ) -> int:
     """Load an Ara agent into `AraRuntime`, optionally resume, and stream one headless run."""
-    from ara._shims.main._spec import AGENTS_DIR
     from ara.main import load_agent
+    from ara.packages import resolve_agent_spec
     from ara.settings import get_settings, load_dotenv_into_environ
 
     load_dotenv_into_environ()
@@ -230,9 +230,8 @@ async def run_headless(
             f"Invalid permission mode {raw_mode!r}; expected full, auto, or read-only."
         )
 
-    spec_path = AGENTS_DIR / f"{resolved_agent}.yaml"
-    if not spec_path.is_file():
-        raise FileNotFoundError(f"Agent spec not found: {spec_path}")
+    ws_root = (workspace_dir or Path.cwd()).resolve()
+    spec_path = resolve_agent_spec(resolved_agent, workspace_dir=ws_root)
 
     configure_telemetry(service_name="ara-cli", settings=settings.telemetry)
     runtime: AraRuntime | None = None
@@ -242,7 +241,7 @@ async def run_headless(
         runtime = AraRuntime(
             agent,
             model=selected_model,
-            workspace_dir=(workspace_dir or Path.cwd()).resolve(),
+            workspace_dir=ws_root,
             permission_mode=cast(PermissionMode, raw_mode),
             session_store=session_store,
             enable_persistence=True,

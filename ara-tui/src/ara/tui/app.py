@@ -15,12 +15,14 @@ import logging
 import os
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
-from pydantic_ai_harness.permissions import PermissionMode
+if TYPE_CHECKING:
+    from pydantic_ai_harness.permissions import PermissionMode
 from textual import on
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -360,6 +362,7 @@ class AraTuiApp(App[None]):
         self._active_run_task: asyncio.Task[None] | None = None
         self._model_discovery_task: asyncio.Task[None] | None = None
         self._bg_events_task: asyncio.Task[None] | None = None
+        self._ext_stream_tasks: set[asyncio.Task[None]] = set()
         self._active_interrupt_card: Widget | None = None
         self._welcome: WelcomeBlock | None = None
         self._last_ctrl_c_at: float = 0.0
@@ -395,12 +398,16 @@ class AraTuiApp(App[None]):
         )
 
     async def on_mount(self) -> None:
+        self.customizations.apply_to_app(self)
         if self._theme_name in self.available_themes:
             self.theme = self._theme_name
         transcript = self.query_one("#transcript", VerticalScroll)
         transcript.anchor()
         self.watch(transcript, "scroll_y", self._on_transcript_scroll_y)
         self._sync_composer_mode()
+        start_fn = getattr(self.transport, "start", None)
+        if callable(start_fn):
+            await start_fn()
         if isinstance(self.transport, HttpAGUITransport):
             await self.transport.sync_metadata()
             if self._welcome is not None:
@@ -436,6 +443,13 @@ class AraTuiApp(App[None]):
 
     async def on_unmount(self) -> None:
         self._unmounting = True
+        self.customizations.unapply_from_app(self)
+        for task in list(self._ext_stream_tasks):
+            if not task.done():
+                task.cancel()
+        if self._ext_stream_tasks:
+            await asyncio.gather(*list(self._ext_stream_tasks), return_exceptions=True)
+            self._ext_stream_tasks.clear()
         if self._bg_events_task is not None and not self._bg_events_task.done():
             self._bg_events_task.cancel()
             try:
@@ -482,9 +496,9 @@ class AraTuiApp(App[None]):
                             continue
                         prompt = str(event.value.get("prompt") or "").strip()
                         if prompt:
-                            await self._on_background_wakeup(prompt)
+                            self._on_background_wakeup(prompt)
                         continue
-                    await self._on_background_event(event)
+                    self._on_background_event(event)
                 # Clean stream return without events means server doesn't support `/events` (404/405/501).
                 if not got_event:
                     return
@@ -517,14 +531,31 @@ class AraTuiApp(App[None]):
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2.0, 5.0)
 
-    async def _on_background_event(self, event: Any) -> None:
-        actions = self.state.apply(event)
-        if actions:
-            await self._dismiss_welcome()
-            await self._apply_actions(actions)
+    def _on_background_event(self, event: Any) -> None:
+        async def _deliver() -> None:
+            if getattr(event, "name", None) == "ara.plugins.reloaded":
+                if isinstance(self.transport, HttpAGUITransport):
+                    try:
+                        await self.transport.sync_metadata()
+                    except Exception:
+                        pass
+                self.customizations.reload()
+                self.customizations.apply_to_app(self)
+                self._sync_status_chips_from_transport()
+                return
+            actions = self.state.apply(event)
+            if actions:
+                await self._dismiss_welcome()
+                await self._apply_actions(actions)
 
-    async def _on_background_wakeup(self, prompt: str) -> None:
-        await self._submit_user_input(prompt)
+        if self._unmounting:
+            return
+        self.call_later(_deliver)
+
+    def _on_background_wakeup(self, prompt: str) -> None:
+        if self._unmounting:
+            return
+        self.call_later(self._submit_user_input, prompt)
 
     def core_commands(self) -> list[Any]:
         fn = getattr(self.transport, "list_commands", None)
@@ -1369,8 +1400,49 @@ class AraTuiApp(App[None]):
             self.query_one(Composer).editor.focus()
         await self._drain_queue_if_ready()
 
+    def _spawn_extension_stream(self, stream_factory: Callable[[], Any], *, label: str) -> None:
+        """Consume a command or A2UI action AG-UI stream in a background task.
+
+        Never awaited directly inside Textual `@on(...)` handlers so `AskUserSubmitted`
+        messages can be pumped concurrently without deadlocking.
+        """
+        async def _runner() -> None:
+            try:
+                await self._dismiss_welcome()
+                async for ev in stream_factory():
+                    await self._apply_actions(self.state.apply(ev))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await self._apply_actions(
+                    self.state.add_notice(f"{label} failed: {exc}", level="error")
+                )
+
+        def _start() -> None:
+            if self._unmounting:
+                return
+            task = asyncio.create_task(_runner(), name=f"ara-tui-ext-{label}")
+            self._ext_stream_tasks.add(task)
+            task.add_done_callback(self._ext_stream_tasks.discard)
+
+        self.call_later(_start)
+
     @on(A2UIActionTriggered)
     async def _handle_a2ui_action(self, message: A2UIActionTriggered) -> None:
+        # Plugin-owned namespaced surfaces (`<plugin>:<local>`) dispatch directly (0 LLM tokens).
+        dispatch_fn = getattr(self.transport, "dispatch_action", None)
+        if ":" in message.surface_id and callable(dispatch_fn):
+            self._spawn_extension_stream(
+                lambda: dispatch_fn(
+                    message.surface_id,
+                    message.action_id,
+                    label=message.label,
+                    payload=message.payload,
+                ),
+                label=f"Action {message.action_id}",
+            )
+            return
+
         payload_suffix = (
             f" payload={json.dumps(message.payload, ensure_ascii=False)}"
             if message.payload
@@ -1504,47 +1576,6 @@ class AraTuiApp(App[None]):
             await self._apply_actions(self.state.add_notice(f"Switched theme to {arg}"))
             return
 
-        if cmd == "/plugins":
-            await self._dismiss_welcome()
-            lines: list[str] = []
-            desc_fn = getattr(self.transport, "describe_plugins", None)
-            plugins = list(desc_fn()) if callable(desc_fn) else []
-            for p in plugins:
-                bits: list[str] = []
-                if p.commands:
-                    bits.append(" ".join(p.commands))
-                if p.capability_count:
-                    bits.append(f"{p.capability_count} cap")
-                if p.has_status_chips:
-                    bits.append("status")
-                meta = f"  ({', '.join(bits)})" if bits else ""
-                desc = f" — {p.description}" if p.description else ""
-                lines.append(f"[core] {p.name}{meta}{desc}")
-
-            prompt_specs = [c for c in self.core_commands() if c.source == "prompt"]
-            if prompt_specs:
-                lines.append(
-                    "[prompts] " + ", ".join(c.name for c in prompt_specs)
-                )
-
-            if self.customizations.a2ui_components or self.customizations.themes:
-                bits = []
-                if self.customizations.a2ui_components:
-                    bits.append("a2ui:" + ",".join(sorted(self.customizations.a2ui_components)))
-                if self.customizations.themes:
-                    bits.append("themes:" + ",".join(sorted(self.customizations.themes)))
-                lines.append(f"[tui customizations] {', '.join(bits)}")
-
-            if not lines:
-                await self._apply_actions(
-                    self.state.add_notice(
-                        "No core plugins (.ara/plugins/) or TUI customizations (.ara/tui/) loaded"
-                    )
-                )
-                return
-            await self._apply_actions(self.state.add_notice("Loaded:\n  " + "\n  ".join(lines)))
-            return
-
         if cmd == "/reload":
             await self._dismiss_welcome()
             self._cached_files = None
@@ -1569,13 +1600,17 @@ class AraTuiApp(App[None]):
                         self.state.add_notice(f"Plugin reload failed: {exc}", level="error")
                     )
 
+            # Always reload & cleanly replace local TUI customizations even if core reported errors.
             custom_res = self.customizations.reload()
-            for theme in self.customizations.themes.values():
-                self.register_theme(theme)
+            self.customizations.apply_to_app(self)
             if custom_res.components:
                 parts_msg.append(f"tui a2ui: {', '.join(custom_res.components)}")
             if custom_res.themes:
                 parts_msg.append(f"tui themes: {', '.join(custom_res.themes)}")
+            if custom_res.styles:
+                parts_msg.append(f"tui css: {len(custom_res.styles)}")
+            if custom_res.keybindings:
+                parts_msg.append(f"tui keys: {custom_res.keybindings}")
             for err in custom_res.errors:
                 await self._apply_actions(
                     self.state.add_notice(
@@ -1786,7 +1821,7 @@ class AraTuiApp(App[None]):
                     self.state.add_notice("Expected /mode full | auto | read-only", level="error")
                 )
                 return
-            mode = cast(PermissionMode, arg)
+            mode = cast("PermissionMode", arg)
             try:
                 if isinstance(self.transport, HttpAGUITransport):
                     mode = await self.transport.switch_permission_mode(mode)
@@ -1810,17 +1845,28 @@ class AraTuiApp(App[None]):
             await self._apply_actions(self.state.add_notice(f"Permission mode set to {mode}"))
             return
 
-        # Delegate unknown slash commands to `ara-core` plugins & prompt templates.
+        # Delegate unknown slash commands (including core `/plugins`, `/perf`, `/trust`) to `ara-core`.
         core_cmd_names = {c.name.lower() for c in self.core_commands()}
         exec_fn = getattr(self.transport, "execute_command", None)
         if cmd in core_cmd_names and callable(exec_fn):
-            await self._dismiss_welcome()
-            try:
-                async for ev in exec_fn(raw):
-                    await self._apply_actions(self.state.apply(ev))
-            except Exception as exc:
+            self._spawn_extension_stream(lambda: exec_fn(raw), label=f"Command {cmd}")
+            if cmd == "/plugins" and (
+                self.customizations.a2ui_components
+                or self.customizations.themes
+                or self.customizations.css_blocks
+                or self.customizations.keybindings
+            ):
+                bits: list[str] = []
+                if self.customizations.a2ui_components:
+                    bits.append("a2ui:" + ",".join(sorted(self.customizations.a2ui_components)))
+                if self.customizations.themes:
+                    bits.append("themes:" + ",".join(sorted(self.customizations.themes)))
+                if self.customizations.css_blocks:
+                    bits.append(f"css:{len(self.customizations.css_blocks)}")
+                if self.customizations.keybindings:
+                    bits.append(f"keys:{len(self.customizations.keybindings)}")
                 await self._apply_actions(
-                    self.state.add_notice(f"Command {cmd} failed: {exc}", level="error")
+                    self.state.add_notice(f"[tui customizations] {', '.join(bits)}")
                 )
             return
 
@@ -2182,7 +2228,7 @@ def launch_tui(
         raise ValueError(
             f"Invalid permission mode {raw_mode!r}; expected full, auto, or read-only."
         )
-    resolved_mode = cast(PermissionMode, raw_mode)
+    resolved_mode = cast("PermissionMode", raw_mode)
 
     workspace_dir = Path.cwd().resolve()
     configure_telemetry(
@@ -2193,12 +2239,10 @@ def launch_tui(
         if resolved_url:
             transport: AGUITransport = HttpAGUITransport(resolved_url, token=resolved_token)
         else:
-            from ara._shims.main._spec import AGENTS_DIR
             from ara.main import load_agent
+            from ara.packages import resolve_agent_spec
 
-            spec_path = AGENTS_DIR / f"{resolved_agent}.yaml"
-            if not spec_path.is_file():
-                raise FileNotFoundError(f"Agent spec not found: {spec_path}")
+            spec_path = resolve_agent_spec(resolved_agent, workspace_dir=workspace_dir)
             selected_model = model_override or settings.model
             agent = load_agent(spec_path, model=selected_model)
             transport = InProcessAGUITransport(

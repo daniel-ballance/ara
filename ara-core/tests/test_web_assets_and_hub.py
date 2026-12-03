@@ -1,0 +1,100 @@
+"""Tests for Slice 4 backend: `WebAssetIndex`, `/customizations`, `/ext/{id}`, Bearer auth & trust gating."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+import httpx2
+import pytest
+from pydantic_ai import Agent, ModelResponse, TextPart
+from pydantic_ai.models.function import FunctionModel
+
+from ara.core.server import create_agui_app
+from ara.core.session import AraRuntime
+from ara.trust import trust_workspace
+
+
+def test_customizations_and_assets_require_auth_and_respect_workspace_trust(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    proj = tmp_path / "proj"
+    web_dir = proj / ".ara" / "web"
+    themes_dir = proj / ".ara" / "themes"
+    web_dir.mkdir(parents=True)
+    themes_dir.mkdir(parents=True)
+
+    monkeypatch.setenv("ARA_CONFIG_DIR", str(cfg_dir))
+    monkeypatch.setenv("ARA_NO_OVERLAY", "1")
+    monkeypatch.delenv("ARA_TRUST_PROJECT", raising=False)
+
+    (themes_dir / "nord.toml").write_text(
+        'name = "nord"\nlabel = "Nord"\ndark = true\nbackground = "#2e3440"\naccent = "#88c0d0"\n',
+        encoding="utf-8",
+    )
+    (web_dir / "custom.css").write_text(".custom-rule { color: green; }\n", encoding="utf-8")
+    (web_dir / "widget.js").write_text("export function activate(api) { api.toast('hi'); }\n", encoding="utf-8")
+
+    rt = AraRuntime(
+        Agent(FunctionModel(lambda _m, _i: ModelResponse(parts=[TextPart("ok")])), name="ara"),
+        workspace_dir=proj,
+        enable_workspace=False,
+        enable_permissions=False,
+        enable_ask_user=False,
+    )
+    app = create_agui_app(rt, auth_token="secret-tok", serve_web=False)
+    headers = {"Authorization": "Bearer secret-tok"}
+
+    async def _run() -> None:
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app),
+            base_url="http://ara.local",
+        ) as client:
+            # 1. Without Bearer token -> 401!
+            r_unauth = await client.get("/customizations")
+            assert r_unauth.status_code == 401
+
+            # 2. Untrusted workspace -> pure TOML theme loads, `.ara/web/` JS/CSS are gated!
+            r1 = await client.get("/customizations", headers=headers)
+            assert r1.status_code == 200
+            assert r1.headers.get("cache-control") == "no-store"
+            m1 = r1.json()
+            assert [t["id"] for t in m1["themes"]] == ["nord"]
+            assert m1["styles"] == []
+            assert m1["scripts"] == []
+            assert any("web" in item for item in m1["untrusted"])
+
+            # 3. Trust workspace + POST /reload -> WebAssetIndex refreshes & serves opaque content-hashed assets!
+            trust_workspace(proj)
+            r_reload = await client.post("/reload", headers=headers)
+            assert r_reload.status_code == 200
+
+            r2 = await client.get("/customizations", headers=headers)
+            assert r2.status_code == 200
+            m2 = r2.json()
+            assert m2["revision"] != m1["revision"]
+            assert len(m2["styles"]) == 1 and m2["styles"][0]["name"] == "custom"
+            assert len(m2["scripts"]) == 1 and m2["scripts"][0]["name"] == "widget"
+
+            # 4. Asset endpoints enforce Bearer auth and return `nosniff` + `no-store`.
+            css_url = m2["styles"][0]["url"]
+            js_url = m2["scripts"][0]["url"]
+            assert (await client.get(css_url)).status_code == 401
+            r_css = await client.get(css_url, headers=headers)
+            assert r_css.status_code == 200
+            assert "custom-rule" in r_css.text
+            assert r_css.headers.get("x-content-type-options") == "nosniff"
+            assert r_css.headers.get("cache-control") == "no-store"
+
+            r_js = await client.get(js_url, headers=headers)
+            assert r_js.status_code == 200
+            assert "activate" in r_js.text
+
+            # Unknown asset ID -> 404
+            assert (await client.get("/ext/s-doesnotexist", headers=headers)).status_code == 404
+
+        await rt.aclose()
+
+    asyncio.run(_run())

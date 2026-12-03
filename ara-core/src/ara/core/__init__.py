@@ -1,25 +1,34 @@
-"""`ara-core` runtime: Pydantic AI agent harness, UI-free plugins, A2UI emitters, and AG-UI 1.0 server.
+"""`ara-core` runtime: Pydantic AI agent harness, UI-free extensions, A2UI emitters, and AG-UI 1.0 server.
 
 Everything under `ara.core` is strictly UI-framework-free (never imports
 Textual or React) and communicates with interfaces exclusively over AG-UI 1.0,
 A2UI, MCP Apps, and structured status chips.
 """
 
-from ara.core.a2ui import (
+from __future__ import annotations
+
+lazy from ara.core.a2ui import (
     STATUS_ACTIVITY_TYPE,
     A2UICapability,
+    A2UIComponent,
     A2UIDeltaEvent,
     A2UISnapshotEvent,
+    ActionEvent,
     StatusChip,
     StatusChipsEvent,
+    dump_component,
+    dump_components,
     emit_status_chips,
     emit_surface,
     patch_surface,
+    ui,
 )
-from ara.core.plugins import (
-    AraPlugin,
+lazy from ara.core.plugins import (
     CommandSpec,
-    PluginContext,
+    Extension,
+    Host,
+    LoadedExtension,
+    PluginGeneration,
     PluginLoadError,
     PluginRegistry,
     PluginSummary,
@@ -31,6 +40,7 @@ lazy from ara.core.session import (
     ASK_USER_EVENT_NAME,
     ASK_USER_RESOLVED_EVENT_NAME,
     NOTICE_EVENT_NAME,
+    PLUGINS_RELOADED_EVENT_NAME,
     REASONING_EFFORT_LEVELS,
     WAKEUP_EVENT_NAME,
     AraAGUIAdapter,
@@ -54,6 +64,7 @@ lazy from ara.core.sessions import (
 lazy from ara.core.mcp_plugin import (
     AraMCPPlugin,
     MCPServerConfig,
+    create_mcp_extension,
     load_mcp_server_configs,
 )
 
@@ -61,25 +72,30 @@ __all__ = [
     "ASK_USER_EVENT_NAME",
     "ASK_USER_RESOLVED_EVENT_NAME",
     "NOTICE_EVENT_NAME",
+    "PLUGINS_RELOADED_EVENT_NAME",
     "REASONING_EFFORT_LEVELS",
     "WAKEUP_EVENT_NAME",
     "STATUS_ACTIVITY_TYPE",
     "A2UICapability",
+    "A2UIComponent",
     "A2UIDeltaEvent",
     "A2UISnapshotEvent",
+    "ActionEvent",
     "AraAGUIAdapter",
     "AraAGUIEventStream",
     "AraMCPPlugin",
-    "AraPlugin",
     "AraRuntime",
     "AskUserOption",
     "AskUserPrompt",
     "AskUserQuestion",
     "CommandSpec",
+    "Extension",
+    "Host",
     "InterruptDecision",
+    "LoadedExtension",
     "MCPServerConfig",
     "ModelChoice",
-    "PluginContext",
+    "PluginGeneration",
     "PluginLoadError",
     "PluginRegistry",
     "PluginSummary",
@@ -91,7 +107,10 @@ __all__ = [
     "StatusChip",
     "StatusChipsEvent",
     "build_resume_entries",
+    "create_mcp_extension",
     "discover_available_models",
+    "dump_component",
+    "dump_components",
     "emit_status_chips",
     "emit_surface",
     "format_reasoning_effort",
@@ -99,4 +118,5 @@ __all__ = [
     "messages_to_agui_snapshot",
     "normalize_reasoning_effort",
     "patch_surface",
+    "ui",
 ]

@@ -34,11 +34,30 @@ def build_skills_type() -> type[AbstractCapability[Any]]:
             scanner: bool | dict[str, Any] | None = None,
             **kwargs: Any,
         ) -> harness.Skills:
+            from ara._shims.main._spec import _SPEC_READ_ONLY_VAR
+            from ara.packages import discover_resource_subdirs
+
             if isinstance(directories, (str, Path)):
                 expanded: str | Path | list[str] = str(Path(directories).expanduser())
             else:
                 expanded = [str(Path(d).expanduser()) for d in directories]
             parsed_scanner = parse_artifact_scanner(scanner)
-            return harness.Skills(directories=expanded, scanner=parsed_scanner, **kwargs)
+            base = harness.Skills(directories=expanded, scanner=parsed_scanner, **kwargs)
+
+            # Hard read-only specs (e.g. `review.yaml`) do not pull external package skills.
+            if _SPEC_READ_ONLY_VAR.get():
+                return base
+
+            pkg_dirs = [str(d) for _pkg, d in discover_resource_subdirs("skills")]
+            if not pkg_dirs:
+                return base
+            # Same-layer merge via `Skills.combine()`: preserves `base`'s `read_files`,
+            # `scanner`, and directory precedence while appending package libraries.
+            pkg_skills = harness.Skills(
+                directories=pkg_dirs,
+                missing_directories="skip",
+                duplicate_names="keep_first",
+            )
+            return harness.Skills.combine([base, pkg_skills])  # type: ignore[return-value]
 
     return _SpecSkills

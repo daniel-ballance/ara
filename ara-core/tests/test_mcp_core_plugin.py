@@ -159,7 +159,7 @@ def test_mcp_core_plugin_fire_and_wake_a2ui_commands_and_elicitation(tmp_path: P
                 for ev in (*turn_events, *bg_events)
                 if isinstance(ev, ActivitySnapshotEvent) and ev.activity_type == "a2ui"
             ]
-            assert any(ev.message_id == "mcp-task-workbench-core-job-1" for ev in all_a2ui)
+            assert any(ev.message_id == "mcp:task-workbench-core-job-1" for ev in all_a2ui)
 
             # SEP-3415 push completion arrives automatically -> updates A2UI & wakes runtime
             await asyncio.wait_for(wake_signal.wait(), timeout=5.0)
@@ -171,7 +171,7 @@ def test_mcp_core_plugin_fire_and_wake_a2ui_commands_and_elicitation(tmp_path: P
                 ev
                 for ev in bg_events
                 if isinstance(ev, ActivitySnapshotEvent)
-                and ev.message_id == "mcp-task-workbench-core-job-1"
+                and ev.message_id == "mcp:task-workbench-core-job-1"
                 and "completed" in str(ev.content.get("title", ""))
             ]
             assert completed_cards, "Expected updated A2UI card on push completion"
@@ -179,7 +179,7 @@ def test_mcp_core_plugin_fire_and_wake_a2ui_commands_and_elicitation(tmp_path: P
             # `/mcp` command emits an A2UI status table
             cmd_events = [ev async for ev in runtime.execute_command("/mcp")]
             assert any(
-                isinstance(ev, ActivitySnapshotEvent) and ev.message_id == "mcp-status"
+                isinstance(ev, ActivitySnapshotEvent) and ev.message_id == "mcp:status"
                 for ev in cmd_events
             )
         finally:
@@ -286,7 +286,7 @@ def test_mcp_core_plugin_isolates_broken_server_and_prefixes_multi_server_tools(
             events = [ev async for ev in rt_broken.stream_run("hello")]
             text = "".join(getattr(ev, "delta", "") for ev in events if hasattr(ev, "delta"))
             assert text == "still works"
-            assert any(c.tone == "error" for c in broken_plugin.status_chips())
+            assert any(c.tone == "error" for c in rt_broken.status_chips())
         finally:
             await rt_broken.aclose()
 

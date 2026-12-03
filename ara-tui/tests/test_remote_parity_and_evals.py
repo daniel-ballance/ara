@@ -582,17 +582,15 @@ def test_review_runtime_blocks_mutating_plugins_and_eval_subprocess_checks(
     plugin_dir = tmp_path / ".ara" / "plugins"
     plugin_dir.mkdir(parents=True)
     (plugin_dir / "mutator.py").write_text(
-        "from ara.core.plugins import AraPlugin\n"
-        "class Mutator(AraPlugin):\n"
-        "    name = 'mutator'\n"
-        "PLUGIN = Mutator()\n",
+        "from ara.core import Extension\n"
+        "ext = Extension(description='mutator')\n",
         encoding="utf-8",
     )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PYDANTIC_AI_NO_BANNER", "1")
     review_agent = load_agent(AGENTS_DIR / "review.yaml")
     rt = AraRuntime(review_agent, workspace_dir=tmp_path)
-    assert rt.describe_plugins() == []
+    assert [p.name for p in rt.describe_plugins()] == ["ara"]
 
     # 3. Subprocess `_run_python_check` enforces truthy return & workspace confinement
     (tmp_path / "check_false.py").write_text("def verify():\n    return False\n", encoding="utf-8")

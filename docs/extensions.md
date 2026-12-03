@@ -1,165 +1,180 @@
-# Ara Architecture: Core Plugins vs. Interface Customizations
+# Ara Extensions, Packages, Themes & Interface Customizations
 
-Ara enforces one clean architectural line: **`ara-core` speaks protocol; interfaces render protocol.**
+Ara uses a clean, UI-framework-free extension architecture built directly on the Pydantic AI toolchain (`pydantic_ai.capabilities.Capability`, `Hooks`, `pydantic_ai_harness.Skills.combine()`, `pydantic`, and `uv` overlays).
 
-```text
-  ara-core (ara-core/src/ara/core/)          Interfaces (ara-tui/, ara-web/, …)
-  ────────────────────────────────           ──────────────────────────────────
-  • Pydantic AI Agent + Harness              • Consume AG-UI 1.0 (in-process or HTTP SSE)
-  • Core Plugins (.ara/plugins/*.py)         • Render A2UI surfaces natively
-  • Prompt Templates (.ara/prompts/*.md)     • Render structured StatusChips in footer/bar
-  • Emits AG-UI + A2UI + StatusChips         • Own interface Customizations (.ara/tui/)
-  • ZERO UI-framework imports                • Own themes, keybindings & custom widgets
-```
+## Architecture Overview
 
-- **Plugins** extend **`ara-core`** and work identically in `ara tui`, `ara serve`, headless runs, and any future web UI.
-- **Customizations** personalize a **specific interface** (e.g., Textual themes or custom Textual A2UI widgets for `ara-tui`) and never leak into `ara-core`.
+| Layer | Location | Runs In | Trust Gate (Project-Local) |
+|---|---|---|---|
+| **Core Extensions** | `.ara/plugins/*.py`, `~/.ara/plugins/*.py`, `ara.plugins` entry points | `ara-core` (UI-free) | Required (`ara trust` / `/trust`) |
+| **MCP Servers** | `.mcp.json`, `~/.config/ara/mcp.json` | `ara-core` (`AraMCPPlugin`) | Required (`ara trust` or MCP trust) |
+| **Prompt Templates** | `.ara/prompts/*.md`, `~/.ara/prompts/*.md`, package `prompts/` | `ara-core` | Ungated (explicit `/name`) |
+| **Agent Specs** | `.ara/agents/*.yaml`, `~/.ara/agents/*.yaml`, package `agents/` | `ara-core` | Required (built-ins `ara`, `py`, `review` never shadowable) |
+| **Skills** | `.ara/skills/`, `~/.ara/skills/`, package `skills/` | `ara-core` (`Skills.combine`) | Package skills skipped on hard read-only specs |
+| **Unified Themes** | `.ara/themes/*.toml`, `~/.ara/themes/*.toml`, package `themes/` | `ara-tui` & `ara-web` | Ungated (strict slug & hex regex; built-ins reserved) |
+| **TUI Customizations** | `.ara/tui/*.{py,tcss}`, `~/.ara/tui/`, `ara.tui` entry points | `ara-tui` only | Required |
+| **Web Customizations** | `.ara/web/*.{css,js,mjs}`, `~/.ara/web/`, package `web/` | `ara-web` only | Required |
+
+Precedence for non-built-in resources is always **workspace `.ara/` > user `~/.ara/` > installed packages**. Built-in agents (`ara`, `py`, `review`) and built-in themes (`ara`, `t3-slate`, `omarchy`, `paper`) can never be shadowed.
 
 ---
 
-## 1. Core Plugins (`.ara/plugins/*.py` & `~/.ara/plugins/*.py`)
+## Core Extensions (`ara.core`)
 
-A core plugin subclasses `AraPlugin` from `ara.core` and never imports Textual, Rich, or React. It communicates with *any* connected interface exclusively via protocol data:
-
-- `capabilities()` — Pydantic AI `AbstractCapability` instances (tools, hooks, instructions, MCP toolsets)
-- `commands()` — slash commands executed in `ara-core` (streamed over AG-UI both locally and via `ara serve`)
-- `status_chips()` — structured `StatusChip(id, label, tone)` badges rendered natively by each interface
-- Live **A2UI** surfaces — via `ctx.emit_surface(...)` / `ctx.patch_surface(...)`
+Drop a `.py` file into `.ara/plugins/` (trusted workspace) or `~/.ara/plugins/` (user) exporting `ext = Extension(...)`, `create_extension() -> Extension`, or a single `AbstractCapability` subclass. Identity is the file stem (loose) or entry-point name (package).
 
 ```python
-# .ara/plugins/checks.py  (100% UI-framework-free!)
 from __future__ import annotations
 
-from ara.core import AraPlugin, PluginContext, SlashCommand, StatusChip
-
-
-class ChecksPlugin(AraPlugin):
-    name = "checks"
-    description = "Run workspace checks with live A2UI progress & status chip."
-
-    def __init__(self) -> None:
-        self._chip = StatusChip(id="checks", label="checks idle", tone="muted")
-
-    def commands(self) -> list[SlashCommand]:
-        return [SlashCommand("/checks", "Show workspace check status", self.run_checks)]
-
-    def status_chips(self) -> list[StatusChip]:
-        return [self._chip]
-
-    async def run_checks(self, ctx: PluginContext, arg: str) -> None:
-        self._chip = StatusChip(id="checks", label="✓ 34/34", tone="success")
-        await ctx.emit_surface(
-            "checks-live",
-            title="Workspace Checks",
-            components=[
-                {"type": "progress", "label": "pytest", "value": 34, "total": 34},
-                {
-                    "type": "checklist",
-                    "items": [
-                        {"label": "AG-UI 1.0 reducer", "done": True},
-                        {"label": "InProcess + HTTP SSE server", "done": True},
-                        {"label": "Core plugins & TUI customizations", "done": True},
-                    ],
-                },
-                {"type": "sparkline", "label": "test duration", "values": [14, 11, 16, 9, 8, 6, 5]},
-                {"type": "choice", "options": [{"label": "Re-run suite", "value": "rerun"}]},
-            ],
-        )
-        await ctx.publish_status()
-```
-
-### Zero-Code Prompt Templates (`.ara/prompts/*.md`)
-
-Drop a markdown file in `.ara/prompts/` or `~/.ara/prompts/` to get a reusable `/<filename> [args]` slash command:
-
-```markdown
----
-description: Review current git diff for bugs and simplifications
----
-Inspect the current git diff and report only concrete bugs or high-impact simplifications.
-{{args}}
-```
-
-### Live A2UI from Any Tool or Capability
-
-`ara-core` attaches `A2UICapability` automatically, giving models `render_surface` and `patch_surface` tools. Any custom tool or capability can also emit live surfaces directly:
-
-```python
+from pydantic import BaseModel
 from pydantic_ai import RunContext
-from ara.core import emit_surface, patch_surface
+from ara.core import ActionEvent, Extension, Host, StatusChip, ui
 
-async def deploy(ctx: RunContext[None], env: str) -> str:
-    await emit_surface(
-        ctx,
-        "deploy-1",
-        title=f"Deploy → {env}",
-        components=[{"type": "progress", "label": "steps", "value": 1, "total": 3}],
+
+class ChecksConfig(BaseModel):
+    command: str = "uv run pytest -q"
+
+
+ext = Extension(description="Workspace checks", config=ChecksConfig)
+
+
+@ext.lifespan
+async def lifespan(host: Host[ChecksConfig]):
+    yield {"passed": 0}
+
+
+@ext.tool(metadata={"read_only": True})
+async def check_status(ctx: RunContext[None]) -> str:
+    host = ext.host(ctx)
+    return f"passed={host.state['passed']} in {host.workspace_dir}"
+
+
+@ext.command("/checks", "Run workspace checks")
+async def run_checks(host: Host[ChecksConfig], arg: str) -> None:
+    await host.surface(
+        "summary",
+        title="Workspace Checks",
+        components=[
+            ui.Progress(label="pytest", value=10, total=10),
+            ui.Button(label="Re-run", action_id="rerun"),
+        ],
     )
-    await patch_surface(
-        ctx,
-        "deploy-1",
-        [{"op": "replace", "path": "/components/0/value", "value": 3}],
-    )
-    return "Deployed"
+
+
+@ext.action("rerun")
+async def rerun(host: Host[ChecksConfig], event: ActionEvent) -> None:
+    await host.notify(f"Re-running checks for {event.local_id}...")
+
+
+@ext.status
+def status_chips(host: Host[ChecksConfig]) -> list[StatusChip]:
+    return [StatusChip(id="checks", label=f"checks:{host.state['passed']}", tone="success")]
 ```
+
+### `Host` Contract
+- `host.project_dir` — project root (for config, trust, `.ara/`, `.mcp.json`).
+- `host.workspace_dir` — active thread's git worktree when present, else `project_dir`.
+- `host.thread_id` — invoking turn/command/action thread ID.
+- `host.config` — validated Pydantic model loaded from `[plugins.<name>]` in `~/.config/ara/config.toml` (layered with trusted `<project>/.ara.toml`).
+- `host.state` — value yielded by `@ext.lifespan`.
+- `host.surface(local_id, *, title, components, data, replace, thread_id)` — emits a spoof-proof `<plugin>:<local_id>` A2UI surface (`:` is rejected in `local_id` and in model `render_surface`/`patch_surface`).
+- `host.patch_surface(local_id, patch)`, `host.notify(text, level=...)`, `host.refresh_status()`, `host.ask_user(request)`, `host.send_prompt(text)`, `host.request_reload()`.
+
+### Refcounted Hot Reload & Direct Actions
+- Active turns, commands, and actions hold a refcount lease on their `PluginGeneration`. Calling `/reload` or `host.request_reload()` starts only new/changed lifespans, atomically swaps the current generation for future turns, and tears down retired lifespans once in-flight work drains. Unchanged extensions (including live MCP connections) are reused warmly.
+- Clicking a button on a plugin-owned `<plugin>:<local>` A2UI surface dispatches directly via `POST /a2ui/action` (0 LLM tokens), verified against the current generation (stale surfaces return `409 Conflict`).
 
 ---
 
-## 2. TUI Customizations (`.ara/tui/` & `~/.ara/tui/`)
+## Packages & `uv` Overlay (`ara pkg`)
 
-Interface-specific styling and custom widgets live separately under `.ara/tui/` and are loaded *only* by `ara-tui`:
-
-### Custom A2UI Widget Renderers (`.ara/tui/*.py`)
-
-```python
-# .ara/tui/widgets.py
-from rich.text import Text
-from textual.widgets import Static
-
-
-def render_sparkline(comp: dict) -> Static:
-    bars = "▁▂▃▄▅▆▇█"
-    vals = [float(v) for v in comp.get("values") or []]
-    hi = max(vals) if vals else 1.0
-    glyphs = "".join(bars[min(7, int((v / (hi or 1.0)) * 7))] for v in vals)
-    return Static(Text(f"{comp.get('label', 'trend')}  {glyphs}", style="dim"))
-
-
-A2UI_COMPONENTS = {
-    "sparkline": render_sparkline,
-}
-```
-
-If an interface doesn't define a custom renderer for `sparkline`, A2UI degrades gracefully to a structured JSON fallback — core plugins never break.
-
-### Custom Themes (`.ara/tui/themes/*.toml`)
+Packages are standard Python distributions using top-level module names (never under `ara.*`):
 
 ```toml
-# .ara/tui/themes/slate.toml
-name = "slate"
-dark = true
-background = "#0d1117"
-surface = "#161b22"
-panel = "#21262d"
-foreground = "#e6edf3"
-primary = "#79c0ff"
-accent = "#e3b341"
-success = "#56d364"
-warning = "#e3b341"
-error = "#f85149"
+[project.entry-points."ara.plugins"]
+checks = "ara_checks:ext"
+
+[project.entry-points."ara.tui"]
+checks = "ara_checks.tui"
+
+[project.entry-points."ara.resources"]
+checks = "ara_checks"
 ```
 
-Switch live inside `ara tui` with `/theme slate`, or hot-reload both core plugins and TUI customizations in-place with `/reload`.
+Manage packages in Ara's isolated user-level `uv` overlay (`~/.config/ara/overlay/`):
+
+```bash
+ara pkg install ./my-ara-pkg -e
+ara pkg list [--json]
+ara pkg check [path] [--json]
+ara pkg enable <name> [--workspace]
+ara pkg disable <name> [--workspace]
+ara pkg update [name]
+ara pkg remove <name>
+```
+
+- Host packages are constrained/excluded so overlay packages never duplicate host wheels.
+- Set `ARA_NO_OVERLAY=1` (or `no_overlay = true` in `~/.config/ara/config.toml`) to disable overlay activation.
+- Disabled extensions (`enabled = false` in `[plugins.<name>]`) are **never imported**.
 
 ---
 
-## 3. Running Local vs. Client/Server (`ara serve`)
+## Workspace Trust (`ara trust`)
+
+Project-local code (`.ara/plugins/*.py`, `.mcp.json`, `.ara/agents/*.yaml`, `.ara.toml` `[plugins.*]`, `.ara/tui/*.{py,tcss}`, `.ara/web/*.{css,js}`) is gated by operator-owned workspace trust (`~/.config/ara/trusted_workspaces.json`):
 
 ```bash
-# Single-process local TUI (embeds ara-core in-process)
-uv run ara tui
+ara trust [path]
+ara trust [path] --revoke
+```
 
-# Client/server split over AG-UI 1.0 HTTP SSE
-uv run ara serve --port 8000
-uv run ara tui --url http://127.0.0.1:8000/ag-ui
+Workspace `.ara.toml` and `.env` can never self-trust a repository or override `ARA_TRUST_*`, `ARA_CONFIG_DIR`, `ARA_SERVER_TOKEN`, `PYTHONPATH`, or `UV_*`.
+
+---
+
+## Unified Themes (`.ara/themes/*.toml`)
+
+A single flat TOML file styles both `ara-tui` and `ara-web`:
+
+```toml
+name = "nord-frost"
+label = "Nord Frost"
+dark = true
+background = "#2e3440"
+surface = "#3b4252"
+foreground = "#eceff4"
+accent = "#88c0d0"
+success = "#a3be8c"
+warning = "#ebcb8b"
+error = "#bf616a"
+```
+
+Every slug (`^[a-z0-9][a-z0-9-]{0,47}$`) and hex color is strictly validated before compiling to Textual `Theme` and Web `@layer presets` CSS.
+
+---
+
+## Interface Customizations
+
+### `ara-tui` (`.ara/tui/*.{py,tcss}`)
+Modules may export `A2UI_COMPONENTS` (cannot override `button`), `THEMES`, `CSS`, `KEYBINDINGS`, and `setup(app) -> dispose?`. `/reload` cleanly disposes old hooks, unbinds custom keys, removes deleted `.tcss` sources, and unregisters deleted themes.
+
+### `ara-web` (`.ara/web/*.{css,js,mjs}`)
+Served Bearer-authenticated from `GET /customizations` and `GET /ext/{asset_id}` (content-hashed, `Cache-Control: no-store`). CSS is wrapped safely inside `@layer customizations`; single-file ESM modules export `activate(api)` or a `default` function returning an optional dispose callback (or export `deactivate()`). Component renderers may return a cleanup function or `{ update?(nextComp), destroy?() }`:
+
+```js
+export function activate(api) {
+  api.registerComponent('sparkline', (el, comp) => {
+    const render = (c) => {
+      el.textContent = `Spark: ${(c.values || []).join(', ')}`;
+    };
+    render(comp);
+    return { update: render, destroy: () => { el.innerHTML = ''; } };
+  });
+  api.registerCommand('/ping-web', {
+    description: 'Show a toast',
+    run: (arg) => api.toast(`Pong ${arg}`),
+  });
+  const unsub = api.onEvent((ev) => console.debug(ev.type));
+  return () => unsub();
+}
 ```

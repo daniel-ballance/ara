@@ -580,6 +580,8 @@
                 components={row.item.components}
                 raw={row.item.raw}
                 disabled={store.isRunning}
+                getCustomRenderer={(kind) => store.customizations.getRenderer(kind)}
+                customVersion={store.customizations.componentVersion}
                 onAction={(sid, aid, label, payload) =>
                   void store.triggerA2UIAction(sid, aid, label, payload)}
                 onCopied={(msg) => store.announce(msg)}
@@ -844,8 +846,11 @@
   authRequired={store.authRequired}
   theme={store.theme}
   preset={store.preset}
+  customThemes={store.customThemes}
   permissionMode={store.permissionMode}
   plugins={store.plugins}
+  pluginErrors={store.pluginErrors}
+  untrustedItems={store.untrustedItems}
   onClose={() => {
     settingsDialogOpen = false;
   }}

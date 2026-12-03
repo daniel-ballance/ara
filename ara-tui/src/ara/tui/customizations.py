@@ -1,22 +1,38 @@
-"""Interface-specific TUI customizations (`.ara/tui/` & `~/.ara/tui/`).
+"""Interface-specific TUI customizations (`.ara/tui/`, `~/.ara/tui/`, and `ara.tui` packages).
 
-Strictly scoped to `ara-tui` — never imported by `ara-core` or core plugins.
+Strictly scoped to `ara-tui` — never imported by `ara-core`, and never imports
+`pydantic_ai` or `ara.core.plugins` so remote `--url` TUI stays lightweight.
+
 Supports:
-  - Custom Textual A2UI widget renderers (`A2UI_COMPONENTS` dict in `.ara/tui/*.py`)
-  - Custom Textual `Theme` objects (`THEMES` in `.ara/tui/*.py` or `.ara/tui/themes/*.toml`)
+  - Custom Textual A2UI widget renderers (`A2UI_COMPONENTS` dict; cannot override `button`)
+  - Unified TOML themes (`.ara/themes/`, `~/.ara/themes/`, package `themes/`, plus legacy `tui/themes/`)
+    and Textual `THEMES`/`THEME` objects (built-in names non-shadowable)
+  - Custom Textual CSS (`CSS` global in `.py` or `.tcss` files)
+  - Custom keybindings (`KEYBINDINGS` sequence of `(keys, action, description)` or `Binding`)
+  - Lifecycle hook (`setup(app) -> dispose | None`)
 """
 
 from __future__ import annotations
 
-import tomllib
+import hashlib
+import importlib.metadata
+import sys
 import types
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from textual.binding import Binding
 from textual.theme import Theme
 from textual.widget import Widget
+
+from ara.packages import activate_overlay, discover_resource_subdirs
+from ara.plugin_config import is_plugin_enabled, read_plugin_configs
+from ara.themes import BUILTIN_THEME_NAMES, discover_themes
+from ara.trust import is_workspace_trusted
+
+_PROTECTED_A2UI_KINDS: frozenset[str] = frozenset({"button", "action"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,31 +49,52 @@ class CustomizationReloadResult:
 
     components: tuple[str, ...] = ()
     themes: tuple[str, ...] = ()
+    styles: tuple[str, ...] = ()
+    keybindings: int = 0
     errors: tuple[CustomizationError, ...] = ()
 
 
 class TuiCustomizations:
-    """Discovers and hot-reloads Textual-only themes and custom A2UI component renderers."""
+    """Discovers, validates, applies, and cleanly hot-reloads Textual-only customizations."""
 
     def __init__(
         self,
         *,
+        workspace_dir: Path | None = None,
         tui_dirs: Sequence[Path] = (),
         extra_components: dict[str, Callable[[dict[str, Any]], Widget]] | None = None,
         extra_themes: Sequence[Theme] = (),
+        load_entry_points: bool = False,
+        trust_workspace_override: bool | None = None,
     ) -> None:
-        self._tui_dirs = [p.expanduser() for p in tui_dirs]
-        self._extra_components = {k.lower(): v for k, v in (extra_components or {}).items()}
-        self._extra_themes = list(extra_themes)
+        self._workspace_dir = workspace_dir.resolve() if workspace_dir is not None else None
+        self._explicit_tui_dirs = [p.expanduser() for p in tui_dirs]
+        self._extra_components = {
+            k.lower(): v
+            for k, v in (extra_components or {}).items()
+            if k.lower() not in _PROTECTED_A2UI_KINDS
+        }
+        self._extra_themes = [t for t in extra_themes if t.name not in BUILTIN_THEME_NAMES]
+        self._load_entry_points = load_entry_points
+        self._trust_override = trust_workspace_override
+
         self._components: dict[str, Callable[[dict[str, Any]], Widget]] = {}
         self._themes: dict[str, Theme] = {}
+        self._css_blocks: list[tuple[str, str]] = []  # (source_id, tcss)
+        self._keybindings: list[tuple[str, str, str]] = []  # (keys, action, description)
+        self._setup_hooks: list[tuple[str, Callable[[Any], Any]]] = []
         self._errors: list[CustomizationError] = []
         self._generation = 0
 
+        # Tracked live handles applied to an `AraTuiApp` so `/reload` replaces them cleanly.
+        self._applied_css_keys: list[tuple[str, str]] = []
+        self._applied_themes: set[str] = set()
+        self._applied_bindings: list[tuple[str, str, str]] = []
+        self._disposers: list[Callable[[], Any]] = []
+
     @classmethod
     def for_workspace(cls, workspace_dir: Path) -> TuiCustomizations:
-        root = workspace_dir.resolve()
-        return cls(tui_dirs=[root / ".ara" / "tui", Path.home() / ".ara" / "tui"])
+        return cls(workspace_dir=workspace_dir.resolve(), load_entry_points=True)
 
     @property
     def a2ui_components(self) -> dict[str, Callable[[dict[str, Any]], Widget]]:
@@ -68,88 +105,337 @@ class TuiCustomizations:
         return dict(self._themes)
 
     @property
+    def css_blocks(self) -> tuple[tuple[str, str], ...]:
+        return tuple(self._css_blocks)
+
+    @property
+    def keybindings(self) -> tuple[tuple[str, str, str], ...]:
+        return tuple(self._keybindings)
+
+    @property
     def errors(self) -> tuple[CustomizationError, ...]:
         return tuple(self._errors)
 
+    def _is_trusted(self) -> bool:
+        if self._trust_override is not None:
+            return self._trust_override
+        if self._workspace_dir is None:
+            return False
+        return is_workspace_trusted(self._workspace_dir)
+
     def reload(self) -> CustomizationReloadResult:
-        """Reload all `.ara/tui/*.py` modules and `.ara/tui/themes/*.toml` palettes."""
+        """Discover and reload all TUI customizations (trust-gated for project-local code)."""
         self._generation += 1
         components: dict[str, Callable[[dict[str, Any]], Widget]] = dict(self._extra_components)
         themes: dict[str, Theme] = {t.name: t for t in self._extra_themes}
+        css_blocks: list[tuple[str, str]] = []
+        keybindings: list[tuple[str, str, str]] = []
+        setup_hooks: list[tuple[str, Callable[[Any], Any]]] = []
         errors: list[CustomizationError] = []
 
-        for directory in self._tui_dirs:
+        trusted = self._is_trusted()
+        configs = read_plugin_configs(self._workspace_dir, trusted=trusted)
+
+        def _ingest_module(mod: types.ModuleType, source_label: str) -> None:
+            raw_comps = getattr(mod, "A2UI_COMPONENTS", None)
+            if isinstance(raw_comps, dict):
+                for kind, fn in raw_comps.items():
+                    norm_kind = str(kind).lower()
+                    if norm_kind in _PROTECTED_A2UI_KINDS:
+                        errors.append(
+                            CustomizationError(
+                                source=source_label,
+                                error=f"Cannot override protected built-in A2UI component {norm_kind!r}.",
+                            )
+                        )
+                        continue
+                    if callable(fn):
+                        components[norm_kind] = fn
+
+            raw_themes = getattr(mod, "THEMES", None)
+            if isinstance(raw_themes, Sequence):
+                for t in raw_themes:
+                    if isinstance(t, Theme) and t.name not in BUILTIN_THEME_NAMES:
+                        themes[t.name] = t
+            single_theme = getattr(mod, "THEME", None)
+            if isinstance(single_theme, Theme) and single_theme.name not in BUILTIN_THEME_NAMES:
+                themes[single_theme.name] = single_theme
+
+            raw_css = getattr(mod, "CSS", None)
+            if isinstance(raw_css, str) and raw_css.strip():
+                css_blocks.append((f"ara-tui:{source_label}", raw_css))
+
+            raw_keys = getattr(mod, "KEYBINDINGS", None)
+            if isinstance(raw_keys, Sequence) and not isinstance(raw_keys, (str, bytes)):
+                for item in raw_keys:
+                    if isinstance(item, Binding):
+                        keybindings.append((item.key, item.action, item.description))
+                    elif isinstance(item, (tuple, list)) and len(item) >= 2:
+                        k = str(item[0])
+                        act = str(item[1])
+                        desc = str(item[2]) if len(item) >= 3 else ""
+                        keybindings.append((k, act, desc))
+
+            setup_fn = getattr(mod, "setup", None)
+            if callable(setup_fn):
+                setup_hooks.append((source_label, setup_fn))
+
+        # 1. Unified TOML themes (ungated pure data; strict hex + slug validation).
+        extra_theme_dirs = [d / "themes" for d in self._explicit_tui_dirs]
+        discovered_themes, theme_errs = discover_themes(
+            self._workspace_dir,
+            extra_dirs=extra_theme_dirs,
+            include_packages=self._load_entry_points,
+        )
+        for t in discovered_themes.values():
+            themes[t.name] = Theme(**t.to_textual_kwargs())
+        for src, msg in theme_errs:
+            errors.append(CustomizationError(source=src, error=msg))
+
+        # 2. Loose directories: explicit dirs (tests) OR trusted workspace `.ara/tui/` + `~/.ara/tui/`.
+        scan_dirs: list[Path] = []
+        if self._explicit_tui_dirs:
+            scan_dirs.extend(self._explicit_tui_dirs)
+        else:
+            if self._workspace_dir is not None and trusted:
+                scan_dirs.append(self._workspace_dir / ".ara" / "tui")
+            scan_dirs.append(Path.home() / ".ara" / "tui")
+
+        for directory in scan_dirs:
             if not directory.is_dir():
                 continue
+            for tcss_path in sorted(directory.glob("*.tcss")):
+                if tcss_path.name.startswith("_"):
+                    continue
+                try:
+                    css_text = tcss_path.read_text(encoding="utf-8")
+                    if css_text.strip():
+                        css_blocks.append((f"ara-tui-css:{tcss_path.resolve()}", css_text))
+                except OSError as exc:
+                    errors.append(CustomizationError(source=str(tcss_path), error=str(exc)))
 
             for py_path in sorted(directory.glob("*.py")):
                 if py_path.name.startswith("_"):
                     continue
+                if not is_plugin_enabled(py_path.stem, configs):
+                    continue
                 try:
-                    mod = _exec_module(py_path, generation=self._generation)
-                    raw_comps = getattr(mod, "A2UI_COMPONENTS", None)
-                    if isinstance(raw_comps, dict):
-                        for kind, fn in raw_comps.items():
-                            if callable(fn):
-                                components[str(kind).lower()] = fn
-                    raw_themes = getattr(mod, "THEMES", None)
-                    if isinstance(raw_themes, Sequence):
-                        for t in raw_themes:
-                            if isinstance(t, Theme):
-                                themes[t.name] = t
-                    single_theme = getattr(mod, "THEME", None)
-                    if isinstance(single_theme, Theme):
-                        themes[single_theme.name] = single_theme
-                except Exception as exc:
+                    mod = _exec_module(py_path)
+                    _ingest_module(mod, str(py_path))
+                except BaseException as exc:
+                    if isinstance(exc, KeyboardInterrupt):
+                        raise
                     errors.append(
                         CustomizationError(source=str(py_path), error=f"{type(exc).__name__}: {exc}")
                     )
 
-            themes_dir = directory / "themes"
-            if themes_dir.is_dir():
-                for toml_path in sorted(themes_dir.glob("*.toml")):
+        # 3. Installed `ara.tui` entry points + `ara.resources` `tui/*.tcss`.
+        if self._load_entry_points:
+            activate_overlay()
+            for pkg_name, tdir in discover_resource_subdirs(
+                "tui", workspace_dir=self._workspace_dir
+            ):
+                for tcss_path in sorted(tdir.glob("*.tcss")):
+                    if tcss_path.name.startswith("_"):
+                        continue
                     try:
-                        theme = _load_toml_theme(toml_path)
-                        themes[theme.name] = theme
-                    except Exception as exc:
-                        errors.append(
-                            CustomizationError(
-                                source=str(toml_path), error=f"{type(exc).__name__}: {exc}"
-                            )
+                        css_text = tcss_path.read_text(encoding="utf-8")
+                        if css_text.strip():
+                            css_blocks.append((f"ara-tui-pkg:{pkg_name}:{tcss_path.name}", css_text))
+                    except OSError as exc:
+                        errors.append(CustomizationError(source=str(tcss_path), error=str(exc)))
+
+            for ep in importlib.metadata.entry_points(group="ara.tui"):
+                if not is_plugin_enabled(ep.name, configs):
+                    continue
+                try:
+                    loaded = ep.load()
+                    if isinstance(loaded, types.ModuleType):
+                        _ingest_module(loaded, f"entrypoint:{ep.name}")
+                    elif callable(loaded):
+                        setup_hooks.append((f"entrypoint:{ep.name}", loaded))
+                except BaseException as exc:
+                    if isinstance(exc, KeyboardInterrupt):
+                        raise
+                    errors.append(
+                        CustomizationError(
+                            source=f"entrypoint:{ep.name}", error=f"{type(exc).__name__}: {exc}"
                         )
+                    )
 
         self._components = components
         self._themes = themes
+        self._css_blocks = css_blocks
+        self._keybindings = keybindings
+        self._setup_hooks = setup_hooks
         self._errors = errors
         return CustomizationReloadResult(
             components=tuple(sorted(components.keys())),
             themes=tuple(sorted(themes.keys())),
+            styles=tuple(src for src, _ in css_blocks),
+            keybindings=len(keybindings),
             errors=tuple(errors),
         )
 
+    def unapply_from_app(self, app: Any) -> None:
+        """Cleanly dispose previous setup hooks, CSS sources, themes, and split keybindings."""
+        for dispose in reversed(self._disposers):
+            try:
+                dispose()
+            except Exception:
+                pass
+        self._disposers.clear()
 
-def _exec_module(path: Path, *, generation: int) -> types.ModuleType:
-    mod_name = f"_ara_tui_custom_{path.stem}_{generation}"
+        # SHIM(textual): Textual's Stylesheet has no public `remove_source(read_from)` API.
+        # Remove when: Textual provides public `Stylesheet.remove_source()`.
+        stylesheet = getattr(app, "stylesheet", None)
+        if stylesheet is not None and self._applied_css_keys:
+            for key in self._applied_css_keys:
+                stylesheet.source.pop(key, None)
+            stylesheet._require_parse = True
+            stylesheet._rules_map = None
+            self._applied_css_keys.clear()
+
+        # SHIM(textual): Textual's `App.bind()` has no public `unbind()` API; remove only
+        # the exact `(key, action, description)` entries we registered per split key.
+        # Remove when: Textual exposes public `App.unbind()` / dynamic binding removal.
+        bindings_map = getattr(app, "_bindings", None)
+        if bindings_map is not None and self._applied_bindings:
+            k2b = getattr(bindings_map, "key_to_bindings", None)
+            if isinstance(k2b, dict):
+                for key, action, desc in self._applied_bindings:
+                    existing = k2b.get(key)
+                    if not existing:
+                        continue
+                    filtered = [
+                        b
+                        for b in existing
+                        if not (b.key == key and b.action == action and b.description == desc)
+                    ]
+                    if filtered:
+                        k2b[key] = filtered
+                    else:
+                        k2b.pop(key, None)
+            self._applied_bindings.clear()
+            refresh_b = getattr(app, "refresh_bindings", None)
+            if callable(refresh_b):
+                try:
+                    refresh_b()
+                except Exception:
+                    pass
+
+        # Unregister removed custom themes using Textual 8's public `unregister_theme()`.
+        if self._applied_themes:
+            unreg = getattr(app, "unregister_theme", None)
+            for tname in list(self._applied_themes):
+                if tname not in self._themes:
+                    if getattr(app, "theme", None) == tname:
+                        try:
+                            app.theme = "ara"
+                        except Exception:
+                            pass
+                    if callable(unreg):
+                        try:
+                            unreg(tname)
+                        except Exception:
+                            pass
+                    self._applied_themes.discard(tname)
+
+    def apply_to_app(self, app: Any) -> None:
+        """Replace previously applied TUI customizations on `app` cleanly."""
+        self.unapply_from_app(app)
+
+        # 1. Register themes.
+        for tname, theme in self._themes.items():
+            try:
+                app.register_theme(theme)
+                self._applied_themes.add(tname)
+            except Exception as exc:
+                self._errors.append(
+                    CustomizationError(source=f"theme:{tname}", error=f"{type(exc).__name__}: {exc}")
+                )
+
+        # 2. Apply CSS blocks with tracked `read_from` keys, then re-parse and refresh.
+        stylesheet = getattr(app, "stylesheet", None)
+        if stylesheet is not None:
+            for source_id, css_text in self._css_blocks:
+                key = (source_id, "")
+                try:
+                    stylesheet.add_source(css_text, read_from=key)
+                    self._applied_css_keys.append(key)
+                except Exception as exc:
+                    self._errors.append(
+                        CustomizationError(source=source_id, error=f"{type(exc).__name__}: {exc}")
+                    )
+            try:
+                stylesheet.parse()
+            except Exception as exc:
+                # Roll back newly added CSS keys if parse fails so app CSS stays healthy.
+                for key in self._applied_css_keys:
+                    stylesheet.source.pop(key, None)
+                self._applied_css_keys.clear()
+                stylesheet._require_parse = True
+                stylesheet._rules_map = None
+                try:
+                    stylesheet.parse()
+                except Exception:
+                    pass
+                self._errors.append(
+                    CustomizationError(source="tcss", error=f"{type(exc).__name__}: {exc}")
+                )
+            refresh_css = getattr(app, "refresh_css", None)
+            if callable(refresh_css):
+                try:
+                    refresh_css()
+                except Exception:
+                    pass
+
+        # 3. Bind custom keybindings (tracking each comma-separated key individually!).
+        for keys_spec, action, desc in self._keybindings:
+            try:
+                app.bind(keys_spec, action, description=desc)
+                for single_key in (k.strip() for k in keys_spec.split(",") if k.strip()):
+                    self._applied_bindings.append((single_key, action, desc))
+            except Exception as exc:
+                self._errors.append(
+                    CustomizationError(
+                        source=f"keybinding:{keys_spec}", error=f"{type(exc).__name__}: {exc}"
+                    )
+                )
+        if self._applied_bindings:
+            refresh_b = getattr(app, "refresh_bindings", None)
+            if callable(refresh_b):
+                try:
+                    refresh_b()
+                except Exception:
+                    pass
+
+        # 4. Run `setup(app)` hooks and record returned disposers.
+        for source_label, hook in self._setup_hooks:
+            try:
+                disposer = hook(app)
+                if callable(disposer):
+                    self._disposers.append(disposer)
+            except Exception as exc:
+                self._errors.append(
+                    CustomizationError(
+                        source=f"setup:{source_label}", error=f"{type(exc).__name__}: {exc}"
+                    )
+                )
+
+
+def _exec_module(path: Path) -> types.ModuleType:
+    code = path.read_bytes()
+    digest = hashlib.sha256(str(path.resolve()).encode() + b"\0" + code).hexdigest()[:12]
+    mod_name = f"_ara_tui_custom_{path.stem}_{digest}"
     module = types.ModuleType(mod_name)
-    module.__file__ = str(path)
-    exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), module.__dict__)
+    module.__file__ = str(path.resolve())
+    compiled = compile(code, str(path), "exec", dont_inherit=True)
+    sys.modules[mod_name] = module
+    try:
+        exec(compiled, module.__dict__)
+    except BaseException:
+        if sys.modules.get(mod_name) is module:
+            sys.modules.pop(mod_name, None)
+        raise
     return module
-
-
-def _load_toml_theme(path: Path) -> Theme:
-    data = tomllib.loads(path.read_text(encoding="utf-8"))
-    name = str(data.get("name") or path.stem)
-    return Theme(
-        name=name,
-        primary=str(data.get("primary") or "#8aa4c8"),
-        secondary=data.get("secondary"),
-        warning=data.get("warning") or "#d9a35c",
-        error=data.get("error") or "#d7706f",
-        success=data.get("success") or "#7fb685",
-        accent=data.get("accent") or "#d9a35c",
-        foreground=data.get("foreground") or "#d6d8dc",
-        background=data.get("background") or "#0e0f11",
-        surface=data.get("surface") or "#16181c",
-        panel=data.get("panel") or "#23262d",
-        dark=bool(data.get("dark", True)),
-    )

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { CustomA2UIRenderer, CustomRendererCleanup } from '../lib/customizations.svelte';
   import { safeMarkdown } from '../lib/markdown';
   import type { A2UIComponent } from '../lib/types';
   import Icon from './Icon.svelte';
@@ -9,6 +10,8 @@
     components: A2UIComponent[];
     raw: Record<string, unknown>;
     disabled?: boolean;
+    getCustomRenderer?: (kind: string) => CustomA2UIRenderer | undefined;
+    customVersion?: number;
     onAction: (
       surfaceId: string,
       actionId: string,
@@ -18,7 +21,102 @@
     onCopied?: (msg: string) => void;
   }
 
-  let { surfaceId, title, components, raw, disabled = false, onAction, onCopied }: Props = $props();
+  let {
+    surfaceId,
+    title,
+    components,
+    raw,
+    disabled = false,
+    getCustomRenderer,
+    customVersion = 0,
+    onAction,
+    onCopied,
+  }: Props = $props();
+
+  const buttonsDisabled = $derived(disabled && !surfaceId.includes(':'));
+
+  function customRendererFor(kind: string): CustomA2UIRenderer | undefined {
+    void customVersion;
+    if (!getCustomRenderer || kind === 'button' || kind === 'action') return undefined;
+    return getCustomRenderer(kind);
+  }
+
+  interface MountCustomParams {
+    renderer: CustomA2UIRenderer;
+    comp: A2UIComponent;
+    surfaceId: string;
+    disabled: boolean;
+    onAction: Props['onAction'];
+  }
+
+  function mountCustom(node: HTMLElement, initial: MountCustomParams) {
+    let cleanup: CustomRendererCleanup;
+    let currentRenderer = initial.renderer;
+
+    function runCleanup() {
+      try {
+        if (typeof cleanup === 'function') cleanup();
+        else if (cleanup && typeof cleanup === 'object' && typeof cleanup.destroy === 'function') {
+          cleanup.destroy();
+        }
+      } catch {
+        // ignore cleanup errors from custom renderers
+      }
+      cleanup = undefined;
+    }
+
+    function renderFallback(err: unknown, comp: A2UIComponent) {
+      node.textContent = '';
+      const msg = document.createElement('p');
+      msg.className = 'a2ui-custom-error';
+      msg.textContent = `Custom renderer failed: ${err instanceof Error ? err.message : String(err)}`;
+      const pre = document.createElement('pre');
+      pre.className = 'code-scroll';
+      pre.textContent = JSON.stringify(comp, null, 2);
+      node.append(msg, pre);
+    }
+
+    function mount(params: MountCustomParams) {
+      runCleanup();
+      node.textContent = '';
+      currentRenderer = params.renderer;
+      try {
+        cleanup = params.renderer(node, params.comp, {
+          surfaceId: params.surfaceId,
+          disabled: params.disabled,
+          onAction: (actionId, label, payload) =>
+            params.onAction(params.surfaceId, actionId, label, payload ?? {}),
+        });
+      } catch (err) {
+        renderFallback(err, params.comp);
+      }
+    }
+
+    mount(initial);
+
+    return {
+      update(next: MountCustomParams) {
+        if (
+          next.renderer === currentRenderer &&
+          cleanup &&
+          typeof cleanup === 'object' &&
+          typeof cleanup.update === 'function'
+        ) {
+          try {
+            cleanup.update(next.comp);
+            return;
+          } catch (err) {
+            renderFallback(err, next.comp);
+            return;
+          }
+        }
+        mount(next);
+      },
+      destroy() {
+        runCleanup();
+      },
+    };
+  }
 
   function kindOf(comp: A2UIComponent): string {
     return String(comp.type ?? comp.component ?? '').toLowerCase();
@@ -167,16 +265,17 @@
     </div>
   {:else if kind === 'button' || kind === 'action'}
     {@const label = String(comp.label ?? comp.text ?? 'Run')}
-    {@const actionId = String(comp.actionId ?? comp.action ?? `action-${idx}`)}
+    {@const actionId = String(comp.actionId ?? comp.action_id ?? comp.action ?? `action-${idx}`)}
     <button
       type="button"
       class="btn btn-sm {isFirstAction ? 'btn-primary' : ''}"
-      {disabled}
+      disabled={buttonsDisabled}
       onclick={() => onAction(surfaceId, actionId, label, asRecord(comp.payload))}
     >
       {label}
     </button>
   {:else if kind === 'choice'}
+    {@const choiceActionId = comp.actionId ?? comp.action_id}
     <div class="a2ui-choice">
       {#if comp.prompt || comp.label}
         <p class="a2ui-heading">{String(comp.prompt ?? comp.label)}</p>
@@ -185,11 +284,11 @@
         {#each Array.isArray(comp.options) ? comp.options : [] as opt, optIdx}
           {@const optObj = opt && typeof opt === 'object' ? (opt as Record<string, unknown>) : null}
           {@const label = optObj ? String(optObj.label ?? optObj.value ?? `Option ${optIdx + 1}`) : String(opt)}
-          {@const actionId = optObj ? String(optObj.value ?? optObj.actionId ?? label) : label}
+          {@const actionId = String(choiceActionId ?? (optObj ? (optObj.actionId ?? optObj.action_id ?? optObj.value ?? label) : label))}
           <button
             type="button"
             class="btn btn-sm {optIdx === 0 ? 'btn-primary' : ''}"
-            {disabled}
+            disabled={buttonsDisabled}
             onclick={() => onAction(surfaceId, actionId, label, optObj ?? { value: label })}
           >
             {label}
@@ -212,6 +311,18 @@
         {@render renderComp(child, childIdx, childIdx === 0)}
       {/each}
     </div>
+  {:else if customRendererFor(kind)}
+    {@const customFn = customRendererFor(kind)!}
+    <div
+      class="a2ui-custom"
+      use:mountCustom={{
+        renderer: customFn,
+        comp,
+        surfaceId,
+        disabled: buttonsDisabled,
+        onAction,
+      }}
+    ></div>
   {:else}
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
     <pre class="code-scroll" role="region" aria-label="A2UI payload" tabindex="0"><code>{JSON.stringify(comp, null, 2)}</code></pre>

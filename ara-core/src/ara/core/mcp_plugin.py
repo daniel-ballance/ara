@@ -1,43 +1,36 @@
-"""UI-framework-free MCP 2.0 Core Plugin (`AraMCPPlugin`) for `ara-core`.
+"""UI-framework-free MCP 2.0 Core Extension (`create_mcp_extension` / `AraMCPPlugin`).
 
 Discovers MCP servers from `~/.config/ara/mcp.json` (always trusted) and
-`<workspace>/.mcp.json` (gated on workspace trust via `ARA_TRUST_PROJECT_MCP=1`,
-`trust_project_mcp = true` in `.ara.toml`/`config.toml`, or `/mcp-trust`), and
-wires all four MCP 2.0 extension shims cleanly into `AraRuntime`:
-
-  - `MCPToolset` (tools + `outputSchema` + `ToolAnnotations`)
-  - `make_ask_user_elicitation_handler` (`ctx.elicit()` -> Ara `AskUser`)
-  - `MCPEventSubscriber` + `MCPTaskEventBridge` (SEP-3415 zero-poll push + live A2UI progress cards)
-  - `MCPSkillsCapability` (`io.modelcontextprotocol/skills` + skill catalog instructions)
-  - `MCPResourcesAndPromptsCapability` (MCP resources/templates & prompts)
-
-Zero UI toolkit imports and zero eager `fastmcp` imports when no MCP servers
-are configured.
+`<workspace>/.mcp.json` (gated via `ara.trust.is_project_mcp_trusted`), and
+wires all four MCP 2.0 extension shims cleanly through the public `Extension`
+and `Host` APIs (zero `ag_ui.core` imports, zero private `runtime._*` access,
+zero eager `fastmcp` imports when no MCP servers are configured).
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import hashlib
 import logging
-import os
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from ag_ui.core import ActivitySnapshotEvent, CustomEvent
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, ToolsetTool
 from pydantic_core import from_json, to_json
 
-from ara.core.a2ui import StatusChip
-from ara.core.plugins import AraPlugin, PluginContext, SlashCommand
+from ara.core.a2ui import ActionEvent, StatusChip, ui
+from ara.core.plugins import Extension, Host
 from ara.perf import measure_startup
-from ara.settings import get_settings
-from ara.telemetry import log_event, otel_active, set_current_span_attributes
+from ara.settings import user_config_dir
+from ara.telemetry import _THREAD_ID_VAR, log_event, otel_active, set_current_span_attributes
+from ara.trust import is_project_mcp_trusted, trust_project_mcp
 
 logger = logging.getLogger("ara.mcp.plugin")
 
@@ -68,6 +61,13 @@ class MCPServerConfig(BaseModel):
     enable_elicitation: bool = True
     legacy_mode: bool = False
 
+    def config_fingerprint(self) -> str:
+        """Stable fingerprint over all config fields (headers, env, cwd, flags, in-memory server id)."""
+        payload = self.model_dump(mode="json", exclude={"server"})
+        if self.server is not None:
+            payload["_server_id"] = id(self.server)
+        return hashlib.sha256(to_json(payload)).hexdigest()[:16]
+
 
 class _RecentEventRecord(BaseModel):
     server: str
@@ -76,51 +76,8 @@ class _RecentEventRecord(BaseModel):
     data: dict[str, Any] = Field(default_factory=dict)
 
 
-def _trusted_workspaces_path() -> Path:
-    return get_settings().resolved_config_dir / "trusted_mcp.json"
-
-
-def is_project_mcp_trusted(workspace_dir: Path) -> bool:
-    """Return True if project-local `<workspace>/.mcp.json` execution is approved."""
-    if get_settings().trust_project_mcp:
-        return True
-    trust_file = _trusted_workspaces_path()
-    if not trust_file.is_file():
-        return False
-    try:
-        data = from_json(trust_file.read_bytes())
-    except Exception:
-        return False
-    if not isinstance(data, list):
-        return False
-    resolved = str(workspace_dir.resolve())
-    return resolved in {str(x) for x in data}
-
-
-def trust_project_mcp(workspace_dir: Path) -> None:
-    """Persist workspace approval for `<workspace>/.mcp.json`."""
-    trust_file = _trusted_workspaces_path()
-    trust_file.parent.mkdir(parents=True, exist_ok=True)
-    existing: list[str] = []
-    if trust_file.is_file():
-        try:
-            raw = from_json(trust_file.read_bytes())
-            if isinstance(raw, list):
-                existing = [str(x) for x in raw]
-        except Exception:
-            pass
-    resolved = str(workspace_dir.resolve())
-    if resolved not in existing:
-        existing.append(resolved)
-    tmp = trust_file.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as fh:
-        fh.write(to_json(existing))
-    os.replace(tmp, trust_file)
-
-
 def has_untrusted_project_mcp(workspace_dir: Path) -> bool:
-    """Return True if `<workspace>/.mcp.json` exists with servers but is not yet trusted."""
+    """Return True if `<workspace>/.mcp.json` exists with enabled servers and is not yet trusted."""
     proj_file = workspace_dir.resolve() / ".mcp.json"
     if not proj_file.is_file() or is_project_mcp_trusted(workspace_dir):
         return False
@@ -143,7 +100,7 @@ def load_mcp_server_configs(
     allow_project = (
         trust_project if trust_project is not None else is_project_mcp_trusted(workspace_dir)
     )
-    candidates: list[Path] = [get_settings().resolved_config_dir / "mcp.json"]
+    candidates: list[Path] = [user_config_dir() / "mcp.json"]
     if allow_project:
         candidates.append(workspace_dir.resolve() / ".mcp.json")
 
@@ -174,21 +131,38 @@ def load_mcp_server_configs(
     return list(merged.values())
 
 
+def servers_fingerprint(
+    servers: Sequence[MCPServerConfig], *, untrusted_project_file: bool
+) -> str:
+    """Compute a full config fingerprint across all configured MCP servers + trust flag."""
+    parts = [f"untrusted={int(untrusted_project_file)}"]
+    for cfg in sorted(servers, key=lambda c: c.name):
+        parts.append(f"{cfg.name}:{cfg.config_fingerprint()}")
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+
+
 class _ServerConnection:
-    """Manages one persistent `fastmcp.Client` + SEP-3415 subscribers for an MCP server."""
+    """Manages one persistent `fastmcp.Client` + SEP-3415 subscribers in a dedicated owner task.
+
+    Entering and closing the `AsyncExitStack` inside the same clean-context task
+    satisfies `anyio` cancel-scope affinity cleanly without serializing concurrent
+    tool calls or elicitations.
+    """
 
     def __init__(
         self,
         config: MCPServerConfig,
-        plugin: AraMCPPlugin,
+        state: _MCPState,
         *,
         prefix_tools: bool = False,
     ) -> None:
         self.config = config
-        self._plugin = plugin
+        self._state = state
         self._prefix_tools = prefix_tools
-        self._lock = asyncio.Lock()
-        self._stack: AsyncExitStack | None = None
+        self._connect_lock = asyncio.Lock()
+        self._owner_task: asyncio.Task[None] | None = None
+        self._stop_event: asyncio.Event | None = None
+        self._closing: bool = False
         self.client: Any | None = None
         self.toolset: AbstractToolset[Any] | None = None
         self.subscribers: dict[str, Any] = {}
@@ -197,6 +171,9 @@ class _ServerConnection:
         self.res_prompts_cap: Any | None = None
         self.connected: bool = False
         self.last_error: str | None = None
+        # Track active in-flight call threads for elicitation routing when FastMCP invokes
+        # elicitation outside the caller's ContextVar.
+        self._active_call_threads: list[str] = []
 
     @property
     def transport_kind(self) -> Literal["stdio", "http", "in_process"] | None:
@@ -214,20 +191,34 @@ class _ServerConnection:
             return 0
         return len(self.task_bridge.pending_tasks)
 
+    def _resolve_elicitation_thread(self) -> str | None:
+        tid = _THREAD_ID_VAR.get()
+        if tid:
+            return tid
+        if self._active_call_threads:
+            return self._active_call_threads[-1]
+        return self._state.host.thread_id
+
     async def ensure_connected(self) -> bool:
         """Connect lazily, returning False (and recording `last_error`) on failure."""
+        if self._closing:
+            return False
         if self.connected and self.client is not None:
             return True
-        async with self._lock:
+        async with self._connect_lock:
+            if self._closing:
+                return False
             if self.connected and self.client is not None:
                 return True
             try:
                 transport = self.transport_kind
                 with measure_startup(
-                    "mcp.connect", logger, attributes={"ara.mcp.transport": transport},
+                    "mcp.connect",
+                    logger,
+                    attributes={"ara.mcp.transport": transport},
                     transport=transport,
                 ):
-                    await self._connect_locked()
+                    await self._start_owner_task()
                 return True
             except asyncio.CancelledError:
                 raise
@@ -241,10 +232,56 @@ class _ServerConnection:
                     server=self.config.name,
                     error_type=type(exc).__name__,
                 )
-                self._plugin._publish_status()
+                self._state.schedule_status_refresh()
                 return False
 
-    async def _connect_locked(self) -> None:
+    async def _start_owner_task(self) -> None:
+        ready = asyncio.Event()
+        stop_event = asyncio.Event()
+        startup_error: list[BaseException] = []
+
+        async def _owner() -> None:
+            stack = AsyncExitStack()
+            client: Any | None = None
+            try:
+                client = await self._enter_stack(stack)
+                ready.set()
+                await stop_event.wait()
+            except BaseException as exc:
+                if not ready.is_set():
+                    startup_error.append(exc)
+                    ready.set()
+            finally:
+                self.connected = False
+                self.client = None
+                self.toolset = None
+                self.subscribers.clear()
+                self.task_bridge = None
+                self.skills_cap = None
+                self.res_prompts_cap = None
+                try:
+                    await asyncio.shield(stack.aclose())
+                except Exception:
+                    pass
+                if client is not None and hasattr(client, "close"):
+                    try:
+                        await asyncio.shield(client.close())
+                    except Exception:
+                        pass
+
+        self._stop_event = stop_event
+        self._owner_task = asyncio.create_task(
+            _owner(),
+            name=f"ara-mcp-conn-{self.config.name}",
+            context=contextvars.Context(),
+        )
+        await ready.wait()
+        if startup_error:
+            err = startup_error[0]
+            await self._stop_owner_task()
+            raise err
+
+    async def _enter_stack(self, stack: AsyncExitStack) -> Any:
         try:
             from fastmcp import Client
             from fastmcp.client.transports import StdioTransport, StreamableHttpTransport
@@ -293,11 +330,16 @@ class _ServerConnection:
                 pass
 
         elicitation_handler = None
-        runtime = self._plugin.runtime
-        if cfg.enable_elicitation and runtime is not None and getattr(runtime, "_enable_ask_user", True):
+        host = self._state.host
+        if cfg.enable_elicitation and host.can_ask_user:
             from ara._shims.mcp.elicitation import make_ask_user_elicitation_handler
 
-            elicitation_handler = make_ask_user_elicitation_handler(runtime._answer_ask_user)
+            async def _answer(request: Any) -> Any:
+                return await host.ask_user(
+                    request, thread_id=self._resolve_elicitation_thread()
+                )
+
+            elicitation_handler = make_ask_user_elicitation_handler(_answer)
 
         client_kwargs: dict[str, Any] = {}
         if extensions:
@@ -307,142 +349,132 @@ class _ServerConnection:
         if cfg.legacy_mode:
             client_kwargs["mode"] = "legacy"
 
-        stack = AsyncExitStack()
-        client: Any | None = None
-        try:
-            client = Client(transport, **client_kwargs)
-            await stack.enter_async_context(client)
+        client = Client(transport, **client_kwargs)
+        await stack.enter_async_context(client)
 
-            subscribers: dict[str, Any] = {}
-            if cfg.events:
-                from ara._shims.mcp.events import MCPEventSubscriber
+        subscribers: dict[str, Any] = {}
+        if cfg.events:
+            from ara._shims.mcp.events import MCPEventSubscriber
 
-                for ev_name in cfg.events:
-                    sub = MCPEventSubscriber(client, event_name=ev_name, delivery="push")
-                    sub.add_callback(
-                        lambda occ, _ev=ev_name: self._plugin._on_push_event(cfg.name, _ev, occ)
-                    )
-                    await stack.enter_async_context(sub)
-                    subscribers[ev_name] = sub
-
-            base_toolset: AbstractToolset[Any] = MCPToolset(
-                client,
-                id=f"mcp_{cfg.name}",
-                max_retries=1,
-                include_return_schema=True,
-            )
-
-            task_bridge = None
-            if cfg.task_tools and subscribers:
-                from ara._shims.mcp.events import MCPTaskEventBridge
-
-                primary_sub = next(iter(subscribers.values()))
-                task_bridge = MCPTaskEventBridge(
-                    wrapped=base_toolset,
-                    client=client,
-                    subscriber=primary_sub,
-                    task_tools=frozenset(cfg.task_tools),
-                    mode=cfg.task_mode,
-                    on_wake=lambda occ, _s=cfg.name: self._plugin._on_task_wake(_s, occ),
+            for ev_name in cfg.events:
+                sub = MCPEventSubscriber(client, event_name=ev_name, delivery="push")
+                sub.add_callback(
+                    lambda occ, _ev=ev_name: self._state.on_push_event(cfg.name, _ev, occ)
                 )
-                active_toolset: AbstractToolset[Any] = task_bridge
-            else:
-                active_toolset = base_toolset
+                await stack.enter_async_context(sub)
+                subscribers[ev_name] = sub
 
-            toolsets_to_combine: list[AbstractToolset[Any]] = [active_toolset]
+        base_toolset: AbstractToolset[Any] = MCPToolset(
+            client,
+            id=f"mcp_{cfg.name}",
+            max_retries=1,
+            include_return_schema=True,
+        )
 
-            skills_cap = None
-            if cfg.enable_skills:
-                try:
-                    from ara._shims.mcp.skills import MCPSkillsCapability
+        task_bridge = None
+        if cfg.task_tools and subscribers:
+            from ara._shims.mcp.events import MCPTaskEventBridge
 
-                    skills_cap = MCPSkillsCapability(server_name=cfg.name, client=client)
-                    await skills_cap.refresh_catalog()
-                    sk_ts = skills_cap.get_toolset()
-                    if sk_ts is not None:
-                        toolsets_to_combine.append(sk_ts)
-                except Exception:
-                    skills_cap = None
-
-            res_prompts_cap = None
-            if cfg.enable_resources_prompts:
-                try:
-                    from ara._shims.mcp.resources_prompts import (
-                        MCPResourcesAndPromptsCapability,
-                    )
-
-                    res_prompts_cap = MCPResourcesAndPromptsCapability(
-                        server_name=cfg.name, client=client
-                    )
-                    rp_ts = res_prompts_cap.get_toolset()
-                    if rp_ts is not None:
-                        toolsets_to_combine.append(rp_ts)
-                except Exception:
-                    res_prompts_cap = None
-
-            combined: AbstractToolset[Any] = (
-                toolsets_to_combine[0]
-                if len(toolsets_to_combine) == 1
-                else CombinedToolset(toolsets_to_combine)
+            primary_sub = next(iter(subscribers.values()))
+            task_bridge = MCPTaskEventBridge(
+                wrapped=base_toolset,
+                client=client,
+                subscriber=primary_sub,
+                task_tools=frozenset(cfg.task_tools),
+                mode=cfg.task_mode,
+                on_wake=lambda occ, _s=cfg.name: self._state.on_task_wake(_s, occ),
             )
-            if self._prefix_tools:
-                combined = combined.prefixed(cfg.name)
+            active_toolset: AbstractToolset[Any] = task_bridge
+        else:
+            active_toolset = base_toolset
 
-            await stack.enter_async_context(combined)
+        toolsets_to_combine: list[AbstractToolset[Any]] = [active_toolset]
 
-            self._stack = stack
-            self.client = client
-            self.subscribers = subscribers
-            self.task_bridge = task_bridge
-            self.skills_cap = skills_cap
-            self.res_prompts_cap = res_prompts_cap
-            self.toolset = combined
-            self.connected = True
-            self.last_error = None
-            self._plugin._publish_status()
-        except BaseException:
-            # Cancellation-safe teardown of partially initialized subscribers/clients.
+        skills_cap = None
+        if cfg.enable_skills:
             try:
-                await asyncio.shield(stack.aclose())
+                from ara._shims.mcp.skills import MCPSkillsCapability
+
+                skills_cap = MCPSkillsCapability(server_name=cfg.name, client=client)
+                await skills_cap.refresh_catalog()
+                sk_ts = skills_cap.get_toolset()
+                if sk_ts is not None:
+                    toolsets_to_combine.append(sk_ts)
             except Exception:
-                pass
-            if client is not None and hasattr(client, "close"):
+                skills_cap = None
+
+        res_prompts_cap = None
+        if cfg.enable_resources_prompts:
+            try:
+                from ara._shims.mcp.resources_prompts import MCPResourcesAndPromptsCapability
+
+                res_prompts_cap = MCPResourcesAndPromptsCapability(
+                    server_name=cfg.name, client=client
+                )
+                rp_ts = res_prompts_cap.get_toolset()
+                if rp_ts is not None:
+                    toolsets_to_combine.append(rp_ts)
+            except Exception:
+                res_prompts_cap = None
+
+        combined: AbstractToolset[Any] = (
+            toolsets_to_combine[0]
+            if len(toolsets_to_combine) == 1
+            else CombinedToolset(toolsets_to_combine)
+        )
+        if self._prefix_tools:
+            combined = combined.prefixed(cfg.name)
+
+        await stack.enter_async_context(combined)
+
+        self.client = client
+        self.subscribers = subscribers
+        self.task_bridge = task_bridge
+        self.skills_cap = skills_cap
+        self.res_prompts_cap = res_prompts_cap
+        self.toolset = combined
+        self.connected = True
+        self.last_error = None
+        self._state.schedule_status_refresh()
+        return client
+
+    async def _stop_owner_task(self) -> None:
+        stop_ev = self._stop_event
+        task = self._owner_task
+        self._stop_event = None
+        self._owner_task = None
+        if stop_ev is not None:
+            stop_ev.set()
+        if task is not None and not task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=10.0)
+            except (TimeoutError, asyncio.CancelledError):
+                task.cancel()
                 try:
-                    await asyncio.shield(client.close())
-                except Exception:
+                    await asyncio.wait_for(task, timeout=2.0)
+                except BaseException:
                     pass
-            raise
 
     async def aclose(self) -> None:
-        async with self._lock:
-            stack = self._stack
-            client = self.client
-            self._stack = None
-            self.client = None
-            self.toolset = None
-            self.subscribers.clear()
-            self.task_bridge = None
-            self.skills_cap = None
-            self.res_prompts_cap = None
-            self.connected = False
-            if stack is not None:
-                try:
-                    await stack.aclose()
-                except Exception:
-                    pass
-            if client is not None and hasattr(client, "close"):
-                try:
-                    await client.close()
-                except Exception:
-                    pass
+        self._closing = True
+        async with self._connect_lock:
+            await self._stop_owner_task()
+
+    async def reconnect(self) -> bool:
+        """Close any stale connection and re-establish from scratch."""
+        async with self._connect_lock:
+            await self._stop_owner_task()
+            self._closing = False
+            self.last_error = None
+        return await self.ensure_connected()
 
 
 class _PersistentMCPToolset(AbstractToolset[Any]):
     """Delegates to a warm `_ServerConnection` without crashing turns on broken servers."""
 
-    def __init__(self, conn: _ServerConnection, plugin: AraMCPPlugin) -> None:
+    def __init__(self, conn: _ServerConnection, state: _MCPState) -> None:
         self._conn = conn
-        self._plugin = plugin
+        self._state = state
 
     @property
     def id(self) -> str:
@@ -453,7 +485,6 @@ class _PersistentMCPToolset(AbstractToolset[Any]):
         return self
 
     async def __aexit__(self, *_: object) -> None:
-        # Intentionally keep the client & SEP-3415 push subscribers alive across turns.
         return None
 
     async def get_tools(self, ctx: Any) -> dict[str, ToolsetTool[Any]]:
@@ -465,8 +496,8 @@ class _PersistentMCPToolset(AbstractToolset[Any]):
             raise
         except Exception as exc:
             self._conn.last_error = f"{type(exc).__name__}: {exc}"
-            self._conn.connected = False
-            self._plugin._publish_status()
+            await self._conn._stop_owner_task()
+            self._state.schedule_status_refresh()
             return {}
 
     async def call_tool(
@@ -480,19 +511,39 @@ class _PersistentMCPToolset(AbstractToolset[Any]):
             raise RuntimeError(
                 f"MCP server {self._conn.config.name!r} unavailable: {self._conn.last_error}"
             )
-        # Match bare or prefixed task tool name (`<server>_<tool>`).
         matched_task_tool = _match_task_tool_name(name, self._conn.config.task_tools)
         if otel_active():
-            set_current_span_attributes({
-                "ara.mcp.transport": self._conn.transport_kind,
-                "ara.mcp.task_mode": (
-                    self._conn.config.task_mode
-                    if matched_task_tool is not None and self._conn.task_bridge is not None
-                    else "direct"
-                ),
-            })
-        origin_thread_id = getattr(self._plugin.runtime, "thread_id", None)
-        result = await self._conn.toolset.call_tool(name, tool_args, ctx, tool)
+            set_current_span_attributes(
+                {
+                    "ara.mcp.transport": self._conn.transport_kind,
+                    "ara.mcp.task_mode": (
+                        self._conn.config.task_mode
+                        if matched_task_tool is not None and self._conn.task_bridge is not None
+                        else "direct"
+                    ),
+                }
+            )
+        # Capture originating thread BEFORE submission so even an instant push completion
+        # knows which thread started the task.
+        origin_thread_id = _THREAD_ID_VAR.get() or self._state.host.thread_id
+        pre_corr = (
+            str(tool_args.get("job_id") or tool_args.get("correlation_id") or "")
+            if isinstance(tool_args, dict)
+            else ""
+        )
+        if origin_thread_id and pre_corr:
+            self._state.task_threads[(self._conn.config.name, pre_corr)] = origin_thread_id
+
+        if origin_thread_id:
+            self._conn._active_call_threads.append(origin_thread_id)
+        try:
+            result = await self._conn.toolset.call_tool(name, tool_args, ctx, tool)
+        finally:
+            if origin_thread_id:
+                try:
+                    self._conn._active_call_threads.remove(origin_thread_id)
+                except ValueError:
+                    pass
 
         if (
             self._conn.config.task_mode == "fire_and_wake"
@@ -502,12 +553,17 @@ class _PersistentMCPToolset(AbstractToolset[Any]):
         ):
             corr = str(result.get("correlation_id") or result.get("task_id") or "job")
             if origin_thread_id:
-                self._plugin._task_threads[(self._conn.config.name, corr)] = origin_thread_id
-            self._plugin._emit_task_started_surface(
-                self._conn.config.name,
-                tool_name=matched_task_tool,
-                handle=result,
-            )
+                self._state.task_threads[(self._conn.config.name, corr)] = origin_thread_id
+            # Only emit the initial "running" card if completion hasn't already arrived.
+            if (self._conn.config.name, corr) not in self._state.completed_tasks:
+                self._state.spawn_task(
+                    self._state.emit_task_started(
+                        self._conn.config.name,
+                        tool_name=matched_task_tool,
+                        handle=result,
+                        thread_id=origin_thread_id,
+                    )
+                )
         return result
 
 
@@ -520,29 +576,30 @@ def _match_task_tool_name(name: str, task_tools: Sequence[str]) -> str | None:
     return None
 
 
-@dataclass
+@dataclass(kw_only=True)
 class _MCPCapability(AbstractCapability[Any]):
     """Exposes all configured MCP 2.0 servers (tools + skill catalog instructions)."""
 
-    plugin: AraMCPPlugin
+    state: _MCPState
+    id: str = "ext-mcp-servers"
     _toolset: AbstractToolset[Any] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         per_server: list[AbstractToolset[Any]] = [
-            _PersistentMCPToolset(conn, self.plugin)
-            for conn in self.plugin._connections.values()
+            _PersistentMCPToolset(conn, self.state)
+            for conn in self.state.connections.values()
         ]
         self._toolset = (
             per_server[0] if len(per_server) == 1 else CombinedToolset(per_server)
         )
 
     def get_toolset(self) -> AbstractToolset[Any] | None:
-        return self._toolset if self.plugin._connections else None
+        return self._toolset if self.state.connections else None
 
     def get_instructions(self) -> Any:
         def _build(_ctx: Any) -> str | None:
             blocks: list[str] = []
-            for _server_name, conn in sorted(self.plugin._connections.items()):
+            for _server_name, conn in sorted(self.state.connections.items()):
                 if conn.skills_cap is not None:
                     inst_fn = conn.skills_cap.get_instructions()
                     text = inst_fn(_ctx) if callable(inst_fn) else inst_fn
@@ -553,138 +610,88 @@ class _MCPCapability(AbstractCapability[Any]):
         return _build
 
 
-class AraMCPPlugin(AraPlugin):
-    """Portable Core Plugin wiring MCP 2.0 servers, Tasks+Events push, Elicitation, and Skills."""
-
-    name = "mcp"
-    description = "MCP 2.0 servers (tools, SEP-3415 push events, AskUser elicitation, skills)"
+class _MCPState:
+    """Runtime-scoped state held inside the MCP extension's `@ext.lifespan`."""
 
     def __init__(
         self,
+        host: Host[Any],
         servers: Sequence[MCPServerConfig],
         *,
-        untrusted_project_file: bool = False,
+        untrusted_project_file: bool,
     ) -> None:
-        self._configs = list(servers)
-        self._untrusted_project_file = untrusted_project_file
-        prefix_tools = len(self._configs) > 1
-        self._connections: dict[str, _ServerConnection] = {
+        self.host = host
+        self.configs = list(servers)
+        self.untrusted_project_file = untrusted_project_file
+        prefix_tools = len(self.configs) > 1
+        self.connections: dict[str, _ServerConnection] = {
             cfg.name: _ServerConnection(cfg, self, prefix_tools=prefix_tools)
-            for cfg in self._configs
+            for cfg in self.configs
         }
-        self._runtime: Any | None = None
         self.recent_events: deque[_RecentEventRecord] = deque(maxlen=50)
-        self._task_threads: dict[tuple[str, str], str] = {}
-        self._capability = _MCPCapability(plugin=self) if self._connections else None
+        self.task_threads: dict[tuple[str, str], str] = {}
+        self.completed_tasks: set[tuple[str, str]] = set()
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self.capability: _MCPCapability | None = (
+            _MCPCapability(state=self) if self.connections else None
+        )
 
-    @property
-    def runtime(self) -> Any | None:
-        return self._runtime
+    def spawn_task(self, coro: Any) -> None:
+        try:
+            task = asyncio.create_task(coro, context=contextvars.Context())
+        except RuntimeError:
+            coro.close()
+            return
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
 
-    def on_attach(self, runtime: Any) -> None:
-        self._runtime = runtime
+    def schedule_status_refresh(self) -> None:
+        self.spawn_task(self.host.refresh_status())
 
     async def aclose(self) -> None:
-        for conn in self._connections.values():
+        for task in list(self._bg_tasks):
+            task.cancel()
+        if self._bg_tasks:
+            await asyncio.gather(*self._bg_tasks, return_exceptions=True)
+        self._bg_tasks.clear()
+        for conn in self.connections.values():
             try:
                 await conn.aclose()
             except Exception:
                 pass
 
-    def capabilities(self) -> Sequence[AbstractCapability[Any]]:
-        return (self._capability,) if self._capability is not None else ()
-
-    def status_chips(self) -> Sequence[StatusChip]:
-        chips: list[StatusChip] = []
-        if self._untrusted_project_file:
-            chips.append(
-                StatusChip(
-                    id="mcp-untrusted",
-                    label="mcp:untrusted (.mcp.json)",
-                    tone="warning",
-                )
-            )
-        if not self._connections:
-            return chips
-
-        total = len(self._connections)
-        connected = sum(1 for c in self._connections.values() if c.connected)
-        errored = sum(1 for c in self._connections.values() if c.last_error and not c.connected)
-        pending = sum(c.pending_count for c in self._connections.values())
-
-        if errored > 0:
-            tone: Literal["muted", "info", "accent", "success", "warning", "error"] = "error"
-            label = f"mcp:{connected}/{total} ({errored} err)"
-        else:
-            tone = "success" if connected == total else "muted"
-            label = f"mcp:{connected}/{total}"
-        chips.append(StatusChip(id="mcp-servers", label=label, tone=tone))
-        if pending > 0:
-            chips.append(StatusChip(id="mcp-tasks", label=f"jobs:{pending}", tone="accent"))
-        return chips
-
-    def commands(self) -> Sequence[SlashCommand]:
-        cmds = [
-            SlashCommand(
-                name="/mcp",
-                description="Inspect MCP 2.0 servers, active tasks, and recent push events",
-                handler=self._cmd_mcp,
-            ),
-            SlashCommand(
-                name="/mcp-prompt",
-                description="Fetch and run an MCP prompt (/mcp-prompt <server> <name> [k=v])",
-                handler=self._cmd_mcp_prompt,
-            ),
-        ]
-        if self._untrusted_project_file:
-            cmds.append(
-                SlashCommand(
-                    name="/mcp-trust",
-                    description="Approve this workspace's `.mcp.json` servers",
-                    handler=self._cmd_mcp_trust,
-                )
-            )
-        return cmds
-
-    def _publish_status(self) -> None:
-        if self._runtime is not None:
-            self._runtime.publish_event(self._runtime.status_snapshot_event())
-
-    def _emit_task_started_surface(
-        self, server_name: str, *, tool_name: str, handle: dict[str, Any]
+    async def emit_task_started(
+        self,
+        server_name: str,
+        *,
+        tool_name: str,
+        handle: dict[str, Any],
+        thread_id: str | None,
     ) -> None:
-        if self._runtime is None:
-            return
         corr = str(handle.get("correlation_id") or handle.get("task_id") or "job")
-        surface_id = f"mcp-task-{server_name}-{corr}"
-        self._runtime.publish_event(
-            ActivitySnapshotEvent(
-                message_id=surface_id,
-                activity_type="a2ui",
-                content={
-                    "title": f"MCP Task · {server_name}/{tool_name}",
-                    "components": [
-                        {
-                            "type": "progress",
-                            "label": f"{corr} (running — waiting for push event)",
-                            "value": 0.25,
-                        },
-                        {
-                            "type": "kv",
-                            "items": {
-                                "server": server_name,
-                                "correlation_id": corr,
-                                "status": "running",
-                            },
-                        },
-                    ],
-                },
-                replace=True,
-            )
+        await self.host.surface(
+            f"task-{server_name}-{corr}",
+            title=f"MCP Task · {server_name}/{tool_name}",
+            components=[
+                ui.Progress(
+                    label=f"{corr} (running — waiting for push event)",
+                    value=25,
+                    total=100,
+                ),
+                ui.KeyValue(
+                    items={
+                        "server": server_name,
+                        "correlation_id": corr,
+                        "status": "running",
+                    }
+                ),
+            ],
+            replace=True,
+            thread_id=thread_id,
         )
-        self._publish_status()
+        await self.host.refresh_status()
 
-    def _on_push_event(self, server_name: str, event_name: str, occ: Any) -> None:
+    def on_push_event(self, server_name: str, event_name: str, occ: Any) -> None:
         data = dict(getattr(occ, "data", {}) or {})
         event_id = str(getattr(occ, "event_id", ""))
         self.recent_events.append(
@@ -696,147 +703,268 @@ class AraMCPPlugin(AraPlugin):
             )
         )
 
-    def _on_task_wake(self, server_name: str, occ: Any) -> None:
+    def on_task_wake(self, server_name: str, occ: Any) -> None:
         data = dict(getattr(occ, "data", {}) or {})
-        corr = str(data.get("job_id") or data.get("correlation_id") or getattr(occ, "event_id", "job"))
+        corr = str(
+            data.get("job_id")
+            or data.get("correlation_id")
+            or getattr(occ, "event_id", "job")
+        )
         status = str(data.get("status") or "completed")
         summary = str(data.get("summary") or data.get("error") or status)
-        surface_id = f"mcp-task-{server_name}-{corr}"
+        self.completed_tasks.add((server_name, corr))
+        origin_thread = self.task_threads.pop((server_name, corr), None)
+        self.spawn_task(
+            self._deliver_task_completion(
+                server_name=server_name,
+                corr=corr,
+                status=status,
+                summary=summary,
+                data=data,
+                origin_thread=origin_thread,
+            )
+        )
 
-        origin_thread = self._task_threads.pop((server_name, corr), None)
-        current_thread = getattr(self._runtime, "thread_id", None) if self._runtime else None
+    async def _deliver_task_completion(
+        self,
+        *,
+        server_name: str,
+        corr: str,
+        status: str,
+        summary: str,
+        data: dict[str, Any],
+        origin_thread: str | None,
+    ) -> None:
+        await self.host.surface(
+            f"task-{server_name}-{corr}",
+            title=f"MCP Task · {server_name} ({status})",
+            components=[
+                ui.Progress(label=f"{corr} — {summary}", value=100, total=100),
+                ui.KeyValue(items={k: str(v) for k, v in data.items() if v is not None}),
+            ],
+            replace=True,
+            thread_id=origin_thread,
+        )
+        await self.host.notify(
+            f"[mcp:{server_name}] {corr} {status}: {summary}",
+            level="error" if status == "failed" else "info",
+            thread_id=origin_thread,
+        )
+        await self.host.refresh_status()
 
-        if self._runtime is not None:
-            self._runtime.publish_event(
-                ActivitySnapshotEvent(
-                    message_id=surface_id,
-                    activity_type="a2ui",
-                    content={
-                        "title": f"MCP Task · {server_name} ({status})",
-                        "components": [
-                            {
-                                "type": "progress",
-                                "label": f"{corr} — {summary}",
-                                "value": 1.0,
-                            },
-                            {
-                                "type": "kv",
-                                "items": {k: str(v) for k, v in data.items() if v is not None},
-                            },
-                        ],
-                    },
-                    replace=True,
+        conn = self.connections.get(server_name)
+        if conn is not None and conn.config.auto_wake:
+            await self.host.send_prompt(
+                f"[MCP push event from {server_name}] Task `{corr}` finished with status `{status}`: {summary}",
+                thread_id=origin_thread,
+            )
+
+
+def create_mcp_extension(
+    servers: Sequence[MCPServerConfig],
+    *,
+    untrusted_project_file: bool = False,
+) -> Extension[Any]:
+    """Build the built-in MCP 2.0 `Extension` on top of the public `Extension` + `Host` API."""
+    server_list = list(servers)
+    ext: Extension[Any] = Extension(
+        name="mcp",
+        description="MCP 2.0 servers (tools, SEP-3415 push events, AskUser elicitation, skills)",
+    )
+    ext._config_fingerprint_fn = lambda: servers_fingerprint(
+        server_list, untrusted_project_file=untrusted_project_file
+    )
+
+    @ext.lifespan
+    async def _lifespan(host: Host[Any]) -> AsyncIterator[_MCPState]:
+        state = _MCPState(
+            host, server_list, untrusted_project_file=untrusted_project_file
+        )
+        try:
+            yield state
+        finally:
+            await state.aclose()
+
+    def _cap_factory(host: Host[Any]) -> AbstractCapability[Any] | None:
+        state: _MCPState | None = host.state
+        return state.capability if state is not None else None
+
+    ext.use(_cap_factory)
+
+    @ext.status
+    def _status_chips(host: Host[Any]) -> list[StatusChip]:
+        state: _MCPState | None = host.state
+        if state is None:
+            return []
+        chips: list[StatusChip] = []
+        if state.untrusted_project_file:
+            chips.append(
+                StatusChip(
+                    id="mcp-untrusted",
+                    label="mcp:untrusted (.mcp.json)",
+                    tone="warning",
                 )
             )
-            self._runtime.publish_event(
-                CustomEvent(
-                    name="ara.notice",
-                    value={
-                        "text": f"[mcp:{server_name}] {corr} {status}: {summary}",
-                        "level": "error" if status == "failed" else "info",
-                    },
-                )
-            )
-            self._publish_status()
+        if not state.connections:
+            return chips
+        total = len(state.connections)
+        connected = sum(1 for c in state.connections.values() if c.connected)
+        errored = sum(
+            1 for c in state.connections.values() if c.last_error and not c.connected
+        )
+        pending = sum(c.pending_count for c in state.connections.values())
+        if errored > 0:
+            tone: Literal["muted", "info", "accent", "success", "warning", "error"] = "error"
+            label = f"mcp:{connected}/{total} ({errored} err)"
+        else:
+            tone = "success" if connected == total else "muted"
+            label = f"mcp:{connected}/{total}"
+        chips.append(StatusChip(id="mcp-servers", label=label, tone=tone))
+        if pending > 0:
+            chips.append(StatusChip(id="mcp-tasks", label=f"jobs:{pending}", tone="accent"))
+        return chips
 
-            conn = self._connections.get(server_name)
-            # Only wake the active session if it is still the originating conversation.
-            same_session = origin_thread is None or origin_thread == current_thread
-            if conn is not None and conn.config.auto_wake and same_session:
-                self._runtime.trigger_wakeup(
-                    f"[MCP push event from {server_name}] Task `{corr}` finished with status `{status}`: {summary}"
-                )
-
-    async def _cmd_mcp(self, ctx: PluginContext, _arg: str) -> None:
-        if self._untrusted_project_file and not self._connections:
-            await ctx.notify(
-                "Found untrusted `.mcp.json` in this workspace. Run `/mcp-trust` or set `ARA_TRUST_PROJECT_MCP=1` to enable its servers.",
-                level="warning",
+    async def _render_mcp_status(host: Host[Any]) -> None:
+        state: _MCPState | None = host.state
+        if state is None:
+            await host.notify("MCP extension is not active.", level="warning")
+            return
+        if state.untrusted_project_file and not state.connections:
+            await host.surface(
+                "status",
+                title="MCP 2.0 Servers",
+                components=[
+                    ui.Callout(
+                        text=(
+                            "Project `.mcp.json` is not trusted yet. Approve MCP servers only "
+                            "via `/mcp-trust`, or approve all project extensions via `/trust`."
+                        ),
+                        level="warning",
+                    ),
+                    ui.Row(
+                        children=[
+                            ui.Button(label="Trust .mcp.json", action_id="trust-mcp"),
+                        ]
+                    ),
+                ],
+                replace=True,
             )
             return
 
         rows: list[list[str]] = []
-        for name, conn in self._connections.items():
-            state = "connected" if conn.connected else (f"error: {conn.last_error}" if conn.last_error else "lazy")
-            events = ", ".join(conn.config.events) or "—"
-            rows.append([name, state, str(conn.pending_count), events])
-
-        components: list[dict[str, Any]] = [
-            {
-                "type": "table",
-                "headers": ["Server", "State", "Active Jobs", "Push Events"],
-                "rows": rows,
-            }
-        ]
-        if self._untrusted_project_file:
-            components.append(
-                {
-                    "type": "callout",
-                    "tone": "warning",
-                    "text": "Project `.mcp.json` is not trusted yet — run `/mcp-trust` to approve it.",
-                }
+        for name, conn in state.connections.items():
+            conn_state = (
+                "connected"
+                if conn.connected
+                else (f"error: {conn.last_error}" if conn.last_error else "lazy")
             )
-        if self.recent_events:
+            events = ", ".join(conn.config.events) or "—"
+            rows.append([name, conn_state, str(conn.pending_count), events])
+
+        components: list[Any] = [
+            ui.Table(
+                columns=["Server", "State", "Active Jobs", "Push Events"],
+                rows=rows,
+            )
+        ]
+        if state.untrusted_project_file:
+            components.append(
+                ui.Callout(
+                    text="Project `.mcp.json` is not trusted yet — run `/mcp-trust` to approve MCP servers.",
+                    level="warning",
+                )
+            )
+        if state.recent_events:
             recent_lines = [
                 f"{ev.server}/{ev.event_name}: {ev.data}"
-                for ev in list(self.recent_events)[-5:]
+                for ev in list(state.recent_events)[-5:]
             ]
-            components.append(
-                {
-                    "type": "kv",
-                    "items": {"recent_events": " | ".join(recent_lines)},
-                }
-            )
-        await ctx.emit_surface(
-            "mcp-status",
-            title="MCP 2.0 Servers",
-            components=components,
-            replace=True,
-        )
+            components.append(ui.KeyValue(items={"recent_events": " | ".join(recent_lines)}))
 
-    async def _cmd_mcp_trust(self, ctx: PluginContext, _arg: str) -> None:
-        trust_project_mcp(ctx.workspace_dir)
-        self._untrusted_project_file = False
-        new_configs = load_mcp_server_configs(ctx.workspace_dir, trust_project=True)
-        prefix_tools = len(new_configs) > 1
-        for cfg in new_configs:
-            if cfg.name not in self._connections:
-                self._connections[cfg.name] = _ServerConnection(
-                    cfg, self, prefix_tools=prefix_tools
-                )
-        if self._connections:
-            self._capability = _MCPCapability(plugin=self)
-        await ctx.notify(
-            f"Approved `.mcp.json` for {ctx.workspace_dir.name} ({len(self._connections)} servers ready)."
-        )
-        await ctx.publish_status()
+        buttons: list[Any] = []
+        if state.connections:
+            buttons.append(ui.Button(label="Reconnect", action_id="reconnect"))
+        if state.untrusted_project_file:
+            buttons.append(ui.Button(label="Trust .mcp.json", action_id="trust-mcp"))
+        if buttons:
+            components.append(ui.Row(children=buttons))
 
-    async def _cmd_mcp_prompt(self, ctx: PluginContext, arg: str) -> None:
-        tokens = arg.strip().split()
-        if len(tokens) < 2:
-            await ctx.notify("Usage: /mcp-prompt <server> <prompt_name> [key=value ...]", level="warning")
+        await host.surface("status", title="MCP 2.0 Servers", components=components, replace=True)
+
+    @ext.command("/mcp", "Inspect MCP 2.0 servers, active tasks, and recent push events")
+    async def _cmd_mcp(host: Host[Any], _arg: str) -> None:
+        await _render_mcp_status(host)
+
+    @ext.command("/mcp-prompt", "Fetch and run an MCP prompt (/mcp-prompt <server> <name> [k=v])")
+    async def _cmd_mcp_prompt(host: Host[Any], arg: str) -> None:
+        state: _MCPState | None = host.state
+        parts = arg.strip().split()
+        if state is None or len(parts) < 2:
+            await host.notify("Usage: /mcp-prompt <server> <prompt_name> [key=value ...]", level="warning")
             return
-        server_name, prompt_name, *kv_args = tokens
-        conn = self._connections.get(server_name)
+        server_name, prompt_name = parts[0], parts[1]
+        conn = state.connections.get(server_name)
         if conn is None:
-            await ctx.notify(f"Unknown MCP server: {server_name}", level="error")
+            await host.notify(f"Unknown MCP server {server_name!r}.", level="error")
             return
         if not await conn.ensure_connected() or conn.client is None:
-            await ctx.notify(f"MCP server {server_name} unavailable: {conn.last_error}", level="error")
+            await host.notify(
+                f"Failed to connect to MCP server {server_name!r}: {conn.last_error}",
+                level="error",
+            )
             return
-        parsed_args: dict[str, str] = {}
-        for item in kv_args:
-            if "=" in item:
-                k, _, v = item.partition("=")
-                parsed_args[k.strip()] = v.strip()
-        result = await conn.client.get_prompt(prompt_name, parsed_args or None)
+        prompt_args: dict[str, Any] = {}
+        for token in parts[2:]:
+            if "=" in token:
+                k, v = token.split("=", 1)
+                prompt_args[k] = v
+        try:
+            res = await conn.client.get_prompt(prompt_name, prompt_args or None)
+        except Exception as exc:
+            await host.notify(f"MCP prompt {prompt_name!r} failed: {exc}", level="error")
+            return
         rendered_parts: list[str] = []
-        for msg in getattr(result, "messages", ()) or ():
+        for msg in getattr(res, "messages", []) or []:
             content = getattr(msg, "content", None)
-            text = getattr(content, "text", None)
-            if isinstance(text, str) and text.strip():
-                rendered_parts.append(text.strip())
-        if not rendered_parts:
-            await ctx.notify(f"Prompt `{prompt_name}` returned no text.", level="warning")
+            text = getattr(content, "text", None) if content is not None else None
+            if text:
+                rendered_parts.append(str(text))
+        rendered = "\n\n".join(rendered_parts).strip()
+        if not rendered:
+            await host.notify(f"MCP prompt {prompt_name!r} returned empty content.", level="warning")
             return
-        await ctx.send_prompt("\n\n".join(rendered_parts))
+        await host.send_prompt(rendered)
+
+    async def _trust_mcp(host: Host[Any]) -> None:
+        # Strictly MCP-only approval against the runtime project root (never a temporary worktree).
+        trust_project_mcp(host.project_dir)
+        await host.request_reload()
+        await host.notify(
+            f"Approved `.mcp.json` for {host.project_dir}.", level="info"
+        )
+        await _render_mcp_status(host)
+
+    if untrusted_project_file:
+        @ext.command("/mcp-trust", "Approve this workspace's `.mcp.json` MCP servers")
+        async def _cmd_mcp_trust(host: Host[Any], _arg: str) -> None:
+            await _trust_mcp(host)
+
+    @ext.action("trust-mcp")
+    async def _act_trust_mcp(host: Host[Any], _event: ActionEvent) -> None:
+        await _trust_mcp(host)
+
+    @ext.action("reconnect")
+    async def _act_reconnect(host: Host[Any], _event: ActionEvent) -> None:
+        state: _MCPState | None = host.state
+        if state is None:
+            return
+        for conn in state.connections.values():
+            await conn.reconnect()
+        await host.refresh_status()
+        await _render_mcp_status(host)
+
+    return ext
+
+
+# Convenience factory alias matching the original constructor call signature.
+AraMCPPlugin = create_mcp_extension

@@ -146,8 +146,9 @@ export class ThreadStore implements ReducerState {
           // A late status from a second stream can arrive after the prompt itself.
           if (st === 'running' && this.pendingAskUser) return;
           this.status = st;
-          this.isRunning = st === 'running' || st === 'needs_answer' ||
-            (st === 'needs_approval' && this.activeRunId !== null);
+          this.isRunning =
+            st === 'running' ||
+            ((st === 'needs_answer' || st === 'needs_approval') && this.activeRunId !== null);
           if (st === 'idle' || st === 'error') this.pendingAskUser = null;
           if (st === 'running' && this.runStartedAtMs === null) {
             this.runStartedAtMs = Date.now();
@@ -167,8 +168,14 @@ export class ThreadStore implements ReducerState {
     });
     recordWireEvent(this, ev);
 
-    if (ev.name === 'ara.ask_user_resolved' && previousPrompt && !this.pendingAskUser && this.isRunning) {
-      this.status = 'running';
+    if (ev.name === 'ara.ask_user_resolved' && previousPrompt && !this.pendingAskUser) {
+      if (this.activeRunId !== null) {
+        this.status = 'running';
+      } else {
+        this.status = 'idle';
+        this.isRunning = false;
+        this.runStartedAtMs = null;
+      }
     }
     if (type === 'RUN_STARTED') {
       this.status = 'running';
@@ -186,7 +193,7 @@ export class ThreadStore implements ReducerState {
       this.status = 'error';
       if (!opts?.isActive) this.unread = true;
     } else if (type === 'CUSTOM' && String(ev.name || '') === 'ara.ask_user') {
-      this.isRunning = true;
+      this.isRunning = this.activeRunId !== null;
       this.status = this.pendingAskUser?.approval_tool ? 'needs_approval' : 'needs_answer';
       if (!opts?.isActive) this.unread = true;
     }

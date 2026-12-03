@@ -24,7 +24,7 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls
 
 from ara._shims.main._spec import AGENTS_DIR
 from ara.cli import app as cli_app
-from ara.core.plugins import AraPlugin, PluginContext, PluginRegistry, SlashCommand
+from ara.core.plugins import Extension, Host, PluginRegistry
 from ara.core.server import create_agui_app
 from ara.core.session import AraRuntime
 from ara.main import load_agent
@@ -263,14 +263,11 @@ def test_http_distributed_w3c_trace_propagation_agui_and_commands(
     )
     try:
 
-        class _PingPlugin(AraPlugin):
-            name = "pinger"
+        ping_ext: Extension[Any] = Extension(name="pinger")
 
-            def commands(self):
-                async def _ping(ctx: PluginContext, _arg: str) -> None:
-                    await ctx.notify("ponged")
-
-                return (SlashCommand(name="/ping", description="Ping", handler=_ping),)
+        @ping_ext.command("/ping", "Ping")
+        async def _ping(host: Host[Any], _arg: str) -> None:
+            await host.notify("ponged")
 
         async def _stream(_msgs: list[ModelMessage], _info: AgentInfo):
             await asyncio.sleep(0.03)
@@ -280,7 +277,7 @@ def test_http_distributed_w3c_trace_propagation_agui_and_commands(
         runtime = AraRuntime(
             agent,
             workspace_dir=tmp_path,
-            plugins=PluginRegistry(builtins=[_PingPlugin()], load_entry_points=False),
+            plugins=PluginRegistry(builtins=[ping_ext], load_entry_points=False),
             enable_workspace=False,
             enable_permissions=False,
             enable_ask_user=False,

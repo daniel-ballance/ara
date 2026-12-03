@@ -104,32 +104,32 @@ def test_core_plugins_prompts_and_separate_tui_customizations_hot_reload(
     plugin_file = plugins_dir / "checks.py"
     plugin_file.write_text(
         """\
-from ara.core import AraPlugin, PluginContext, SlashCommand, StatusChip
+from ara.core import Extension, Host, StatusChip, ui
 
-class ChecksPlugin(AraPlugin):
-    name = "checks"
-    description = "UI-free workspace checks plugin"
+ext = Extension(description="UI-free workspace checks plugin")
 
-    def __init__(self) -> None:
-        self._chip = StatusChip(id="checks", label="checks:v1", tone="muted")
+@ext.lifespan
+async def _life(host: Host):
+    yield {"chip": StatusChip(id="checks", label="checks:v1", tone="muted")}
 
-    def commands(self) -> list[SlashCommand]:
-        return [SlashCommand("/checks", "Render checks card", self.run_checks)]
+@ext.status
+def _status(host: Host) -> list[StatusChip]:
+    chip = (host.state or {}).get("chip") or StatusChip(id="checks", label="checks:v1", tone="muted")
+    return [chip]
 
-    def status_chips(self) -> list[StatusChip]:
-        return [self._chip]
-
-    async def run_checks(self, ctx: PluginContext, arg: str) -> None:
-        self._chip = StatusChip(id="checks", label="checks:ok", tone="success")
-        await ctx.emit_surface(
-            "checks-card",
-            title="Checks v1",
-            components=[
-                {"type": "progress", "label": "tests", "value": 3, "total": 3},
-                {"type": "sparkline", "values": [1, 2, 3]},
-            ],
-        )
-        await ctx.publish_status()
+@ext.command("/checks", "Render checks card")
+async def run_checks(host: Host, arg: str) -> None:
+    if isinstance(host.state, dict):
+        host.state["chip"] = StatusChip(id="checks", label="checks:ok", tone="success")
+    await host.surface(
+        "checks-card",
+        title="Checks v1",
+        components=[
+            ui.Progress(label="tests", value=3, total=3),
+            {"type": "sparkline", "values": [1, 2, 3]},
+        ],
+    )
+    await host.refresh_status()
 """,
         encoding="utf-8",
     )
@@ -234,19 +234,17 @@ def test_http_client_talks_to_ara_serve_agui_app_end_to_end(
     plugins_dir.mkdir(parents=True)
     (plugins_dir / "ping.py").write_text(
         """\
-from ara.core import AraPlugin, PluginContext, SlashCommand, StatusChip
+from ara.core import Extension, Host, StatusChip, ui
 
-class PingPlugin(AraPlugin):
-    name = "ping"
+ext = Extension(description="Ping plugin")
 
-    def commands(self) -> list[SlashCommand]:
-        return [SlashCommand("/ping", "Emit live pong surface", self.ping)]
+@ext.status
+def _status(host: Host) -> list[StatusChip]:
+    return [StatusChip(id="srv", label="srv:up", tone="success")]
 
-    def status_chips(self) -> list[StatusChip]:
-        return [StatusChip(id="srv", label="srv:up", tone="success")]
-
-    async def ping(self, ctx: PluginContext, arg: str) -> None:
-        await ctx.emit_surface("pong-1", title="Pong from ara serve", components=[{"type": "text", "text": arg or "ok"}])
+@ext.command("/ping", "Emit live pong surface")
+async def ping(host: Host, arg: str) -> None:
+    await host.surface("pong-1", title="Pong from ara serve", components=[ui.Text(text=arg or "ok")])
 """,
         encoding="utf-8",
     )

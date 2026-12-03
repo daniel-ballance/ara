@@ -43,6 +43,20 @@ from ara.tui.models import (
 _MAX_EXPANDED_LINES = 14
 _MAX_RESULT_CHARS = 8_000
 
+# Strip OSC (`\x1b]...\x07`/`\x1b\\`), DCS/APC/PM/SOS, non-SGR CSI (`\x1b[2J`, `\x1b[H`, etc.),
+# single-char ESC commands, and raw C0/C1 controls other than `\t`/`\n`, preserving safe SGR colors (`\x1b[...m`).
+_OSC_OR_DCS_RE = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\)")
+_NON_SGR_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_OTHER_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
+_RAW_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1a\x1c-\x1f\x7f-\x9f]")
+
+
+def _strip_unsafe_terminal_escapes(text: str) -> str:
+    cleaned = _OSC_OR_DCS_RE.sub("", text)
+    cleaned = _NON_SGR_CSI_RE.sub(lambda m: m.group(0) if m.group(0).endswith("m") else "", cleaned)
+    cleaned = _OTHER_ESC_RE.sub("", cleaned)
+    return _RAW_CTRL_RE.sub("", cleaned)
+
 
 class WelcomeBlock(Vertical):
     """Quiet transient startup header removed automatically on the first prompt."""
@@ -379,7 +393,9 @@ class ToolCallBlock(Vertical):
                 )
             if parts:
                 parts.append(Text("╌" * 24, style="dim"))
-            clamped_result = _clamp_lines(result_text, _MAX_EXPANDED_LINES)
+            clamped_result = _strip_unsafe_terminal_escapes(
+                _clamp_lines(result_text, _MAX_EXPANDED_LINES)
+            )
             if _looks_like_unified_diff(result_text):
                 parts.append(_render_unified_diff(clamped_result))
             elif is_json_result:
@@ -393,7 +409,7 @@ class ToolCallBlock(Vertical):
                     )
                 )
             else:
-                parts.append(Text(clamped_result))
+                parts.append(Text.from_ansi(clamped_result))
 
         if not parts:
             parts.append(Text("running…", style="dim italic"))
