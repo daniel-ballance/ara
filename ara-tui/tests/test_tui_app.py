@@ -202,6 +202,14 @@ def test_tui_streams_reasoning_tools_markdown_a2ui_and_toggles(tmp_path: Path) -
     asyncio.run(_run())
 
 
+async def _wait_for_ui(pilot: Any, predicate: Any, *, timeout: float = 3.0) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not predicate():
+        if asyncio.get_running_loop().time() >= deadline:
+            break
+        await pilot.pause(0.05)
+
+
 def test_tui_approval_interrupt_keyboard_flow(tmp_path: Path) -> None:
     transport = FakeAGUITransport(
         turns=[
@@ -240,11 +248,15 @@ def test_tui_approval_interrupt_keyboard_flow(tmp_path: Path) -> None:
         app = AraTuiApp(transport, workspace_dir=tmp_path)
         async with app.run_test(size=(100, 32)) as pilot:
             await app._submit_user_input("Push branch")
-            await pilot.pause(0.1)
+            await _wait_for_ui(pilot, lambda: len(app.query(ApprovalCard)) == 1)
 
             assert len(app.query(ApprovalCard)) == 1
             await pilot.press("y")
-            await pilot.pause(0.1)
+            await _wait_for_ui(
+                pilot,
+                lambda: len(app.query(ApprovalCard)) == 0
+                and app.state.last_assistant_text == "Pushed cleanly.",
+            )
 
             assert len(app.query(ApprovalCard)) == 0
             assert transport.received_resumes[1] is not None
@@ -285,11 +297,14 @@ def test_tui_ask_user_card_submits_answer(tmp_path: Path) -> None:
         app = AraTuiApp(transport, workspace_dir=tmp_path)
         async with app.run_test(size=(100, 32)) as pilot:
             await app._submit_user_input("Deploy")
-            await pilot.pause(0.1)
+            await _wait_for_ui(pilot, lambda: len(app.query(AskUserCard)) == 1)
 
             assert len(app.query(AskUserCard)) == 1
             await pilot.click("#ask-submit-btn")
-            await pilot.pause(0.1)
+            await _wait_for_ui(
+                pilot,
+                lambda: len(app.query(AskUserCard)) == 0 and bool(transport.ask_user_answers),
+            )
 
             assert len(app.query(AskUserCard)) == 0
             assert transport.ask_user_answers == [("req-1", {"Env": ["Staging"]}, {}, False)]

@@ -42,6 +42,8 @@ from pydantic_ai_harness.permissions import PermissionMode
 
 from ara.core.plugins import PluginRegistry
 from ara.core.session import AraRuntime
+from ara.perf import TurnPerfSample
+from ara.perf_summary import distribution
 from ara.providers._http import managed_async_http_client
 from ara.settings import get_settings, load_dotenv_into_environ
 from ara.telemetry import (
@@ -54,11 +56,21 @@ from ara.telemetry import (
     record_span_input,
     record_span_ok,
     record_span_output,
+    sanitize_text,
     shutdown_telemetry,
     start_active_span,
 )
 
 _MAX_SNAPSHOT_FILE_BYTES = 2_000_000
+_SAMPLE_FIELDS = {
+    "ttft_ms", "first_event_ms", "active_duration_ms", "loop_lag_max_ms", "tool_calls_count",
+}
+_USAGE_FIELDS = ("input_tokens", "output_tokens", "total_tokens")
+_CASE_PERF_FIELDS = _SAMPLE_FIELDS | set(_USAGE_FIELDS) | {"duration_ms", "tokens_per_sec"}
+_TARGET_PERF_FIELDS = {
+    "latency_p50_ms", "latency_p95_ms", "ttft_p50_ms", "ttft_p95_ms",
+    "avg_tokens_per_sec", "perf_cases", "ttft_cases", "rate_cases",
+}
 
 
 class EvalCase(BaseModel):
@@ -104,6 +116,15 @@ class EvalCaseResult(BaseModel):
     started_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     ended_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     checks: list[EvalCheckResult] = Field(default_factory=list)
+    ttft_ms: float | None = None
+    first_event_ms: float | None = None
+    active_duration_ms: float | None = None
+    loop_lag_max_ms: float | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    total_tokens: int | None = None
+    tokens_per_sec: float | None = None
+    tool_calls_count: int | None = None
 
 
 class EvalTargetSummary(BaseModel):
@@ -116,6 +137,13 @@ class EvalTargetSummary(BaseModel):
     pass_rate: float
     avg_score: float
     latency_p50_ms: int
+    latency_p95_ms: int | None = None
+    ttft_p50_ms: float | None = None
+    ttft_p95_ms: float | None = None
+    avg_tokens_per_sec: float | None = None
+    perf_cases: int = 0
+    ttft_cases: int = 0
+    rate_cases: int = 0
     errors: int = 0
     phoenix_experiment_id: str | None = None
 
@@ -486,13 +514,15 @@ async def run_single_eval_case(
     agent_factory: Callable[[], Any],
     model_override: str | Model | None = None,
 ) -> EvalCaseResult:
-    """Execute one `EvalCase` in a fresh temporary workspace under an OTel span."""
+    """Execute one eval case in a fresh workspace. Usage excludes delegated sub-agents."""
     started_at = datetime.now(UTC)
     t0 = time.monotonic()
     output_chunks: list[str] = []
     tool_calls: list[str] = []
     error_msg: str | None = None
     finished_cleanly = False
+    usage: dict[str, int] = {}
+    sample: TurnPerfSample | None = None
     trace_id: str | None = None
     span_id: str | None = None
 
@@ -523,6 +553,7 @@ async def run_single_eval_case(
             span_id = current_span_id()
 
             runtime: AraRuntime | None = None
+            unsubscribe: Callable[[], None] | None = None
             try:
                 agent = agent_factory()
                 runtime = AraRuntime(
@@ -535,7 +566,13 @@ async def run_single_eval_case(
                     enable_persistence=False,
                     enable_ask_user=False,
                 )
+                unsubscribe = runtime.perf.subscribe(lambda _: None)
                 async for ev in runtime.stream_run(case.prompt):
+                    if isinstance(ev, (RunFinishedEvent, RunErrorEvent)):
+                        for entry in ev.usage or ():
+                            for field in _USAGE_FIELDS:
+                                if (count := getattr(entry, field)) is not None:
+                                    usage[field] = usage.get(field, 0) + count
                     if isinstance(ev, (TextMessageContentEvent, TextMessageChunkEvent)) and ev.delta:
                         output_chunks.append(ev.delta)
                     elif isinstance(ev, ToolCallStartEvent):
@@ -552,10 +589,14 @@ async def run_single_eval_case(
                             record_span_error(span, error_msg, error_type="RunInterrupted")
                         else:
                             finished_cleanly = True
+                samples = runtime.perf.recent(1)
+                sample = samples[0] if samples else None
             except Exception as exc:
                 error_msg = f"{type(exc).__name__}: {exc}"
                 record_span_error(span, error_msg, error_type=type(exc).__name__)
             finally:
+                if unsubscribe is not None:
+                    unsubscribe()
                 if runtime is not None:
                     await runtime.aclose()
 
@@ -587,6 +628,10 @@ async def run_single_eval_case(
 
     ended_at = datetime.now(UTC)
     duration_ms = int((time.monotonic() - t0) * 1000)
+    output_tokens = usage.get("output_tokens")
+    tokens_per_sec = None
+    if output_tokens is not None and sample is not None and sample.active_duration_ms > 0:
+        tokens_per_sec = 1000.0 * output_tokens / sample.active_duration_ms
     return EvalCaseResult(
         case_id=case.id,
         agent=agent_name,
@@ -602,6 +647,9 @@ async def run_single_eval_case(
         started_at=started_at,
         ended_at=ended_at,
         checks=checks,
+        tokens_per_sec=tokens_per_sec,
+        **usage,
+        **(sample.model_dump(include=_SAMPLE_FIELDS) if sample is not None else {}),
     )
 
 
@@ -612,8 +660,9 @@ def _summarize_target(
     passed = sum(1 for r in results if r.passed)
     errors = sum(1 for r in results if r.error is not None)
     avg_score = round(sum(r.score for r in results) / total, 4) if total else 0.0
-    latencies = sorted(r.duration_ms for r in results)
-    p50 = latencies[len(latencies) // 2] if latencies else 0
+    latency = distribution(r.duration_ms for r in results)
+    ttft = distribution(r.ttft_ms for r in results)
+    rates = distribution(r.tokens_per_sec for r in results)
     return EvalTargetSummary(
         agent=agent,
         model=model,
@@ -621,7 +670,14 @@ def _summarize_target(
         cases_passed=passed,
         pass_rate=round(passed / total, 4) if total else 0.0,
         avg_score=avg_score,
-        latency_p50_ms=p50,
+        latency_p50_ms=int(latency.p50 or 0),
+        latency_p95_ms=int(latency.p95) if latency.p95 is not None else None,
+        ttft_p50_ms=ttft.p50,
+        ttft_p95_ms=ttft.p95,
+        avg_tokens_per_sec=rates.mean,
+        perf_cases=sum(r.active_duration_ms is not None for r in results),
+        ttft_cases=ttft.n,
+        rate_cases=rates.n,
         errors=errors,
     )
 
@@ -742,10 +798,16 @@ async def publish_eval_to_phoenix(
         summary_by_target = {(s.agent, s.model): s for s in report.summaries}
 
         for (agent_name, model_name), target_results in by_target.items():
+            target_summary = summary_by_target.get((agent_name, model_name))
+            if target_summary is None:
+                target_summary = _summarize_target(agent_name, model_name, target_results)
             exp_body: dict[str, Any] = {
                 "name": f"{agent_name} @ {model_name}",
                 "description": f"Ara eval run for agent={agent_name}, model={model_name}",
-                "metadata": {"agent": agent_name, "model": model_name},
+                "metadata": {
+                    "agent": agent_name, "model": model_name,
+                    "perf": target_summary.model_dump(include=_TARGET_PERF_FIELDS, exclude_none=True),
+                },
             }
             if version_id:
                 exp_body["version_id"] = str(version_id)
@@ -776,12 +838,12 @@ async def publish_eval_to_phoenix(
                     f"{base}/v1/experiments/{exp_id}/runs",
                     json={
                         "dataset_example_id": ex_id,
-                        "output": r.output,
+                        "output": sanitize_text(r.output, max_chars=None),
                         "repetition_number": 1,
                         "start_time": r.started_at.isoformat(),
                         "end_time": r.ended_at.isoformat(),
                         "trace_id": r.trace_id,
-                        "error": r.error,
+                        "error": sanitize_text(r.error, max_chars=None) if r.error is not None else None,
                     },
                     headers=req_headers,
                 )
@@ -820,7 +882,7 @@ async def publish_eval_to_phoenix(
                             "result": {
                                 "label": label,
                                 "score": score,
-                                "explanation": explanation,
+                                "explanation": sanitize_text(explanation, max_chars=None),
                             },
                         },
                         headers=req_headers,
@@ -844,9 +906,14 @@ async def publish_eval_to_phoenix(
                         "result": {
                             "label": "pass" if r.passed else "fail",
                             "score": r.score,
-                            "explanation": f"{r.case_id}: {sum(c.passed for c in r.checks)}/{len(r.checks)} checks passed",
+                            "explanation": sanitize_text(
+                                f"{r.case_id}: {sum(c.passed for c in r.checks)}/{len(r.checks)} checks passed"
+                            ),
                         },
-                        "metadata": {"case_id": r.case_id, "agent": r.agent, "model": r.model},
+                        "metadata": {
+                            "case_id": r.case_id, "agent": r.agent, "model": r.model,
+                            "perf": r.model_dump(include=_CASE_PERF_FIELDS, exclude_none=True),
+                        },
                     }
                 )
             if r.span_id:
@@ -860,7 +927,7 @@ async def publish_eval_to_phoenix(
                             "result": {
                                 "label": "pass" if c.passed else "fail",
                                 "score": c.score,
-                                "explanation": c.explanation,
+                                "explanation": sanitize_text(c.explanation, max_chars=None),
                             },
                         }
                     )

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -59,6 +60,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RequestUsage
 
+from ara.perf import measure_startup, measure_step
 from ara.providers._common import (
     extract_instructions,
     extract_latest_tool_returns,
@@ -68,6 +70,8 @@ from ara.providers._common import (
 from ara.providers._mcp_bridge import FastMCPToolBridge
 from ara.providers.claude.auth import PROVIDER_NAME, sdk_env
 from ara.providers.claude.provider import ClaudeProvider
+
+logger = logging.getLogger(__name__)
 
 # Suggested Claude model slugs shown in Pax `/model add` and as offline fallback.
 DEFAULT_MODELS: tuple[str, ...] = (
@@ -233,6 +237,7 @@ class _ClaudeSession:
         self._provider = provider
         self.bridge = FastMCPToolBridge(server_name="ara")
         self._client: ClaudeSDKClient | None = None
+        self._has_connected = False
         self._instructions: str | None = None
         self._conversation_id: str | None = None
         self._seen_message_count: int = 0
@@ -331,52 +336,61 @@ class _ClaudeSession:
             self.bridge.sync_tools(model_request_parameters.function_tools)
             return False
 
-        await self.reset()
-        self.bridge.sync_tools(model_request_parameters.function_tools)
-        await self.bridge.start()
+        restart = self._has_connected
+        with measure_startup(
+            "provider.cold_start", logger,
+            attributes={"ara.provider": PROVIDER_NAME, "ara.provider.restart": restart},
+            provider=PROVIDER_NAME, restart=restart,
+        ) as span:
+            await self.reset()
+            self.bridge.sync_tools(model_request_parameters.function_tools)
+            with measure_step(span, "bridge_start", attribute="ara.bridge.start_ms"):
+                await self.bridge.start()
 
-        binary = self._provider.binary
-        options = ClaudeAgentOptions(
-            model=self._model_name,
-            cli_path=binary.path,
-            # Strip Claude Code down to a pure model + Ara MCP tool caller,
-            # selectively re-enabling only explicitly requested native web tools.
-            tools=list(native_tools),
-            setting_sources=[],
-            skills=[],
-            plugins=[],
-            strict_mcp_config=True,
-            verbatim_prompts=True,
-            system_prompt=instructions or "You are a helpful assistant.",
-            # Allow ONLY Ara's FastMCP tools plus explicitly enabled native tools.
-            permission_mode="bypassPermissions",
-            allowed_tools=[f"{self.bridge.mcp_tool_prefix()}*", *native_tools],
-            mcp_servers={self.bridge.server_name: self.bridge.mcp_http_config},  # type: ignore[dict-item]
-            include_partial_messages=True,
-            session_store=InMemorySessionStore(),
-            env=sdk_env(),
-            effort=effort,  # type: ignore[arg-type]
-            thinking=thinking,  # type: ignore[arg-type]
-        )
-        client = ClaudeSDKClient(options=options)
-        try:
-            await client.connect()
-        except Exception as exc:
-            await self.bridge.stop()
-            raise UserError(
-                f"Failed to start Claude Code ({binary.path}): {exc}\n"
-                "If not signed in, run `uv run ara login claude` or `/login claude`."
-            ) from exc
+            binary = self._provider.binary
+            options = ClaudeAgentOptions(
+                model=self._model_name,
+                cli_path=binary.path,
+                # Strip Claude Code down to a pure model + Ara MCP tool caller,
+                # selectively re-enabling only explicitly requested native web tools.
+                tools=list(native_tools),
+                setting_sources=[],
+                skills=[],
+                plugins=[],
+                strict_mcp_config=True,
+                verbatim_prompts=True,
+                system_prompt=instructions or "You are a helpful assistant.",
+                # Allow ONLY Ara's FastMCP tools plus explicitly enabled native tools.
+                permission_mode="bypassPermissions",
+                allowed_tools=[f"{self.bridge.mcp_tool_prefix()}*", *native_tools],
+                mcp_servers={self.bridge.server_name: self.bridge.mcp_http_config},  # type: ignore[dict-item]
+                include_partial_messages=True,
+                session_store=InMemorySessionStore(),
+                env=sdk_env(),
+                effort=effort,  # type: ignore[arg-type]
+                thinking=thinking,  # type: ignore[arg-type]
+            )
+            client = ClaudeSDKClient(options=options)
+            try:
+                with measure_step(span, "sdk_connect"):
+                    await client.connect()
+            except Exception as exc:
+                await self.bridge.stop()
+                raise UserError(
+                    f"Failed to start Claude Code ({binary.path}): {exc}\n"
+                    "If not signed in, run `uv run ara login claude` or `/login claude`."
+                ) from exc
 
-        self._client = client
-        self._instructions = instructions
-        self._active_effort = effort
-        self._active_thinking = thinking
-        self._active_native_tools = native_tools
-        self._conversation_id = next(
-            (m.conversation_id for m in reversed(messages) if m.conversation_id), None
-        )
-        return True
+            self._client = client
+            self._instructions = instructions
+            self._active_effort = effort
+            self._active_thinking = thinking
+            self._active_native_tools = native_tools
+            self._conversation_id = next(
+                (m.conversation_id for m in reversed(messages) if m.conversation_id), None
+            )
+            self._has_connected = True
+            return True
 
     async def start_or_resume_step(
         self,

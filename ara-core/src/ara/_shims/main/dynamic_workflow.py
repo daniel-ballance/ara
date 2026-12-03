@@ -22,7 +22,7 @@ from pydantic_ai.workspaces import ReadOnlyWorkspace
 from pydantic_core import to_jsonable_python
 
 from ara._shims.main._models import resolve_model_spec
-from ara._shims.main._spec import AGENTS_DIR, build_agent_from_spec
+from ara._shims.main._spec import AGENTS_DIR, _build_agent_from_spec
 
 
 def _build_workflow_agent(entry: dict[str, Any]) -> tuple[Any, bool]:
@@ -43,7 +43,7 @@ def _build_workflow_agent(entry: dict[str, Any]) -> tuple[Any, bool]:
         spec_path = Path(spec_ref)
         if not spec_path.is_file():
             spec_path = AGENTS_DIR / f"{spec_ref}.yaml"
-        sub_agent = build_agent_from_spec(AgentSpec.from_file(spec_path), model=resolved_model)
+        sub_agent = _build_agent_from_spec(AgentSpec.from_file(spec_path), model=resolved_model)
         return WorkflowAgent(sub_agent, name=name, description=description), read_only
 
     if not name or not description:
@@ -60,7 +60,7 @@ def _build_workflow_agent(entry: dict[str, Any]) -> tuple[Any, bool]:
     if "instructions" in entry:
         spec_dict["instructions"] = entry["instructions"]
 
-    sub_agent = build_agent_from_spec(AgentSpec.model_validate(spec_dict), model=resolved_model)
+    sub_agent = _build_agent_from_spec(AgentSpec.model_validate(spec_dict), model=resolved_model)
     return WorkflowAgent(sub_agent, name=name, description=description), read_only
 
 

@@ -493,3 +493,39 @@ async def test_cancelled_shell_call_is_closed_as_user_cancelled(
         assert returns == [USER_CANCELLED_TOOL_RETURN_CONTENT]
     finally:
         await runtime.aclose()
+
+
+def test_file_and_in_memory_agent_load_each_emit_one_span(tmp_path) -> None:
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from pydantic_ai.agent.spec import AgentSpec
+
+    from ara._shims.main._spec import build_agent_from_spec
+    from ara.perf import TurnTiming
+    from ara.settings import TelemetrySettings
+    from ara.telemetry import configure_telemetry, read_recent_logs, shutdown_telemetry
+
+    exporter = InMemorySpanExporter()
+    log_file = tmp_path / "ara.jsonl"
+    configure_telemetry(
+        settings=TelemetrySettings(enabled=False, log_file=log_file, log_level="DEBUG"),
+        span_processor=SimpleSpanProcessor(exporter),
+    )
+    path = AGENTS_DIR / "py.yaml"
+    try:
+        load_agent(path)
+        turn = TurnTiming("thread", "run", "agent", "model")
+        with turn.activate():
+            build_agent_from_spec(AgentSpec.from_file(path))
+        spans = exporter.get_finished_spans()
+        assert [span.name for span in spans] == ["ara.agent.load", "ara.agent.load"]
+        assert spans[0].attributes["ara.agent.parse_ms"] >= 0
+        assert spans[0].attributes["ara.agent.build_ms"] > 0
+        assert "ara.agent.parse_ms" not in spans[1].attributes
+        assert spans[1].attributes["ara.agent.build_ms"] > 0
+        assert turn.finish("ok").agent_load_ms == spans[1].attributes["ara.duration_ms"]
+        logs = [row for row in read_recent_logs(log_file=log_file) if row.fields.get("event") == "agent.load"]
+        assert sorted(row.level for row in logs) == ["DEBUG", "INFO"]
+    finally:
+        shutdown_telemetry()

@@ -16,18 +16,42 @@ import secrets
 import socket
 import sys
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections import deque
+from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack, nullcontext
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from starlette.requests import Request
-from starlette.responses import JSONResponse, Response, StreamingResponse
+import anyio
+from pydantic import ValidationError
+from starlette.requests import ClientDisconnect, Request
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ara.core.projects import SCRATCH_PROJECT_ID, Project, ProjectRegistry
+from ara.perf_summary import PerfQuery, PerfReport, SpawnRow, TurnStats, WorkerPerf, summarize
 from ara.providers._http import create_async_http_client
+from ara.settings import TelemetrySettings, get_settings
+from ara.telemetry import (
+    _normalize_http_method,
+    _normalize_http_route,
+    _skip_http_route,
+    inject_trace_headers,
+    log_event,
+    otel_active,
+    perf_enabled,
+    record_span_cancelled,
+    record_span_error,
+    record_span_ok,
+    safe_log_name,
+    start_active_span,
+    telemetry_status,
+)
 
 logger = logging.getLogger("ara.core.hub")
+_WORKER_PERF_TIMEOUT = 2.0
 
 _HOP_BY_HOP_HEADERS = frozenset(
     {
@@ -85,6 +109,7 @@ class ProjectHub:
         primary_permission_mode: str = "auto",
         registry: ProjectRegistry | None = None,
         child_factory: ChildFactory | None = None,
+        telemetry_settings: TelemetrySettings | None = None,
     ) -> None:
         self.registry = registry or ProjectRegistry()
         self.primary_project = self.registry.ensure_workspace(
@@ -94,7 +119,9 @@ class ProjectHub:
         self._primary_model = primary_model
         self._primary_permission_mode = primary_permission_mode
         self._child_factory = child_factory
+        self._telemetry_settings = telemetry_settings
         self._workers: dict[str, ChildWorker] = {}
+        self._spawns: deque[SpawnRow] = deque(maxlen=256)
         self._spawn_locks: dict[str, asyncio.Lock] = {}
         self._http = create_async_http_client(timeout=None)
 
@@ -122,6 +149,49 @@ class ProjectHub:
             )
         return items
 
+    def recent_spawns(self) -> list[SpawnRow]:
+        return list(self._spawns)
+
+    async def worker_perf(
+        self, query: PerfQuery, *, primary_turns: TurnStats, primary_active_turns: int,
+    ) -> list[WorkerPerf]:
+        async def inspect_project(project_id: str) -> WorkerPerf:
+            if project_id == self.primary_id:
+                return WorkerPerf(
+                    project_id=project_id, status="in-process",
+                    active_turns=primary_active_turns, turns=primary_turns,
+                )
+            worker = self._workers.get(project_id)
+            if worker is None or not worker.is_alive:
+                return WorkerPerf(project_id=project_id, status="stopped")
+            try:
+                headers = {"Authorization": f"Bearer {worker.token}"} if worker.token else {}
+                async with asyncio.timeout(_WORKER_PERF_TIMEOUT), AsyncExitStack() as stack:
+                    client = self._http
+                    if worker.asgi_app is not None:
+                        from httpx2 import ASGITransport
+
+                        client = await stack.enter_async_context(create_async_http_client(
+                            transport=ASGITransport(app=worker.asgi_app), timeout=_WORKER_PERF_TIMEOUT,
+                        ))
+                    response = await client.get(
+                        f"{worker.base_url.rstrip('/')}/debug/perf", params=query.params(),
+                        headers=headers, follow_redirects=False,
+                    )
+                    response.raise_for_status()
+                    report = PerfReport.model_validate_json(response.content)
+                    if report.source == "runtime" and report.snapshot is not None and worker.is_alive:
+                        return WorkerPerf(
+                            project_id=project_id, status="running", turns=report.summary.turns,
+                            active_turns=report.snapshot.active_turns,
+                        )
+            except Exception:
+                # Diagnostics remain available when a child cannot answer.
+                pass
+            return WorkerPerf(project_id=project_id, status="unavailable")
+
+        return await asyncio.gather(*(inspect_project(item["id"]) for item in self.list_projects()))
+
     def _lock_for(self, project_id: str) -> asyncio.Lock:
         lock = self._spawn_locks.get(project_id)
         if lock is None:
@@ -146,14 +216,51 @@ class ProjectHub:
                 existing.last_used_at = time.time()
                 return existing
 
-            if self._child_factory is not None:
-                worker = await self._child_factory(proj)
-            else:
-                worker = await self._spawn_subprocess_worker(proj)
-            self._workers[project_id] = worker
-            return worker
+            stats: dict[str, int | float | str] = {
+                "worker_kind": "in_process" if self._child_factory is not None else "subprocess",
+            }
+            measuring = perf_enabled()
+            started = time.monotonic() if measuring else 0.0
+            with start_active_span("ara.hub.worker_spawn", tracer_name=__name__) as span:
+                outcome = "ok"
+                try:
+                    if self._child_factory is not None:
+                        worker = await self._child_factory(proj)
+                        if measuring:
+                            stats.update(
+                                launch_ms=(time.monotonic() - started) * 1000,
+                                ready_ms=0.0, health_attempts=0,
+                            )
+                    else:
+                        worker = await self._spawn_subprocess_worker(proj, stats if measuring else None)
+                    self._workers[project_id] = worker
+                    record_span_ok(span)
+                    return worker
+                except asyncio.CancelledError:
+                    outcome = "cancelled"
+                    record_span_cancelled(span)
+                    raise
+                except Exception as exc:
+                    outcome = "error"
+                    record_span_error(span, str(exc), error_type=type(exc).__name__)
+                    raise
+                finally:
+                    if span is not None:
+                        span.set_attributes({f"ara.hub.{key}": value for key, value in stats.items()})
+                    if measuring:
+                        duration_ms = (time.monotonic() - started) * 1000
+                        self._spawns.append(SpawnRow(
+                            ended_at=datetime.now(UTC), service=telemetry_status()["service_name"],
+                            outcome=outcome, duration_ms=duration_ms, **stats,
+                        ))
+                        log_event(
+                            logger, logging.INFO, "Project worker startup finished",
+                            event="hub.worker_spawn", outcome=outcome, duration_ms=duration_ms, **stats,
+                        )
 
-    async def _spawn_subprocess_worker(self, proj: Project) -> ChildWorker:
+    async def _spawn_subprocess_worker(
+        self, proj: Project, stats: dict[str, int | float | str] | None = None,
+    ) -> ChildWorker:
         """Spawn an isolated `ara serve --no-web --no-hub` worker in `proj.path`."""
         port = _allocate_loopback_port()
         token = secrets.token_urlsafe(24)
@@ -184,52 +291,75 @@ class ProjectHub:
         env["ARA_SERVER_TOKEN"] = token
         env["PYDANTIC_AI_NO_BANNER"] = "1"
 
-        logger.info(
-            "Spawning project worker %s (%s) on 127.0.0.1:%d",
-            proj.id,
-            proj.path,
-            port,
-        )
-        proc = await asyncio.create_subprocess_exec(
+        if (cfg := self._telemetry_settings) is not None:
+            logs_dir = (
+                cfg.log_file.expanduser().resolve().parent
+                if cfg.log_file is not None else get_settings().resolved_config_dir / "logs"
+            )
+            service = safe_log_name(cfg.service_name or "ara-core")
+            project_id = safe_log_name(proj.id)
+            log_path = (logs_dir / f"{service}.worker-{project_id}.jsonl").resolve()
+            env.update(cfg.worker_env(log_file=log_path))
+
+        launched_at = time.monotonic() if stats is not None else 0.0
+        # Shield process creation so cancellation cannot lose a newly spawned child.
+        spawn = asyncio.create_task(asyncio.create_subprocess_exec(
             *cmd,
             cwd=str(cwd),
             env=env,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
-        )
-        worker = ChildWorker(
-            project_id=proj.id,
-            base_url=base_url,
-            token=token,
-            process=proc,
-        )
+        ))
+        try:
+            proc = await asyncio.shield(spawn)
+        except asyncio.CancelledError:
+            with anyio.CancelScope(shield=True):
+                try:
+                    proc = await spawn
+                except Exception:
+                    pass
+                else:
+                    await self._terminate_worker(ChildWorker(proj.id, base_url, process=proc))
+            raise
+        worker = ChildWorker(proj.id, base_url, token=token, process=proc)
+        ready_started = time.monotonic()
+        if stats is not None:
+            stats["launch_ms"] = (ready_started - launched_at) * 1000
+        attempts = 0
+        try:
+            # Wait until `/health` returns 200 or the child exits early.
+            deadline = ready_started + 25.0
+            headers = {"Authorization": f"Bearer {token}"}
+            while time.monotonic() < deadline:
+                if proc.returncode is not None:
+                    stderr_text = ""
+                    if proc.stderr is not None:
+                        try:
+                            stderr_bytes = await asyncio.wait_for(proc.stderr.read(4096), timeout=0.5)
+                            stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+                        except Exception:
+                            pass
+                    raise RuntimeError(
+                        f"Worker for project {proj.id!r} exited early (code {proc.returncode})"
+                        + (f": {stderr_text}" if stderr_text else "")
+                    )
+                attempts += 1
+                try:
+                    resp = await self._http.get(f"{base_url}/health", headers=headers, timeout=1.5)
+                    if resp.status_code == 200:
+                        return worker
+                except Exception:
+                    pass
+                await asyncio.sleep(0.15)
 
-        # Wait until `/health` returns 200 or the child exits early.
-        deadline = time.monotonic() + 25.0
-        headers = {"Authorization": f"Bearer {token}"}
-        while time.monotonic() < deadline:
-            if proc.returncode is not None:
-                stderr_text = ""
-                if proc.stderr is not None:
-                    try:
-                        stderr_bytes = await asyncio.wait_for(proc.stderr.read(4096), timeout=0.5)
-                        stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
-                    except Exception:
-                        pass
-                raise RuntimeError(
-                    f"Worker for project {proj.id!r} exited early (code {proc.returncode})"
-                    + (f": {stderr_text}" if stderr_text else "")
-                )
-            try:
-                resp = await self._http.get(f"{base_url}/health", headers=headers, timeout=1.5)
-                if resp.status_code == 200:
-                    return worker
-            except Exception:
-                pass
-            await asyncio.sleep(0.15)
-
-        await self._terminate_worker(worker)
-        raise RuntimeError(f"Timed out waiting for project worker {proj.id!r} to become healthy.")
+            raise RuntimeError(f"Timed out waiting for project worker {proj.id!r} to become healthy.")
+        except (Exception, asyncio.CancelledError):
+            with anyio.CancelScope(shield=True):
+                await self._terminate_worker(worker)
+            raise
+        finally:
+            if stats is not None:
+                stats.update(ready_ms=(time.monotonic() - ready_started) * 1000, health_attempts=attempts)
 
     async def stop_worker(self, project_id: str) -> None:
         worker = self._workers.pop(project_id, None)
@@ -238,10 +368,14 @@ class ProjectHub:
 
     async def _terminate_worker(self, worker: ChildWorker) -> None:
         proc = worker.process
-        if proc is None or proc.returncode is not None:
+        if proc is None:
             return
         try:
-            proc.terminate()
+            if proc.returncode is None:
+                try:
+                    proc.terminate()
+                except ProcessLookupError:
+                    pass
             await asyncio.wait_for(proc.wait(), timeout=3.0)
         except TimeoutError:
             try:
@@ -258,93 +392,192 @@ class ProjectHub:
         *,
         project_id: str,
         subpath: str,
-    ) -> Response:
-        """Reverse-proxy `/p/{project_id}/{subpath}` to the project's child worker (SSE-safe)."""
-        try:
-            worker = await self.ensure_worker(project_id)
-        except FileNotFoundError as exc:
-            return JSONResponse({"detail": str(exc)}, status_code=404)
-        except Exception as exc:
-            return JSONResponse({"detail": str(exc)}, status_code=502)
-
+    ) -> ASGIApp:
+        """Return an ASGI relay that owns the upstream connection for the full response."""
         normalized_sub = "/" + subpath.lstrip("/")
-        query = request.url.query
-        target_url = f"{worker.base_url}{normalized_sub}" + (f"?{query}" if query else "")
+        route = _normalize_http_route(f"/p/{project_id}{normalized_sub}")
+        passive = _skip_http_route(route)
+        method = _normalize_http_method(request.method)
 
-        fwd_headers: dict[str, str] = {}
-        for k, v in request.headers.items():
-            kl = k.lower()
-            if kl in _HOP_BY_HOP_HEADERS or kl == "authorization":
-                continue
-            fwd_headers[k] = v
-        if worker.token:
-            fwd_headers["Authorization"] = f"Bearer {worker.token}"
-
-        body = await request.body()
-
-        if worker.asgi_app is not None:
-            import httpx2 as httpx
-
-            client = httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=worker.asgi_app),
-                base_url=worker.base_url,
+        async def __call__(scope: Scope, receive: Receive, send: Send) -> None:
+            span_context = nullcontext() if passive else start_active_span(
+                "ara.hub.proxy", kind="client", tracer_name=__name__,
+                attributes={"http.route": route, "http.request.method": method},
             )
-            req = client.build_request(
-                request.method,
-                normalized_sub + (f"?{query}" if query else ""),
-                headers=fwd_headers,
-                content=body if body else None,
-            )
-            upstream = await client.send(req, stream=True)
-            close_client = True
-        else:
-            client = self._http
-            req = client.build_request(
-                request.method,
-                target_url,
-                headers=fwd_headers,
-                content=body if body else None,
-            )
-            upstream = await client.send(req, stream=True)
-            close_client = False
-
-        resp_headers = {
-            k: v
-            for k, v in upstream.headers.items()
-            if k.lower() not in _HOP_BY_HOP_HEADERS
-        }
-        content_type = upstream.headers.get("content-type", "")
-        is_stream = "text/event-stream" in content_type.lower()
-
-        if is_stream:
-            async def _stream_bytes() -> AsyncIterator[bytes]:
+            measuring = not passive and perf_enabled()
+            started = time.monotonic() if measuring else 0.0
+            stats: dict[str, Any] = {}
+            outcome = "ok"
+            with span_context as span:
                 try:
-                    async for chunk in upstream.aiter_raw():
-                        if chunk:
-                            yield chunk
+                    body = await request.body()
+                    status: int | None = None
+                    relay_error: Exception | None = None
+                    response_completed = False
+                    async with anyio.create_task_group() as tasks:
+                        async def watch_disconnect() -> None:
+                            while (await receive())["type"] != "http.disconnect":
+                                pass
+                            if not response_completed:
+                                tasks.cancel_scope.cancel()
+
+                        async def send_response(message: Message) -> None:
+                            nonlocal response_completed
+                            try:
+                                await send(message)
+                            except OSError as exc:
+                                raise ClientDisconnect from exc
+                            if message["type"] == "http.response.body" and not message.get("more_body"):
+                                response_completed = True
+
+                        tasks.start_soon(watch_disconnect)
+                        try:
+                            status = await self._relay(
+                                request, scope, receive, send_response, project_id=project_id,
+                                subpath=normalized_sub, body=body, stats=stats if measuring else None,
+                                propagate_trace=span is not None,
+                            )
+                        except Exception as exc:
+                            relay_error = exc
+                        finally:
+                            tasks.cancel_scope.cancel()
+                    if relay_error is not None:
+                        raise relay_error
+                    if status is None:
+                        outcome = "cancelled"
+                        record_span_cancelled(span)
+                    else:
+                        if span is not None:
+                            span.set_attribute("http.response.status_code", status)
+                        if status >= 500:
+                            outcome = "error"
+                            record_span_error(span, f"HTTP {status}", error_type="HTTP5xx")
+                        else:
+                            record_span_ok(span)
+                except ClientDisconnect:
+                    outcome = "cancelled"
+                    record_span_cancelled(span)
+                except asyncio.CancelledError:
+                    outcome = "cancelled"
+                    record_span_cancelled(span)
+                    raise
+                except Exception as exc:
+                    outcome = "error"
+                    record_span_error(span, str(exc), error_type=type(exc).__name__)
+                    raise
                 finally:
-                    await upstream.aclose()
-                    if close_client:
-                        await client.aclose()
+                    if measuring:
+                        stats["duration_ms"] = (time.monotonic() - started) * 1000
+                        if span is not None:
+                            span.set_attributes({f"ara.hub.{key}": value for key, value in stats.items()})
+                        log_event(
+                            logger, logging.DEBUG, "Project proxy response finished",
+                            event="hub.proxy", http_method=method, http_path=route, outcome=outcome,
+                            **stats,
+                        )
 
-            return StreamingResponse(
-                _stream_bytes(),
-                status_code=upstream.status_code,
-                headers=resp_headers,
-                media_type="text/event-stream",
-            )
+        return __call__
 
+    async def _relay(
+        self, request: Request, scope: Scope, receive: Receive, send: Send, *,
+        project_id: str, subpath: str, body: bytes, stats: dict[str, Any] | None,
+        propagate_trace: bool,
+    ) -> int:
+        if subpath == "/debug/perf":
+            if self.registry.get(project_id, primary_id=self.primary_id) is None:
+                await JSONResponse({"detail": "Unknown project"}, status_code=404)(scope, receive, send)
+                return 404
+            if request.method not in ("GET", "HEAD"):
+                await JSONResponse(
+                    {"detail": "Method Not Allowed"}, status_code=405, headers={"Allow": "GET, HEAD"},
+                )(scope, receive, send)
+                return 405
+            worker = self._workers.get(project_id)
+            if worker is None or not worker.is_alive:
+                try:
+                    perf_query = PerfQuery.model_validate(dict(request.query_params)).for_runtime()
+                except ValidationError:
+                    await JSONResponse(
+                        {"detail": "Invalid performance query"}, status_code=422,
+                    )(scope, receive, send)
+                    return 422
+                report = PerfReport(
+                    source="runtime", generated_at=datetime.now(UTC), query=perf_query,
+                    summary=summarize((), (), query=perf_query, viewer_url=None),
+                    workers=[WorkerPerf(project_id=project_id, status="stopped")],
+                )
+                await JSONResponse(
+                    report.model_dump(mode="json"), headers={"Cache-Control": "no-store"},
+                )(scope, receive, send)
+                return 200
+        else:
+            try:
+                worker = await self.ensure_worker(project_id)
+            except FileNotFoundError as exc:
+                await JSONResponse({"detail": str(exc)}, status_code=404)(scope, receive, send)
+                return 404
+            except Exception as exc:
+                await JSONResponse({"detail": str(exc)}, status_code=502)(scope, receive, send)
+                return 502
+
+        query = request.url.query
+        target_url = f"{worker.base_url}{subpath}" + (f"?{query}" if query else "")
+        excluded = _HOP_BY_HOP_HEADERS | {"authorization"}
+        if otel_active():
+            excluded |= {"traceparent", "tracestate", "baggage"}
+        headers = {k: v for k, v in request.headers.items() if k.lower() not in excluded}
+        if worker.token:
+            headers["Authorization"] = f"Bearer {worker.token}"
+        if propagate_trace:
+            inject_trace_headers(headers)
+
+        stack = AsyncExitStack()
         try:
-            content = await upstream.aread()
+            client = self._http
+            if worker.asgi_app is not None:
+                from httpx2 import ASGITransport
+
+                client = create_async_http_client(
+                    transport=ASGITransport(app=worker.asgi_app), timeout=None,
+                )
+                stack.push_async_callback(client.aclose)
+
+            req = client.build_request(request.method, target_url, headers=headers, content=body or None)
+            sent_at = time.monotonic() if stats is not None else 0.0
+            upstream = await client.send(req, stream=True)
+            stack.push_async_callback(upstream.aclose)
+            if stats is not None:
+                stats.update(
+                    upstream_headers_ms=(time.monotonic() - sent_at) * 1000,
+                    streaming="text/event-stream" in upstream.headers.get("content-type", "").lower(),
+                )
+            # A transport may return an already-buffered response. Preserve raw bytes
+            # and the encoding header whenever the upstream stream is still available.
+            strip_headers = _HOP_BY_HOP_HEADERS
+            if upstream.is_stream_consumed:
+                strip_headers |= {"content-encoding"}
+                chunks = upstream.aiter_bytes()
+            else:
+                chunks = upstream.aiter_raw()
+            stack.push_async_callback(chunks.aclose)
+            response_headers = [
+                (key.lower(), value) for key, value in upstream.headers.raw
+                if key.decode("latin-1").lower() not in strip_headers
+            ]
+            await send({
+                "type": "http.response.start", "status": upstream.status_code,
+                "headers": response_headers,
+            })
+            async for chunk in chunks:
+                if chunk:
+                    if stats is not None and "ttfb_ms" not in stats:
+                        stats["ttfb_ms"] = (time.monotonic() - sent_at) * 1000
+                    await send({"type": "http.response.body", "body": chunk, "more_body": True})
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+            return upstream.status_code
         finally:
-            await upstream.aclose()
-            if close_client:
-                await client.aclose()
-        return Response(
-            content=content,
-            status_code=upstream.status_code,
-            headers=resp_headers,
-        )
+            with anyio.CancelScope(shield=True):
+                await stack.aclose()
 
     async def aclose(self) -> None:
         workers = list(self._workers.values())

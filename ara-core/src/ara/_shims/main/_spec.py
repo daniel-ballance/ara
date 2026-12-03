@@ -6,6 +6,8 @@ so `_shims/main/` modules never need circular back-imports into `ara.main`.
 
 from __future__ import annotations
 
+import logging
+import time
 from pathlib import Path
 from typing import Any
 
@@ -16,12 +18,30 @@ from pydantic_ai.models import Model
 
 from ara._shims.main import has_capability_shim, resolve_capability_type
 from ara._shims.main._models import AraModelResolver
+from ara.perf import measure_operation
 from ara.providers import is_ara_model, resolve_model
 
 AGENTS_DIR = Path(__file__).parents[2] / "agents"
 
+logger = logging.getLogger(__name__)
+
 
 def build_agent_from_spec(
+    spec: AgentSpec,
+    *,
+    model: str | Model | None = None,
+) -> Agent[None, str]:
+    """Construct an Agent from an already validated spec."""
+    with measure_operation("agent.load", logger, root_level=logging.INFO) as timing:
+        started = time.monotonic() if timing is not None else 0.0
+        try:
+            return _build_agent_from_spec(spec, model=model)
+        finally:
+            if timing is not None:
+                timing["build_ms"] = (time.monotonic() - started) * 1000
+
+
+def _build_agent_from_spec(
     spec: AgentSpec,
     *,
     model: str | Model | None = None,

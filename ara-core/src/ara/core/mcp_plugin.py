@@ -35,8 +35,9 @@ from pydantic_core import from_json, to_json
 
 from ara.core.a2ui import StatusChip
 from ara.core.plugins import AraPlugin, PluginContext, SlashCommand
+from ara.perf import measure_startup
 from ara.settings import get_settings
-from ara.telemetry import log_event
+from ara.telemetry import log_event, otel_active, set_current_span_attributes
 
 logger = logging.getLogger("ara.mcp.plugin")
 
@@ -198,6 +199,16 @@ class _ServerConnection:
         self.last_error: str | None = None
 
     @property
+    def transport_kind(self) -> Literal["stdio", "http", "in_process"] | None:
+        if self.config.server is not None:
+            return "in_process"
+        if self.config.url:
+            return "http"
+        if self.config.command:
+            return "stdio"
+        return None
+
+    @property
     def pending_count(self) -> int:
         if self.task_bridge is None:
             return 0
@@ -211,7 +222,12 @@ class _ServerConnection:
             if self.connected and self.client is not None:
                 return True
             try:
-                await self._connect_locked()
+                transport = self.transport_kind
+                with measure_startup(
+                    "mcp.connect", logger, attributes={"ara.mcp.transport": transport},
+                    transport=transport,
+                ):
+                    await self._connect_locked()
                 return True
             except asyncio.CancelledError:
                 raise
@@ -466,6 +482,15 @@ class _PersistentMCPToolset(AbstractToolset[Any]):
             )
         # Match bare or prefixed task tool name (`<server>_<tool>`).
         matched_task_tool = _match_task_tool_name(name, self._conn.config.task_tools)
+        if otel_active():
+            set_current_span_attributes({
+                "ara.mcp.transport": self._conn.transport_kind,
+                "ara.mcp.task_mode": (
+                    self._conn.config.task_mode
+                    if matched_task_tool is not None and self._conn.task_bridge is not None
+                    else "direct"
+                ),
+            })
         origin_thread_id = getattr(self._plugin.runtime, "thread_id", None)
         result = await self._conn.toolset.call_tool(name, tool_args, ctx, tool)
 

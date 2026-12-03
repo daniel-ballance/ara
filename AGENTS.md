@@ -33,14 +33,16 @@ It prioritizes small, readable, well-commented modules serving as a reference fo
   - `ara-core/src/ara/main.py` — Dynamic YAML loader (`load_agent`) resolving Harness capabilities on demand from `AgentSpec` via `ara._shims.main`.
   - `ara-core/src/ara/settings.py` — Typed `AraSettings`, `ServerSettings`, `TuiSettings`, `TelemetrySettings`, and per-provider settings (`ChatGPTProviderSettings`, `XProviderSettings`, `ClaudeProviderSettings`, `GoogleAIProviderSettings`) via `pydantic-settings` with layered TOML config (`~/.config/ara/config.toml` + `.ara.toml`), `.env`, and env vars.
   - `ara-core/src/ara/telemetry.py` — UI-free unified structured JSONL logging (`0600` rotating, pre-fan-out secret redaction) and OpenTelemetry (+ Pydantic AI GenAI semconv v6) tracing, metrics, logs, and pure ASGI `OTelASGIMiddleware`.
-  - `ara-core/src/ara/cli.py` — Typer + Rich CLI (`ara` / `ara tui`, `ara run`, `ara serve`, `ara sessions [show|fork|delete]`, `ara logs`, `ara eval`, `ara list`, `ara providers`, `ara login`).
+  - `ara-core/src/ara/perf.py` and `perf_summary.py` — Leaf modules (never import `ara.core`) for local runtime timing, active-turn asyncio loop-lag & RSS sampling, and bounded rotated-log / live performance reports.
+  - `ara-core/src/ara/client_perf.py` — Leaf module with strict v1 browser performance beacon schemas (`POST /telemetry/client`, `ara.web.turn` root spans). Enable collection with `ARA_OTEL_CLIENT_PERF=true`.
+  - `ara-core/src/ara/cli.py` — Typer + Rich CLI (`ara` / `ara tui`, `ara run`, `ara serve`, `ara sessions [show|fork|delete]`, `ara logs`, `ara perf`, `ara eval`, `ara list`, `ara providers`, `ara login`).
   - `ara-core/src/ara/core/` — 100% UI-framework-free AG-UI 1.0 runtime (never imports `textual`):
     - `session.py` — `AraRuntime`, `AraAGUIAdapter`, `AraAGUIEventStream`, `build_resume_entries`.
     - `sessions.py` — Atomic JSONL session persistence (`SessionStore`, `SessionSummary`, `sanitize_resumed_messages`, `fork`).
     - `headless.py` — UI-free streaming runner for `ara run` (plain text or `--json` AG-UI NDJSON).
     - `mcp_plugin.py` — Portable Core Plugin (`AraMCPPlugin`) for `.mcp.json` / MCP 2.0 servers (`/mcp`).
     - `evals.py` — Isolated coding-agent evaluation harness (`ara eval`) + Arize Phoenix datasets/experiments/annotations publisher.
-    - `server.py` — Starlette AG-UI 1.0 HTTP SSE server (`POST /ag-ui`, `GET /health`, `GET /events`, `POST /ask-user/{id}`, `POST /commands`, `POST /reload`, `/sessions*`, `/threads*`, `/projects*`, `/p/{project_id}/*`, `/fs/dirs`, `/models`, `/model`, optional Bearer auth & CORS, `serve_agui`).
+    - `server.py` — Starlette AG-UI 1.0 HTTP SSE server (`POST /ag-ui`, `GET /health`, `GET /debug/perf`, `POST /telemetry/client`, `GET /events`, `POST /ask-user/{id}`, `POST /commands`, `POST /reload`, `/sessions*`, `/threads*`, `/projects*`, `/p/{project_id}/*`, `/fs/dirs`, `/models`, `/model`, optional Bearer auth & CORS, `serve_agui`).
     - `projects.py` — Persistent multi-project registry (`~/.config/ara/projects.json`, atomic `0600`) + built-in Scratch ("not a project") workspace (`~/.config/ara/scratch/`, `py.yaml`) + directory browser.
     - `hub.py` — Option B Multi-Project Hub (`ProjectHub`) serving the primary workspace in-process and lazily spawning isolated child `ara serve --no-web --no-hub` workers per registered project & Scratch, reverse-proxied SSE-safely at `/p/{project_id}/*` via `httpx2`.
     - `a2ui.py` — `StatusChip`, `A2UISnapshotEvent`, `A2UIDeltaEvent`, `StatusChipsEvent`, `A2UICapability`, and emit/patch helpers.
@@ -63,6 +65,8 @@ It prioritizes small, readable, well-commented modules serving as a reference fo
 - `ara-web/` — Svelte 5 + Vite + TypeScript AG-UI 1.0 + A2UI web client (`ara-web/src/`, built to `ara-web/dist/`).
 - `ara-mcp/` — Pure, portable FastMCP 4 (MCP 2.0 `2026-07-28`) reference servers with **zero `ara-core` deps and zero Ara shims** (`ara-mcp/src/ara/mcp/` + `ara-mcp/tests/`):
   - `workbench.py` — SQLite-backed workspace notes & durable background job server (`ara-mcp-workbench`, stdio + Streamable HTTP) demonstrating typed Pydantic `outputSchema`, `ToolAnnotations`, `TasksExtension` (SEP-2663) + `EventsExtension` (SEP-3415 push completion), `ctx.elicit()`, `SkillCatalogProvider` (`io.modelcontextprotocol/skills`), resources/templates, and prompts.
+- `benchmarks/run.py` — Offline cold-start, YAML, persistence, SSE, web rendering, and gzip benchmarks with JSON baseline comparison (dual gate: `>15%` AND `>5 ms` floor; `8 KiB` gzip bundle growth; `--skip-web` baselines compare only against `--skip-web` runs).
+- `docs/performance.md` & `.agents/skills/ara-performance/SKILL.md` — End-to-end performance monitoring guide (Phoenix traces, `ARA_OTEL_PERF_LOCAL`, `ARA_OTEL_CLIENT_PERF`, `ara perf`, `/perf`, `GET /debug/perf`, `ara eval` perf metrics, and offline benchmark workflow).
 
 ## Important Invariants
 
@@ -80,7 +84,7 @@ It prioritizes small, readable, well-commented modules serving as a reference fo
 4. **Preserve queue-suspended tool ownership in `FastMCPToolBridge`:**
    - Never execute Ara tools inside Claude Code or Antigravity directly; always yield `ToolCallPart` back to Pydantic AI and resume the suspended FastMCP handler when Pydantic AI returns `ToolReturnPart`.
 5. **Keep CLI startup fast & provider/MCP extras lazy:**
-   - Never import `pydantic_ai`, `textual`, `ag_ui`, `starlette`, `uvicorn`, `httpx2`, `claude_agent_sdk`, `acp`, `fastmcp`, `fastmcp_tasks`, or `fastmcp_events` eagerly in `cli.py`, `settings.py`, `_shims/__init__.py`, `_shims/mcp/__init__.py`, `mcp/__init__.py`, `providers/__init__.py`, or `providers/_common.py`. Guard optional imports cleanly with helpful `uv sync --extra <name>` errors.
+   - Never import `pydantic_ai`, `textual`, `ag_ui`, `starlette`, `uvicorn`, `httpx2`, `opentelemetry`, `claude_agent_sdk`, `acp`, `fastmcp`, `fastmcp_tasks`, or `fastmcp_events` eagerly in `cli.py`, `settings.py`, `telemetry.py`, `perf.py`, `perf_summary.py`, `client_perf.py`, `_shims/__init__.py`, `_shims/mcp/__init__.py`, `mcp/__init__.py`, `providers/__init__.py`, or `providers/_common.py`. Also keep `perf.py`, `perf_summary.py`, and `client_perf.py` outside `ara.core` (since `ara/core/__init__.py` eagerly loads `a2ui` and `plugins`). Guard optional imports cleanly with helpful `uv sync --extra <name>` errors.
 6. **Sanctioned protocols only:**
    - Never spoof client identity/fingerprint headers to bypass server-side checks.
 7. **Quarantine and tag shims consistently (and keep MCP servers shim-free):**
@@ -125,8 +129,13 @@ uv run pytest
 uv run ara --help
 uv run ara list
 uv run ara providers
+uv run ara perf --help
 uv run ara serve --help
 uv run ara-mcp-workbench --help
+
+# Run the offline benchmark suite and compare a subsequent run
+uv run --offline --no-sync python benchmarks/run.py --output /tmp/ara-bench.json
+uv run --offline --no-sync python benchmarks/run.py --compare /tmp/ara-bench.json --fail-on-regression
 
 # Audit all quarantined and co-located upstream shims
 rg "SHIM\(" ara-core/src/ ara-tui/src/ ara-mcp/src/

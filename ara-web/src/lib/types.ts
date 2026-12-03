@@ -42,6 +42,8 @@ export interface ProjectInfo {
 }
 
 export interface HealthResponse {
+  turnTraceContext?: boolean;
+  clientPerfVersion?: number;
   status: string;
   threadId: string;
   model: string;
@@ -185,7 +187,7 @@ export type NoticeCategory = 'system' | 'subagent' | 'compaction';
 
 export type TranscriptItem =
   | { kind: 'user'; id: string; text: string }
-  | { kind: 'assistant'; id: string; text: string; done: boolean }
+  | { kind: 'assistant'; id: string; text: string; done: boolean; perfRunId?: string }
   | {
       kind: 'reasoning';
       id: string;
@@ -254,4 +256,32 @@ export interface AGUIEvent {
   threadId?: string;
   runId?: string;
   [key: string]: unknown;
+}
+
+export interface RenderGroup {
+  count: number;
+  total_us: number;
+  max_us: number;
+}
+
+export interface ClientPerfSample {
+  thread_id: string;
+  run_id: string;
+  trace_id: string;
+  browser_span_id: string;
+  request_epoch_ms: number;
+  duration_ms: number;
+  event_count: number;
+  sse_first_event_ms?: number;
+  first_token_paint_ms?: number;
+  jank_count?: number;
+  jank_max_ms?: number;
+  markdown?: RenderGroup;
+  highlight?: RenderGroup;
+  timeline?: RenderGroup;
+}
+
+export interface ClientPerfBatch {
+  schema_version: 1;
+  samples: ClientPerfSample[];
 }

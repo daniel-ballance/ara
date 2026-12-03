@@ -9,16 +9,18 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import logging
 import secrets
 import sys
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 
 from ag_ui.core import BaseEvent, CustomEvent, ResumeEntry, RunAgentInput
 from ag_ui.encoder import EventEncoder
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from pydantic_core import to_json
 from starlette.applications import Starlette
 from starlette.middleware.cors import CORSMiddleware
@@ -26,19 +28,34 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
+from starlette.types import ASGIApp
 
+from ara.client_perf import ClientPerfBatch, canonical_run_id
 from ara.core.session import (
     JOURNAL_GAP_EVENT_NAME,
     WAKEUP_EVENT_NAME,
     AraRuntime,
     JournalRecord,
 )
+from ara.perf import read_process_memory
+from ara.perf_summary import PerfQuery, PerfReport, ProcessMemory, from_sample, summarize
 from ara.telemetry import (
     OTelASGIMiddleware,
+    client_perf_enabled,
     configure_telemetry,
+    emit_client_turn_span,
     flush_telemetry,
+    log_event,
+    otel_active,
+    reset_thread_id_context,
+    set_thread_id_context,
     shutdown_telemetry,
+    telemetry_status,
 )
+
+
+logger = logging.getLogger(__name__)
+_CLIENT_PERF_MAX_BYTES = 16_384
 
 
 class CommandRequest(BaseModel):
@@ -79,6 +96,7 @@ class SessionMetaPatchRequest(BaseModel):
 
 
 class StartThreadRunRequest(BaseModel):
+    run_id: str | None = Field(default=None, alias="runId")
     prompt: str | None = None
     message_id: str | None = Field(default=None, alias="messageId")
     model: str | None = None
@@ -90,6 +108,11 @@ class StartThreadRunRequest(BaseModel):
     resume: list[ResumeEntry] | None = None
 
     model_config = {"populate_by_name": True}
+
+    @field_validator("run_id")
+    @classmethod
+    def validate_run_id(cls, value: str | None) -> str | None:
+        return canonical_run_id(value) if value is not None else None
 
 
 class QueueCreateRequest(BaseModel):
@@ -290,10 +313,78 @@ def create_agui_app(
             "statusChips": [c.model_dump(mode="json") for c in runtime.status_chips()],
             "hubEnabled": hub is not None,
         }
+        if client_perf_enabled():
+            payload["clientPerfVersion"] = 1
+            if otel_active():
+                payload["turnTraceContext"] = True
         if hub is not None:
             payload["primaryProjectId"] = hub.primary_id
             payload["projects"] = hub.list_projects()
         return JSONResponse(payload)
+
+    async def client_perf(request: Request) -> Response:
+        if not client_perf_enabled():
+            return Response(status_code=404)
+        media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if "content-encoding" in request.headers or media_type != "application/json":
+            return Response(status_code=415)
+        try:
+            content_length = int(request.headers.get("content-length", "0"))
+        except ValueError:
+            return Response(status_code=400)
+        if content_length > _CLIENT_PERF_MAX_BYTES:
+            return Response(status_code=413)
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > _CLIENT_PERF_MAX_BYTES:
+                return Response(status_code=413)
+            raw.extend(chunk)
+        try:
+            batch = ClientPerfBatch.model_validate_json(raw)
+        except ValidationError:
+            return JSONResponse({"error": "invalid_client_perf"}, status_code=422)
+        for sample in batch.samples:
+            if runtime.verify_and_consume_client_run(sample.run_id, sample.thread_id, sample.trace_id):
+                token = set_thread_id_context(sample.thread_id)
+                try:
+                    log_event(
+                        logger, logging.INFO, "Browser turn finished",
+                        event="client.perf", interface="web", run_id=sample.run_id,
+                        browser_span_id=sample.browser_span_id, perf_schema_version=1,
+                        **sample.numeric_fields(),
+                    )
+                    emit_client_turn_span(sample)
+                finally:
+                    reset_thread_id_context(token)
+        return Response(status_code=204)
+
+    async def debug_perf(request: Request) -> JSONResponse:
+        try:
+            query = PerfQuery.model_validate(dict(request.query_params)).for_runtime()
+        except ValidationError:
+            return JSONResponse({"detail": "Invalid performance query"}, status_code=422)
+
+        snapshot = runtime.perf.snapshot()
+        recent = runtime.perf.recent(256)
+        rss, peak = read_process_memory()
+        memory = ProcessMemory(
+            rss_mb=rss / (1024 ** 2) if rss is not None else None,
+            peak_rss_mb=peak / (1024 ** 2) if peak is not None else None,
+        )
+        status = telemetry_status()
+        summary = summarize(
+            (from_sample(sample, service=status["service_name"]) for sample in recent),
+            hub.recent_spawns() if hub is not None else (),
+            query=query, viewer_url=status["viewer_url"],
+        )
+        workers = None if hub is None else await hub.worker_perf(
+            query, primary_turns=summary.turns, primary_active_turns=snapshot.active_turns,
+        )
+        report = PerfReport(
+            source="runtime", generated_at=datetime.now(UTC), query=query, summary=summary,
+            snapshot=snapshot, memory=memory, workers=workers,
+        )
+        return JSONResponse(report.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
 
     async def list_sessions_endpoint(request: Request) -> JSONResponse:
         all_ws = request.query_params.get("all", "").lower() in ("1", "true", "yes")
@@ -624,13 +715,11 @@ def create_agui_app(
                 if callable(aclose):
                     await aclose()
 
-        try:
-            # Validate command existence eagerly so unknown commands return 404.
-            cmd_name = cmd_req.command.strip().split(maxsplit=1)[0].lower()
-            if cmd_name not in runtime.plugins.commands():
-                return JSONResponse({"detail": f"Unknown command: {cmd_name}"}, status_code=404)
-        except IndexError:
+        cmd_name, _ = runtime.resolve_command(cmd_req.command)
+        if not cmd_name:
             return JSONResponse({"detail": "Empty command"}, status_code=400)
+        if cmd_name not in runtime.commands():
+            return JSONResponse({"detail": f"Unknown command: {cmd_name}"}, status_code=404)
 
         return StreamingResponse(_sse(), media_type=encoder.get_content_type())
 
@@ -740,13 +829,14 @@ def create_agui_app(
         try:
             req = StartThreadRunRequest.model_validate_json(raw)
         except ValidationError as exc:
-            return JSONResponse({"detail": exc.errors()}, status_code=422)
+            return JSONResponse({"detail": exc.errors(include_context=False)}, status_code=422)
         if req.prompt is None and not req.resume:
             return JSONResponse({"detail": "Either `prompt` or `resume` is required."}, status_code=400)
         try:
             info = runtime.start_thread_run(
                 thread_id,
                 prompt=req.prompt,
+                run_id=req.run_id,
                 message_id=req.message_id,
                 resume=req.resume,
                 model=req.model,
@@ -889,6 +979,8 @@ def create_agui_app(
 
     routes: list[Any] = [
         Route("/health", health, methods=["GET"]),
+        Route("/telemetry/client", client_perf, methods=["POST"]),
+        Route("/debug/perf", debug_perf, methods=["GET"]),
         Route("/events", background_events_endpoint, methods=["GET"]),
         Route("/ag-ui", agui_run, methods=["POST"]),
         Route("/ask-user/{request_id}", answer_ask_user_endpoint, methods=["POST"]),
@@ -1007,7 +1099,7 @@ def create_agui_app(
                 return JSONResponse({"detail": str(exc)}, status_code=403)
             return JSONResponse(listing)
 
-        async def hub_proxy_endpoint(request: Request) -> Response:
+        async def hub_proxy_endpoint(request: Request) -> ASGIApp:
             project_id = request.path_params["project_id"]
             subpath = request.path_params.get("subpath") or ""
             return await hub.proxy_request(request, project_id=project_id, subpath=subpath)
@@ -1159,6 +1251,7 @@ def serve_agui(
                 primary_agent=resolved_agent,
                 primary_model=selected_model,
                 primary_permission_mode=raw_mode,
+                telemetry_settings=settings.telemetry,
             )
             if enable_hub
             else None

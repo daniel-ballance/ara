@@ -1,3 +1,4 @@
+import { recordRender, renderStart, scheduleFirstPaint } from './client-perf';
 import { marked } from 'marked';
 import { highlightCodeElement } from './highlight';
 import { ICONS } from './icons';
@@ -214,6 +215,7 @@ export async function safeSetHTML(
 export interface SafeMarkdownParam {
   text: string;
   done?: boolean;
+  perfRunId?: string;
   onCopied?: (message: string) => void;
 }
 
@@ -233,15 +235,20 @@ export function safeMarkdown(node: HTMLElement, param: string | SafeMarkdownPara
   function flush() {
     rafId = null;
     if (destroyed) return;
-    const { text, done = true, onCopied } = current;
+    const { text, done = true, onCopied, perfRunId } = current;
     if (text === lastRenderedText && done === lastRenderedDone) return;
     lastRenderedText = text;
     lastRenderedDone = done;
 
     const token = ++generation;
+    const started = perfRunId ? renderStart(perfRunId) : -1;
     const html = renderMarkdownToHtml(text);
+    recordRender('markdown', started);
     void safeSetHTML(node, html, () => !destroyed && token === generation).then((committed) => {
       if (!committed || destroyed || token !== generation) return;
+      if (started >= 0 && perfRunId && node.textContent?.trim()) {
+        scheduleFirstPaint(perfRunId, node, () => !destroyed && token === generation);
+      }
       if (done) {
         enhanceSettledBlocks(node, onCopied);
       }

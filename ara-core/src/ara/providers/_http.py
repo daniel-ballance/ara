@@ -19,14 +19,16 @@ DEFAULT_CONNECT_TIMEOUT_SECONDS = 5.0
 
 def create_async_http_client(
     *,
-    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    timeout: float | None = DEFAULT_TIMEOUT_SECONDS,
     connect_timeout: float = DEFAULT_CONNECT_TIMEOUT_SECONDS,
     headers: Mapping[str, str] | None = None,
+    transport: httpx2.AsyncBaseTransport | None = None,
 ) -> httpx2.AsyncClient:
     """Create a configured `httpx2.AsyncClient` with standard Ara timeouts."""
     return httpx2.AsyncClient(
         timeout=httpx2.Timeout(timeout=timeout, connect=connect_timeout),
         headers=dict(headers) if headers else None,
+        transport=transport,
     )
 
 

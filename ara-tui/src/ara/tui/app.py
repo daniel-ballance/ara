@@ -15,6 +15,7 @@ import logging
 import os
 import time
 from collections import deque
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import Literal, cast
@@ -28,13 +29,14 @@ from textual.containers import VerticalScroll
 from textual.events import Click
 from textual.theme import Theme
 from textual.widget import Widget
-from textual.widgets import Input, TextArea
+from textual.widgets import Input, Markdown, TextArea
 
 from ara.settings import get_settings, load_dotenv_into_environ
 from ara.telemetry import (
     configure_telemetry,
     current_trace_id,
     log_event,
+    perf_enabled,
     read_recent_logs,
     record_span_cancelled,
     record_span_error,
@@ -107,6 +109,60 @@ from ara.tui.widgets import (
 from ara.tui.widgets.footer import detect_git_branch, short_project_name
 
 logger = logging.getLogger("ara.tui.app")
+
+
+@dataclass(slots=True)
+class _TurnRenderPerf:
+    submitted: float
+    queue_wait_ms: float
+    run_id: str | None = None
+    first_event: float | None = None
+    last_event: float | None = None
+    event_count: int = 0
+    first_visible_text_ms: float | None = None
+    first_text_widget: Markdown | None = None
+    first_text_checked: bool = False
+    markdown_update_count: int = 0
+    markdown_update_total_ms: float = 0
+    markdown_update_max_ms: float = 0
+    action_batch_max_ms: float = 0
+    refresh_wait_max_ms: float = 0
+    refresh_stall_count: int = 0
+    refresh_since: float | None = None
+    pending_markdown: int = 0
+    refresh_done: asyncio.Event = field(default_factory=asyncio.Event)
+    cancel_requested: bool = False
+
+    def record_event(self, event: object) -> None:
+        now = time.monotonic()
+        if self.first_event is None:
+            self.first_event = now
+        self.last_event = now
+        self.event_count += 1
+        if self.run_id is None:
+            self.run_id = getattr(event, "run_id", None)
+
+    def fields(self) -> dict[str, int | float]:
+        stream_ms = (
+            (self.last_event - self.first_event) * 1000
+            if self.first_event is not None and self.last_event is not None else 0.0
+        )
+        values = {
+            "queue_wait_ms": self.queue_wait_ms,
+            "event_count": self.event_count,
+            "stream_elapsed_ms": stream_ms,
+            "markdown_update_count": self.markdown_update_count,
+            "markdown_update_total_ms": self.markdown_update_total_ms,
+            "markdown_update_max_ms": self.markdown_update_max_ms,
+            "action_batch_max_ms": self.action_batch_max_ms,
+            "refresh_wait_max_ms": self.refresh_wait_max_ms,
+            "refresh_stall_count": self.refresh_stall_count,
+        }
+        if self.first_visible_text_ms is not None:
+            values["first_visible_text_ms"] = self.first_visible_text_ms
+        if self.event_count >= 2 and stream_ms > 0:
+            values["events_per_s"] = self.event_count * 1000 / stream_ms
+        return values
 
 ARA_THEME = Theme(
     name="ara",
@@ -297,7 +353,9 @@ class AraTuiApp(App[None]):
         self._resume_session = resume_session
 
         self._widgets_by_id: dict[str, Widget] = {}
-        self._queued_prompts: deque[str] = deque()
+        self._queued_prompts: deque[tuple[str, float | None]] = deque()
+        self._turn_render_perf: _TurnRenderPerf | None = None
+        self._unmounting = False
         self._pending_shell_context: list[str] = []
         self._active_run_task: asyncio.Task[None] | None = None
         self._model_discovery_task: asyncio.Task[None] | None = None
@@ -377,6 +435,7 @@ class AraTuiApp(App[None]):
             self.call_after_refresh(self._submit_user_input, self._initial_prompt)
 
     async def on_unmount(self) -> None:
+        self._unmounting = True
         if self._bg_events_task is not None and not self._bg_events_task.done():
             self._bg_events_task.cancel()
             try:
@@ -688,14 +747,15 @@ class AraTuiApp(App[None]):
         composer.editor.move_cursor((len(prefix_lines) - 1, len(prefix_lines[-1])))
 
     async def on_prompt_submitted(self, message: PromptSubmitted) -> None:
+        submitted = time.monotonic() if perf_enabled() else None
         self._hide_suggestions()
-        await self._submit_user_input(message.text, mode=message.mode)
+        await self._submit_user_input(message.text, mode=message.mode, submitted=submitted)
 
     @on(WithdrawQueuedRequested)
     async def _on_withdraw_queued(self, _message: WithdrawQueuedRequested) -> None:
         if not self._queued_prompts:
             return
-        recalled = self._queued_prompts.pop()
+        recalled, _ = self._queued_prompts.pop()
         composer = self.query_one(Composer)
         composer.set_queue_count(len(self._queued_prompts))
         existing = composer.editor.text
@@ -803,7 +863,8 @@ class AraTuiApp(App[None]):
             self._welcome = None
 
     async def _submit_user_input(
-        self, text: str, *, mode: Literal["steer", "followUp"] = "followUp"
+        self, text: str, *, mode: Literal["steer", "followUp"] = "followUp",
+        submitted: float | None = None,
     ) -> None:
         if text.startswith("/"):
             await self.execute_slash_command(text)
@@ -836,18 +897,27 @@ class AraTuiApp(App[None]):
                         return
                     except Exception:
                         pass
-            self._queued_prompts.append(text)
+            self._queued_prompts.append((text, submitted))
             self.query_one(Composer).set_queue_count(len(self._queued_prompts))
             return
 
-        await self._start_run(prompt=text)
+        await self._start_run(prompt=text, submitted=submitted)
 
     async def _start_run(
         self,
         *,
         prompt: str | None = None,
         resume: list[InterruptDecision] | None = None,
+        submitted: float | None = None,
+        queued: bool = False,
     ) -> None:
+        turn_perf = None
+        if perf_enabled():
+            dequeued_at = time.monotonic()
+            submit_time = dequeued_at if submitted is None else submitted
+            turn_perf = _TurnRenderPerf(
+                submitted=submit_time, queue_wait_ms=(dequeued_at - submit_time) * 1000 if queued else 0.0,
+            )
         if prompt is not None:
             await self._apply_actions(self.state.add_user_prompt(prompt))
 
@@ -855,6 +925,7 @@ class AraTuiApp(App[None]):
             thread_token = set_thread_id_context(self.transport.thread_id)
             started_at = time.monotonic()
             output_chunks: list[str] = []
+            self._turn_render_perf = turn_perf
             try:
                 with start_active_span(
                     "ara.tui.turn",
@@ -887,6 +958,8 @@ class AraTuiApp(App[None]):
                     tui_outcome = "ok"
                     try:
                         async for event in self.transport.stream_run(prompt, resume=resume):
+                            if turn_perf is not None:
+                                turn_perf.record_event(event)
                             ev_type = getattr(event, "type", None)
                             if ev_type in ("TEXT_MESSAGE_CONTENT", "TEXT_MESSAGE_CHUNK"):
                                 delta = getattr(event, "delta", None)
@@ -899,14 +972,23 @@ class AraTuiApp(App[None]):
                                     str(getattr(event, "message", "Run error")),
                                     error_type="RunError",
                                 )
-                            elif ev_type == "RUN_FINISHED" and getattr(
-                                getattr(event, "outcome", None), "type", None
-                            ) == "cancelled":
-                                tui_outcome = "cancelled"
-                                record_span_cancelled(span)
+                            elif ev_type == "RUN_FINISHED":
+                                outcome_type = getattr(getattr(event, "outcome", None), "type", None)
+                                if outcome_type == "cancelled":
+                                    tui_outcome = "cancelled"
+                                    record_span_cancelled(span)
+                                elif outcome_type == "interrupt":
+                                    tui_outcome = "interrupted"
+                            action_start = time.monotonic() if turn_perf is not None else 0
                             actions = self.state.apply(event)
                             await self._apply_actions(actions)
+                            if turn_perf is not None and actions:
+                                turn_perf.action_batch_max_ms = max(
+                                    turn_perf.action_batch_max_ms, (time.monotonic() - action_start) * 1000,
+                                )
+                                self._probe_turn_refresh(turn_perf)
                     except asyncio.CancelledError:
+                        tui_outcome = "cancelled"
                         record_span_cancelled(span)
                         duration_ms = int((time.monotonic() - started_at) * 1000)
                         log_event(
@@ -920,6 +1002,7 @@ class AraTuiApp(App[None]):
                             outcome="cancelled",
                         )
                     except Exception as exc:
+                        tui_outcome = "error"
                         record_span_error(span, str(exc), error_type=type(exc).__name__)
                         duration_ms = int((time.monotonic() - started_at) * 1000)
                         log_event(
@@ -941,36 +1024,116 @@ class AraTuiApp(App[None]):
                     else:
                         if output_chunks:
                             record_span_output(span, "".join(output_chunks))
-                        if tui_outcome == "ok":
+                        if turn_perf is not None and turn_perf.cancel_requested and tui_outcome == "ok":
+                            tui_outcome = "cancelled"
+                            record_span_cancelled(span)
+                        if tui_outcome in ("ok", "interrupted"):
                             record_span_ok(span)
-                        duration_ms = int((time.monotonic() - started_at) * 1000)
-                        elapsed_label = (
-                            f"{duration_ms / 1000:.1f}s"
-                            if duration_ms >= 1000
-                            else f"{duration_ms}ms"
-                        )
-                        log_event(
-                            logger,
-                            logging.INFO,
-                            f"TUI turn finished ({tui_outcome}, {self.transport.model_label}, {elapsed_label})",
-                            event="tui.turn.finish",
-                            interface="tui",
-                            model=self.transport.model_label,
-                            duration_ms=duration_ms,
-                            outcome=tui_outcome,
-                        )
+                        if turn_perf is None:
+                            self._log_turn_finish(started_at, tui_outcome)
+                    finally:
+                        if turn_perf is not None:
+                            turn_duration_ms = int((time.monotonic() - started_at) * 1000)
+                            try:
+                                await self._finalize_streaming_markdown()
+                                if not self._unmounting and tui_outcome in ("ok", "interrupted"):
+                                    await self._wait_for_turn_refresh(turn_perf)
+                            finally:
+                                fields = turn_perf.fields()
+                                if span is not None:
+                                    span.set_attributes({f"ara.tui.{key}": value for key, value in fields.items()})
+                                    if turn_perf.run_id:
+                                        span.set_attribute("ara.run_id", turn_perf.run_id)
+                                self._log_turn_finish(
+                                    started_at, tui_outcome, duration_ms=turn_duration_ms,
+                                    run_id=turn_perf.run_id, perf_schema_version=1, **fields,
+                                )
+                                self._turn_render_perf = None
             finally:
                 # Close the turn span & reset thread context BEFORE draining the queue
                 # so the next queued turn starts a fresh root trace instead of nesting.
                 reset_thread_id_context(thread_token)
                 self._active_run_task = None
-                await self._finalize_streaming_markdown()
+                if turn_perf is None:
+                    await self._finalize_streaming_markdown()
                 if not self.state.pending_interrupts and self.state.pending_ask_user is None:
                     await self._remove_active_card()
                 self._sync_composer_mode()
                 await self._drain_queue_if_ready()
 
         self._active_run_task = asyncio.create_task(_consume(), name="ara-tui-consumer")
+
+    def _log_turn_finish(
+        self,
+        started_at: float,
+        outcome: str,
+        *,
+        duration_ms: int | None = None,
+        **fields: str | int | float | None,
+    ) -> None:
+        elapsed_ms = (
+            duration_ms if duration_ms is not None else int((time.monotonic() - started_at) * 1000)
+        )
+        elapsed_label = f"{elapsed_ms / 1000:.1f}s" if elapsed_ms >= 1000 else f"{elapsed_ms}ms"
+        model = self.transport.model_label
+        log_event(
+            logger, logging.INFO,
+            f"TUI turn finished ({outcome}, {model}, {elapsed_label})",
+            event="tui.turn.finish", interface="tui", model=model,
+            duration_ms=elapsed_ms, outcome=outcome, **fields,
+        )
+
+    def _probe_turn_refresh(self, perf: _TurnRenderPerf) -> None:
+        if self._turn_render_perf is not perf or self._unmounting or perf.refresh_since is not None:
+            return
+        perf.refresh_since = time.monotonic()
+        perf.refresh_done.clear()
+        if not self.call_after_refresh(self._record_turn_refresh, perf):
+            perf.refresh_since = None
+
+    def _record_turn_refresh(self, perf: _TurnRenderPerf) -> None:
+        if self._turn_render_perf is not perf or perf.refresh_since is None:
+            return
+        now = time.monotonic()
+        wait_ms = (now - perf.refresh_since) * 1000
+        perf.refresh_since = None
+        perf.refresh_wait_max_ms = max(perf.refresh_wait_max_ms, wait_ms)
+        perf.refresh_stall_count += wait_ms > 50
+        if (widget := perf.first_text_widget) is not None:
+            perf.first_text_widget = None
+            perf.first_text_checked = True
+            if widget.is_mounted and widget.is_on_screen and widget.screen is self.screen:
+                perf.first_visible_text_ms = (now - perf.submitted) * 1000
+        perf.refresh_done.set()
+
+    async def _wait_for_turn_refresh(self, perf: _TurnRenderPerf) -> None:
+        # A short one-token stream can finish before Textual paints its last update.
+        try:
+            async with asyncio.timeout(0.25):
+                while perf.pending_markdown or perf.refresh_since is not None:
+                    await perf.refresh_done.wait()
+                    perf.refresh_done.clear()
+        except TimeoutError:
+            pass
+
+    def _markdown_update_start(self, perf: _TurnRenderPerf) -> None:
+        perf.pending_markdown += 1
+
+    def _markdown_update_complete(
+        self, perf: _TurnRenderPerf, widget: Markdown, elapsed_ms: float, nonempty: bool, completed: bool,
+    ) -> None:
+        perf.pending_markdown -= 1
+        if self._turn_render_perf is not perf:
+            return
+        if completed:
+            perf.markdown_update_count += 1
+            perf.markdown_update_total_ms += elapsed_ms
+            perf.markdown_update_max_ms = max(perf.markdown_update_max_ms, elapsed_ms)
+            if nonempty and not perf.first_text_checked and perf.first_text_widget is None:
+                perf.first_text_widget = widget
+            self._probe_turn_refresh(perf)
+        if perf.refresh_since is None:
+            perf.refresh_done.set()
 
     def _set_running_chrome(self, running: bool) -> None:
         bars = self.query(ActivityBar)
@@ -987,12 +1150,12 @@ class AraTuiApp(App[None]):
                 await widget.finish()
 
     async def _drain_queue_if_ready(self) -> None:
-        if self._is_busy or self.state.pending_interrupts:
+        if self._unmounting or self._is_busy or self.state.pending_interrupts:
             return
         if self._queued_prompts:
-            next_prompt = self._queued_prompts.popleft()
+            next_prompt, submitted = self._queued_prompts.popleft()
             self.query_one(Composer).set_queue_count(len(self._queued_prompts))
-            await self._start_run(prompt=next_prompt)
+            await self._start_run(prompt=next_prompt, submitted=submitted, queued=True)
             return
         pop_fn = getattr(self.transport, "pop_next_queued", None)
         if callable(pop_fn):
@@ -1085,6 +1248,11 @@ class AraTuiApp(App[None]):
             case UserPromptItem():
                 return UserPromptBlock(item)
             case AssistantMessageItem():
+                if (perf := self._turn_render_perf) is not None:
+                    return AssistantMarkdownBlock(
+                        item, on_update_start=partial(self._markdown_update_start, perf),
+                        on_update_complete=partial(self._markdown_update_complete, perf),
+                    )
                 return AssistantMarkdownBlock(item)
             case ReasoningItem():
                 return ReasoningBlock(item, expanded=self._thinking_expanded)
@@ -1124,6 +1292,8 @@ class AraTuiApp(App[None]):
 
         task = self._active_run_task
         if task is not None and not task.done():
+            if self._turn_render_perf is not None:
+                self._turn_render_perf.cancel_requested = True
             self.transport.cancel()
             try:
                 await asyncio.wait_for(asyncio.shield(task), timeout=2.0)

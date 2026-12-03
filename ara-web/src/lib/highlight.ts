@@ -1,3 +1,4 @@
+import { recordRender, renderStart } from './client-perf';
 import hljs from 'highlight.js/lib/core';
 import bash from 'highlight.js/lib/languages/bash';
 import css from 'highlight.js/lib/languages/css';
@@ -104,10 +105,13 @@ export function highlightToHtml(code: string, lang?: string | null): string | nu
     return null;
   }
   if (!hljs.getLanguage(normalized)) return null;
+  const start = renderStart();
   try {
     return hljs.highlight(code, { language: normalized, ignoreIllegals: true }).value;
   } catch {
     return null;
+  } finally {
+    recordRender('highlight', start);
   }
 }
 

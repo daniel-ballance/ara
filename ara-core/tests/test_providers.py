@@ -6,6 +6,7 @@ import asyncio
 from pathlib import Path
 
 import httpx2
+import pytest
 from pydantic import TypeAdapter
 
 from ara.providers._http import create_async_http_client, managed_async_http_client
@@ -77,3 +78,108 @@ def test_chatgpt_discover_models_parses_catalog_and_falls_back() -> None:
 
     fallback = asyncio.run(discover_models(_FakeProvider(RuntimeError("offline"))))  # type: ignore[arg-type]
     assert fallback == list(DEFAULT_MODELS)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("provider_name", ["claude", "google-ai"])
+async def test_provider_cold_start_only_on_connect_and_restart(tmp_path, monkeypatch, provider_name) -> None:
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from pydantic_ai.models import ModelRequestParameters
+
+    from ara.settings import TelemetrySettings
+    from ara.telemetry import configure_telemetry, shutdown_telemetry, start_active_span
+
+    class Bridge:
+        server_name = "ara"
+        url = "http://127.0.0.1:1234/mcp"
+        headers = {"Authorization": "Bearer mock-secret"}
+        mcp_http_config = {"type": "http", "url": url, "headers": headers}
+
+        def __init__(self, **kwargs):
+            pass
+
+        async def start(self):
+            pass
+
+        async def stop(self):
+            pass
+
+        def sync_tools(self, tools):
+            pass
+
+        def cancel_pending(self, message):
+            pass
+
+        def mcp_tool_prefix(self):
+            return "mcp__ara__"
+
+    provider = SimpleNamespace(
+        binary=SimpleNamespace(path=tmp_path / "binary"), effort=None, disable_telemetry=False,
+    )
+    kwargs = {"messages": [], "model_request_parameters": ModelRequestParameters()}
+    if provider_name == "claude":
+        pytest.importorskip("claude_agent_sdk")
+        from ara.providers.claude import model
+
+        class Client:
+            def __init__(self, **kwargs):
+                pass
+
+            async def connect(self):
+                pass
+
+            async def disconnect(self):
+                pass
+
+        monkeypatch.setattr(model, "FastMCPToolBridge", Bridge)
+        monkeypatch.setattr(model, "ClaudeSDKClient", Client)
+        session = model._ClaudeSession(model_name="claude-test", provider=provider)
+        kwargs["model_settings"] = None
+        expected = ["bridge_start", "sdk_connect"]
+    else:
+        pytest.importorskip("acp")
+        from ara.providers.google_ai import model
+
+        class Connection:
+            async def initialize(self, **kwargs):
+                pass
+
+            async def new_session(self, **kwargs):
+                return SimpleNamespace(session_id="session", config_options=[])
+
+        @asynccontextmanager
+        async def spawn(*args, **kwargs):
+            yield Connection(), None
+
+        monkeypatch.setattr(model, "FastMCPToolBridge", Bridge)
+        monkeypatch.setattr(model.acp, "spawn_agent_process", spawn)
+        session = model._AntigravityACPSession(model_name="google-test", provider=provider)
+        expected = ["bridge_start", "process_spawn", "initialize", "new_session"]
+
+    exporter = InMemorySpanExporter()
+    configure_telemetry(
+        settings=TelemetrySettings(enabled=False, log_file=tmp_path / "ara.jsonl"),
+        span_processor=SimpleSpanProcessor(exporter),
+    )
+    try:
+        with start_active_span("parent") as parent:
+            assert await session.ensure_connected(instructions="initial", **kwargs)
+            assert not await session.ensure_connected(instructions="initial", **kwargs)
+            assert await session.ensure_connected(instructions="changed", **kwargs)
+        starts = [span for span in exporter.get_finished_spans() if span.name == "ara.provider.cold_start"]
+        assert [span.attributes["ara.provider.restart"] for span in starts] == [False, True]
+        for span in starts:
+            assert span.parent.span_id == parent.get_span_context().span_id
+            assert span.attributes["ara.provider"] == provider_name
+            assert span.attributes["ara.bridge.start_ms"] >= 0
+            assert [event.name for event in span.events] == expected
+            assert all(event.attributes["ara.elapsed_ms"] >= 0 for event in span.events)
+            assert "mock-secret" not in repr(span.attributes)
+    finally:
+        await session.reset()
+        shutdown_telemetry()

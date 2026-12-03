@@ -332,7 +332,10 @@ export function applyAguiEvent(
       const id = String(ev.messageId ?? makeId('msg'));
       state.activeTextId = id;
       if (!state.items.some((it) => it.id === id)) {
-        state.items.push({ kind: 'assistant', id, text: '', done: false });
+        state.items.push({
+          kind: 'assistant', id, text: '', done: false,
+          ...(ev.runId && { perfRunId: ev.runId }),
+        });
       }
       return;
     }
@@ -344,7 +347,10 @@ export function applyAguiEvent(
       const delta = String(ev.delta ?? '');
       let item = state.items.find((it) => it.id === id && it.kind === 'assistant');
       if (!item) {
-        item = { kind: 'assistant', id, text: '', done: false };
+        item = {
+          kind: 'assistant', id, text: '', done: false,
+          ...(ev.runId && { perfRunId: ev.runId }),
+        };
         state.items.push(item);
       }
       if (item.kind === 'assistant' && delta) {

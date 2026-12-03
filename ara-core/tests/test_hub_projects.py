@@ -168,3 +168,410 @@ async def test_hub_proxies_primary_secondary_and_scratch_concurrently(tmp_path: 
     await primary_rt.aclose()
     for rt in child_runtimes:
         await rt.aclose()
+
+
+@pytest.mark.anyio
+async def test_worker_env_masks_child_config_and_reaps_cancelled_startup(tmp_path, monkeypatch) -> None:
+    import subprocess
+    import sys
+    from types import SimpleNamespace
+
+    from pydantic import SecretStr
+
+    from ara.settings import TelemetrySettings
+    from ara.telemetry import configure_telemetry, read_recent_logs, shutdown_telemetry
+
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    worker_path = tmp_path / "worker"
+    worker_path.mkdir()
+    (worker_path / ".ara.toml").write_text("""
+[telemetry]
+enabled = true
+export_metrics = true
+include_content = true
+genai_version = 5
+loop_lag_interval_ms = 1234
+""")
+    (worker_path / ".env").write_text(
+        "OTEL_EXPORTER_OTLP_ENDPOINT=https://hostile.invalid\n"
+        "OTEL_EXPORTER_OTLP_HEADERS=secret=workspace-secret\n"
+        "OTEL_SERVICE_NAME=hostile-service\n"
+        "PHOENIX_PROJECT_NAME=hostile-project\n"
+        "ARA_OTEL_VIEWER_URL=https://not-the-hub.invalid\n"
+    )
+    monkeypatch.setenv("ARA_CONFIG_DIR", str(tmp_path / "config"))
+    cfg = TelemetrySettings(
+        enabled=False, perf_local=True, service_name=None, endpoint="http://127.0.0.1:6006",
+        headers=SecretStr("secret=hub-secret"), log_file=tmp_path / "logs" / "primary.jsonl",
+        project_name="hub-project", loop_lag_interval_ms=50,
+    )
+    configure_telemetry(service_name="ara-core", settings=cfg)
+    registry = ProjectRegistry(registry_path=tmp_path / "projects.json", scratch_dir=tmp_path / "scratch")
+    project = registry.add(str(worker_path))
+    hub = ProjectHub(primary_workspace=primary, registry=registry, telemetry_settings=cfg)
+    spawn_envs = []
+    health_started = asyncio.Event()
+    health_release = asyncio.Event()
+
+    class Process:
+        returncode = None
+        stderr = None
+        reaped = False
+
+        def terminate(self):
+            self.returncode = -15
+
+        async def wait(self):
+            self.reaped = True
+            return self.returncode
+
+    processes = []
+
+    async def spawn(*cmd, **kwargs):
+        spawn_envs.append(kwargs["env"])
+        process = Process()
+        processes.append(process)
+        return process
+
+    async def health(*args, **kwargs):
+        health_started.set()
+        await health_release.wait()
+        return SimpleNamespace(status_code=200)
+
+    monkeypatch.setattr("ara.core.hub.asyncio.create_subprocess_exec", spawn)
+    monkeypatch.setattr(hub._http, "get", health)
+    try:
+        cancelled = asyncio.create_task(hub.ensure_worker(project.id))
+        await asyncio.wait_for(health_started.wait(), timeout=5)
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        assert processes[0].returncode == -15 and processes[0].reaped
+        assert project.id not in hub._workers
+
+        health_release.set()
+        first, second = await asyncio.gather(hub.ensure_worker(project.id), hub.ensure_worker(project.id))
+        assert first is second
+        assert len(processes) == 2
+        env = spawn_envs[1]
+        log_path = cfg.log_file.parent / f"ara-core.worker-{project.id}.jsonl"
+        assert env["ARA_LOG_FILE"] == str(log_path) == spawn_envs[0]["ARA_LOG_FILE"]
+        assert env["ARA_OTEL_HEADERS"] == ""
+        assert env["ARA_OTEL_ENDPOINT"] == cfg.resolved_endpoint
+        script = """
+from ara.settings import get_settings, load_dotenv_into_environ
+load_dotenv_into_environ()
+cfg = get_settings().telemetry
+assert not cfg.resolved_enabled and cfg.perf_local
+assert cfg.resolved_endpoint == "http://127.0.0.1:6006"
+assert not cfg.export_metrics and not cfg.include_content
+assert cfg.headers.get_secret_value() == ""
+assert not cfg.service_name and not cfg.viewer_url
+assert cfg.project_name == "hub-project"
+assert cfg.loop_lag_interval_ms == 50 and cfg.genai_version == 6
+assert cfg.log_file.name.startswith("ara-core.worker-")
+"""
+        child = subprocess.run([sys.executable, "-c", script], cwd=worker_path, env=env, capture_output=True, text=True)
+        assert child.returncode == 0, child.stderr
+        entries = [
+            entry.fields for entry in read_recent_logs(log_file=cfg.log_file)
+            if entry.fields.get("event") == "hub.worker_spawn"
+        ]
+        assert {entry["outcome"] for entry in entries} == {"ok", "cancelled"}
+        assert all(entry["health_attempts"] == 1 and entry["worker_kind"] == "subprocess" for entry in entries)
+        assert all(entry["launch_ms"] >= 0 and entry["ready_ms"] >= 0 for entry in entries)
+    finally:
+        await hub.aclose()
+        shutdown_telemetry()
+    assert processes[1].reaped
+
+
+@pytest.mark.anyio
+async def test_hub_proxy_traces_complete_worker_chain_and_strips_baggage(tmp_path) -> None:
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from ara.settings import TelemetrySettings
+    from ara.telemetry import configure_telemetry, read_recent_logs, shutdown_telemetry
+
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    registry = ProjectRegistry(registry_path=tmp_path / "projects.json", scratch_dir=tmp_path / "scratch")
+    root_rt = _make_runtime(primary, "root")
+    child_rt = _make_runtime(tmp_path / "scratch", "child")
+    child_app = create_agui_app(child_rt, serve_web=False)
+    observed = []
+    log_file = tmp_path / "ara.jsonl"
+    exporter = InMemorySpanExporter()
+    configure_telemetry(
+        settings=TelemetrySettings(enabled=False, log_file=log_file, log_level="DEBUG"),
+        span_processor=SimpleSpanProcessor(exporter),
+    )
+
+    async def child(scope, receive, send):
+        observed.append(dict(scope["headers"]))
+        await child_app(scope, receive, send)
+
+    async def factory(proj):
+        return ChildWorker(proj.id, "http://worker.local", asgi_app=child)
+
+    hub = ProjectHub(primary_workspace=primary, registry=registry, child_factory=factory)
+    app = create_agui_app(root_rt, serve_web=False, hub=hub)
+    incoming_trace = "fdec1ec998ccb03d96112cf3ef04eb07"
+    incoming_span = "c0623bb375d14be6"
+    headers = {
+        "Traceparent": f"00-{incoming_trace}-{incoming_span}-01",
+        "Tracestate": "tenant=blue",
+        "Baggage": "secret=never-forward",
+    }
+    target = f"/p/{SCRATCH_PROJECT_ID}"
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://hub.local") as client:
+            resp = await client.post(
+                f"{target}/ag-ui", headers=headers,
+                json={"threadId": "trace-thread", "runId": "trace-run", "messages": [
+                    {"id": "prompt", "role": "user", "content": "hello"},
+                ]},
+            )
+            assert resp.status_code == 200
+            assert "from:child" in resp.text
+            assert (await client.get(f"{target}/health", headers=headers)).status_code == 200
+
+        by_name = {s.name: s for s in exporter.get_finished_spans()}
+        hub_span = by_name["HTTP POST /p/{project_id}/ag-ui"]
+        proxy = by_name["ara.hub.proxy"]
+        worker_span = by_name["HTTP POST /ag-ui"]
+        turn = by_name["ara.core.turn"]
+        spawn = by_name["ara.hub.worker_spawn"]
+        assert hub_span.parent.span_id == int(incoming_span, 16)
+        assert proxy.parent.span_id == hub_span.context.span_id
+        assert spawn.parent.span_id == proxy.context.span_id
+        assert worker_span.parent.span_id == proxy.context.span_id
+        assert turn.parent.span_id == worker_span.context.span_id
+        assert turn.context.trace_id == int(incoming_trace, 16)
+        assert observed[0][b"traceparent"].decode().split("-")[2] == f"{proxy.context.span_id:016x}"
+        assert observed[0][b"tracestate"] == b"tenant=blue"
+        assert b"baggage" not in observed[0]
+        assert b"traceparent" not in observed[1]
+        assert not any("/health" in name for name in by_name)
+        assert [s.name for s in exporter.get_finished_spans()].count("ara.hub.proxy") == 1
+        assert proxy.attributes["ara.hub.streaming"]
+        assert proxy.attributes["ara.hub.ttfb_ms"] >= proxy.attributes["ara.hub.upstream_headers_ms"]
+        logs = [row for row in read_recent_logs(log_file=log_file) if row.fields.get("event") == "hub.proxy"]
+        assert len(logs) == 1 and logs[0].level == "DEBUG"
+        assert "never-forward" not in log_file.read_text()
+
+        shutdown_telemetry()
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://hub.local") as client:
+            await client.get(f"{target}/health", headers=headers)
+        assert observed[2][b"traceparent"].decode() == headers["Traceparent"]
+    finally:
+        await hub.aclose()
+        await child_rt.aclose()
+        await root_rt.aclose()
+        shutdown_telemetry()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure", ["disconnect", "send_error", "upstream_error", "empty"])
+async def test_proxy_closes_upstream_iterator_and_one_off_client(tmp_path, monkeypatch, failure) -> None:
+    from starlette.requests import Request
+
+    from ara.settings import TelemetrySettings
+    from ara.telemetry import configure_telemetry, read_recent_logs, shutdown_telemetry
+
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    registry = ProjectRegistry(registry_path=tmp_path / "projects.json", scratch_dir=tmp_path / "scratch")
+    hub = ProjectHub(primary_workspace=primary, registry=registry)
+    disconnect = asyncio.Event()
+    messages = asyncio.Queue()
+    messages.put_nowait({"type": "http.request"})
+    events = []
+    owner = asyncio.current_task()
+
+    async def upstream(scope, receive, send):
+        pytest.fail("the fake transport should own the upstream request")
+
+    async def worker(proj_id):
+        return ChildWorker(proj_id, "http://worker.local", asgi_app=upstream)
+
+    class Response:
+        headers = httpx.Headers({"content-type": "text/event-stream"})
+        status_code = 200
+        is_stream_consumed = False
+
+        async def aiter_raw(self):
+            try:
+                if failure != "empty":
+                    yield b"data: first\n\n"
+                    await asyncio.Event().wait()
+            finally:
+                assert asyncio.current_task() is owner
+                events.append("iterator closed")
+
+        async def aclose(self):
+            events.append("response closed")
+
+    class Client:
+        def build_request(self, *args, **kwargs):
+            return None
+
+        async def send(self, *args, **kwargs):
+            if failure == "upstream_error":
+                raise RuntimeError("upstream failed")
+            return Response()
+
+        async def aclose(self):
+            events.append("client closed")
+
+    async def receive():
+        if not messages.empty():
+            return messages.get_nowait()
+        await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if message.get("body"):
+            if failure == "send_error":
+                raise OSError("client closed")
+            disconnect.set()
+
+    scope = {
+        "type": "http", "method": "POST", "path": "/p/project/ag-ui",
+        "headers": [], "query_string": b"",
+    }
+    request = Request(scope, receive)
+    monkeypatch.setattr(hub, "ensure_worker", worker)
+    monkeypatch.setattr("ara.core.hub.create_async_http_client", lambda **kwargs: Client())
+    log_file = tmp_path / "ara.jsonl"
+    configure_telemetry(settings=TelemetrySettings(
+        enabled=False, perf_local=True, log_file=log_file, log_level="DEBUG",
+    ))
+    try:
+        relay = await hub.proxy_request(request, project_id="project", subpath="ag-ui")
+        async with asyncio.timeout(5):
+            if failure == "upstream_error":
+                with pytest.raises(RuntimeError, match="upstream failed"):
+                    await relay(scope, receive, send)
+                assert events == ["client closed"]
+            else:
+                await relay(scope, receive, send)
+                assert events == ["iterator closed", "response closed", "client closed"]
+        row, = [row.fields for row in read_recent_logs(log_file=log_file) if row.fields.get("event") == "hub.proxy"]
+        assert row["outcome"] == {
+            "send_error": "cancelled", "disconnect": "cancelled", "upstream_error": "error", "empty": "ok",
+        }[failure]
+        assert ("ttfb_ms" in row) is (failure in ("send_error", "disconnect"))
+    finally:
+        await hub.aclose()
+        shutdown_telemetry()
+
+
+@pytest.mark.anyio
+async def test_perf_hub_probes_live_workers_without_waking_stopped_projects(tmp_path, monkeypatch) -> None:
+    from ara import telemetry
+    from ara.perf_summary import PerfQuery, PerfReport, read_log_perf
+    from ara.settings import TelemetrySettings
+    from ara.telemetry import configure_telemetry, shutdown_telemetry
+
+    for name in ("primary", "healthy", "broken", "slow", "stopped", "spawn-failure"):
+        (tmp_path / name).mkdir()
+    registry = ProjectRegistry(registry_path=tmp_path / "projects.json", scratch_dir=tmp_path / "scratch")
+    projects = {
+        name: registry.add(str(tmp_path / name))
+        for name in ("healthy", "broken", "slow", "stopped", "spawn-failure")
+    }
+    primary = _make_runtime(tmp_path / "primary", "primary")
+    child = _make_runtime(tmp_path / "healthy", "healthy")
+    child_app = create_agui_app(child, auth_token="private-child-token", serve_web=False)
+    probes = []
+    spawns = []
+    broken_probed = asyncio.Event()
+
+    async def healthy(scope, receive, send):
+        await broken_probed.wait()
+        probes.append(dict(scope["headers"]))
+        await child_app(scope, receive, send)
+
+    async def broken(scope, receive, send):
+        broken_probed.set()
+        raise ConnectionError("worker connection lost")
+
+    async def slow(scope, receive, send):
+        await asyncio.sleep(3600)
+
+    async def factory(project):
+        spawns.append(project.id)
+        if project.id != projects["healthy"].id:
+            raise RuntimeError("worker startup failed")
+        return ChildWorker(project.id, "http://worker.local", token="private-child-token", asgi_app=healthy)
+
+    log_file = tmp_path / "ara.jsonl"
+    configure_telemetry(settings=TelemetrySettings(enabled=False, perf_local=True, log_file=log_file))
+    hub = ProjectHub(primary_workspace=tmp_path / "primary", registry=registry, child_factory=factory)
+    monkeypatch.setattr("ara.core.hub._WORKER_PERF_TIMEOUT", 0.05)
+    web_app = create_agui_app(primary, auth_token="private-hub-token", hub=hub, serve_web=False)
+    headers = {"Authorization": "Bearer private-hub-token"}
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web_app), base_url="http://hub") as client:
+            root = "/debug/perf"
+            primary_url = f"/p/{hub.primary_id}/debug/perf"
+            stopped = f"/p/{projects['stopped'].id}/debug/perf"
+            healthy_url = f"/p/{projects['healthy'].id}/debug/perf"
+            for path in (root, primary_url, stopped, healthy_url):
+                for unauthorized in ({}, {"Authorization": "Bearer wrong"}):
+                    resp = await client.get(path, headers=unauthorized)
+                    assert resp.status_code == 401 and resp.headers["WWW-Authenticate"] == "Bearer"
+            assert (await client.get("/p/unknown/debug/perf", headers=headers)).status_code == 404
+            stub = await client.get(stopped, params={"limit": 500}, headers=headers)
+            assert stub.status_code == 200 and stub.headers["Cache-Control"] == "no-store"
+            assert stub.json()["workers"] == [{
+                "project_id": projects["stopped"].id, "status": "stopped", "active_turns": None, "turns": None,
+            }]
+            assert stub.json()["query"]["limit"] == 256
+            assert stub.json()["snapshot"] is None and stub.json()["memory"] is None
+            initial = (await client.get(root, headers=headers)).json()
+            assert {w["status"] for w in initial["workers"]} == {"in-process", "stopped"}
+            assert spawns == []
+
+            await hub.ensure_worker(projects["healthy"].id)
+            with pytest.raises(RuntimeError, match="worker startup failed"):
+                await hub.ensure_worker(projects["spawn-failure"].id)
+            for name, upstream in (("broken", broken), ("slow", slow)):
+                project_id = projects[name].id
+                hub._workers[project_id] = ChildWorker(project_id, "http://worker.local", asgi_app=upstream)
+
+            def forbidden(*args, **kwargs):
+                pytest.fail("Performance polling started an HTTP or Hub proxy span")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(telemetry._STATE, "otel_active", True)
+                patch.setattr(telemetry, "start_active_span", forbidden)
+                patch.setattr("ara.core.hub.start_active_span", forbidden)
+                primary_perf = await client.get(primary_url, headers=headers)
+                live = await client.get(healthy_url, headers=headers)
+            assert primary_perf.status_code == 200
+            report = PerfReport.model_validate_json(primary_perf.content)
+            workers = {w.project_id: w for w in report.workers}
+            assert workers[hub.primary_id].turns == report.summary.turns
+            assert workers[hub.primary_id].active_turns == report.snapshot.active_turns
+            assert workers[projects["healthy"].id].status == "running"
+            assert workers[projects["healthy"].id].turns.count == 0
+            assert workers[projects["broken"].id].status == "unavailable"
+            assert workers[projects["slow"].id].status == "unavailable"
+            assert workers[SCRATCH_PROJECT_ID].status == "stopped"
+            assert report.summary.worker_spawns.outcomes == {"ok": 1, "error": 1}
+            assert read_log_perf(PerfQuery(), log_file=log_file).summary.worker_spawns == report.summary.worker_spawns
+
+            assert live.status_code == 200 and live.headers["Cache-Control"] == "no-store"
+            assert live.json()["snapshot"] is not None and live.json()["workers"] is None
+            assert [h[b"authorization"] for h in probes] == [b"Bearer private-child-token"] * 2
+            assert spawns == [projects["healthy"].id, projects["spawn-failure"].id]
+    finally:
+        await hub.aclose()
+        await primary.aclose()
+        await child.aclose()
+        shutdown_telemetry()

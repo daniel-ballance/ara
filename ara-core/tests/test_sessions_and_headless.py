@@ -318,3 +318,74 @@ def test_headless_never_hangs_on_ask_user(tmp_path: Path) -> None:
         assert resp.cancelled is True
 
     asyncio.run(_check())
+
+
+@pytest.mark.anyio
+async def test_session_byte_counts_cold_load_parent_and_warm_cache(tmp_path, monkeypatch) -> None:
+    from ag_ui.core import RunAgentInput, UserMessage
+
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from ara.settings import TelemetrySettings
+    from ara.telemetry import configure_telemetry, shutdown_telemetry
+
+    store = SessionStore(tmp_path / "sessions")
+    exporter = InMemorySpanExporter()
+    configure_telemetry(
+        settings=TelemetrySettings(enabled=False, log_file=tmp_path / "ara.jsonl", log_level="DEBUG"),
+        span_processor=SimpleSpanProcessor(exporter),
+    )
+    sizes = []
+    runtime = AraRuntime(
+        Agent(_echo_history_model()), workspace_dir=tmp_path, session_store=store,
+        enable_workspace=False, enable_a2ui=False,
+    )
+
+    async def turn(number):
+        inp = RunAgentInput(
+            thread_id="stored", run_id=f"run-{number}",
+            messages=[UserMessage(id=f"user-{number}", role="user", content="día ☀")],
+        )
+        async for _ in runtime.stream_run(run_input=inp):
+            pass
+        sample = runtime.perf.snapshot().last_turn
+        sizes.append(store._path_for("stored").stat().st_size)
+        assert sample.session_bytes == sizes[-1]
+        assert sample.session_messages_count == number * 2
+        assert sample.session_save_ms > 0
+        return sample
+
+    try:
+        await turn(1)
+        runtime._thread_histories.clear()
+        assert (await turn(2)).session_load_ms > 0
+        assert (await turn(3)).session_load_ms == 0
+        spans = exporter.get_finished_spans()
+        turn_spans = {
+            span.attributes["ara.run_id"]: span for span in spans if span.name == "ara.core.turn"
+        }
+        load, = [span for span in spans if span.name == "ara.session.load"]
+        assert load.parent.span_id == turn_spans["run-2"].context.span_id
+        assert load.attributes["ara.session.bytes"] == sizes[0]
+        assert [s.attributes["ara.session.bytes"] for s in spans if s.name == "ara.session.save"] == sizes
+        assert turn_spans["run-2"].attributes["ara.session.bytes"] == sizes[1]
+
+        def fail_replace(*args):
+            raise OSError("replacement failed")
+
+        monkeypatch.setattr("ara.core.sessions.os.replace", fail_replace)
+        with pytest.raises(OSError, match="replacement failed"):
+            store.save(
+                session_id="stored", workspace_dir=tmp_path, agent_name="agent",
+                model="model", messages=[],
+            )
+        failed = exporter.get_finished_spans()[-1]
+        assert failed.name == "ara.session.save"
+        assert failed.attributes["ara.outcome"] == "error"
+        assert "ara.session.bytes" not in failed.attributes
+        assert store._path_for("stored").stat().st_size == sizes[-1]
+    finally:
+        await runtime.aclose()
+        shutdown_telemetry()

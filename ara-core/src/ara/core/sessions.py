@@ -12,8 +12,10 @@ stays fast.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
+import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,6 +25,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field
 from pydantic_core import from_json, to_json
 
+from ara.perf import current_turn, measure_operation
 from ara.settings import get_settings
 
 if TYPE_CHECKING:
@@ -30,6 +33,8 @@ if TYPE_CHECKING:
     from pydantic_ai.messages import ModelMessage
 
 _VALID_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+logger = logging.getLogger(__name__)
 
 
 class SessionSummary(BaseModel):
@@ -103,82 +108,92 @@ class SessionStore:
         branch: str | None = None,
     ) -> SessionSummary:
         """Atomically persist `messages` and return the updated `SessionSummary`."""
-        from pydantic_ai.messages import ModelMessagesTypeAdapter
+        with measure_operation("session.save", logger) as timing:
+            started = time.monotonic() if timing is not None else 0.0
+            from pydantic_ai.messages import ModelMessagesTypeAdapter
 
-        directory = self.sessions_dir
-        directory.mkdir(parents=True, exist_ok=True)
-        target = self._path_for(session_id)
+            directory = self.sessions_dir
+            directory.mkdir(parents=True, exist_ok=True)
+            target = self._path_for(session_id)
 
-        existing = self._read_meta(target)
-        now = datetime.now(UTC)
-        created_at = existing.created_at if existing is not None else now
-        # Preserve original workspace when resuming a session from another directory.
-        resolved_workspace = (
-            existing.workspace_dir if existing is not None else str(workspace_dir.resolve())
-        )
-        resolved_title = (
-            title.strip()
-            if title and title.strip()
-            else (existing.title if existing and existing.title else _derive_title(messages))
-        )
+            existing = self._read_meta(target)
+            now = datetime.now(UTC)
+            created_at = existing.created_at if existing is not None else now
+            # Preserve original workspace when resuming a session from another directory.
+            resolved_workspace = (
+                existing.workspace_dir if existing is not None else str(workspace_dir.resolve())
+            )
+            resolved_title = (
+                title.strip()
+                if title and title.strip()
+                else (existing.title if existing and existing.title else _derive_title(messages))
+            )
 
-        summary = SessionSummary(
-            session_id=session_id,
-            workspace_dir=resolved_workspace,
-            agent_name=agent_name,
-            model=model,
-            reasoning_effort=reasoning_effort,
-            title=resolved_title,
-            message_count=len(messages),
-            pinned=pinned if pinned is not None else (existing.pinned if existing else False),
-            archived=(
-                archived if archived is not None else (existing.archived if existing else False)
-            ),
-            parent_session_id=(
-                parent_session_id
-                if parent_session_id is not None
-                else (existing.parent_session_id if existing else None)
-            ),
-            parent_turn_index=(
-                parent_turn_index
-                if parent_turn_index is not None
-                else (existing.parent_turn_index if existing else None)
-            ),
-            project_id=(
-                project_id
-                if project_id is not None
-                else (existing.project_id if existing else None)
-            ),
-            worktree_path=(
-                worktree_path
-                if worktree_path is not None
-                else (existing.worktree_path if existing else None)
-            ),
-            branch=branch if branch is not None else (existing.branch if existing else None),
-            created_at=created_at,
-            updated_at=now,
-        )
+            summary = SessionSummary(
+                session_id=session_id,
+                workspace_dir=resolved_workspace,
+                agent_name=agent_name,
+                model=model,
+                reasoning_effort=reasoning_effort,
+                title=resolved_title,
+                message_count=len(messages),
+                pinned=pinned if pinned is not None else (existing.pinned if existing else False),
+                archived=(
+                    archived if archived is not None else (existing.archived if existing else False)
+                ),
+                parent_session_id=(
+                    parent_session_id
+                    if parent_session_id is not None
+                    else (existing.parent_session_id if existing else None)
+                ),
+                parent_turn_index=(
+                    parent_turn_index
+                    if parent_turn_index is not None
+                    else (existing.parent_turn_index if existing else None)
+                ),
+                project_id=(
+                    project_id
+                    if project_id is not None
+                    else (existing.project_id if existing else None)
+                ),
+                worktree_path=(
+                    worktree_path
+                    if worktree_path is not None
+                    else (existing.worktree_path if existing else None)
+                ),
+                branch=branch if branch is not None else (existing.branch if existing else None),
+                created_at=created_at,
+                updated_at=now,
+            )
 
-        meta_line = _SessionMetaRecord(summary=summary).model_dump_json()
-        raw_messages = ModelMessagesTypeAdapter.dump_python(list(messages), mode="json")
-        messages_line = to_json({"type": "messages", "messages": raw_messages}).decode("utf-8")
+            meta_line = _SessionMetaRecord(summary=summary).model_dump_json()
+            raw_messages = ModelMessagesTypeAdapter.dump_python(list(messages), mode="json")
+            messages_line = to_json({"type": "messages", "messages": raw_messages}).decode("utf-8")
 
-        tmp_path = target.with_suffix(f".{uuid4().hex[:8]}.tmp")
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(meta_line)
-                fh.write("\n")
-                fh.write(messages_line)
-                fh.write("\n")
-            os.replace(tmp_path, target)
-        except Exception:
+            tmp_path = target.with_suffix(f".{uuid4().hex[:8]}.tmp")
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-        return summary
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(meta_line)
+                    fh.write("\n")
+                    fh.write(messages_line)
+                    fh.write("\n")
+                    if timing is not None:
+                        fh.flush()
+                        size = os.fstat(fh.fileno()).st_size
+                os.replace(tmp_path, target)
+            except Exception:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+            if timing is not None:
+                duration = (time.monotonic() - started) * 1000
+                timing.update(session_bytes=size, session_messages_count=len(messages), session_save_ms=duration)
+                if (turn := current_turn()) is not None:
+                    turn.add_session_save(duration, size, len(messages))
+            return summary
 
     def load(
         self, session_id: str, *, sanitize: bool = True
@@ -189,19 +204,31 @@ class SessionStore:
         cancelled `ToolReturnPart`s. Pass `sanitize=False` when hydrating a
         paused run that is about to resume pending `DeferredToolRequests`.
         """
-        from pydantic_ai.messages import ModelMessagesTypeAdapter
+        with measure_operation("session.load", logger) as timing:
+            started = time.monotonic() if timing is not None else 0.0
+            from pydantic_ai.messages import ModelMessagesTypeAdapter
 
-        target = self._resolve_path(session_id)
-        lines = target.read_text(encoding="utf-8").splitlines()
-        if not lines:
-            raise ValueError(f"Session file is empty: {target}")
-        meta = _SessionMetaRecord.model_validate_json(lines[0]).summary
-        messages: list[ModelMessage] = []
-        if len(lines) >= 2 and lines[1].strip():
-            payload = from_json(lines[1])
-            if isinstance(payload, dict) and isinstance(payload.get("messages"), list):
-                messages = list(ModelMessagesTypeAdapter.validate_python(payload["messages"]))
-        return meta, (sanitize_resumed_messages(messages) if sanitize else messages)
+            target = self._resolve_path(session_id)
+            with target.open(encoding="utf-8") as fh:
+                lines = fh.read().splitlines()
+                if timing is not None:
+                    size = os.fstat(fh.fileno()).st_size
+            if not lines:
+                raise ValueError(f"Session file is empty: {target}")
+            meta = _SessionMetaRecord.model_validate_json(lines[0]).summary
+            messages: list[ModelMessage] = []
+            if len(lines) >= 2 and lines[1].strip():
+                payload = from_json(lines[1])
+                if isinstance(payload, dict) and isinstance(payload.get("messages"), list):
+                    messages = list(ModelMessagesTypeAdapter.validate_python(payload["messages"]))
+            if sanitize:
+                messages = sanitize_resumed_messages(messages)
+            if timing is not None:
+                duration = (time.monotonic() - started) * 1000
+                timing.update(session_bytes=size, session_messages_count=len(messages), session_load_ms=duration)
+                if (turn := current_turn()) is not None:
+                    turn.add_session_load(duration, size, len(messages))
+            return meta, messages
 
     def update_meta(
         self,
