@@ -1,6 +1,7 @@
 import { render } from 'svelte/server';
 import { expect, it } from 'vitest';
 import InterruptCards from './InterruptCards.svelte';
+import type { AskUserQuestion } from '../lib/types';
 
 it.each(['approval', 'question'])('disables both actions only while this %s is submitting', (kind) => {
   const props = {
@@ -12,9 +13,14 @@ it.each(['approval', 'question'])('disables both actions only while this %s is s
   expect(html('two')).not.toContain('disabled');
 });
 
-it('keeps denial available when the approval details are missing', () => {
+const missingDetails: { questions: AskUserQuestion[] }[] = [
+  { questions: [] },
+  { questions: [{ header: 'Approval', question: ' \n ', options: [] }] },
+];
+
+it.each(missingDetails)('keeps denial available when the approval details are missing (%j)', ({ questions }) => {
   const { body } = render(InterruptCards, { props: {
-    askUser: { request_id: 'empty', approval_tool: 'shell', questions: [] },
+    askUser: { request_id: 'empty', approval_tool: 'shell', questions },
     interrupts: [], onInterruptDecision: () => {}, onAskUserSubmit: () => {},
   } });
   expect(body).toContain('Approval requested for shell');

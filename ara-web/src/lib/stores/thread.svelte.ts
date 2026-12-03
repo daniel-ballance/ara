@@ -99,6 +99,11 @@ export class ThreadStore implements ReducerState {
     return id;
   }
 
+  /** Forget the journal cursor, e.g. after the server restarts and numbers events from 1 again. */
+  resetSequence(): void {
+    this.lastAppliedSeq = 0;
+  }
+
   applyEvent(ev: AGUIEvent, opts?: { isActive?: boolean; onNotice?: (text: string) => void }): void {
     if (typeof ev.seq === 'number') {
       if (ev.seq <= this.lastAppliedSeq) return;

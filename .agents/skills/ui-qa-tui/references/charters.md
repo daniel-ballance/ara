@@ -38,11 +38,13 @@ starting point, not a ceiling: bugs cluster, so once one turns up, look around i
   of those, or switch the server to `read-only` (see `common.md`) so every write and command
   asks. Approve, deny, several at once, keyboard-only. Resize the terminal while an approval is
   pending.
-- **Known lead from a previous run:** after cancelling `sleep 45; echo done`, the *next*,
-  unrelated prompt's reply said the sleep "also completed and printed done". Determine whether
-  the cancelled command kept running or was re-executed on the next turn. Compare
-  `/threads/<id>/snapshot` and `turns`, and check the process list (`pgrep -af "sleep 45"`). A
-  cancelled action running anyway is critical if it can happen with destructive commands.
+- **Regression check (settled lead):** an earlier run saw GPT-6 Luna re-run a cancelled
+  `sleep 45; echo done` during the next, unrelated turn. The cancel itself worked (the process
+  was killed); the model retried because the cancelled call's result only said "interrupted".
+  Ara now records it as "Cancelled by the user … Do not run this call again". Cancel a slow
+  command, send an unrelated prompt, and confirm no new `run_code`/`shell` call repeats it
+  (`pgrep -af "sleep 45"`, `/threads/<id>/snapshot`). A re-run is critical, because it could
+  repeat a destructive command.
 - AskUser: answer, Escape/cancel, double-Enter, answer after the run was stopped.
 - `esc` at every stage: before the first token, mid-text, mid-tool, during an approval, during
   AskUser. Then send a new prompt immediately.

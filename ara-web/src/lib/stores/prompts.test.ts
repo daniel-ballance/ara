@@ -98,3 +98,43 @@ it('ignores a late 404 for an earlier prompt', async () => {
   expect(store.toast).toBeNull();
   expect(fetch).toHaveBeenCalledTimes(1);
 });
+
+it('applies events from a restarted server after a restart gap', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 404 })));
+  const store = new WorkbenchStore();
+  const handle = (ev: Record<string, unknown>) =>
+    (store as unknown as { handleProjectEvent(p: string, e: unknown): void })
+      .handleProjectEvent(store.activeProjectId, ev);
+  const threadId = store.activeThreadId;
+  handle({ type: 'RUN_STARTED', threadId, runId: 'old', seq: 900 });
+  expect(store.getThreadStatus(store.activeProjectId, threadId)).toBe('running');
+
+  handle({ type: 'CUSTOM', name: 'ara.journal.gap',
+    value: { requestedAfter: 900, lastSeq: 2, restarted: true } });
+  expect(store.getThreadStatus(store.activeProjectId, threadId)).toBe('idle');
+
+  handle({ type: 'RUN_STARTED', threadId, runId: 'new', seq: 1 });
+  handle({ type: 'RUN_FINISHED', threadId, runId: 'new', seq: 2 });
+  expect(store.activeThread.activeRunId).toBeNull();
+  expect(store.getThreadStatus(store.activeProjectId, threadId)).toBe('idle');
+  handle({ type: 'RUN_STARTED', threadId, runId: 'next', seq: 3 });
+  expect(store.activeThread.activeRunId).toBe('next');
+});
+
+it.each([false, true])('settles an expired prompt without a snapshot (stream open: %s)', async (streamOpen) => {
+  vi.stubGlobal('fetch', vi.fn(async () => new Response('', { status: 404 })));
+  const store = new WorkbenchStore();
+  const thread = store.activeThread;
+  thread.applyEvent({ type: 'RUN_STARTED', runId: 'r', seq: 3 });
+  thread.applyEvent(ask);
+  expect(thread.status).toBe('needs_approval');
+  if (streamOpen) {
+    (store as unknown as { fallbackRunAborts: Map<string, AbortController> })
+      .fallbackRunAborts.set(`${thread.projectId}:${thread.id}`, new AbortController());
+  }
+  await store.answerAskUser('new', {}, {});
+  expect(store.pendingAskUser).toBeNull();
+  expect(thread.status).toBe(streamOpen ? 'running' : 'idle');
+  expect(thread.isRunning).toBe(streamOpen);
+  expect(store.getThreadStatus(thread.projectId, thread.id)).toBe(thread.status);
+});

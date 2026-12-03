@@ -662,6 +662,8 @@ def create_agui_app(
             _, sub_q = sub
             try:
                 yield ": connected\n\n"
+                # A cursor ahead of this process's journal means the server restarted.
+                restarted = after_seq > runtime.last_seq
                 missed, has_gap = runtime.journal_since(after_seq=after_seq, thread_id=thread_id)
                 if has_gap:
                     gap_payload = to_json(
@@ -672,11 +674,12 @@ def create_agui_app(
                                 "requestedAfter": after_seq,
                                 "lastSeq": runtime.last_seq,
                                 "threadId": thread_id,
+                                "restarted": restarted,
                             },
                         }
                     ).decode("utf-8")
                     yield f"data: {gap_payload}\n\n"
-                last_sent = after_seq
+                last_sent = 0 if restarted else after_seq
                 for rec in missed:
                     if rec.seq > last_sent:
                         yield _encode_journal_sse(rec)

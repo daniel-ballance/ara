@@ -329,3 +329,29 @@ async def test_thread_git_worktree_isolation(tmp_path: Path, monkeypatch: pytest
         assert (wt_path / "hello.txt").is_file()
 
     await runtime.aclose()
+
+
+@pytest.mark.anyio
+async def test_journal_cursor_from_previous_process_replays_everything(tmp_path: Path) -> None:
+    """A client cursor ahead of `last_seq` (server restarted) is a gap and replays the whole journal."""
+    from ag_ui.core import CustomEvent
+
+    agent: Agent[None, str] = Agent(FunctionModel(stream_function=lambda *_: _never()), name="journal-test")
+    runtime = AraRuntime(agent, workspace_dir=tmp_path)
+    try:
+        for n in range(3):
+            runtime._record_journal_event("t1", CustomEvent(name="probe", value=n))
+
+        records, gap = runtime.journal_since(after_seq=500, thread_id="t1")
+        assert gap
+        assert [r.seq for r in records] == [1, 2, 3]
+
+        records, gap = runtime.journal_since(after_seq=2, thread_id="t1")
+        assert not gap
+        assert [r.seq for r in records] == [3]
+    finally:
+        await runtime.aclose()
+
+
+async def _never() -> AsyncIterator[str]:
+    yield ""

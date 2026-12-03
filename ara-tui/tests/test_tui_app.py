@@ -632,14 +632,17 @@ async def test_long_approval_scrolls_and_clears(tmp_path: Path, end: str) -> Non
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("key,cancelled", [("n", False), ("escape", True)])
-async def test_empty_approval_allows_only_denial(tmp_path: Path, key: str, cancelled: bool) -> None:
+@pytest.mark.parametrize("questions", [[], [{"header": "Approval", "question": "  \n "}]])
+async def test_empty_approval_allows_only_denial(
+    tmp_path: Path, key: str, cancelled: bool, questions: list[dict[str, str]]
+) -> None:
     from textual.widgets import Button
 
     transport = FakeAGUITransport([])
     app = AraTuiApp(transport, workspace_dir=tmp_path)
     async with app.run_test() as pilot:
         await app._apply_actions(app.state.apply(CustomEvent(name=ASK_USER_EVENT_NAME, value={
-            "request_id": "empty", "approval_tool": "shell", "questions": [],
+            "request_id": "empty", "approval_tool": "shell", "questions": questions,
         })))
         assert app.query_one("#approve-btn", Button).disabled
         await pilot.press("y")

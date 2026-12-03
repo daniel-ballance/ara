@@ -1060,7 +1060,7 @@ class AraTuiApp(App[None]):
 
                 case AskUserRequestedAction(prompt=prompt):
                     if prompt.approval_tool:
-                        detail = prompt.questions[0].question if prompt.questions else ""
+                        detail = prompt.questions[0].question.strip() if prompt.questions else ""
                         intr = InterruptPrompt(
                             id=prompt.request_id,
                             reason=prompt.approval_tool,

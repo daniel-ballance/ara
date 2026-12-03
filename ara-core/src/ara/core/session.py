@@ -336,6 +336,48 @@ class AraAGUIAdapter(AGUIAdapter[Any, Any]):
         )
 
 
+USER_CANCELLED_TOOL_RETURN_CONTENT = (
+    "Cancelled by the user before it finished; any partial effects may remain. "
+    "Do not run this call again unless the user asks for it."
+)
+
+
+def close_user_cancelled_tool_calls(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
+    """Close the tool calls a user cancellation left without results, saying the user cancelled them.
+
+    Pydantic AI closes them at the start of the next run with a neutral "interrupted" result,
+    which models read as a failure to retry: QA saw GPT-6 Luna re-run a cancelled
+    `sleep 45; echo done` during the next, unrelated turn. Closing them here (with the same
+    documented `repair_messages` repair) records why the call has no result, so a cancelled
+    destructive command is not silently re-run. Results that already existed are left alone.
+    """
+    from dataclasses import replace
+
+    from pydantic_ai.messages import ModelRequest, ToolReturnPart, repair_messages
+
+    answered = {
+        part.tool_call_id
+        for msg in messages
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart)
+    }
+
+    def _relabel(part: Any) -> Any:
+        if (
+            isinstance(part, ToolReturnPart)
+            and part.tool_call_id not in answered
+            and (part.metadata or {}).get("pydantic_ai_synthesized_tool_return")
+        ):
+            return replace(part, content=USER_CANCELLED_TOOL_RETURN_CONTENT)
+        return part
+
+    return [
+        replace(msg, parts=[_relabel(part) for part in msg.parts]) if isinstance(msg, ModelRequest) else msg
+        for msg in repair_messages(messages)
+    ]
+
+
 def build_resume_entries(decisions: Sequence[InterruptDecision]) -> list[ResumeEntry]:
     """Build standard AG-UI 1.0 `ResumeEntry` payloads from user interrupt decisions."""
     return [
@@ -623,9 +665,18 @@ class AraRuntime:
     def journal_since(
         self, *, after_seq: int = 0, thread_id: str | None = None
     ) -> tuple[list[JournalRecord], bool]:
-        """Return `(records, has_gap)` for events with `seq > after_seq`."""
+        """Return `(records, has_gap)` for events with `seq > after_seq`.
+
+        A cursor ahead of `last_seq` means the client saw a previous server
+        process (sequence numbers restart at 1). That is reported as a gap and
+        the whole current journal is replayed, because every record in it is
+        new to that client.
+        """
         has_gap = False
-        if after_seq > 0 and self._journal and after_seq < self._journal[0].seq - 1:
+        if after_seq > self._next_seq:
+            has_gap = True
+            after_seq = 0
+        elif after_seq > 0 and self._journal and after_seq < self._journal[0].seq - 1:
             has_gap = True
         records = [
             rec
@@ -2027,7 +2078,7 @@ class AraRuntime:
                 )
 
             def _on_cancel(cancelled: RunCancelled) -> None:
-                msgs = list(cancelled.all_messages())
+                msgs = close_user_cancelled_tool_calls(cancelled.all_messages())
                 self._thread_histories[thread_id] = msgs
                 if run_input is None and self._thread_id == thread_id:
                     self.message_history = msgs

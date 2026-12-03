@@ -58,7 +58,7 @@
 
   const submitting = $derived(Boolean(askUser && submittingRequestId === askUser.request_id));
   const approvalItems = $derived(askUser?.approval_tool
-    ? [{ id: askUser.request_id, message: askUser.questions?.[0]?.question || `Approval requested for ${askUser.approval_tool}`, reason: askUser.approval_tool }]
+    ? [{ id: askUser.request_id, message: askUser.questions?.[0]?.question?.trim() || `Approval requested for ${askUser.approval_tool}`, reason: askUser.approval_tool }]
     : interrupts);
 
   function approveAll(approved: boolean) {
@@ -126,7 +126,7 @@
       <button
         type="button"
         class="btn btn-primary btn-sm"
-        disabled={submitting || (askUser?.approval_tool ? !askUser.questions?.[0]?.question : isRunning)}
+        disabled={submitting || (askUser?.approval_tool ? !askUser.questions?.[0]?.question?.trim() : isRunning)}
         onclick={() => approveAll(true)}
       >
         Approve

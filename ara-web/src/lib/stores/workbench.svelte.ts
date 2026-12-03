@@ -796,9 +796,35 @@ export class WorkbenchStore {
     })();
   }
 
+  /**
+   * A restarted server numbers its journal from 1 again, so every cursor this
+   * tab holds for the project is ahead of it. Reset them so the replay that
+   * follows the gap event (and every later event) is applied, not dropped as a
+   * duplicate. Runs from the old process are gone: statuses fall back to idle
+   * until the replay says otherwise, and inactive threads rehydrate on select.
+   */
+  private resetProjectJournal(projectId: string) {
+    this.getProjectInternal(projectId).lastSeq = 0;
+    const prefix = threadKey(projectId, '');
+    const isActiveProject = projectId === this.activeProjectId;
+    for (const [key, thread] of this.threadMap) {
+      if (!key.startsWith(prefix)) continue;
+      thread.resetSequence();
+      if (!isActiveProject || thread.id !== this.activeThreadId) thread.hydrated = false;
+    }
+    const statuses = { ...this.threadStatusMap };
+    for (const key of Object.keys(statuses)) {
+      if (key.startsWith(prefix)) statuses[key] = 'idle';
+    }
+    this.threadStatusMap = statuses;
+    this.syncDocumentTitle();
+  }
+
   private handleProjectEvent(projectId: string, ev: AGUIEvent) {
     const type = String(ev.type || '');
     if (type === 'CUSTOM' && String(ev.name || '') === 'ara.journal.gap') {
+      const gap = (ev.value ?? {}) as Record<string, unknown>;
+      if (gap.restarted === true) this.resetProjectJournal(projectId);
       // Rehydrate active thread if journal fell behind
       if (projectId === this.activeProjectId) {
         void this.hydrateThread(projectId, this.activeThreadId);
@@ -962,13 +988,16 @@ export class WorkbenchStore {
     }
   }
 
-  async hydrateThread(projectId: string, threadId: string): Promise<void> {
+  /** Re-read the thread from the server. Returns false when no snapshot was available. */
+  async hydrateThread(projectId: string, threadId: string): Promise<boolean> {
     const thread = this.ensureThread(projectId, threadId);
     try {
       await thread.hydrate(fetchThreadSnapshot(this.reqOptsFor(projectId), threadId));
       this.syncThreadStatus(projectId, threadId, thread.status);
+      return true;
     } catch {
       // Thread may be brand new and unpersisted yet — keep local state.
+      return false;
     }
   }
 
@@ -1572,13 +1601,34 @@ export class WorkbenchStore {
       if (err instanceof HttpStatusError && err.status === 404) {
         thread.pendingAskUser = null;
         this.showToast('Prompt expired on server.', 'warning');
-        await this.hydrateThread(thread.projectId, thread.id);
+        if (!(await this.hydrateThread(thread.projectId, thread.id))) {
+          this.settleExpiredPrompt(thread);
+        }
       } else {
         this.showToast(err instanceof Error ? err.message : String(err), 'error');
       }
     } finally {
       if (thread.submittingRequestId === pending.request_id) thread.submittingRequestId = null;
     }
+  }
+
+  /**
+   * No snapshot to tell us what happened after a prompt expired (plain `/ag-ui`
+   * servers): the run is still going only if this tab still holds its stream.
+   */
+  private settleExpiredPrompt(thread: ThreadStore) {
+    if (thread.pendingAskUser) return;
+    const key = threadKey(thread.projectId, thread.id);
+    if (this.fallbackRunAborts.has(key)) {
+      thread.status = 'running';
+    } else {
+      thread.settle();
+      thread.isRunning = false;
+      thread.activeRunId = null;
+      thread.runStartedAtMs = null;
+      thread.status = thread.pendingInterrupts.length > 0 ? 'needs_approval' : 'idle';
+    }
+    this.syncThreadStatus(thread.projectId, thread.id, thread.status);
   }
 
   async triggerA2UIAction(surfaceId: string, actionId: string, label: string, payload?: unknown) {

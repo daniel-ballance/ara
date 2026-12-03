@@ -76,10 +76,10 @@ The user's required coverage is every current iPhone, iPhone Pro, iPhone Pro Max
   answer after the run was stopped.
 - Stop (`--cancel-after`) at every stage: before the first token, mid-text, mid-tool, during
   an approval, during AskUser. Then send a new prompt immediately.
-- **Known lead from a previous run:** after cancelling `sleep 45; echo done`, the next unrelated
-  prompt's reply said the sleep "also completed". Determine whether a cancelled command keeps
-  running or gets re-executed on the next turn (`/threads/<id>/turns`,
-  `pgrep -af "sleep 45"`). This is critical if it can happen with destructive commands.
+- **Regression check (settled lead):** the model once re-ran a cancelled `sleep 45; echo done`
+  on the next, unrelated turn. Ara now records cancelled calls as "Cancelled by the user … Do
+  not run this call again". Cancel a slow command, send an unrelated prompt, and confirm no new
+  tool call repeats it (`/threads/<id>/turns`, `pgrep -af "sleep 45"`). A re-run is critical.
 - Steer vs queue mid-run; edit and delete queued prompts; check the order is honoured.
 
 ## `sessions`: threads and persistence

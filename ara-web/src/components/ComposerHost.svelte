@@ -1455,8 +1455,8 @@
   }
 
   .send-btn[data-mode='steer'] {
-    background: rgba(245, 158, 11, 0.2);
-    color: #f59e0b;
+    background: color-mix(in oklab, var(--warn) 20%, transparent);
+    color: var(--warn-text);
   }
 
   .queue-tray {
@@ -1520,9 +1520,9 @@
   }
 
   .queue-kind-pill[data-kind='steer'] {
-    background: rgba(245, 158, 11, 0.16);
-    border-color: rgba(245, 158, 11, 0.35);
-    color: #f59e0b;
+    background: var(--warning-surface);
+    border-color: color-mix(in oklab, var(--warn) 35%, transparent);
+    color: var(--warn-text);
   }
 
   .queue-text {

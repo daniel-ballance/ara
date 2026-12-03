@@ -455,3 +455,41 @@ async def test_nested_non_permissions_approval_denied(tmp_path: Path, enable_per
         assert any(getattr(e, "delta", None) == "Finished" for e in events)
     finally:
         await runtime.aclose()
+
+
+@pytest.mark.anyio
+async def test_cancelled_shell_call_is_closed_as_user_cancelled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cancelled Code Mode shell command is killed and the next turn is told not to re-run it."""
+    from pydantic_ai.messages import ToolReturnPart
+
+    from ara.core.session import USER_CANCELLED_TOOL_RETURN_CONTENT, AraRuntime
+
+    monkeypatch.chdir(tmp_path)
+    marker = tmp_path / "marker.log"
+    returns: list[object] = []
+
+    async def stream(messages, info):
+        returns.extend(p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart))
+        if len(messages) == 1:
+            code = f"await shell(command='sleep 1.5; echo done >> {marker}')"
+            yield {0: DeltaToolCall(name="run_code", tool_call_id="slow", json_args=json.dumps({"code": code}))}
+        else:
+            yield "ok"
+
+    runtime = AraRuntime(
+        load_agent(AGENTS_DIR / "py.yaml"), model=FunctionModel(stream_function=stream), workspace_dir=tmp_path
+    )
+    try:
+        async with asyncio.timeout(15):
+            async for event in runtime.stream_run("Run the slow command"):
+                if getattr(event, "type", None) == "TOOL_CALL_END":
+                    asyncio.get_running_loop().call_later(0.3, lambda: runtime.cancel(thread_id=runtime.thread_id))
+            await asyncio.sleep(2)
+            assert not marker.exists()
+            async for _ in runtime.stream_run("Something unrelated"):
+                pass
+        assert returns == [USER_CANCELLED_TOOL_RETURN_CONTENT]
+    finally:
+        await runtime.aclose()

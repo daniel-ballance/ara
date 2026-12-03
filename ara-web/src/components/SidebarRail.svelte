@@ -796,7 +796,7 @@
   }
 
   .glyph.approval {
-    color: #f59e0b;
+    color: var(--warn-text);
     animation: ara-pulse 1.5s ease-in-out infinite;
   }
 
