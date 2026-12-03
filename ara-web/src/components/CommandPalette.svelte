@@ -330,7 +330,7 @@
         entries.push({
           id: `sess-${proj.id}-${s.session_id}`,
           group: 'Threads',
-          label: s.title || s.session_id.slice(0, 8),
+          label: s.title || 'New thread',
           subtitle: `${proj.name} · ${formatRelativeTime(s.updated_at)}`,
           icon: s.pinned ? 'pin' : 'terminal',
           run: () => onSelectSession(proj.id, s.session_id),

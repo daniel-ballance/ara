@@ -107,6 +107,7 @@ from ara.core.sessions import (
     SessionStore,
     SessionSummary,
     TurnNode,
+    derive_title_from_text,
     export_session_html,
     list_user_turns,
     messages_to_agui_snapshot,
@@ -150,6 +151,8 @@ PLUGINS_RELOADED_EVENT_NAME = "ara.plugins.reloaded"
 QUEUE_UPDATED_EVENT_NAME = "ara.queue.updated"
 STEER_DELIVERED_EVENT_NAME = "ara.steer.delivered"
 THREAD_STATUS_EVENT_NAME = "ara.thread.status"
+SESSION_UPDATED_EVENT_NAME = "ara.session.updated"
+SESSION_DELETED_EVENT_NAME = "ara.session.deleted"
 JOURNAL_GAP_EVENT_NAME = "ara.journal.gap"
 
 # Active live command/action stream: `(thread_id_or_None, queue)`.
@@ -1888,6 +1891,88 @@ class AraRuntime:
             )
         return summary, messages_to_agui_snapshot(messages)
 
+    def _broadcast_session_updated(self, summary: SessionSummary) -> None:
+        self._record_journal_event(
+            "",
+            CustomEvent(
+                name=SESSION_UPDATED_EVENT_NAME,
+                value={"summary": summary.model_dump(mode="json")},
+            ),
+        )
+
+    def create_session(
+        self,
+        session_id: str | None = None,
+        *,
+        title: str | None = None,
+    ) -> SessionSummary:
+        """Create and persist an empty session immediately (idempotent if already persisted)."""
+        tid = (session_id or str(uuid4())).strip()
+        store = self._session_store or SessionStore()
+        try:
+            return store.load_meta(tid, exact=True)
+        except FileNotFoundError:
+            pass
+        wt = self._thread_worktrees.get(tid)
+        summary = store.save(
+            session_id=tid,
+            workspace_dir=self.workspace_dir,
+            agent_name=self._agent.name or "ara",
+            model=self._model_label,
+            reasoning_effort=self._reasoning_effort,
+            messages=self._thread_histories.get(tid, ()),
+            title=title,
+            worktree_path=str(wt[0]) if wt else None,
+            branch=wt[1] if wt else None,
+            record_metrics=False,
+        )
+        self._thread_histories.setdefault(tid, [])
+        self._broadcast_session_updated(summary)
+        return summary
+
+    def _ensure_session_persisted_for_prompt(
+        self,
+        thread_id: str,
+        prompt: str,
+        *,
+        model: str,
+        reasoning_effort: str | None,
+        use_default_effort: bool,
+        existing_messages: Sequence[ModelMessage],
+    ) -> SessionSummary | None:
+        """Persist a new/untitled thread at turn start so it shows up before the run completes."""
+        if self._session_store is None:
+            return None
+        derived = derive_title_from_text(prompt)
+        try:
+            existing = self._session_store.load_meta(thread_id, exact=True)
+        except FileNotFoundError:
+            wt = self._thread_worktrees.get(thread_id)
+            return self._session_store.save(
+                session_id=thread_id,
+                workspace_dir=self.workspace_dir,
+                agent_name=self._agent.name or "ara",
+                model=model,
+                reasoning_effort=(
+                    self._reasoning_effort
+                    if (reasoning_effort is None and use_default_effort)
+                    else reasoning_effort
+                ),
+                messages=existing_messages,
+                title=derived or None,
+                worktree_path=str(wt[0]) if wt else None,
+                branch=wt[1] if wt else None,
+                record_metrics=False,
+            )
+        if not existing.title and derived:
+            return self._session_store.update_meta(
+                thread_id,
+                title=derived,
+                touch_updated_at=True,
+                exact=True,
+            )
+        return None
+
     def update_session(
         self,
         session_id: str,
@@ -1899,13 +1984,15 @@ class AraRuntime:
     ) -> SessionSummary:
         """Atomically update persisted session metadata (`title`, `pinned`, `archived`)."""
         store = self._session_store or SessionStore()
-        return store.update_meta(
+        summary = store.update_meta(
             session_id,
             title=title,
             pinned=pinned,
             archived=archived,
             exact=exact,
         )
+        self._broadcast_session_updated(summary)
+        return summary
 
     def delete_session(self, session_id: str, *, exact: bool = False) -> bool:
         """Delete a persisted session by exact ID (or unambiguous prefix when `exact=False`).
@@ -1927,6 +2014,11 @@ class AraRuntime:
         self._thread_interrupt_ended_at.pop(cleaned, None)
         self._thread_pending_ask.pop(cleaned, None)
         self._thread_worktrees.pop(cleaned, None)
+        if deleted:
+            self._record_journal_event(
+                "",
+                CustomEvent(name=SESSION_DELETED_EVENT_NAME, value={"sessionId": cleaned}),
+            )
         if deleted and cleaned == self._thread_id:
             self.reset()
         return deleted
@@ -3152,6 +3244,18 @@ class AraRuntime:
                         ),
                         run_id=run_id,
                     )
+                    if self._session_store is not None:
+                        started_summary = await asyncio.to_thread(
+                            self._ensure_session_persisted_for_prompt,
+                            thread_id,
+                            input_prompt,
+                            model=run_model_label,
+                            reasoning_effort=run_effort,
+                            use_default_effort=not has_effort_override,
+                            existing_messages=list(history_arg or ()),
+                        )
+                        if started_summary is not None:
+                            self._broadcast_session_updated(started_summary)
 
                 record_span_input(span, input_prompt)
                 log_event(

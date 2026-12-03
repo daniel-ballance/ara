@@ -93,6 +93,13 @@ class AskUserAnswerRequest(BaseModel):
     cancelled: bool = False
 
 
+class CreateSessionRequest(BaseModel):
+    session_id: str | None = Field(default=None, alias="sessionId")
+    title: str | None = None
+
+    model_config = {"populate_by_name": True}
+
+
 class ForkSessionRequest(BaseModel):
     session_id: str | None = None
     title: str | None = None
@@ -431,6 +438,23 @@ def create_agui_app(
         return JSONResponse(
             {"sessions": [s.model_dump(mode="json") for s in sessions]}
         )
+
+    async def create_session_endpoint(request: Request) -> JSONResponse:
+        raw = await request.body()
+        session_id: str | None = None
+        title: str | None = None
+        if raw.strip():
+            try:
+                req = CreateSessionRequest.model_validate_json(raw)
+                session_id = req.session_id
+                title = req.title
+            except ValidationError as exc:
+                return JSONResponse({"detail": exc.errors()}, status_code=422)
+        try:
+            summary = runtime.create_session(session_id=session_id, title=title)
+        except ValueError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
+        return JSONResponse({"summary": summary.model_dump(mode="json")}, status_code=201)
 
     async def get_session_endpoint(request: Request) -> JSONResponse:
         session_id = request.path_params["session_id"]
@@ -1091,6 +1115,7 @@ def create_agui_app(
         Route("/commands", run_command, methods=["POST"]),
         Route("/reload", reload_plugins, methods=["POST"]),
         Route("/sessions", list_sessions_endpoint, methods=["GET"]),
+        Route("/sessions", create_session_endpoint, methods=["POST"]),
         Route("/sessions/fork", fork_session_endpoint, methods=["POST"]),
         Route("/sessions/{session_id}", get_session_endpoint, methods=["GET"]),
         Route("/sessions/{session_id}", patch_session_endpoint, methods=["PATCH"]),

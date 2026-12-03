@@ -100,6 +100,28 @@ export async function fetchSessions(
   return data.sessions ?? [];
 }
 
+export async function createSession(
+  opts: AGUIRequestOptions,
+  params?: { sessionId?: string; title?: string },
+): Promise<SessionSummary | null> {
+  const body: Record<string, unknown> = {};
+  if (params?.sessionId) body.sessionId = params.sessionId;
+  if (params?.title) body.title = params.title;
+  const resp = await fetch(buildUrl(opts.baseUrl ?? '', '/sessions'), {
+    method: 'POST',
+    headers: buildHeaders(opts.token, {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    }),
+    body: JSON.stringify(body),
+  });
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (resp.status === 404 || resp.status === 405) return null;
+  if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
+  const data = (await resp.json()) as { summary?: SessionSummary };
+  return data?.summary?.session_id ? data.summary : null;
+}
+
 export async function fetchSession(
   opts: AGUIRequestOptions,
   sessionId: string,

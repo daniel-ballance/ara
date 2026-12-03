@@ -18,6 +18,7 @@ import re
 import time
 from collections import Counter
 from collections.abc import Sequence
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -110,11 +111,12 @@ class SessionStore:
         project_id: str | None = None,
         worktree_path: str | None = None,
         branch: str | None = None,
+        record_metrics: bool = True,
     ) -> SessionSummary:
         """Atomically persist `messages` and return the updated `SessionSummary`."""
-        with measure_operation("session.save", logger) as timing:
+        metrics_ctx = measure_operation("session.save", logger) if record_metrics else nullcontext(None)
+        with metrics_ctx as timing:
             started = time.monotonic() if timing is not None else 0.0
-            from pydantic_ai.messages import ModelMessagesTypeAdapter
 
             directory = self.sessions_dir
             directory.mkdir(parents=True, exist_ok=True)
@@ -127,10 +129,11 @@ class SessionStore:
             resolved_workspace = (
                 existing.workspace_dir if existing is not None else str(workspace_dir.resolve())
             )
+            derived_title = _derive_title(messages) if messages else ""
             resolved_title = (
                 title.strip()
                 if title and title.strip()
-                else (existing.title if existing and existing.title else _derive_title(messages))
+                else (existing.title if existing and existing.title else derived_title)
             )
 
             summary = SessionSummary(
@@ -171,7 +174,12 @@ class SessionStore:
             )
 
             meta_bytes = _SessionMetaRecord(summary=summary).model_dump_json().encode("utf-8")
-            messages_bytes = ModelMessagesTypeAdapter.dump_json(list(messages))
+            if messages:
+                from pydantic_ai.messages import ModelMessagesTypeAdapter
+
+                messages_bytes = ModelMessagesTypeAdapter.dump_json(list(messages))
+            else:
+                messages_bytes = b"[]"
 
             tmp_path = target.with_suffix(f".{uuid4().hex[:8]}.tmp")
             fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -199,9 +207,14 @@ class SessionStore:
                     turn.add_session_save(duration, size, len(messages))
             return summary
 
-    def load_meta(self, session_id: str) -> SessionSummary:
+    def load_meta(self, session_id: str, *, exact: bool = False) -> SessionSummary:
         """Read only the O(1) metadata header line for `session_id` without parsing messages."""
-        target = self._resolve_path(session_id)
+        if exact:
+            target = self._path_for(session_id)
+            if not target.is_file():
+                raise FileNotFoundError(f"Session not found: {session_id}")
+        else:
+            target = self._resolve_path(session_id)
         with target.open("rb") as fh:
             first_line = fh.readline().strip()
         if not first_line:
@@ -259,6 +272,7 @@ class SessionStore:
         archived: bool | None = None,
         worktree_path: str | None = None,
         branch: str | None = None,
+        touch_updated_at: bool = False,
         exact: bool = True,
     ) -> SessionSummary:
         """Atomically update session metadata fields without touching messages."""
@@ -284,6 +298,8 @@ class SessionStore:
             updates["branch"] = branch
         if not updates:
             return meta
+        if touch_updated_at:
+            updates["updated_at"] = datetime.now(UTC)
         updated = meta.model_copy(update=updates)
         meta_line = _SessionMetaRecord(summary=updated).model_dump_json().encode("utf-8")
         tmp_path = target.with_suffix(f".{uuid4().hex[:8]}.tmp")
@@ -474,6 +490,14 @@ def sanitize_resumed_messages(messages: Sequence[ModelMessage]) -> list[ModelMes
     return cleaned
 
 
+def derive_title_from_text(raw: str, *, max_chars: int = 80) -> str:
+    """Collapse whitespace and truncate a user prompt into a concise single-line title."""
+    text = " ".join(raw.split())
+    if not text:
+        return ""
+    return text[: max_chars - 1] + "…" if len(text) > max_chars else text
+
+
 def _derive_title(messages: Sequence[ModelMessage], *, max_chars: int = 80) -> str:
     """Extract a concise single-line title from the first user prompt."""
     from pydantic_ai.messages import ModelRequest, UserPromptPart
@@ -484,12 +508,14 @@ def _derive_title(messages: Sequence[ModelMessage], *, max_chars: int = 80) -> s
                 if isinstance(part, UserPromptPart):
                     raw = part.content
                     if isinstance(raw, str):
-                        text = " ".join(raw.split())
+                        text = derive_title_from_text(raw, max_chars=max_chars)
                     else:
-                        text = " ".join(str(x) for x in raw if isinstance(x, str))
-                        text = " ".join(text.split())
+                        text = derive_title_from_text(
+                            " ".join(str(x) for x in raw if isinstance(x, str)),
+                            max_chars=max_chars,
+                        )
                     if text:
-                        return text[: max_chars - 1] + "…" if len(text) > max_chars else text
+                        return text
     return "(untitled session)"
 
 

@@ -532,3 +532,119 @@ async def test_debug_perf_read_only_and_auth(tmp_path, monkeypatch, auth_token) 
                 assert (await client.get(f"/debug/perf?{query}", headers=headers)).status_code == 422
     finally:
         await runtime.aclose()
+
+
+@pytest.mark.anyio
+async def test_create_session_persists_immediately_and_updates_title_at_turn_start(
+    tmp_path: Path,
+) -> None:
+    """`POST /sessions` persists immediately, and starting a run titles/persists before completion."""
+    turn_entered = asyncio.Event()
+    release_turn = asyncio.Event()
+
+    async def _slow_stream(
+        _messages: list[ModelMessage], _info: AgentInfo
+    ) -> AsyncIterator[str]:
+        turn_entered.set()
+        await asyncio.wait_for(release_turn.wait(), timeout=5.0)
+        yield "done"
+
+    agent: Agent[None, str] = Agent(FunctionModel(stream_function=_slow_stream), name="immediate-test")
+    store = SessionStore(tmp_path / "sessions")
+    runtime = AraRuntime(
+        agent,
+        workspace_dir=tmp_path,
+        session_store=store,
+        enable_workspace=False,
+        enable_permissions=False,
+        enable_ask_user=False,
+        enable_a2ui=False,
+    )
+    app = create_agui_app(runtime, serve_web=False)
+
+    try:
+        async with _asgi_client(app) as client:
+            # 1. POST /sessions creates and persists an empty thread immediately (idempotent).
+            created = await client.post("/sessions", json={"sessionId": "thread-fresh-1"})
+            assert created.status_code == 201
+            summary = created.json()["summary"]
+            assert summary["session_id"] == "thread-fresh-1"
+            assert summary["title"] == ""
+            assert summary["message_count"] == 0
+
+            listed = await client.get("/sessions")
+            assert listed.status_code == 200
+            assert [s["session_id"] for s in listed.json()["sessions"]] == ["thread-fresh-1"]
+
+            created_again = await client.post("/sessions", json={"sessionId": "thread-fresh-1"})
+            assert created_again.status_code == 201
+            assert created_again.json()["summary"]["created_at"] == summary["created_at"]
+
+            # 2. Starting a slow run immediately adopts the first prompt as title BEFORE completion.
+            start = await client.post(
+                "/threads/thread-fresh-1/runs",
+                json={"prompt": "Fix the sidebar disappearance", "messageId": "u-1"},
+            )
+            assert start.status_code == 202
+            await asyncio.wait_for(turn_entered.wait(), timeout=5.0)
+
+            mid_list = await client.get("/sessions")
+            by_id = {s["session_id"]: s for s in mid_list.json()["sessions"]}
+            assert by_id["thread-fresh-1"]["title"] == "Fix the sidebar disappearance"
+
+            # Snapshot mid-run must NOT duplicate the user message between snapshot & liveEvents.
+            snap = await client.get("/threads/thread-fresh-1/snapshot")
+            assert snap.status_code == 200
+            snap_data = snap.json()
+            assert snap_data["summary"]["title"] == "Fix the sidebar disappearance"
+            assert snap_data["snapshot"]["messages"] == []
+            assert any(
+                ev.get("type") == "CUSTOM" and ev.get("name") == "ara.user.submitted"
+                for ev in snap_data["liveEvents"]
+            )
+
+            release_turn.set()
+            task = runtime._detached_run_tasks.get("thread-fresh-1")
+            if task is not None:
+                await asyncio.wait_for(task, timeout=5.0)
+
+            # 3. Starting a run on a brand-new thread WITHOUT POST /sessions also persists immediately.
+            turn_entered.clear()
+            release_turn.clear()
+            start2 = await client.post(
+                "/threads/thread-direct-2/runs",
+                json={"prompt": "Direct landing prompt", "messageId": "u-2"},
+            )
+            assert start2.status_code == 202
+            await asyncio.wait_for(turn_entered.wait(), timeout=5.0)
+
+            mid_list2 = await client.get("/sessions")
+            by_id2 = {s["session_id"]: s for s in mid_list2.json()["sessions"]}
+            assert "thread-direct-2" in by_id2
+            assert by_id2["thread-direct-2"]["title"] == "Direct landing prompt"
+
+            release_turn.set()
+            task2 = runtime._detached_run_tasks.get("thread-direct-2")
+            if task2 is not None:
+                await asyncio.wait_for(task2, timeout=5.0)
+
+            # 4. Explicitly renamed empty session preserves its custom title when first prompt runs.
+            c3 = await client.post("/sessions", json={"sessionId": "thread-renamed-3"})
+            assert c3.status_code == 201
+            p3 = await client.patch("/sessions/thread-renamed-3", json={"title": "Custom Title"})
+            assert p3.status_code == 200
+            release_turn.set()
+            s3 = await client.post(
+                "/threads/thread-renamed-3/runs",
+                json={"prompt": "Should not overwrite custom title"},
+            )
+            assert s3.status_code == 202
+            task3 = runtime._detached_run_tasks.get("thread-renamed-3")
+            if task3 is not None:
+                await asyncio.wait_for(task3, timeout=5.0)
+            after3 = await client.get("/sessions/thread-renamed-3")
+            assert after3.status_code == 200
+            assert after3.json()["summary"]["title"] == "Custom Title"
+    finally:
+        release_turn.set()
+        await runtime.aclose()

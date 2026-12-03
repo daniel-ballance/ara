@@ -122,3 +122,207 @@ it('adopts a different activeRunId from snapshot on 409 instead of settling to i
     kind: 'notice', level: 'error', text: 'Busy',
   }));
 });
+
+it('immediately populates a new thread in the sidebar and keeps it when switching threads mid-create', async () => {
+  const existing = {
+    session_id: 'existing-1',
+    title: 'Existing thread',
+    model: 'test:model',
+    created_at: '2026-12-03T10:00:00.000Z',
+    updated_at: '2026-12-03T10:00:00.000Z',
+    message_count: 2,
+  };
+  let resolveCreate!: (resp: Response) => void;
+  fetchMock.mockImplementation(async (input, init) => {
+    const path = String(input);
+    const method = init?.method ?? 'GET';
+    if (path.includes('/threads/events')) return new Response(null, { status: 401 });
+    if (path === '/sessions' && method === 'POST') {
+      return await new Promise<Response>((resolve) => {
+        resolveCreate = resolve;
+      });
+    }
+    if (path.startsWith('/sessions')) return Response.json({ sessions: [existing] });
+    if (path.endsWith('/snapshot')) {
+      return Response.json({
+        threadId: 'existing-1',
+        status: 'idle',
+        lastSeq: 0,
+        summary: existing,
+        snapshot: { type: 'MESSAGES_SNAPSHOT', messages: [] },
+        liveEvents: [],
+        pendingInterrupts: [],
+        pendingAskUser: null,
+        queue: [],
+      });
+    }
+    return Response.json({});
+  });
+
+  workbench.projectSessions = { default: [existing] };
+  workbench.collapsedProjects = { default: true };
+
+  // Start creating a new thread (POST /sessions is still in-flight).
+  const createPromise = workbench.startNewThreadInProject('default');
+  const createdId = workbench.activeThreadId;
+
+  // Synchronously expanded, focused, and populated in the sidebar before POST resolves!
+  expect(workbench.collapsedProjects.default).toBe(false);
+  expect(workbench.projectSessions.default.map((s) => s.session_id)).toContain(createdId);
+
+  // Immediately click into another thread AND run a server session refresh before POST finishes.
+  await workbench.selectThread('default', 'existing-1');
+  await workbench.refreshSessionsForProject('default');
+
+  expect(workbench.activeThreadId).toBe('existing-1');
+  expect(workbench.projectSessions.default.map((s) => s.session_id)).toEqual(
+    expect.arrayContaining([createdId, 'existing-1']),
+  );
+
+  // Now POST /sessions resolves: focus stays on existing-1 and the new thread stays in the sidebar.
+  resolveCreate(
+    Response.json(
+      {
+        summary: {
+          session_id: createdId,
+          title: '',
+          model: 'test:model',
+          created_at: '2026-12-03T11:00:00.000Z',
+          updated_at: '2026-12-03T11:00:00.000Z',
+          message_count: 0,
+        },
+      },
+      { status: 201 },
+    ),
+  );
+  await createPromise;
+
+  expect(workbench.activeThreadId).toBe('existing-1');
+  expect(workbench.projectSessions.default.map((s) => s.session_id)).toEqual(
+    expect.arrayContaining([createdId, 'existing-1']),
+  );
+});
+
+it('immediately populates and titles a thread in the sidebar on sendPrompt and preserves it on switch', async () => {
+  start = () =>
+    Response.json(
+      { threadId: workbench.activeThreadId, runId: proposed, status: 'running', queued: false },
+      { status: 202 },
+    );
+
+  const initialId = workbench.activeThreadId;
+  expect(workbench.projectSessions.default ?? []).toEqual([]);
+
+  await workbench.sendPrompt('Investigate sidebar bug');
+
+  expect(workbench.projectSessions.default).toContainEqual(
+    expect.objectContaining({ session_id: initialId, title: 'Investigate sidebar bug' }),
+  );
+
+  // Switching away and refreshing sessions while the run is still active must keep it visible!
+  await workbench.selectThread('default', 'other-thread');
+  await workbench.refreshSessionsForProject('default');
+
+  expect(workbench.projectSessions.default).toContainEqual(
+    expect.objectContaining({ session_id: initialId, title: 'Investigate sidebar bug' }),
+  );
+});
+
+it('preserves prompt title if POST /sessions resolves after sendPrompt', async () => {
+  let resolveCreate!: (resp: Response) => void;
+  fetchMock.mockImplementation(async (input, init) => {
+    const path = String(input);
+    const method = init?.method ?? 'GET';
+    if (path.includes('/threads/events')) return new Response(null, { status: 401 });
+    if (path === '/sessions' && method === 'POST') {
+      return await new Promise<Response>((resolve) => {
+        resolveCreate = resolve;
+      });
+    }
+    if (path.endsWith('/runs')) {
+      const body = JSON.parse(String(init?.body));
+      return Response.json(
+        { threadId: workbench.activeThreadId, runId: body.runId, status: 'running', queued: false },
+        { status: 202 },
+      );
+    }
+    return Response.json({ sessions: [] });
+  });
+
+  const createPromise = workbench.startNewThreadInProject('default');
+  const createdId = workbench.activeThreadId;
+  await workbench.sendPrompt('Ship the fix now');
+
+  resolveCreate(
+    Response.json(
+      {
+        summary: {
+          session_id: createdId,
+          title: '',
+          model: 'test:model',
+          created_at: '2026-12-03T11:00:00.000Z',
+          updated_at: '2026-12-03T11:00:00.000Z',
+          message_count: 0,
+        },
+      },
+      { status: 201 },
+    ),
+  );
+  await createPromise;
+
+  const entry = workbench.projectSessions.default.find((s) => s.session_id === createdId);
+  expect(entry?.title).toBe('Ship the fix now');
+});
+
+it('deleting a newly created thread waits for in-flight POST and leaves no phantom session', async () => {
+  const order: string[] = [];
+  let resolveCreate!: (resp: Response) => void;
+  fetchMock.mockImplementation(async (input, init) => {
+    const path = String(input);
+    const method = init?.method ?? 'GET';
+    if (path.includes('/threads/events')) return new Response(null, { status: 401 });
+    if (path === '/sessions' && method === 'POST') {
+      order.push('POST /sessions start');
+      return await new Promise<Response>((resolve) => {
+        resolveCreate = (r) => {
+          order.push('POST /sessions end');
+          resolve(r);
+        };
+      });
+    }
+    if (path.startsWith('/sessions/') && method === 'DELETE') {
+      order.push('DELETE /sessions');
+      return Response.json({ deleted: true });
+    }
+    return Response.json({ sessions: [] });
+  });
+
+  const createPromise = workbench.startNewThreadInProject('default');
+  const createdId = workbench.activeThreadId;
+  const deletePromise = workbench.removeSession(createdId, 'default');
+
+  // Optimistically removed immediately
+  expect(workbench.projectSessions.default.some((s) => s.session_id === createdId)).toBe(false);
+
+  resolveCreate(
+    Response.json(
+      {
+        summary: {
+          session_id: createdId,
+          title: '',
+          model: 'test:model',
+          created_at: '2026-12-03T11:00:00.000Z',
+          updated_at: '2026-12-03T11:00:00.000Z',
+          message_count: 0,
+        },
+      },
+      { status: 201 },
+    ),
+  );
+  await Promise.all([createPromise, deletePromise]);
+
+  expect(order).toEqual(['POST /sessions start', 'POST /sessions end', 'DELETE /sessions']);
+  // Deleting the last thread must NOT create a phantom replacement session in the sidebar!
+  expect(workbench.projectSessions.default).toEqual([]);
+  expect(workbench.activeThreadId).not.toBe(createdId);
+});

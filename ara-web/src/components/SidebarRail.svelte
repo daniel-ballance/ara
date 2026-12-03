@@ -80,7 +80,7 @@
     const visible = raw.filter((s) => {
       if (!showArchived && s.archived) return false;
       if (q) {
-        const hay = `${s.title} ${s.session_id} ${s.model ?? ''} ${s.branch ?? ''}`.toLowerCase();
+        const hay = `${s.title || 'New thread'} ${s.session_id} ${s.model ?? ''} ${s.branch ?? ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -356,7 +356,7 @@
                           <Icon name="pin" size={11} />
                         </span>
                       {/if}
-                      <span class="session-title">{s.title || s.session_id.slice(0, 8)}</span>
+                      <span class="session-title">{s.title || 'New thread'}</span>
                     </button>
 
                     {#if confirming}

@@ -6,6 +6,7 @@ import {
   browseDirectories,
   cancelThreadRun,
   compactThread,
+  createSession,
   createThreadWorktree,
   deleteProject,
   deleteSession,
@@ -187,6 +188,9 @@ export class WorkbenchStore {
   private projectInternal = new Map<string, ProjectState>();
   private pendingRunStarts = new Map<string, boolean>();
   private fallbackRunAborts = new Map<string, AbortController>();
+  private pendingSessionCreates = new Map<string, SessionSummary>();
+  private pendingCreatePromises = new Map<string, Promise<void>>();
+  private localFallbackSessions = new Map<string, SessionSummary>();
   private toastTimer: number | null = null;
   private toastSeq = 0;
   private hashListener: (() => void) | null = null;
@@ -951,6 +955,33 @@ export class WorkbenchStore {
       return;
     }
 
+    if (type === 'CUSTOM' && String(ev.name || '') === 'ara.session.updated') {
+      const val = (ev.value ?? {}) as { summary?: SessionSummary };
+      if (val.summary?.session_id) {
+        const key = threadKey(projectId, val.summary.session_id);
+        this.localFallbackSessions.delete(key);
+        const ts = this.threadMap.get(key);
+        if (ts && val.summary.title && !ts.title) {
+          ts.title = val.summary.title;
+          if (projectId === this.activeProjectId && val.summary.session_id === this.activeThreadId) {
+            this.syncDocumentTitle();
+          }
+        }
+        this.upsertProjectSession(projectId, val.summary, { preserveLocalTitle: true });
+      }
+      this.customizations.dispatchEvent(projectId, ev);
+      return;
+    }
+
+    if (type === 'CUSTOM' && String(ev.name || '') === 'ara.session.deleted') {
+      const val = (ev.value ?? {}) as { sessionId?: string };
+      if (typeof val.sessionId === 'string' && val.sessionId) {
+        this.removeProjectSessionLocal(projectId, val.sessionId);
+      }
+      this.customizations.dispatchEvent(projectId, ev);
+      return;
+    }
+
     if (type === 'ACTIVITY_SNAPSHOT' && String(ev.activityType ?? '') === 'ara.status') {
       const chips = Array.isArray((ev.content as Record<string, unknown> | undefined)?.chips)
         ? ((ev.content as Record<string, unknown>).chips as StatusChip[])
@@ -997,6 +1028,12 @@ export class WorkbenchStore {
       },
     });
     this.syncThreadStatus(projectId, tid, thread.status);
+    if (
+      type === 'RUN_STARTED' ||
+      (type === 'CUSTOM' && String(ev.name || '') === 'ara.user.submitted')
+    ) {
+      this.ensureThreadInProjectSessions(projectId, thread);
+    }
     if (!isActive && thread.unread) {
       this.syncThreadUnread(projectId, tid, true);
     }
@@ -1054,7 +1091,7 @@ export class WorkbenchStore {
       this.collapsedProjects = { ...this.collapsedProjects, [data.project.id]: false };
       this.showToast(`Added project ${data.project.name}`, 'info');
       await this.connectProject(data.project.id);
-      await this.startNewThreadInProject(data.project.id);
+      this.resetToBlankThread(data.project.id);
       return data.project;
     } catch (err) {
       this.showToast(err instanceof Error ? err.message : String(err), 'error');
@@ -1070,7 +1107,7 @@ export class WorkbenchStore {
       this.projectInternal.delete(projectId);
       this.projects = data.projects;
       if (this.activeProjectId === projectId) {
-        await this.startNewThreadInProject(this.primaryProjectId);
+        this.resetToBlankThread(this.primaryProjectId);
       }
       this.showToast('Project removed from sidebar (files on disk untouched)', 'info');
       return true;
@@ -1086,6 +1123,133 @@ export class WorkbenchStore {
 
   // ── Session listing, switching, Quick Work / Scratch ──────────────────
 
+  private ensureProjectExpanded(projectId: string) {
+    if (!this.collapsedProjects[projectId]) return;
+    this.collapsedProjects = { ...this.collapsedProjects, [projectId]: false };
+    if (projectId === SCRATCH_PROJECT_ID) {
+      this.scratchExpanded = true;
+      try {
+        localStorage.setItem(SCRATCH_EXPANDED_KEY, 'true');
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private makeLocalSessionSummary(
+    projectId: string,
+    threadId: string,
+    opts?: { title?: string },
+  ): SessionSummary {
+    const now = new Date().toISOString();
+    const health = this.projectHealth[projectId];
+    const proj = this.projects.find((p) => p.id === projectId);
+    const ts = this.threadMap.get(threadKey(projectId, threadId));
+    return {
+      session_id: threadId,
+      title: opts?.title ?? ts?.title ?? '',
+      workspace_dir: proj?.path ?? health?.workspaceDir ?? undefined,
+      agent_name: health?.agentName ?? proj?.agent ?? null,
+      model: ts?.modelLabel ?? health?.model ?? null,
+      reasoning_effort: ts?.reasoningEffort ?? health?.reasoningEffort ?? null,
+      created_at: now,
+      updated_at: now,
+      message_count: ts?.wireMessages.length ?? 0,
+      pinned: ts?.pinned ?? false,
+      archived: ts?.archived ?? false,
+      worktree_path: ts?.worktreePath ?? null,
+      branch: ts?.branch ?? null,
+    };
+  }
+
+  private upsertProjectSession(
+    projectId: string,
+    summary: SessionSummary,
+    opts?: { preserveLocalTitle?: boolean },
+  ) {
+    const list = this.projectSessions[projectId] ?? [];
+    const idx = list.findIndex((s) => s.session_id === summary.session_id);
+    const existing = idx >= 0 ? list[idx] : undefined;
+    const ts = this.threadMap.get(threadKey(projectId, summary.session_id));
+    const localTitle = existing?.title || ts?.title || '';
+    const mergedTitle =
+      summary.title || (opts?.preserveLocalTitle ? localTitle : '');
+    const mergedUpdatedAt =
+      existing && existing.updated_at > summary.updated_at
+        ? existing.updated_at
+        : summary.updated_at;
+    const merged: SessionSummary = {
+      ...existing,
+      ...summary,
+      title: mergedTitle,
+      updated_at: mergedUpdatedAt,
+    };
+    const next =
+      idx >= 0
+        ? list.map((s, i) => (i === idx ? merged : s))
+        : [merged, ...list];
+    this.projectSessions = { ...this.projectSessions, [projectId]: next };
+  }
+
+  private ensureThreadInProjectSessions(
+    projectId: string,
+    thread: ThreadStore,
+    opts?: { touchUpdatedAt?: boolean },
+  ) {
+    const key = threadKey(projectId, thread.id);
+    const list = this.projectSessions[projectId] ?? [];
+    const existing = list.find((s) => s.session_id === thread.id);
+    const now = new Date().toISOString();
+    const base = existing ?? this.makeLocalSessionSummary(projectId, thread.id);
+    const nextTitle = base.title || thread.title || '';
+    const nextUpdatedAt = opts?.touchUpdatedAt ? now : base.updated_at;
+    if (existing && base.title === nextTitle && base.updated_at === nextUpdatedAt) {
+      return;
+    }
+    const updated: SessionSummary = {
+      ...base,
+      title: nextTitle,
+      updated_at: nextUpdatedAt,
+      message_count: Math.max(base.message_count, thread.wireMessages.length),
+    };
+    if (this.pendingSessionCreates.has(key)) {
+      this.pendingSessionCreates.set(key, updated);
+    }
+    if (this.localFallbackSessions.has(key)) {
+      this.localFallbackSessions.set(key, updated);
+    }
+    this.upsertProjectSession(projectId, updated, { preserveLocalTitle: true });
+  }
+
+  private removeProjectSessionLocal(projectId: string, sessionId: string) {
+    const key = threadKey(projectId, sessionId);
+    this.pendingSessionCreates.delete(key);
+    this.localFallbackSessions.delete(key);
+    const list = this.projectSessions[projectId];
+    if (!list) return;
+    const filtered = list.filter((s) => s.session_id !== sessionId);
+    if (filtered.length !== list.length) {
+      this.projectSessions = { ...this.projectSessions, [projectId]: filtered };
+    }
+  }
+
+  private resetToBlankThread(projectId: string): string {
+    const projectChanged = projectId !== this.activeProjectId;
+    if (projectChanged) {
+      void this.loadActiveCustomizations(projectId);
+    }
+    const newId = makeId('thread');
+    this.activeProjectId = projectId;
+    this.activeThreadId = newId;
+    clientPerf.setForeground(this.reqOptsFor(projectId).baseUrl ?? '', newId);
+    const ts = this.ensureThread(projectId, newId);
+    ts.hydrated = true;
+    this.pushLocationHash(projectId, newId);
+    this.versionCounter++;
+    this.syncDocumentTitle();
+    return newId;
+  }
+
   async refreshSessions(query?: string) {
     await this.refreshSessionsForProject(this.activeProjectId, query);
   }
@@ -1098,7 +1262,43 @@ export class WorkbenchStore {
         includeArchived: true,
         limit: 80,
       });
-      this.projectSessions = { ...this.projectSessions, [projectId]: list };
+      const needle = query?.trim().toLowerCase() ?? '';
+      const matchesQuery = (s: SessionSummary) => {
+        if (!needle) return true;
+        const hay = `${s.title || 'New thread'} ${s.session_id} ${s.model ?? ''} ${s.branch ?? ''}`.toLowerCase();
+        return hay.includes(needle);
+      };
+      const merged = list.map((s) => {
+        const key = threadKey(projectId, s.session_id);
+        this.localFallbackSessions.delete(key);
+        const ts = this.threadMap.get(key);
+        if (!s.title && ts?.title) {
+          return { ...s, title: ts.title };
+        }
+        return s;
+      });
+      const seen = new Set(merged.map((s) => s.session_id));
+      const prefix = threadKey(projectId, '');
+
+      for (const map of [this.pendingSessionCreates, this.localFallbackSessions]) {
+        for (const [key, summary] of map) {
+          if (!key.startsWith(prefix)) continue;
+          if (seen.has(summary.session_id)) continue;
+          if (!matchesQuery(summary)) continue;
+          merged.unshift(summary);
+          seen.add(summary.session_id);
+        }
+      }
+      for (const [key, ts] of this.threadMap) {
+        if (!key.startsWith(prefix) || !ts.isRunning || seen.has(ts.id)) continue;
+        const existing = (this.projectSessions[projectId] ?? []).find((s) => s.session_id === ts.id);
+        const summary = existing ?? this.makeLocalSessionSummary(projectId, ts.id);
+        if (!matchesQuery(summary)) continue;
+        merged.unshift(summary);
+        seen.add(ts.id);
+      }
+
+      this.projectSessions = { ...this.projectSessions, [projectId]: merged };
     } catch (err) {
       if (err instanceof UnauthorizedError) this.authRequired = true;
     } finally {
@@ -1173,6 +1373,10 @@ export class WorkbenchStore {
     this.activeThreadId = threadId;
     clientPerf.setForeground(this.reqOptsFor(projectId).baseUrl ?? '', threadId);
     const thread = this.ensureThread(projectId, threadId);
+    if (!thread.title) {
+      const summary = (this.projectSessions[projectId] ?? []).find((s) => s.session_id === threadId);
+      if (summary?.title) thread.title = summary.title;
+    }
     thread.unread = false;
     this.syncThreadUnread(projectId, threadId, false);
     this.pushLocationHash(projectId, threadId);
@@ -1190,26 +1394,69 @@ export class WorkbenchStore {
     if (projectChanged) {
       void this.loadActiveCustomizations(projectId);
     }
-    if (!this.projectHealth[projectId] && this.hubEnabled) {
-      await this.connectProject(projectId);
-    }
     const newId = makeId('thread');
+    const key = threadKey(projectId, newId);
+    this.ensureProjectExpanded(projectId);
     this.activeProjectId = projectId;
     this.activeThreadId = newId;
     clientPerf.setForeground(this.reqOptsFor(projectId).baseUrl ?? '', newId);
     const ts = this.ensureThread(projectId, newId);
     ts.hydrated = true;
+    const optimistic = this.makeLocalSessionSummary(projectId, newId);
+    this.pendingSessionCreates.set(key, optimistic);
+    this.upsertProjectSession(projectId, optimistic);
     this.pushLocationHash(projectId, newId);
     this.versionCounter++;
     this.syncDocumentTitle();
     this.announce(`Started new thread in ${this.workspaceName}`);
+
+    const persistPromise = (async () => {
+      try {
+        if (!this.projectHealth[projectId] && this.hubEnabled) {
+          const ok = await this.connectProject(projectId);
+          if (!ok) {
+            const latest = this.pendingSessionCreates.get(key);
+            if (latest) this.localFallbackSessions.set(key, latest);
+            return;
+          }
+        }
+        if (!this.pendingSessionCreates.has(key)) return;
+        const created = await createSession(this.reqOptsFor(projectId), {
+          sessionId: newId,
+        });
+        if (!this.pendingSessionCreates.has(key)) return;
+        if (created) {
+          this.upsertProjectSession(projectId, created, { preserveLocalTitle: true });
+        } else {
+          const latest = this.pendingSessionCreates.get(key) ?? optimistic;
+          this.localFallbackSessions.set(key, latest);
+        }
+      } catch (err) {
+        if (err instanceof UnauthorizedError) {
+          this.authRequired = true;
+        } else {
+          const latest = this.pendingSessionCreates.get(key);
+          if (latest) this.localFallbackSessions.set(key, latest);
+        }
+      } finally {
+        this.pendingSessionCreates.delete(key);
+        this.pendingCreatePromises.delete(key);
+      }
+    })();
+    this.pendingCreatePromises.set(key, persistPromise);
+    await persistPromise;
     return newId;
   }
 
   async startQuickWork(initialPrompt?: string): Promise<void> {
     const targetProject = this.hubEnabled ? SCRATCH_PROJECT_ID : this.activeProjectId;
-    await this.startNewThreadInProject(targetProject);
-    if (initialPrompt && initialPrompt.trim()) {
+    const newId = await this.startNewThreadInProject(targetProject);
+    if (
+      initialPrompt &&
+      initialPrompt.trim() &&
+      this.activeProjectId === targetProject &&
+      this.activeThreadId === newId
+    ) {
       await this.sendPrompt(initialPrompt.trim());
     }
   }
@@ -1220,7 +1467,7 @@ export class WorkbenchStore {
 
   async openSession(sessionId: string, projectId = this.activeProjectId) {
     await this.selectThread(projectId, sessionId);
-    const title = this.activeThread.title || sessionId.slice(0, 8);
+    const title = this.activeThread.title || 'New thread';
     this.announce(`Opened thread ${title}`);
   }
 
@@ -1228,6 +1475,7 @@ export class WorkbenchStore {
     const cleaned = title.trim();
     if (!cleaned) return;
     try {
+      await this.pendingCreatePromises.get(threadKey(projectId, sessionId));
       const updated = await patchSession(this.reqOptsFor(projectId), sessionId, { title: cleaned });
       const ts = this.threadMap.get(threadKey(projectId, sessionId));
       if (ts) ts.title = updated.title;
@@ -1244,6 +1492,7 @@ export class WorkbenchStore {
     const current = list.find((s) => s.session_id === sessionId);
     const nextPinned = !current?.pinned;
     try {
+      await this.pendingCreatePromises.get(threadKey(projectId, sessionId));
       const updated = await patchSession(this.reqOptsFor(projectId), sessionId, { pinned: nextPinned });
       const ts = this.threadMap.get(threadKey(projectId, sessionId));
       if (ts) ts.pinned = Boolean(updated.pinned);
@@ -1259,6 +1508,7 @@ export class WorkbenchStore {
     const current = list.find((s) => s.session_id === sessionId);
     const nextArchived = !current?.archived;
     try {
+      await this.pendingCreatePromises.get(threadKey(projectId, sessionId));
       const updated = await patchSession(this.reqOptsFor(projectId), sessionId, {
         archived: nextArchived,
       });
@@ -1272,20 +1522,25 @@ export class WorkbenchStore {
   }
 
   async removeSession(sessionId: string, projectId = this.activeProjectId) {
+    const key = threadKey(projectId, sessionId);
+    const hadLocal =
+      this.pendingSessionCreates.has(key) || this.localFallbackSessions.has(key);
+    this.removeProjectSessionLocal(projectId, sessionId);
     try {
+      await this.pendingCreatePromises.get(key);
       const res = await deleteSession(this.reqOptsFor(projectId), sessionId);
-      if (!res.ok) {
+      if (!res.ok && !(res.status === 404 && hadLocal)) {
+        await this.refreshSessionsForProject(projectId);
         this.showToast(res.detail || `Could not delete thread (HTTP ${res.status})`, 'error');
         return;
       }
-      const key = threadKey(projectId, sessionId);
       this.threadMap.delete(key);
       const nextStatus = { ...this.threadStatusMap };
       delete nextStatus[key];
       this.threadStatusMap = nextStatus;
 
       if (projectId === this.activeProjectId && sessionId === this.activeThreadId) {
-        await this.startNewThreadInProject(projectId);
+        this.resetToBlankThread(projectId);
       }
       await this.refreshSessionsForProject(projectId);
       this.showToast('Thread deleted', 'info');
@@ -1294,6 +1549,7 @@ export class WorkbenchStore {
         this.authRequired = true;
         return;
       }
+      await this.refreshSessionsForProject(projectId);
       this.showToast(err instanceof Error ? err.message : String(err), 'error');
     }
   }
@@ -1594,6 +1850,9 @@ export class WorkbenchStore {
     }
 
     const messageId = thread.appendUserPrompt(text);
+    this.ensureProjectExpanded(projectId);
+    this.ensureThreadInProjectSessions(projectId, thread, { touchUpdatedAt: true });
+    this.syncDocumentTitle();
     await this.dispatchThreadRun(projectId, thread, opts, { prompt: text, messageId, queueMode });
   }
 
