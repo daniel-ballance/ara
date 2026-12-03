@@ -274,6 +274,17 @@ export async function startThreadRun(
     permissionMode?: PermissionMode;
     queueMode?: 'steer' | 'followUp';
     resume?: InterruptDecision[];
+    a2uiAction?: {
+      version: '1.0';
+      action: {
+        name: string;
+        surfaceId: string;
+        sourceComponentId: string;
+        timestamp: string;
+        context: Record<string, unknown>;
+        userMessage?: string;
+      };
+    };
   },
 ): Promise<{
   threadId: string;
@@ -292,6 +303,7 @@ export async function startThreadRun(
   if (payload.reasoningEffort !== undefined) body.reasoningEffort = payload.reasoningEffort;
   if (payload.permissionMode) body.permissionMode = payload.permissionMode;
   if (payload.queueMode) body.queueMode = payload.queueMode;
+  if (payload.a2uiAction) body.a2uiAction = payload.a2uiAction;
   if (payload.resume && payload.resume.length > 0) {
     body.resume = payload.resume.map((dec) => ({
       interruptId: dec.interrupt_id,
@@ -884,10 +896,15 @@ export async function fetchCustomizationAsset(
 export async function* dispatchA2UIAction(
   opts: AGUIRequestOptions,
   payload: {
-    surfaceId: string;
-    actionId: string;
-    label?: string;
-    payload?: Record<string, unknown>;
+    version: '1.0';
+    action: {
+      name: string;
+      surfaceId: string;
+      sourceComponentId: string;
+      timestamp: string;
+      context: Record<string, unknown>;
+      userMessage?: string;
+    };
     threadId?: string | null;
   },
   signal?: AbortSignal,

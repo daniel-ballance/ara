@@ -66,6 +66,11 @@ class _SessionMetaRecord(BaseModel):
     summary: SessionSummary
 
 
+class _SessionSurfaceRecord(BaseModel):
+    type: Literal["model_surfaces"] = "model_surfaces"
+    operations: list[dict[str, Any]]
+
+
 _MESSAGES_JSON_PREFIX = b'{"type":"messages","messages":'
 
 
@@ -112,6 +117,7 @@ class SessionStore:
         worktree_path: str | None = None,
         branch: str | None = None,
         record_metrics: bool = True,
+        model_surfaces: Sequence[dict[str, Any]] | None = None,
     ) -> SessionSummary:
         """Atomically persist `messages` and return the updated `SessionSummary`."""
         metrics_ctx = measure_operation("session.save", logger) if record_metrics else nullcontext(None)
@@ -181,6 +187,14 @@ class SessionStore:
             else:
                 messages_bytes = b"[]"
 
+            if model_surfaces is None and existing is not None:
+                model_surfaces = self.load_model_surfaces(session_id)
+            surface_line = (
+                _SessionSurfaceRecord(operations=list(model_surfaces)).model_dump_json().encode("utf-8")
+                # An empty checkpoint is still authoritative: once every surface is deleted,
+                # compacted history must not resurrect them via the from_history fallback.
+                if model_surfaces is not None else None
+            )
             tmp_path = target.with_suffix(f".{uuid4().hex[:8]}.tmp")
             fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             try:
@@ -190,6 +204,8 @@ class SessionStore:
                     fh.write(_MESSAGES_JSON_PREFIX)
                     fh.write(messages_bytes)
                     fh.write(b"}\n")
+                    if surface_line is not None:
+                        fh.write(surface_line + b"\n")
                     if timing is not None:
                         fh.flush()
                         size = os.fstat(fh.fileno()).st_size
@@ -206,6 +222,20 @@ class SessionStore:
                 if (turn := current_turn()) is not None:
                     turn.add_session_save(duration, size, len(messages))
             return summary
+
+    def load_model_surfaces(self, session_id: str) -> list[dict[str, Any]] | None:
+        """Read the optional surface checkpoint without deserializing model history."""
+        path = self._path_for(session_id)
+        try:
+            with path.open("rb") as fh:
+                fh.readline()  # Metadata header
+                fh.readline()  # Model history
+                line = fh.readline()
+            if line:
+                return _SessionSurfaceRecord.model_validate_json(line).operations
+        except (OSError, ValueError):
+            pass
+        return None
 
     def load_meta(self, session_id: str, *, exact: bool = False) -> SessionSummary:
         """Read only the O(1) metadata header line for `session_id` without parsing messages."""
@@ -376,6 +406,7 @@ class SessionStore:
             title=fork_title,
             parent_session_id=source_meta.session_id,
             project_id=source_meta.project_id,
+            model_surfaces=self.load_model_surfaces(source_meta.session_id),
         )
         return summary, messages
 

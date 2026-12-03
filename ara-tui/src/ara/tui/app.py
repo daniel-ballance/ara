@@ -13,6 +13,7 @@ import asyncio
 import json
 import logging
 import os
+import signal
 import time
 from collections import deque
 from collections.abc import Callable
@@ -51,6 +52,9 @@ from ara.telemetry import (
     start_active_span,
     telemetry_status,
 )
+from httpx2 import HTTPError
+from rich.markup import escape
+
 from ara.core import format_reasoning_effort, normalize_reasoning_effort
 from ara.core.attachments import MAX_ATTACHMENTS_PER_MESSAGE, UserMessageContent, extract_text_from_content
 from ara.providers import format_model_display_name
@@ -74,6 +78,7 @@ from ara.tui.models import (
     McpAppItem,
     NoticeItem,
     ReasoningItem,
+    RemoveItemAction,
     RunStateChangedAction,
     StatusChipsUpdatedAction,
     ToolCallItem,
@@ -224,7 +229,7 @@ Keys:
   / or @ in composer           Live autocomplete for slash commands & workspace files
   Enter                        Submit prompt (or steer mid-run while running)
   Ctrl+V / Cmd+V / Right-click Paste screenshots, files, or text from clipboard
-  Alt+Enter                    Queue follow-up prompt after current turn finishes
+  Ctrl+Q / Alt+Enter           Queue follow-up prompt after current turn finishes
   Alt+Up                       Recall last queued prompt back into composer
   Shift+Tab                    Cycle reasoning effort level
   Ctrl+G                       Open current prompt in external $EDITOR
@@ -258,6 +263,7 @@ _BUILTIN_SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/trace", "Show last turn trace ID and OTel viewer URL"),
     ("/logs", "Show recent unified JSONL log entries"),
     ("/copy", "Copy last assistant response to clipboard"),
+    ("/mode", "Show permission mode (/mode [mode])"),
     ("/mode auto", "Permission mode: ask only on risky commands"),
     ("/mode full", "Permission mode: run all tools without asking"),
     ("/mode read-only", "Permission mode: ask before every write or shell command"),
@@ -279,7 +285,7 @@ class _AraSlashCommandsProvider(Provider):
     async def discover(self) -> Hits:
         app = cast(AraTuiApp, self.app)
         for cmd, desc in self._all_commands(app):
-            yield DiscoveryHit(cmd, partial(app.execute_slash_command, cmd), help=desc)
+            yield DiscoveryHit(cmd, partial(app.execute_slash_command, cmd), help=escape(desc))
 
     async def search(self, query: str) -> Hits:
         app = cast(AraTuiApp, self.app)
@@ -291,7 +297,7 @@ class _AraSlashCommandsProvider(Provider):
                     score,
                     matcher.highlight(cmd),
                     partial(app.execute_slash_command, cmd),
-                    help=desc,
+                    help=escape(desc),
                 )
 
 
@@ -375,6 +381,7 @@ class AraTuiApp(App[None]):
         self._turn_render_perf: _TurnRenderPerf | None = None
         self._unmounting = False
         self._pending_shell_context: list[str] = []
+        self._inline_shell_task: asyncio.Task[None] | None = None
         self._active_run_task: asyncio.Task[None] | None = None
         self._model_discovery_task: asyncio.Task[None] | None = None
         self._bg_events_task: asyncio.Task[None] | None = None
@@ -495,6 +502,7 @@ class AraTuiApp(App[None]):
                 pass
         if self._model_discovery_task is not None and not self._model_discovery_task.done():
             self._model_discovery_task.cancel()
+        await self._cancel_inline_shell()
         await self._cancel_active_run()
         await self.transport.aclose()
 
@@ -570,6 +578,15 @@ class AraTuiApp(App[None]):
 
     def _on_background_event(self, event: Any) -> None:
         async def _deliver() -> None:
+            if getattr(event, "name", None) == "ara.runtime.settings":
+                if isinstance(self.transport, HttpAGUITransport):
+                    self.transport.apply_runtime_settings(event.value)
+                    self._permission_mode = self.transport.permission_mode
+                    footer = self.query_one(StatusFooter)
+                    footer.permission_mode = self._permission_mode
+                    footer.reasoning_effort = self.transport.reasoning_effort
+                    self._sync_composer_mode()
+                return
             if getattr(event, "name", None) == "ara.plugins.reloaded":
                 if isinstance(self.transport, HttpAGUITransport):
                     try:
@@ -618,6 +635,7 @@ class AraTuiApp(App[None]):
         return (
             (self._active_run_task is not None and not self._active_run_task.done())
             or self._active_interrupt_card is not None
+            or (self._inline_shell_task is not None and not self._inline_shell_task.done())
         )
 
     def _sync_composer_mode(self) -> None:
@@ -625,7 +643,9 @@ class AraTuiApp(App[None]):
         if not composers:
             return
         composer = composers.first()
-        if self._active_interrupt_card is not None:
+        if isinstance(self._active_interrupt_card, AskUserCard):
+            composer.set_mode("question", permission_mode=self._permission_mode)
+        elif self._active_interrupt_card is not None:
             composer.set_mode("approval", permission_mode=self._permission_mode)
         elif self.state.is_running:
             composer.set_mode("running", permission_mode=self._permission_mode)
@@ -716,12 +736,13 @@ class AraTuiApp(App[None]):
                 for it in all_cmds
                 if needle[1:] in it.value.lower() and it not in prefix_hits
             ]
-            matches = prefix_hits + sub_hits
+            matches = sorted(prefix_hits + sub_hits, key=lambda it: it.value.lower() != needle)
             if matches:
                 popup.show_suggestions(
                     matches, kind="command", token_start=0, token_end=len(text)
                 )
                 editor.suggestions_open = True  # type: ignore[attr-defined]
+                editor.suggestion_text = text  # type: ignore[attr-defined]
                 return
             self._hide_suggestions()
             return
@@ -762,6 +783,7 @@ class AraTuiApp(App[None]):
                         token_end=line_offset + end_col,
                     )
                     editor.suggestions_open = True  # type: ignore[attr-defined]
+                    editor.suggestion_text = text  # type: ignore[attr-defined]
                     return
 
         self._hide_suggestions()
@@ -1015,6 +1037,29 @@ class AraTuiApp(App[None]):
             except OSError:
                 pass
 
+    async def _cancel_inline_shell(self) -> None:
+        task = self._inline_shell_task
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self._inline_shell_task = None
+
+    async def _start_inline_shell(self, raw_cmd: str, *, inject_context: bool) -> None:
+        if self._is_busy:
+            await self._apply_actions(self.state.add_notice(
+                "Wait for the active operation before running a shell command.", level="warning",
+            ))
+            return
+
+        async def run() -> None:
+            try:
+                await self._run_inline_shell(raw_cmd, inject_context=inject_context)
+            finally:
+                self._inline_shell_task = None
+            await self._drain_queue_if_ready()
+
+        self._inline_shell_task = asyncio.create_task(run(), name="ara-tui-inline-shell")
+
     async def _run_inline_shell(self, raw_cmd: str, *, inject_context: bool) -> None:
         await self._dismiss_welcome()
         cmd = raw_cmd.strip()
@@ -1037,12 +1082,21 @@ class AraTuiApp(App[None]):
                 cwd=str(self.workspace_dir),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
+                start_new_session=os.name == "posix",
             )
             try:
                 out_bytes, _ = await asyncio.wait_for(proc.communicate(), timeout=60.0)
-            except TimeoutError:
-                proc.kill()
+            except (TimeoutError, asyncio.CancelledError) as exc:
+                try:
+                    if os.name == "posix":
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    else:
+                        proc.kill()
+                except ProcessLookupError:
+                    pass
                 await proc.communicate()
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
                 await self._apply_actions(
                     self.state.add_notice(f"Command timed out after 60s: {cmd}", level="error")
                 )
@@ -1082,22 +1136,17 @@ class AraTuiApp(App[None]):
             return
 
         if not staged and text.startswith("!!") and len(text) > 2:
-            await self._run_inline_shell(text[2:], inject_context=False)
+            await self._start_inline_shell(text[2:], inject_context=False)
             return
 
         if not staged and text.startswith("!") and len(text) > 1:
-            await self._run_inline_shell(text[1:], inject_context=True)
+            await self._start_inline_shell(text[1:], inject_context=True)
             return
 
         await self._dismiss_welcome()
 
-        if self._pending_shell_context:
-            shell_prefix = "\n\n".join(self._pending_shell_context)
-            self._pending_shell_context.clear()
-            text = f"{shell_prefix}\n\n{text}".strip()
-
         if self._is_busy:
-            if mode == "steer":
+            if mode == "steer" and self._inline_shell_task is None:
                 enqueue_fn = getattr(self.transport, "enqueue_prompt", None)
                 if callable(enqueue_fn):
                     try:
@@ -1119,7 +1168,14 @@ class AraTuiApp(App[None]):
             self.query_one(Composer).set_queue_count(len(self._queued_prompts))
             return
 
-        await self._start_run(prompt=text, attachments=staged, submitted=submitted)
+        await self._start_run(prompt=self._add_shell_context(text), attachments=staged, submitted=submitted)
+
+    def _add_shell_context(self, prompt: str) -> str:
+        if not self._pending_shell_context:
+            return prompt
+        context = "\n\n".join(self._pending_shell_context)
+        self._pending_shell_context.clear()
+        return f"{context}\n\n{prompt}".strip()
 
     async def _start_run(
         self,
@@ -1127,6 +1183,8 @@ class AraTuiApp(App[None]):
         prompt: UserMessageContent | None = None,
         attachments: list[ClipboardAttachment] | None = None,
         resume: list[InterruptDecision] | None = None,
+        forwarded_props: dict[str, Any] | None = None,
+        display_label: str | None = None,
         submitted: float | None = None,
         queued: bool = False,
     ) -> None:
@@ -1156,7 +1214,9 @@ class AraTuiApp(App[None]):
                 if att.kind != "text"
             ]
         elif isinstance(prompt, str):
-            display_text = prompt
+            display_text = display_label if display_label is not None else prompt
+        elif display_label is not None:
+            display_text = display_label
         elif isinstance(prompt, list):
             display_text = extract_text_from_content(prompt)
             for part in prompt:
@@ -1225,7 +1285,13 @@ class AraTuiApp(App[None]):
                     )
                     tui_outcome = "ok"
                     try:
-                        async for event in self.transport.stream_run(wire_prompt, resume=resume):
+                        if forwarded_props:
+                            stream_iter = self.transport.stream_run(
+                                wire_prompt, resume=resume, forwarded_props=forwarded_props
+                            )
+                        else:
+                            stream_iter = self.transport.stream_run(wire_prompt, resume=resume)
+                        async for event in stream_iter:
                             if turn_perf is not None:
                                 turn_perf.record_event(event)
                             ev_type = getattr(event, "type", None)
@@ -1426,7 +1492,7 @@ class AraTuiApp(App[None]):
             )
             self.query_one(Composer).set_queue_count(len(self._queued_prompts))
             await self._start_run(
-                prompt=next_prompt,
+                prompt=self._add_shell_context(next_prompt),
                 attachments=next_attachments,
                 submitted=submitted,
                 queued=True,
@@ -1481,6 +1547,11 @@ class AraTuiApp(App[None]):
                             item,
                             custom_renderers=self.customizations.a2ui_components,
                         )
+
+                case RemoveItemAction(item_id=item_id):
+                    widget = self._widgets_by_id.pop(item_id, None)
+                    if widget is not None:
+                        await widget.remove()
 
                 case RunStateChangedAction(running=running):
                     self._set_running_chrome(running)
@@ -1580,6 +1651,11 @@ class AraTuiApp(App[None]):
                     await task
                 except asyncio.CancelledError:
                     pass
+                if isinstance(self.transport, HttpAGUITransport):
+                    await self._apply_actions(self.state.add_notice(
+                        "The server did not confirm cancellation.", level="warning",
+                    ))
+        await self._apply_actions(self.state.settle_tools("Cancelled by the user"))
         self.state.is_running = False
         self._set_running_chrome(False)
 
@@ -1604,6 +1680,8 @@ class AraTuiApp(App[None]):
                     cancelled=message.cancelled,
                 )
             except Exception as exc:
+                if isinstance(self._active_interrupt_card, AskUserCard):
+                    self._active_interrupt_card.allow_retry()
                 await self._apply_actions(
                     self.state.add_notice(
                         f"Failed to send answer ({type(exc).__name__}); retry or press Esc to cancel.",
@@ -1622,6 +1700,8 @@ class AraTuiApp(App[None]):
                     )
                     self.query_one(Composer).editor.focus()
                     return
+                if isinstance(self._active_interrupt_card, AskUserCard):
+                    self._active_interrupt_card.allow_retry()
                 await self._apply_actions(
                     self.state.add_notice(
                         f"Server rejected answer (HTTP {status}: {detail or 'error'}); retry or press Esc to cancel.",
@@ -1656,7 +1736,15 @@ class AraTuiApp(App[None]):
             try:
                 await self._dismiss_welcome()
                 async for ev in stream_factory():
-                    await self._apply_actions(self.state.apply(ev))
+                    actions = self.state.apply(ev)
+                    await self._apply_actions(actions)
+                    if label in ("Command /plugins", "Command /mcp"):
+                        for action in actions:
+                            item = getattr(action, "item", None)
+                            if isinstance(item, A2UISurfaceItem):
+                                widget = self._widgets_by_id.get(item.id)
+                                if widget is not None:
+                                    self.query_one("#transcript", VerticalScroll).scroll_to_widget(widget, animate=False)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -1673,6 +1761,31 @@ class AraTuiApp(App[None]):
 
         self.call_later(_start)
 
+    async def _submit_a2ui_action(self, action_envelope: dict[str, Any], *, summary: str) -> None:
+        """Submit a model-authored A2UI v1.0 action directly to the agent, NEVER through slash/`!` command parsing."""
+        import inspect
+
+        if self._is_busy:
+            await self._apply_actions(self.state.add_notice(
+                "Wait for the current turn before triggering this action.", level="warning",
+            ))
+            return
+        self.query_one(Composer).editor.focus()
+        await self._dismiss_welcome()
+        stream_sig = inspect.signature(self.transport.stream_run)
+        if "forwarded_props" in stream_sig.parameters:
+            await self._start_run(
+                prompt=None,
+                forwarded_props={"a2uiAction": action_envelope},
+                display_label=summary,
+            )
+            return
+
+        # Fallback for custom/test transports that do not accept `forwarded_props`:
+        # still bypasses `_submit_user_input`, `execute_slash_command`, and `_run_inline_shell`!
+        wire_text = f"{summary}\n\n```json\n{json.dumps(action_envelope, ensure_ascii=False)}\n```"
+        await self._start_run(prompt=wire_text, display_label=summary)
+
     @on(A2UIActionTriggered)
     async def _handle_a2ui_action(self, message: A2UIActionTriggered) -> None:
         # Plugin-owned namespaced surfaces (`<plugin>:<local>`) dispatch directly (0 LLM tokens).
@@ -1681,24 +1794,29 @@ class AraTuiApp(App[None]):
             self._spawn_extension_stream(
                 lambda: dispatch_fn(
                     message.surface_id,
-                    message.action_id,
-                    label=message.label,
-                    payload=message.payload,
+                    message.name,
+                    source_component_id=message.source_component_id,
+                    timestamp=message.timestamp,
+                    context=message.context,
+                    user_message=message.user_message,
                 ),
-                label=f"Action {message.action_id}",
+                label=f"Action {message.name}",
             )
             return
 
-        payload_suffix = (
-            f" payload={json.dumps(message.payload, ensure_ascii=False)}"
-            if message.payload
-            else ""
-        )
-        follow_up = (
-            f"[A2UI surface={message.surface_id} action={message.action_id}] "
-            f"{message.label}{payload_suffix}"
-        )
-        await self._submit_user_input(follow_up)
+        action_envelope: dict[str, Any] = {
+            "version": "1.0",
+            "action": {
+                "name": message.name,
+                "surfaceId": message.surface_id,
+                "sourceComponentId": message.source_component_id,
+                "timestamp": message.timestamp,
+                "context": message.context,
+                **({"userMessage": message.user_message} if message.user_message else {}),
+            },
+        }
+        summary = message.user_message or f"A2UI action `{message.name}` on `{message.surface_id}`"
+        await self._submit_a2ui_action(action_envelope, summary=summary)
 
     # --- Actions & Slash Commands ---
 
@@ -1715,7 +1833,7 @@ class AraTuiApp(App[None]):
                 widget.set_expanded(self._thinking_expanded)
 
     async def action_clear_view(self) -> None:
-        await self._apply_actions(self.state.clear(keep_pending=True))
+        await self._apply_actions(self.state.clear(keep_pending=True, keep_active_text=True))
 
     async def action_cancel_run(self) -> None:
         if self._close_context_menu():
@@ -1743,6 +1861,12 @@ class AraTuiApp(App[None]):
             await self._apply_actions(self.state.add_notice("approval cancelled", level="warning"))
             self.query_one(Composer).editor.focus()
             await self._start_run(prompt=None, resume=decisions)
+            return
+
+        if self._inline_shell_task is not None:
+            await self._cancel_inline_shell()
+            await self._apply_actions(self.state.add_notice("Shell command cancelled", level="warning"))
+            await self._drain_queue_if_ready()
             return
 
         if self._is_busy:
@@ -1776,6 +1900,12 @@ class AraTuiApp(App[None]):
         self.notify("Press Ctrl+C again to quit", timeout=1.5)
 
     async def execute_slash_command(self, raw: str) -> None:
+        try:
+            await self._execute_slash_command(raw)
+        except (HTTPError, OSError) as exc:
+            await self._apply_actions(self.state.add_notice(str(exc), level="error"))
+
+    async def _execute_slash_command(self, raw: str) -> None:
         parts = raw.strip().split(maxsplit=1)
         cmd = parts[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else ""
@@ -1800,10 +1930,12 @@ class AraTuiApp(App[None]):
             return
 
         if cmd == "/clear":
+            await self._cancel_inline_shell()
             self._queued_prompts.clear()
             self.query_one(Composer).set_queue_count(0)
             await self._cancel_active_run()
             self.transport.reset()
+            self._reset_usage()
             await self._apply_actions(self.state.clear(keep_pending=False))
             await self._apply_actions(self.state.add_notice("Conversation cleared"))
             return
@@ -1873,7 +2005,7 @@ class AraTuiApp(App[None]):
                 parts_msg.append(f"tui css: {len(custom_res.styles)}")
             if custom_res.keybindings:
                 parts_msg.append(f"tui keys: {custom_res.keybindings}")
-            for err in custom_res.errors:
+            for err in self.customizations.errors:
                 await self._apply_actions(
                     self.state.add_notice(
                         f"TUI customization error ({err.source}): {err.error}", level="error"
@@ -2007,6 +2139,7 @@ class AraTuiApp(App[None]):
                     self.state.add_notice(f"Compaction failed: {exc}", level="error")
                 )
                 return
+            self._reset_usage()
             actions = self.state.apply(snapshot)
             await self._apply_actions(actions)
             msg = (
@@ -2041,7 +2174,11 @@ class AraTuiApp(App[None]):
             )
             if not target.is_absolute():
                 target = (self.workspace_dir / target).resolve()
-            target.write_text(content, encoding="utf-8")
+            try:
+                target.write_text(content, encoding="utf-8")
+            except OSError as exc:
+                await self._apply_actions(self.state.add_notice(f"Export failed: {exc}", level="error"))
+                return
             await self._apply_actions(
                 self.state.add_notice(f"Exported transcript ({fmt.upper()}) to {target}")
             )
@@ -2155,6 +2292,8 @@ class AraTuiApp(App[None]):
         footer.reasoning_effort = getattr(self.transport, "reasoning_effort", footer.reasoning_effort)
         footer.context_window = self.transport.context_window
         pretty = format_model_display_name(new_label)
+        if self._welcome is not None:
+            self._welcome.update_metadata(None, new_label, pretty)
         await self._apply_actions(self.state.add_notice(f"Switched model to {pretty}"))
 
     async def _set_reasoning_effort(self, raw: str | None) -> None:
@@ -2362,8 +2501,13 @@ class AraTuiApp(App[None]):
         summary, snapshot = resumed
         await self._apply_resumed_snapshot(summary, snapshot)
 
+    def _reset_usage(self) -> None:
+        self.state.usage = type(self.state.usage)()
+        self.query_one(StatusFooter).usage = self.state.usage.model_copy()
+
     async def _apply_resumed_snapshot(self, summary: Any, snapshot: Any) -> None:
         await self._dismiss_welcome()
+        self._reset_usage()
         actions = self.state.apply(snapshot)
         await self._apply_actions(actions)
         await self._restart_remote_background_events()
@@ -2443,7 +2587,10 @@ class AraTuiApp(App[None]):
     @on(PickerToggleScope)
     async def _on_picker_toggle_scope(self, message: PickerToggleScope) -> None:
         if message.kind == "resume":
-            await self._open_resume_picker(all_workspaces=not self._resume_all_workspaces)
+            try:
+                await self._open_resume_picker(all_workspaces=not self._resume_all_workspaces)
+            except (HTTPError, OSError) as exc:
+                await self._apply_actions(self.state.add_notice(str(exc), level="error"))
 
 
 def _iter_workspace_files(root: Path, *, limit: int = 600) -> list[str]:

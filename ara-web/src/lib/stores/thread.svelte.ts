@@ -230,9 +230,12 @@ export class ThreadStore implements ReducerState {
     }
   }
 
+  hydrating = $state(false);
+
   async hydrate(snapshot: Promise<ThreadSnapshotResponse>): Promise<void> {
     const events: AGUIEvent[] = [];
     this.hydrationEvents = events;
+    this.hydrating = true;
     try {
       const snap = await snapshot;
       if (this.hydrationEvents !== events) return;
@@ -241,6 +244,7 @@ export class ThreadStore implements ReducerState {
       for (const event of events) this.applyEvent(event, { isActive: true });
     } finally {
       if (this.hydrationEvents === events) this.hydrationEvents = null;
+      if (this.hydrationEvents === null) this.hydrating = false;
     }
   }
 

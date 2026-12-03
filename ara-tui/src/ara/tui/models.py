@@ -23,6 +23,7 @@ from ara.core import (
 
 __all__ = [
     "A2UISurfaceItem",
+    "RemoveItemAction",
     "AppendItemAction",
     "AskUserOption",
     "AskUserPrompt",
@@ -165,14 +166,13 @@ class McpAppItem(BaseModel):
 
 
 class A2UISurfaceItem(BaseModel):
-    """Declarative A2UI surface carried over AG-UI `ACTIVITY_SNAPSHOT`/`ACTIVITY_DELTA`."""
+    """Canonical A2UI v1.0 surface carried over AG-UI `ACTIVITY_SNAPSHOT` (`a2ui-surface`)."""
 
     kind: Literal["a2ui"] = "a2ui"
     id: str
-    title: str | None = None
-    components: list[dict[str, Any]] = Field(default_factory=list)
-    data: dict[str, Any] = Field(default_factory=dict)
-    raw: dict[str, Any] = Field(default_factory=dict)
+    catalog_id: str = "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"
+    operations: list[dict[str, Any]] = Field(default_factory=list)
+    revision: int = 0
 
 
 class NoticeItem(BaseModel):
@@ -225,6 +225,11 @@ class UpdateItemAction:
 
 
 @dataclass(frozen=True, slots=True)
+class RemoveItemAction:
+    item_id: str
+
+
+@dataclass(frozen=True, slots=True)
 class RunStateChangedAction:
     running: bool
     run_id: str | None = None
@@ -263,6 +268,7 @@ class ClearTranscriptAction:
 UIAction = (
     AppendItemAction
     | UpdateItemAction
+    | RemoveItemAction
     | RunStateChangedAction
     | UsageUpdatedAction
     | StatusChipsUpdatedAction

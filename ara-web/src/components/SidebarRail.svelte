@@ -67,6 +67,7 @@
   }: Props = $props();
 
   let searchQuery = $state('');
+  let actionMenuKey = $state<string | null>(null);
   let confirmingDeleteKey = $state<string | null>(null);
   let editingKey = $state<string | null>(null);
   let editingDraft = $state('');
@@ -302,9 +303,6 @@
                   data-active={active}
                   data-archived={Boolean(s.archived)}
                   data-confirming={confirming}
-                  onmouseleave={() => {
-                    if (confirmingDeleteKey === rowKey) confirmingDeleteKey = null;
-                  }}
                 >
                   {#if editing}
                     <form
@@ -333,6 +331,7 @@
                       aria-current={active ? 'page' : undefined}
                       onclick={() => {
                         confirmingDeleteKey = null;
+                        actionMenuKey = null;
                         onSelectThread(proj.id, s.session_id);
                       }}
                       ondblclick={() => startRename(proj.id, s)}
@@ -381,44 +380,53 @@
                       </div>
                     {:else}
                       <span class="session-time">{formatRelativeTime(s.updated_at)}</span>
-                      <div class="row-hover-actions">
-                        <button
-                          type="button"
-                          class="icon-btn xs"
-                          title="Rename"
-                          aria-label="Rename thread"
-                          onclick={() => startRename(proj.id, s)}
-                        >
-                          <Icon name="pencil" size={12} />
-                        </button>
-                        <button
-                          type="button"
-                          class="icon-btn xs"
-                          title={s.pinned ? 'Unpin' : 'Pin'}
-                          aria-label={s.pinned ? 'Unpin thread' : 'Pin thread'}
-                          onclick={() => onTogglePin(proj.id, s.session_id)}
-                        >
-                          <Icon name="pin" size={12} />
-                        </button>
-                        <button
-                          type="button"
-                          class="icon-btn xs"
-                          title={s.archived ? 'Restore' : 'Archive'}
-                          aria-label={s.archived ? 'Restore thread' : 'Archive thread'}
-                          onclick={() => onToggleArchive(proj.id, s.session_id)}
-                        >
-                          <Icon name="archive" size={12} />
-                        </button>
-                        <button
-                          type="button"
-                          class="icon-btn xs"
-                          title="Delete"
-                          aria-label="Delete thread"
-                          onclick={() => requestDelete(proj.id, s.session_id)}
-                        >
-                          <Icon name="trash-2" size={12} />
-                        </button>
-                      </div>
+                      <button
+                        type="button"
+                        class="icon-btn thread-actions-toggle"
+                        aria-label="Thread actions for {s.title || 'New thread'}"
+                        aria-expanded={actionMenuKey === rowKey}
+                        onclick={() => actionMenuKey = actionMenuKey === rowKey ? null : rowKey}
+                      >···</button>
+                      {#if actionMenuKey === rowKey}
+                        <div class="row-actions" role="group" aria-label="Thread actions">
+                          <button
+                            type="button"
+                            class="icon-btn xs"
+                            title="Rename"
+                            aria-label="Rename thread"
+                            onclick={() => startRename(proj.id, s)}
+                          >
+                            <Icon name="pencil" size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            class="icon-btn xs"
+                            title={s.pinned ? 'Unpin' : 'Pin'}
+                            aria-label={s.pinned ? 'Unpin thread' : 'Pin thread'}
+                            onclick={() => onTogglePin(proj.id, s.session_id)}
+                          >
+                            <Icon name="pin" size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            class="icon-btn xs"
+                            title={s.archived ? 'Restore' : 'Archive'}
+                            aria-label={s.archived ? 'Restore thread' : 'Archive thread'}
+                            onclick={() => onToggleArchive(proj.id, s.session_id)}
+                          >
+                            <Icon name="archive" size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            class="icon-btn xs"
+                            title="Delete"
+                            aria-label="Delete thread"
+                            onclick={() => requestDelete(proj.id, s.session_id)}
+                          >
+                            <Icon name="trash-2" size={12} />
+                          </button>
+                        </div>
+                      {/if}
                     {/if}
                   {/if}
                 </li>
@@ -720,13 +728,10 @@
     flex-shrink: 0;
   }
 
-  .proj-remove {
-    opacity: 0;
-  }
-
-  .project-row:hover .proj-remove,
-  .proj-remove:focus-visible {
-    opacity: 1;
+  @media (hover: hover) and (pointer: fine) {
+    .proj-remove { opacity: 0; }
+    .project-row:hover .proj-remove,
+    .proj-remove:focus-visible { opacity: 1; }
   }
 
   .thread-ul {
@@ -741,7 +746,7 @@
   .session-row {
     position: relative;
     display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr) auto auto;
     align-items: center;
     gap: var(--sp-1);
     min-block-size: var(--h-row);
@@ -824,20 +829,15 @@
     padding-inline-end: 2px;
   }
 
-  .row-hover-actions {
-    display: none;
-    align-items: center;
-    gap: 1px;
+  .row-actions {
+    grid-column: 1 / -1;
+    display: flex;
+    justify-content: flex-end;
+    gap: var(--sp-1);
   }
 
-  .session-row:hover .session-time,
-  .session-row:focus-within .session-time {
-    display: none;
-  }
-
-  .session-row:hover .row-hover-actions,
-  .session-row:focus-within .row-hover-actions {
-    display: inline-flex;
+  .thread-actions-toggle {
+    font-weight: 700;
   }
 
   .icon-btn.xs {

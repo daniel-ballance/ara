@@ -145,8 +145,11 @@ async def stream_headless_runtime(
                     if preview:
                         err.write(f"  ✓ {preview}\n")
                         err.flush()
-                case ActivitySnapshotEvent(activity_type="a2ui", content=content):
-                    title = content.get("title") if isinstance(content, dict) else None
+                case ActivitySnapshotEvent(activity_type="a2ui-surface", content=content):
+                    from ara.core.a2ui import A2UI_OPERATIONS_KEY, extract_surface_summary
+
+                    ops = content.get(A2UI_OPERATIONS_KEY) if isinstance(content, dict) else None
+                    title = extract_surface_summary(ops) if isinstance(ops, list) else None
                     if title:
                         err.write(f"◈ {title}\n")
                         err.flush()

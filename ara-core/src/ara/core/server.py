@@ -66,10 +66,10 @@ class CommandRequest(BaseModel):
 
 
 class A2UIActionRequest(BaseModel):
-    surface_id: str = Field(alias="surfaceId")
-    action_id: str = Field(alias="actionId")
-    label: str = ""
-    payload: dict[str, Any] = Field(default_factory=dict)
+    """Canonical A2UI v1.0 renderer-to-agent `action` envelope for direct plugin dispatch."""
+
+    version: Literal["1.0"] = "1.0"
+    action: dict[str, Any]
     thread_id: str | None = Field(default=None, alias="threadId")
 
     model_config = {"populate_by_name": True}
@@ -124,6 +124,7 @@ class StartThreadRunRequest(BaseModel):
     )
     queue_mode: Literal["steer", "followUp"] | None = Field(default=None, alias="queueMode")
     resume: list[ResumeEntry] | None = None
+    a2ui_action: dict[str, Any] | None = Field(default=None, alias="a2uiAction")
 
     model_config = {"populate_by_name": True}
 
@@ -782,41 +783,47 @@ def create_agui_app(
         if media_type != "application/json":
             return JSONResponse({"detail": "Content-Type must be application/json"}, status_code=415)
         raw = await request.body()
+        from a2ui.core.schema.v1_0 import A2uiRendererAction
+
         try:
             action_req = A2UIActionRequest.model_validate_json(raw)
+            renderer_action = A2uiRendererAction.model_validate(action_req.action)
         except ValidationError as exc:
             return JSONResponse({"detail": exc.errors()}, status_code=422)
 
-        if ":" not in action_req.surface_id:
+        surface_id = renderer_action.surface_id
+        action_name = renderer_action.name
+
+        if ":" not in surface_id:
             return JSONResponse(
                 {"detail": "Only plugin-owned '<plugin>:<local>' surfaces support direct actions."},
                 status_code=400,
             )
 
         await runtime.start()
-        plugin_name, _local = action_req.surface_id.split(":", 1)
-        gen = runtime.plugins.current
-        issued = runtime._issued_surfaces.get(action_req.surface_id)
-        if issued is None or issued != (plugin_name, gen.generation_id):
-            return JSONResponse(
-                {"detail": f"Surface {action_req.surface_id!r} is stale or unknown."},
-                status_code=409,
+        try:
+            runtime.verify_action(
+                surface_id,
+                action_name,
+                source_component_id=renderer_action.source_component_id,
+                thread_id=action_req.thread_id,
             )
-        if gen.resolve_action(plugin_name, action_req.action_id) is None:
-            return JSONResponse(
-                {"detail": f"Action {action_req.action_id!r} not found on {plugin_name!r}."},
-                status_code=409,
-            )
+        except ValueError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
+        except LookupError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=409)
 
         accept = request.headers.get("accept", "text/event-stream")
         encoder = EventEncoder(accept=accept)
 
         async def _sse() -> AsyncIterator[str]:
             stream = runtime.dispatch_action(
-                action_req.surface_id,
-                action_req.action_id,
-                label=action_req.label,
-                payload=action_req.payload,
+                surface_id,
+                action_name,
+                source_component_id=renderer_action.source_component_id,
+                timestamp=renderer_action.timestamp,
+                context=dict(renderer_action.context or {}),
+                user_message=renderer_action.user_message,
                 thread_id=action_req.thread_id,
             )
             try:
@@ -956,9 +963,9 @@ def create_agui_app(
             req = StartThreadRunRequest.model_validate_json(raw)
         except ValidationError as exc:
             return JSONResponse({"detail": exc.errors(include_context=False)}, status_code=422)
-        if req.prompt is None and not req.content and not req.resume:
+        if req.prompt is None and not req.content and not req.resume and not req.a2ui_action:
             return JSONResponse(
-                {"detail": "Either `prompt`, `content`, or `resume` is required."}, status_code=400
+                {"detail": "Either `prompt`, `content`, `resume`, or `a2uiAction` is required."}, status_code=400
             )
         try:
             info = runtime.start_thread_run(
@@ -968,6 +975,7 @@ def create_agui_app(
                 run_id=req.run_id,
                 message_id=req.message_id,
                 resume=req.resume,
+                a2ui_action=req.a2ui_action,
                 model=req.model,
                 reasoning_effort=req.reasoning_effort,
                 permission_mode=req.permission_mode,
@@ -981,6 +989,9 @@ def create_agui_app(
 
     async def cancel_thread_run_endpoint(request: Request) -> JSONResponse:
         thread_id = request.path_params["thread_id"]
+        run_id = request.query_params.get("runId")
+        if run_id is not None and not runtime.is_active_run(thread_id, run_id):
+            return JSONResponse({"cancelled": False, "threadId": thread_id})
         runtime.cancel(thread_id=thread_id)
         return JSONResponse({"cancelled": True, "threadId": thread_id})
 

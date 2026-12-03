@@ -29,6 +29,12 @@
   let addProjectDialogOpen = $state(false);
   let paletteOpen = $state(false);
   let mobileDrawerEl: HTMLDialogElement | undefined = $state();
+  let bootstrapping = $state(true);
+  let hydrateTimedOut = $state(false);
+  const rawHydrating = $derived(
+    bootstrapping || (store.activeThread.hydrating && !store.activeThread.hydrated),
+  );
+  const hideWhileHydrating = $derived(rawHydrating && !hydrateTimedOut);
   let timelineEl: HTMLElement | undefined = $state();
   let composerRef: ComposerHost | undefined = $state();
 
@@ -86,6 +92,18 @@
           : ('idle' as const),
   );
 
+  // Bound hydration hiding so a stalled server/worker never leaves the viewport blank indefinitely
+  $effect(() => {
+    if (!rawHydrating) {
+      hydrateTimedOut = false;
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      hydrateTimedOut = true;
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  });
+
   // Reset per-thread work overrides whenever thread changes
   $effect(() => {
     void store.threadId;
@@ -133,7 +151,7 @@
 
   onMount(() => {
     store.applyThemeAttribute();
-    void store.connect();
+    void store.connect().finally(() => { bootstrapping = false; });
 
     // Coalesced visualViewport handling for iOS virtual keyboard when an input is focused
     const desktop = window.matchMedia('(min-width: 60rem)');
@@ -274,7 +292,7 @@
   let lastEscAt = 0;
 
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (event.isComposing || event.keyCode === 229) return;
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
     const mod = event.metaKey || event.ctrlKey;
     const key = event.key.toLowerCase();
 
@@ -322,9 +340,10 @@
       return;
     }
 
-    // Ignore unmodified keys when a modal dialog is open or user is typing in a field.
+    // Ignore unmodified keys (Escape cancel, `/` focus) while any modal is open, including
+    // AddProjectDialog and A2UI `Modal`; Ctrl+K / Ctrl+B above must still close their dialogs.
     const anyModalOpen =
-      paletteOpen || modelDialogOpen || settingsDialogOpen || Boolean(mobileDrawerEl?.open);
+      paletteOpen || modelDialogOpen || settingsDialogOpen || Boolean(document.querySelector('dialog[open]'));
     if (anyModalOpen) return;
 
     const activeEl = document.activeElement;
@@ -416,7 +435,7 @@
   }
 
   function handleWindowPaste(event: ClipboardEvent) {
-    if (!store.connected) return;
+    if (!store.connected || document.querySelector("dialog[open]")) return;
     const anyModalOpen =
       paletteOpen ||
       modelDialogOpen ||
@@ -602,21 +621,24 @@
       }}
     />
 
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex (keyboard access to the scroll container) -->
     <main
       bind:this={timelineEl}
       id="main-content"
+      tabindex="0"
       class="timeline-viewport messages-timeline-scroll"
+      class:hydrating={hideWhileHydrating}
       onscroll={handleTimelineScroll}
     >
       <div class="transcript-inner">
-        {#if !store.connected && store.connectionError}
+        {#if store.authRequired || (!store.connected && store.connectionError)}
           <section class="status-banner" role="alert">
             <div class="status-banner-icon">
               <Icon name={store.authRequired ? 'key-round' : 'triangle-alert'} size={16} />
             </div>
             <div class="status-banner-copy">
               <h2>{store.authRequired ? 'Authentication required' : 'Server disconnected'}</h2>
-              <p>{store.connectionError}</p>
+              <p>{store.authRequired ? (store.authToken ? "The server rejected this token." : "Enter your server token to connect.") : store.connectionError}</p>
             </div>
             <div class="status-banner-actions">
               {#if store.authRequired}
@@ -688,15 +710,12 @@
           {:else if row.rowKind === 'surface'}
             {#if row.item.kind === 'a2ui'}
               <A2UISurface
-                surfaceId={row.item.id}
-                title={row.item.title}
-                components={row.item.components}
-                raw={row.item.raw}
+                surface={row.item.surface}
                 disabled={store.isRunning}
                 getCustomRenderer={(kind) => store.customizations.getRenderer(kind)}
                 customVersion={store.customizations.componentVersion}
-                onAction={(sid, aid, label, payload) =>
-                  void store.triggerA2UIAction(sid, aid, label, payload)}
+                onAction={(msg) => void store.triggerA2UIAction(msg)}
+                onDataChange={(sid, nextModel) => store.updateA2UIDataModel(sid, nextModel)}
                 onCopied={(msg) => store.announce(msg)}
               />
             {:else}
@@ -751,24 +770,23 @@
       </div>
     </main>
 
-    {#if !isFollowingBottom && timelineRows.length > 0}
-      <button
-        type="button"
-        class="jump-latest-btn"
-        onclick={jumpToLatest}
-        aria-label="Jump to latest message"
-      >
-        <Icon name="arrow-down" size={14} />
-        <span>Jump to latest</span>
-      </button>
-    {/if}
-
-    <footer class="composer-dock">
+    <footer class="composer-dock" class:hydrating={hideWhileHydrating}>
+      {#if !isFollowingBottom && timelineRows.length > 0}
+        <button
+          type="button"
+          class="jump-latest-btn"
+          onclick={jumpToLatest}
+          aria-label="Jump to latest message"
+        >
+          <Icon name="arrow-down" size={14} />
+          <span>Jump to latest</span>
+        </button>
+      {/if}
       <ComposerHost
         bind:this={composerRef}
         draft={store.composerDraft}
         isRunning={store.isRunning}
-        connected={store.connected}
+        connected={store.connected && !store.authRequired}
         modelLabel={store.modelLabel}
         modelDisplayName={store.modelDisplayName}
         reasoningEffort={store.reasoningEffort}
@@ -1221,10 +1239,14 @@
     color: var(--text-faint);
   }
 
+  .hydrating { visibility: hidden; }
+
+  .composer-dock { position: relative; }
+
   .jump-latest-btn {
     position: absolute;
     inset-inline-start: 50%;
-    inset-block-end: calc(7.5rem + env(safe-area-inset-bottom, 0px));
+    inset-block-end: calc(100% + var(--sp-2));
     translate: -50% 0;
     z-index: 8;
     display: inline-flex;

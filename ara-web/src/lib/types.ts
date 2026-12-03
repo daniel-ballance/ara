@@ -242,11 +242,12 @@ export interface AskUserPrompt {
   questions: AskUserQuestion[];
 }
 
-export interface A2UIComponent {
-  type?: string;
-  component?: string;
-  [key: string]: unknown;
-}
+import type {
+  A2UIComponentDef,
+  A2UISurfaceState,
+} from './a2ui';
+
+export type A2UIComponent = A2UIComponentDef;
 
 export type NoticeCategory = 'system' | 'subagent' | 'compaction';
 
@@ -276,10 +277,7 @@ export type TranscriptItem =
   | {
       kind: 'a2ui';
       id: string;
-      title: string | null;
-      components: A2UIComponent[];
-      data: Record<string, unknown>;
-      raw: Record<string, unknown>;
+      surface: A2UISurfaceState;
       patchedAtMs?: number | null;
     }
   | {

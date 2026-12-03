@@ -539,6 +539,11 @@
     background: var(--wash-press);
   }
 
+  .btn-primary:disabled {
+    background: var(--surface-raised);
+    border-color: var(--border);
+  }
+
   .btn:disabled {
     color: var(--text-faint);
     cursor: default;

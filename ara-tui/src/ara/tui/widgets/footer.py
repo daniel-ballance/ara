@@ -14,6 +14,7 @@ from textual.widgets import Static
 from ara.core import StatusChip, format_reasoning_effort
 from ara.providers import format_model_display_name
 from ara.tui.models import UsageTotals
+from ara.tui.terminal import sanitize_terminal
 
 _TONE_COLOR: dict[str, str] = {
     "muted": "$text-muted",
@@ -68,6 +69,9 @@ class StatusFooter(Horizontal):
     def on_mount(self) -> None:
         self.call_after_refresh(self._sync)
 
+    def on_resize(self) -> None:
+        self._sync()
+
     def watch_model_label(self, _value: str) -> None:
         self._sync()
 
@@ -92,11 +96,15 @@ class StatusFooter(Horizontal):
             left_parts.append(f"[$text]{escape(_middle_truncate(self.branch, 28))}[/]")
         left_parts.append(f"[dim]{escape(self.project_label)}[/dim]")
 
-        right_parts: list[str] = [
-            f"[{_TONE_COLOR.get(chip.tone, '$text-muted')}]{escape(chip.label)}[/]"
+        narrow = 0 < self.size.width < 60
+        left_parts = [] if narrow else left_parts
+        right_parts: list[str] = [] if narrow else [
+            f"[{_TONE_COLOR.get(chip.tone, '$text-muted')}]{escape(sanitize_terminal(chip.label))}[/]"
             for chip in self.status_chips
         ]
-        right_parts.append(f"[dim]{escape(_short_model_name(self.model_label))}[/dim]")
+        model = _short_model_name(self.model_label)
+        if not narrow:
+            right_parts.append(f"[dim]{escape(model)}[/dim]")
         if self.reasoning_effort is not None:
             right_parts.append(
                 f"[$accent]{escape(format_reasoning_effort(self.reasoning_effort))}[/]"
@@ -106,10 +114,12 @@ class StatusFooter(Horizontal):
             right_parts.append(f"[{color}]{escape(self.permission_mode)}[/]")
         if self.context_window and self.usage.last_input_tokens > 0:
             pct = min(100, round(self.usage.last_input_tokens * 100 / self.context_window))
-            right_parts.append(_context_meter(pct))
+            right_parts.append(f"{pct}%" if narrow else _context_meter(pct))
         elif self.usage.total_tokens > 0:
             right_parts.append(f"[dim]{_fmt_tokens(self.usage.total_tokens)} tok[/dim]")
 
+        if narrow and not right_parts:
+            right_parts.append(escape(model))
         return "  ".join(left_parts), "  [dim]·[/dim]  ".join(right_parts)
 
     def _sync(self) -> None:

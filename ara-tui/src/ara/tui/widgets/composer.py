@@ -24,7 +24,7 @@ _PASTE_FOLD_LINES = 10
 _PASTE_FOLD_CHARS = 1000
 _PASTE_MARKER_RE = re.compile(r"\[Pasted #\d+ \+\d+ lines\]")
 
-ComposerMode = Literal["idle", "running", "approval"]
+ComposerMode = Literal["idle", "running", "approval", "question"]
 ContextMenuAction = Literal["paste", "copy", "cut", "clear_attachments"]
 
 
@@ -139,8 +139,11 @@ class ActivityBar(Horizontal):
         self._frame = (self._frame + 1) % len(_SPINNER_FRAMES)
         elapsed = int(time.monotonic() - self._started_at)
         dur = f" {elapsed}s" if elapsed >= 1 else ""
+        if 0 < self.size.width < 64:
+            self._left.update(f"[$accent]{_SPINNER_FRAMES[self._frame]}[/] [dim]working{dur}[/dim]")
+            return
         self._left.update(
-            f"[$accent]{_SPINNER_FRAMES[self._frame]}[/] [dim]working{dur} · enter steers · alt+enter queues · esc stops[/dim]"
+            f"[$accent]{_SPINNER_FRAMES[self._frame]}[/] [dim]working{dur} · enter steers · ctrl+q queues · esc stops[/dim]"
         )
 
     def _sync_visibility(self) -> None:
@@ -167,6 +170,7 @@ class PromptTextArea(TextArea):
         self._paste_seq: int = 0
         self._last_folded: tuple[str, str, tuple[int, int], tuple[int, int]] | None = None
         self.suggestions_open: bool = False
+        self.suggestion_text = ""
 
     def _composer_owner(self) -> Composer | None:
         for ancestor in self.ancestors:
@@ -263,7 +267,7 @@ class PromptTextArea(TextArea):
             return
 
     async def _on_key(self, event: events.Key) -> None:
-        if self.suggestions_open and event.key in ("up", "down", "tab", "enter", "escape"):
+        if self.suggestions_open and self.text == self.suggestion_text and event.key in ("up", "down", "tab", "enter", "escape"):
             event.prevent_default()
             event.stop()
             self.post_message(ComposerKeyNavigation(event.key))  # type: ignore[arg-type]
@@ -302,7 +306,7 @@ class PromptTextArea(TextArea):
                 owner.pop_last_attachment()
                 return
 
-        if event.key in ("enter", "alt+enter"):
+        if event.key in ("enter", "alt+enter", "ctrl+q"):
             event.prevent_default()
             event.stop()
             expanded = self.expand_text().strip()
@@ -314,7 +318,7 @@ class PromptTextArea(TextArea):
                 self.clear()
                 self.clear_pasted_blocks()
                 mode: Literal["steer", "followUp"] = (
-                    "followUp" if event.key == "alt+enter" else "steer"
+                    "followUp" if event.key in ("alt+enter", "ctrl+q") else "steer"
                 )
                 self.post_message(PromptSubmitted(expanded, mode=mode, attachments=staged))
             return
@@ -546,12 +550,14 @@ class Composer(Vertical):
 
     def set_mode(self, mode: ComposerMode, *, permission_mode: str = "auto") -> None:
         self.set_class(mode == "running", "-running")
-        self.set_class(mode == "approval" or permission_mode == "read-only", "-warning")
-        self._glyph.set_class(mode == "approval", "-dimmed")
-        if mode == "approval":
+        self.set_class(mode in ("approval", "question") or permission_mode == "read-only", "-warning")
+        self._glyph.set_class(mode in ("approval", "question"), "-dimmed")
+        if mode == "question":
+            self.editor.placeholder = "answer the question above — esc to cancel"
+        elif mode == "approval":
             self.editor.placeholder = "waiting for approval — y / n / r / esc"
         elif mode == "running":
-            self.editor.placeholder = "Enter steers mid-run · Alt+Enter queues follow-up · Alt+↑ recalls"
+            self.editor.placeholder = "Enter steers mid-run · Ctrl+Q queues follow-up · Alt+↑ recalls"
         else:
             self.editor.placeholder = (
                 "Ask anything (Ctrl+V / right-click pastes files · !cmd shell · Shift+Tab effort)"

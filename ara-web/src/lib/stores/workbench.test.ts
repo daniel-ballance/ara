@@ -326,3 +326,80 @@ it('deleting a newly created thread waits for in-flight POST and leaves no phant
   expect(workbench.projectSessions.default).toEqual([]);
   expect(workbench.activeThreadId).not.toBe(createdId);
 });
+
+it('dispatches model A2UI actions with slash-prefixed userMessage via a2uiAction and never runs local slash commands', async () => {
+  let sentBody: Record<string, unknown> = {};
+  start = () => {
+    sentBody = JSON.parse(String(fetchMock.mock.calls.at(-1)?.[1]?.body));
+    return Response.json(
+      { threadId: workbench.activeThreadId, runId: proposed, status: 'running', queued: false },
+      { status: 202 },
+    );
+  };
+
+  const initialThreadId = workbench.activeThreadId;
+  await workbench.triggerA2UIAction({
+    version: '1.0',
+    action: {
+      name: 'confirm',
+      surfaceId: 'agent-card',
+      sourceComponentId: 'btn-ok',
+      timestamp: '2026-12-03T12:00:00.000Z',
+      context: { dangerous: true },
+      userMessage: '/new',
+    },
+  });
+
+  // Must stay on the same thread (never invoked local `/new`) and never hit `/commands` or `/reload`.
+  expect(workbench.activeThreadId).toBe(initialThreadId);
+  expect(paths.some((p) => p.includes('/commands') || p.includes('/reload'))).toBe(false);
+  expect(paths.some((p) => p.endsWith('/runs'))).toBe(true);
+  expect(sentBody.prompt).toBeUndefined();
+  expect(sentBody.a2uiAction).toEqual(
+    expect.objectContaining({
+      version: '1.0',
+      action: expect.objectContaining({
+        name: 'confirm',
+        surfaceId: 'agent-card',
+        userMessage: '/new',
+      }),
+    }),
+  );
+});
+
+it('forwards a2uiAction in forwardedProps on 404 fallback to direct /ag-ui stream', async () => {
+  start = () => new Response(null, { status: 404 });
+  await workbench.triggerA2UIAction({
+    version: '1.0',
+    action: {
+      name: 'approve',
+      surfaceId: 'agent-card',
+      sourceComponentId: 'btn-1',
+      timestamp: '2026-12-03T12:00:00.000Z',
+      context: { step: 2 },
+      userMessage: '/reload',
+    },
+  });
+
+  const direct = fetchMock.mock.calls.find(([url]) => url === '/ag-ui');
+  expect(direct).toBeDefined();
+  const body = JSON.parse(String(direct?.[1]?.body));
+  expect(body.forwardedProps?.a2uiAction?.action?.name).toBe('approve');
+  expect(body.messages).toEqual([]);
+  expect(paths.some((p) => p.includes('/reload'))).toBe(false);
+});
+
+it('preserves the interrupted transcript when a project worker restarts', async () => {
+  start = () => Response.json({ status: 'running' }, { status: 202 });
+  await workbench.sendPrompt('keep this prompt');
+  const receiver = workbench as unknown as {
+    handleProjectEvent(project: string, event: Record<string, unknown>): void;
+  };
+  receiver.handleProjectEvent(workbench.activeProjectId, {
+    type: 'CUSTOM', name: 'ara.journal.gap', value: { restarted: true },
+  });
+  expect(workbench.isRunning).toBe(false);
+  expect(workbench.items).toContainEqual(expect.objectContaining({ kind: 'user', text: 'keep this prompt' }));
+  expect(workbench.items).toContainEqual(expect.objectContaining({ kind: 'notice', level: 'error' }));
+  expect(paths.some((path) => path.endsWith('/snapshot'))).toBe(false);
+});

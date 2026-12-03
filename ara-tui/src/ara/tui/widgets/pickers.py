@@ -14,6 +14,8 @@ from textual.message import Message
 from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
 
+from ara.tui.terminal import sanitize_terminal
+
 
 @dataclass(frozen=True, slots=True)
 class SuggestionItem:
@@ -238,9 +240,9 @@ class InlinePickerPanel(Vertical):
     def _set_header(self, title: str, subtitle: str) -> None:
         hdr = Text()
         hdr.append("◈ ", style="bold")
-        hdr.append(title, style="bold")
+        hdr.append(sanitize_terminal(title), style="bold")
         if subtitle:
-            hdr.append(f"  {subtitle}", style="dim")
+            hdr.append(f"  {sanitize_terminal(subtitle)}", style="dim")
         self._header.update(hdr)
 
     def _apply_filter(self, query: str) -> None:
@@ -265,9 +267,10 @@ class InlinePickerPanel(Vertical):
 
         for idx, opt in enumerate(filtered):
             row = Text()
-            row.append(opt.label, style="bold")
+            # Session titles/previews and server model names are untrusted.
+            row.append(sanitize_terminal(opt.label), style="bold")
             if opt.detail:
-                row.append(f"  {opt.detail}", style="dim")
+                row.append(f"  {sanitize_terminal(opt.detail)}", style="dim")
             self._list.add_option(Option(row, id=f"opt-{idx}"))
         self._list.highlighted = 0
 

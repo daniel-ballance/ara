@@ -153,11 +153,11 @@ def test_mcp_core_plugin_fire_and_wake_a2ui_commands_and_elicitation(tmp_path: P
             async for ev in runtime.stream_run("Start index-codebase job"):
                 turn_events.append(ev)
 
-            # Initial live A2UI progress surface emitted when fire-and-wake task starts
+            # Initial live A2UI v1.0 surface emitted when fire-and-wake task starts
             all_a2ui = [
                 ev
                 for ev in (*turn_events, *bg_events)
-                if isinstance(ev, ActivitySnapshotEvent) and ev.activity_type == "a2ui"
+                if isinstance(ev, ActivitySnapshotEvent) and ev.activity_type == "a2ui-surface"
             ]
             assert any(ev.message_id == "mcp:task-workbench-core-job-1" for ev in all_a2ui)
 
@@ -171,8 +171,9 @@ def test_mcp_core_plugin_fire_and_wake_a2ui_commands_and_elicitation(tmp_path: P
                 ev
                 for ev in bg_events
                 if isinstance(ev, ActivitySnapshotEvent)
+                and ev.activity_type == "a2ui-surface"
                 and ev.message_id == "mcp:task-workbench-core-job-1"
-                and "completed" in str(ev.content.get("title", ""))
+                and "completed" in str(ev.content)
             ]
             assert completed_cards, "Expected updated A2UI card on push completion"
 

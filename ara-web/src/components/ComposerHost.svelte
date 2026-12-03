@@ -1120,6 +1120,8 @@
 
 <style>
   .slash-popover {
+    max-block-size: min(18rem, 27dvh, calc(var(--shell-height, 100dvh) * 0.27));
+    overflow: auto;
     border: 1px solid var(--border);
     border-radius: var(--r-lg);
     background: var(--surface-overlay);
@@ -1131,6 +1133,8 @@
   }
 
   .slash-row {
+    flex-shrink: 0;
+    min-inline-size: 0;
     display: flex;
     align-items: center;
     gap: var(--sp-3);
@@ -1153,7 +1157,10 @@
     font-size: var(--text-xs);
     font-weight: 500;
     color: var(--accent-text);
-    flex-shrink: 0;
+    min-inline-size: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
   }
 
   .slash-desc {

@@ -53,17 +53,28 @@ async def check_status(ctx: RunContext[None]) -> str:
 async def run_checks(host: Host[ChecksConfig], arg: str) -> None:
     await host.surface(
         "summary",
-        title="Workspace Checks",
-        components=[
-            ui.Progress(label="pytest", value=10, total=10),
-            ui.Button(label="Re-run", action_id="rerun"),
-        ],
+        root=ui.Card(
+            child=ui.Column(
+                children=[
+                    ui.Text(text="### Workspace Checks"),
+                    ui.Text(text=ui.DataBinding(path="/summary")),
+                    ui.Button(
+                        child=ui.Text(text="Re-run"),
+                        variant="primary",
+                        action=ui.Action(
+                            event=ui.ActionEvent(name="rerun", user_message="Re-run workspace checks")
+                        ),
+                    ),
+                ]
+            )
+        ),
+        data_model={"summary": "pytest: 10/10 passed"},
     )
 
 
 @ext.action("rerun")
 async def rerun(host: Host[ChecksConfig], event: ActionEvent) -> None:
-    await host.notify(f"Re-running checks for {event.local_id}...")
+    await host.notify(f"Re-running checks for {event.local_id} ({event.name})...")
 
 
 @ext.status
@@ -77,12 +88,12 @@ def status_chips(host: Host[ChecksConfig]) -> list[StatusChip]:
 - `host.thread_id` — invoking turn/command/action thread ID.
 - `host.config` — validated Pydantic model loaded from `[plugins.<name>]` in `~/.config/ara/config.toml` (layered with trusted `<project>/.ara.toml`).
 - `host.state` — value yielded by `@ext.lifespan`.
-- `host.surface(local_id, *, title, components, data, replace, thread_id)` — emits a spoof-proof `<plugin>:<local_id>` A2UI surface (`:` is rejected in `local_id` and in model `render_surface`/`patch_surface`).
-- `host.patch_surface(local_id, patch)`, `host.notify(text, level=...)`, `host.refresh_status()`, `host.ask_user(request)`, `host.send_prompt(text)`, `host.request_reload()`.
+- `host.surface(local_id, *, root, components, data_model, send_data_model, replace, thread_id)` — builds, validates against official Google A2UI v1.0 Basic Catalog (`a2ui-core`), and emits a spoof-proof `<plugin>:<local_id>` `a2ui-surface` (`a2ui_operations`) event (`:` is rejected in `local_id` and in model `a2ui_*` tools).
+- `host.update_components(local_id, ...)`, `host.update_data_model(local_id, path=..., value=...)`, `host.delete_surface(local_id)`, `host.notify(text, level=...)`, `host.refresh_status()`, `host.ask_user(request)`, `host.send_prompt(text)`, `host.request_reload()`.
 
 ### Refcounted Hot Reload & Direct Actions
 - Active turns, commands, and actions hold a refcount lease on their `PluginGeneration`. Calling `/reload` or `host.request_reload()` starts only new/changed lifespans, atomically swaps the current generation for future turns, and tears down retired lifespans once in-flight work drains. Unchanged extensions (including live MCP connections) are reused warmly.
-- Clicking a button on a plugin-owned `<plugin>:<local>` A2UI surface dispatches directly via `POST /a2ui/action` (0 LLM tokens), verified against the current generation (stale surfaces return `409 Conflict`).
+- Clicking a button on a plugin-owned `<plugin>:<local>` A2UI v1.0 surface dispatches a canonical v1.0 `{"version": "1.0", "action": {...}}` envelope directly via `POST /a2ui/action` (0 LLM tokens), verified against the current generation (stale surfaces return `409 Conflict`).
 
 ---
 

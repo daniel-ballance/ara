@@ -191,7 +191,7 @@
         <span>{group.edits.length === 1 ? '1 file edited' : `${group.edits.length} files edited`}</span>
       </span>
       <div class="changed-files-chips">
-        {#each group.edits as ed (ed.stepId)}
+        {#each group.edits as ed, idx (`${ed.stepId}:${idx}`)}
           <button
             type="button"
             class="changed-file-chip"

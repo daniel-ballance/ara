@@ -203,49 +203,80 @@ def test_mcp_apps_a2ui_delta_and_ask_user() -> None:
     assert mcp_item.resource_uri == "ui://workbench/notes"
     assert mcp_item.server_id == "workbench"
 
+    from ara.core.a2ui import (
+        A2UI_ACTIVITY_TYPE,
+        A2UI_OPERATIONS_KEY,
+        build_create_surface,
+        build_delete_surface,
+        build_update_data_model,
+        ui,
+    )
+    from ara.tui.models import RemoveItemAction
+
     state.apply(
         ActivitySnapshotEvent(
             message_id="surf1",
-            activity_type="a2ui",
+            activity_type=A2UI_ACTIVITY_TYPE,
             content={
-                "title": "Deployment Summary",
-                "components": [{"type": "markdown", "text": "Initial"}],
+                A2UI_OPERATIONS_KEY: [
+                    build_create_surface(
+                        "surf1",
+                        root=ui.Card(child=ui.Text(text=ui.DataBinding(path="/status"))),
+                        data_model={"status": "Deployment Summary"},
+                    )
+                ]
             },
         )
     )
     surf = state.get_item("surf1")
     assert isinstance(surf, A2UISurfaceItem)
-    assert surf.title == "Deployment Summary"
-    assert len(surf.components) == 1
+    assert len(surf.operations) == 1
 
-    patch_actions = state.apply(
-        ActivityDeltaEvent(
+    update_actions = state.apply(
+        ActivitySnapshotEvent(
             message_id="surf1",
-            activity_type="a2ui",
-            patch=[
-                {"op": "replace", "path": "/title", "value": "Deployment Complete"},
-                {"op": "add", "path": "/components/-", "value": {"type": "key_value", "items": {"status": "ok"}}},
-            ],
+            activity_type=A2UI_ACTIVITY_TYPE,
+            replace=False,
+            content={
+                A2UI_OPERATIONS_KEY: [
+                    build_update_data_model("surf1", path="/status", value="Deployment Complete")
+                ]
+            },
         )
     )
-    assert len(patch_actions) == 1
-    assert isinstance(patch_actions[0], UpdateItemAction)
-    assert patch_actions[0].item_id == "surf1"
-    assert surf.title == "Deployment Complete"
-    assert len(surf.components) == 2
+    assert len(update_actions) == 1
+    assert isinstance(update_actions[0], UpdateItemAction)
+    assert update_actions[0].item_id == "surf1"
+    assert len(surf.operations) == 2
 
     replace_actions = state.apply(
         ActivitySnapshotEvent(
             message_id="surf1",
-            activity_type="a2ui",
+            activity_type=A2UI_ACTIVITY_TYPE,
             replace=True,
-            content={"title": "Replaced Title", "components": []},
+            content={
+                A2UI_OPERATIONS_KEY: [
+                    build_create_surface("surf1", root=ui.Text(text="Replaced Title"))
+                ]
+            },
         )
     )
     assert len(replace_actions) == 1
     assert isinstance(replace_actions[0], UpdateItemAction)
     assert isinstance(replace_actions[0].item, A2UISurfaceItem)
-    assert replace_actions[0].item.title == "Replaced Title"
+    assert len(replace_actions[0].item.operations) == 1
+
+    delete_actions = state.apply(
+        ActivitySnapshotEvent(
+            message_id="surf1",
+            activity_type=A2UI_ACTIVITY_TYPE,
+            replace=False,
+            content={A2UI_OPERATIONS_KEY: [build_delete_surface("surf1")]},
+        )
+    )
+    assert len(delete_actions) == 1
+    assert isinstance(delete_actions[0], RemoveItemAction)
+    assert state.get_item("surf1") is None
 
     ask_actions = state.apply(
         CustomEvent(
@@ -266,3 +297,27 @@ def test_mcp_apps_a2ui_delta_and_ask_user() -> None:
     assert state.pending_ask_user.request_id == "q1"
     assert len(ask_actions) == 1
     assert isinstance(ask_actions[0], AskUserRequestedAction)
+
+
+def test_cancel_settles_tools_even_when_arguments_are_incomplete():
+    state = TranscriptState()
+    state.apply(RunStartedEvent(thread_id="t1", run_id="r1"))
+    state.apply(ToolCallStartEvent(tool_call_id="t", tool_call_name="run_code"))
+    state.apply(RunFinishedEvent(
+        thread_id="t1", run_id="r1", outcome=RunFinishedCancelledOutcome(),
+    ))
+    tool = next(item for item in state.items if isinstance(item, ToolCallItem))
+    assert tool.status == "error"
+    assert "Cancelled" in tool.result
+
+
+def test_run_error_settles_running_tools():
+    from ag_ui.core import RunErrorEvent
+
+    state = TranscriptState()
+    state.apply(RunStartedEvent(thread_id="t1", run_id="r1"))
+    state.apply(ToolCallStartEvent(tool_call_id="t", tool_call_name="shell"))
+    state.apply(RunErrorEvent(message="worker died"))
+    tool = next(item for item in state.items if isinstance(item, ToolCallItem))
+    assert tool.status == "error"
+    assert "failed" in tool.result

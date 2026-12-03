@@ -32,7 +32,11 @@ export type CustomRendererCleanup = (() => void) | CustomRendererHandle | void;
 export interface CustomRendererContext {
   surfaceId: string;
   disabled: boolean;
-  onAction: (actionId: string, label: string, payload?: Record<string, unknown>) => void;
+  onAction: (
+    name: string,
+    context?: Record<string, unknown>,
+    userMessage?: string,
+  ) => void;
 }
 
 export type CustomA2UIRenderer = (

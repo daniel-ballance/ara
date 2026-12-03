@@ -36,7 +36,9 @@ const ALLOWED_ATTRIBUTES = ['href', 'title', 'class', 'rel', 'target', 'tabindex
 const renderer = new marked.Renderer();
 renderer.link = function ({ href, title, tokens }) {
   const text = this.parser.parseInline(tokens);
-  const safeHref = href && /^(https?:|mailto:|#)/i.test(href.trim()) ? href.trim() : '#';
+  // Fragment links would clobber the app's `#/p/.../t/...` hash route, so they render as text too.
+  const safeHref = href && /^(https?:|mailto:)/i.test(href.trim()) ? href.trim() : '';
+  if (!safeHref) return text;
   const titleAttr = title ? ` title="${escapeAttr(title)}"` : '';
   const external = /^https?:/i.test(safeHref)
     ? ' target="_blank" rel="noopener noreferrer"'
@@ -315,21 +317,116 @@ function cleanDiffPath(raw: string): string {
 }
 
 /**
- * Extract one structured diff (with real hunk counts & optional line numbers)
- * from unified diff tool output or `edit_file` single/batch arguments.
+ * Extract all structured diffs (with real hunk counts & optional line numbers)
+ * from unified diff tool output, `edit_file`, or single/multi-call `run_code` edits.
+ */
+export function extractStructuredDiffs(
+  toolName: string,
+  argsRaw: string,
+  result: string | null,
+): ExtractedDiff[] {
+  if (result && looksLikeUnifiedDiff(result)) {
+    const parsed = parseUnifiedDiff(result, argsRaw);
+    return parsed ? [parsed] : [];
+  }
+  if (toolName === 'edit_file' && argsRaw.trim()) {
+    const diff = synthesizeEditDiff(argsRaw);
+    return diff ? [diff] : [];
+  }
+  if (toolName === 'run_code') {
+    const out: ExtractedDiff[] = [];
+    for (const args of codeModeEditCalls(argsRaw)) {
+      const diff = synthesizeEditDiff(JSON.stringify(args));
+      if (diff) out.push(diff);
+    }
+    return out;
+  }
+  return [];
+}
+
+/**
+ * Extract one structured diff (returns null for multi-file `run_code` batches
+ * so callers fall back to the full script while `extractStructuredDiffs` still
+ * indexes every changed file).
  */
 export function extractStructuredDiff(
   toolName: string,
   argsRaw: string,
   result: string | null,
 ): ExtractedDiff | null {
-  if (result && looksLikeUnifiedDiff(result)) {
-    return parseUnifiedDiff(result, argsRaw);
+  const diffs = extractStructuredDiffs(toolName, argsRaw, result);
+  return diffs.length === 1 ? diffs[0] : null;
+}
+
+/** Extract literal `edit_file(...)` call arguments without interpreting Python. */
+function codeModeEditCalls(
+  argsRaw: string,
+): Array<{ path: string; replacements: Array<{ old_text: string; new_text: string }> }> {
+  let code: unknown;
+  try {
+    code = JSON.parse(argsRaw)?.code;
+  } catch {
+    return [];
   }
-  if (toolName === 'edit_file' && argsRaw.trim()) {
-    return synthesizeEditDiff(argsRaw);
+  if (typeof code !== 'string' || !code.includes('edit_file')) return [];
+
+  // Consume comments and string literals as whole tokens so code samples inside
+  // replacement text or comments cannot be mistaken for `edit_file(...)` calls.
+  const all = [
+    ...code.matchAll(
+      /#[^\n]*|([rRuU]?)("""|'''|"|')((?:\\[\s\S]|(?!\2)[^\\])*?)\2|[A-Za-z_]\w*|[^\s]/g,
+    ),
+  ];
+  const literal = (token: RegExpMatchArray | undefined) => {
+    if (token?.[3] === undefined) return undefined;
+    if (token[1].toLowerCase() === 'r') return token[3];
+    const escapes: Record<string, string> = { n: '\n', r: '\r', t: '\t', '\\': '\\', "'": "'", '"': '"' };
+    return token[3].replace(/\\([nrt\\'"])/g, (_, key: string) => escapes[key]);
+  };
+
+  const byPath = new Map<string, Array<{ old_text: string; new_text: string }>>();
+  for (let pos = 0; pos < all.length - 1; pos++) {
+    if (all[pos][0] !== 'edit_file' || all[pos + 1][0] !== '(') continue;
+    let depth = 0;
+    let end = -1;
+    for (let j = pos + 1; j < all.length; j++) {
+      const ch = all[j][0];
+      if (ch === '(') depth++;
+      else if (ch === ')' && --depth === 0) {
+        end = j;
+        break;
+      }
+    }
+    if (end < 0) continue;
+    const tokens = all.slice(pos + 2, end);
+    pos = end;
+
+    let path = tokens[1]?.[0] === ',' ? literal(tokens[0]) : undefined;
+    const replacements: Array<{ old_text: string; new_text: string }> = [];
+    let oldText: string | undefined;
+    let newText: string | undefined;
+    for (let i = 0; i < tokens.length - 2; i++) {
+      const key = literal(tokens[i]) ?? tokens[i][0];
+      if (tokens[i + 1][0] !== '=' && tokens[i + 1][0] !== ':') continue;
+      const next = tokens[i + 3]?.[0];
+      if (next !== undefined && next !== ',' && next !== '}') continue;
+      const value = literal(tokens[i + 2]);
+      if (value === undefined) continue;
+      if (key === 'path' || key === 'file_path') path = value;
+      if (key === 'old_text' || key === 'old_string') oldText = value;
+      if (key === 'new_text' || key === 'new_string') newText = value;
+      if (oldText !== undefined && newText !== undefined) {
+        replacements.push({ old_text: oldText, new_text: newText });
+        oldText = newText = undefined;
+      }
+    }
+    if (path && replacements.length) {
+      const existing = byPath.get(path);
+      if (existing) existing.push(...replacements);
+      else byPath.set(path, replacements);
+    }
   }
-  return null;
+  return Array.from(byPath, ([path, replacements]) => ({ path, replacements }));
 }
 
 function looksLikeUnifiedDiff(text: string): boolean {

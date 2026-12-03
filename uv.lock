@@ -20,6 +20,38 @@ dev = [
 ]
 
 [[package]]
+name = "a2ui-agent-sdk"
+version = "0.13.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "a2ui-core" },
+    { name = "antlr4-python3-runtime" },
+    { name = "jsonschema" },
+    { name = "pydantic" },
+    { name = "pyyaml" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/d6/bd/d9c355b15f3082baf5092736de690fcd387be1c371830103b5d49531c043/a2ui_agent_sdk-0.13.0.tar.gz", hash = "sha256:2b3249a0015358cc058e3dd431fd1696b9c3909a56a17c98347c8fbdabe7e33c", size = 535056, upload-time = "2026-12-01T23:56:45.174Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/97/99/fa530ef8a5430e93874c3db0091b2c89ddb62e48058b169bcc8b57b3926e/a2ui_agent_sdk-0.13.0-py3-none-any.whl", hash = "sha256:728e7949bc305d0f982504a93c6486cb8aa4fa304a4fca4f733a45074026428c", size = 373483, upload-time = "2026-12-01T23:56:39.554Z" },
+]
+
+[[package]]
+name = "a2ui-core"
+version = "0.8.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "babel" },
+    { name = "jsonschema" },
+    { name = "pydantic" },
+    { name = "referencing" },
+    { name = "regex" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/46/c3/d2b540a7c8acc89b6bac97ab60ac7e8d312da180651373a70bfb4d4c2d16/a2ui_core-0.8.0.tar.gz", hash = "sha256:9346633aa0e185dc2f58d1502c3aef62e1e51324440c796f98b539d6583c2e27", size = 432952, upload-time = "2026-12-01T23:56:46.298Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/25/0d/a397ac1b6425c6e7e6dda5285ea0485c181779acc521e00fd2793a91da67/a2ui_core-0.8.0-py3-none-any.whl", hash = "sha256:c2c93c34b7c45ea9c0e9c017ee0d1ff1a107ee94cad53508ea10cc46df911cd7", size = 328007, upload-time = "2026-12-01T23:56:41.207Z" },
+]
+
+[[package]]
 name = "ag-ui-protocol"
 version = "1.0.0"
 source = { registry = "https://pypi.org/simple" }
@@ -94,6 +126,15 @@ wheels = [
 ]
 
 [[package]]
+name = "antlr4-python3-runtime"
+version = "4.13.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/33/5f/2cdf6f7aca3b20d3f316e9f505292e1f256a32089bd702034c29ebde6242/antlr4_python3_runtime-4.13.2.tar.gz", hash = "sha256:909b647e1d2fc2b70180ac586df3933e38919c85f98ccc656a96cd3f25ef3916", size = 117467, upload-time = "2024-08-03T19:00:12.757Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/89/03/a851e84fcbb85214dc637b6378121ef9a0dd61b4c65264675d8a5c9b1ae7/antlr4_python3_runtime-4.13.2-py3-none-any.whl", hash = "sha256:fe3835eb8d33daece0e799090eda89719dbccee7aa39ef94eed3818cafa5a7e8", size = 144462, upload-time = "2024-08-03T19:00:11.134Z" },
+]
+
+[[package]]
 name = "anyio"
 version = "4.16.0"
 source = { registry = "https://pypi.org/simple" }
@@ -110,6 +151,8 @@ name = "ara-core"
 version = "0.1.0"
 source = { editable = "ara-core" }
 dependencies = [
+    { name = "a2ui-agent-sdk" },
+    { name = "a2ui-core" },
     { name = "ag-ui-protocol" },
     { name = "httpx2" },
     { name = "pydantic" },
@@ -161,6 +204,8 @@ x = [
 
 [package.metadata]
 requires-dist = [
+    { name = "a2ui-agent-sdk", specifier = ">=0.13.0" },
+    { name = "a2ui-core", specifier = ">=0.8.0" },
     { name = "ag-ui-protocol", specifier = ">=1.0.0" },
     { name = "agent-client-protocol", marker = "extra == 'google-ai'", specifier = ">=0.1.0" },
     { name = "ara-core", extras = ["chatgpt", "x", "claude", "google-ai", "mcp", "telemetry"], marker = "extra == 'all'", editable = "ara-core" },
@@ -213,12 +258,14 @@ name = "ara-tui"
 version = "0.1.0"
 source = { editable = "ara-tui" }
 dependencies = [
+    { name = "a2ui-core" },
     { name = "ara-core" },
     { name = "textual" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "a2ui-core", specifier = ">=0.8.0" },
     { name = "ara-core", editable = "ara-core" },
     { name = "textual", specifier = ">=8.2.0" },
 ]
@@ -230,6 +277,15 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/9a/8e/82a0fe20a541c03148528be8cac2408564a6c9a0cc7e9171802bc1d26985/attrs-26.1.0.tar.gz", hash = "sha256:d03ceb89cb322a8fd706d4fb91940737b6642aa36998fe130a9bc96c985eff32", size = 952055, upload-time = "2026-03-19T14:22:25.026Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/64/b4/17d4b0b2a2dc85a6df63d1157e028ed19f90d4cd97c36717afef2bc2f395/attrs-26.1.0-py3-none-any.whl", hash = "sha256:c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309", size = 67548, upload-time = "2026-03-19T14:22:23.645Z" },
+]
+
+[[package]]
+name = "babel"
+version = "2.19.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/32/44/744169ce3677a541439bc9506ef08bd85674e9d6e3895ebe5a87ff65fb7a/babel-2.19.0.tar.gz", hash = "sha256:fddd2cbbbac7c299af3c2880be23609c331bd94f0912baca6cb0abfe054dfc27", size = 10695455, upload-time = "2026-11-24T20:14:32.427Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/71/3b/ddf4b07be846bfa361683729b5948c9c61a87fbdf09e69540d8e586bb7c5/babel-2.19.0-py3-none-any.whl", hash = "sha256:6d49734aed1d595b2c065d012174df8c83964692f26fc461702281634dd7555b", size = 10983582, upload-time = "2026-11-24T20:14:30.163Z" },
 ]
 
 [[package]]

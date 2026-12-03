@@ -389,3 +389,96 @@ async def test_session_byte_counts_cold_load_parent_and_warm_cache(tmp_path, mon
     finally:
         await runtime.aclose()
         shutdown_telemetry()
+
+
+@pytest.mark.anyio
+async def test_cancel_during_first_model_request_withdraws_prompt_before_next_turn(tmp_path):
+    from ag_ui.core import RunFinishedCancelledOutcome, RunFinishedEvent
+    from pydantic_ai.messages import UserPromptPart
+
+    entered = asyncio.Event()
+    seen = []
+
+    async def stream(messages, _info):
+        seen.append([
+            part.content for msg in messages for part in msg.parts
+            if isinstance(part, UserPromptPart)
+        ])
+        if len(seen) == 1:
+            entered.set()
+            await asyncio.Future()
+        yield "ok"
+
+    runtime = AraRuntime(
+        Agent(FunctionModel(stream_function=stream)),
+        workspace_dir=tmp_path,
+        session_store=SessionStore(tmp_path / "sessions"),
+        plugins=PluginRegistry(load_entry_points=False),
+        enable_workspace=False,
+        enable_permissions=False,
+        enable_ask_user=False,
+    )
+
+    async def run(prompt):
+        return [event async for event in runtime.stream_run(prompt)]
+
+    async with asyncio.timeout(10):
+        try:
+            first = asyncio.create_task(run("Do the discarded task"))
+            await entered.wait()
+            runtime.cancel(thread_id=runtime.thread_id)
+            assert any(
+                isinstance(event, RunFinishedEvent)
+                and isinstance(event.outcome, RunFinishedCancelledOutcome)
+                for event in await first
+            )
+            await run("Unrelated prompt")
+            assert seen[-1] == ["[Prompt withdrawn by the user]", "Unrelated prompt"]
+        finally:
+            await runtime.aclose()
+
+
+@pytest.mark.anyio
+async def test_cancelling_second_turn_keeps_first_turn_prompt_and_reply(tmp_path):
+    """Withdrawing a cancelled prompt must only touch the cancelled turn, never earlier history."""
+    from pydantic_ai.messages import TextPart, UserPromptPart
+
+    entered = asyncio.Event()
+    seen = []
+
+    async def stream(messages, _info):
+        seen.append([
+            part.content for msg in messages for part in msg.parts
+            if isinstance(part, (UserPromptPart, TextPart))
+        ])
+        if len(seen) == 2:
+            entered.set()
+            await asyncio.Future()
+        yield f"reply-{len(seen)}"
+
+    runtime = AraRuntime(
+        Agent(FunctionModel(stream_function=stream)),
+        workspace_dir=tmp_path,
+        session_store=SessionStore(tmp_path / "sessions"),
+        plugins=PluginRegistry(load_entry_points=False),
+        enable_workspace=False,
+        enable_permissions=False,
+        enable_ask_user=False,
+    )
+
+    async def run(prompt):
+        return [event async for event in runtime.stream_run(prompt)]
+
+    async with asyncio.timeout(10):
+        try:
+            await run("First kept prompt")
+            second = asyncio.create_task(run("Second discarded prompt"))
+            await entered.wait()
+            runtime.cancel(thread_id=runtime.thread_id)
+            await second
+            await run("Third prompt")
+            assert seen[-1] == [
+                "First kept prompt", "reply-1", "[Prompt withdrawn by the user]", "Third prompt",
+            ]
+        finally:
+            await runtime.aclose()

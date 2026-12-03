@@ -758,7 +758,7 @@ export class WorkbenchStore {
       } else {
         const freshId = health.threadId || makeId('thread');
         this.activeThreadId = freshId;
-        this.ensureThread(targetProject, freshId);
+        this.ensureThread(targetProject, freshId).hydrated = true;
         this.versionCounter++;
         this.pushLocationHash(targetProject, freshId);
       }
@@ -917,9 +917,14 @@ export class WorkbenchStore {
     const type = String(ev.type || '');
     if (type === 'CUSTOM' && String(ev.name || '') === 'ara.journal.gap') {
       const gap = (ev.value ?? {}) as Record<string, unknown>;
+      const interrupted = gap.restarted === true && projectId === this.activeProjectId && this.activeThread.isRunning;
       if (gap.restarted === true) this.resetProjectJournal(projectId);
+      if (interrupted) {
+        this.activeThread.applyEvent({ type: 'RUN_ERROR', message: 'The project worker restarted during this turn.' }, { isActive: true });
+        this.showToast('The project worker restarted during this turn.', 'error');
+      }
       // Rehydrate active thread if journal fell behind
-      if (projectId === this.activeProjectId) {
+      if (!interrupted && projectId === this.activeProjectId) {
         void this.hydrateThread(projectId, this.activeThreadId);
       }
       void this.refreshSessionsForProject(projectId);
@@ -1083,22 +1088,17 @@ export class WorkbenchStore {
     }
   }
 
-  async addProjectWorkspace(path: string, name?: string, agent?: string): Promise<ProjectInfo | null> {
-    try {
-      const data = await addProject(
-        { baseUrl: '', token: this.authToken || null },
-        { path, name, agent },
-      );
-      this.projects = data.projects;
-      this.collapsedProjects = { ...this.collapsedProjects, [data.project.id]: false };
-      this.showToast(`Added project ${data.project.name}`, 'info');
-      await this.connectProject(data.project.id);
-      this.resetToBlankThread(data.project.id);
-      return data.project;
-    } catch (err) {
-      this.showToast(err instanceof Error ? err.message : String(err), 'error');
-      return null;
-    }
+  async addProjectWorkspace(path: string, name?: string, agent?: string): Promise<ProjectInfo> {
+    const data = await addProject(
+      { baseUrl: '', token: this.authToken || null },
+      { path, name, agent },
+    );
+    this.projects = data.projects;
+    this.collapsedProjects = { ...this.collapsedProjects, [data.project.id]: false };
+    this.showToast(`Added project ${data.project.name}`, 'info');
+    await this.connectProject(data.project.id);
+    this.resetToBlankThread(data.project.id);
+    return data.project;
   }
 
   async removeProjectWorkspace(projectId: string): Promise<boolean> {
@@ -1896,6 +1896,17 @@ export class WorkbenchStore {
       messageId?: string;
       queueMode?: 'steer' | 'followUp';
       resume?: InterruptDecision[];
+      a2uiAction?: {
+        version: '1.0';
+        action: {
+          name: string;
+          surfaceId: string;
+          sourceComponentId: string;
+          timestamp: string;
+          context: Record<string, unknown>;
+          userMessage?: string;
+        };
+      };
     },
   ): Promise<void> {
     const pendingInterrupts = thread.pendingInterrupts;
@@ -1942,7 +1953,10 @@ export class WorkbenchStore {
     } catch (err) {
       if (err instanceof ThreadRunRequestError && (err.status === 404 || err.status === 405)) {
         const accepted = await this.runFallbackDirectStream(projectId, thread, opts, {
-          runId, traceparent, resume: payload.resume,
+          runId,
+          traceparent,
+          resume: payload.resume,
+          ...(payload.a2uiAction ? { a2uiAction: payload.a2uiAction } : {}),
         });
         if (!accepted && payload.resume) this.settleThreadDispatch(projectId, thread, pendingInterrupts);
         return;
@@ -1998,7 +2012,22 @@ export class WorkbenchStore {
     projectId: string,
     thread: ThreadStore,
     opts: AGUIRequestOptions,
-    run: { runId: string; traceparent?: string; resume?: InterruptDecision[] },
+    run: {
+      runId: string;
+      traceparent?: string;
+      resume?: InterruptDecision[];
+      a2uiAction?: {
+        version: '1.0';
+        action: {
+          name: string;
+          surfaceId: string;
+          sourceComponentId: string;
+          timestamp: string;
+          context: Record<string, unknown>;
+          userMessage?: string;
+        };
+      };
+    },
   ): Promise<boolean> {
     const key = threadKey(projectId, thread.id);
     const controller = new AbortController();
@@ -2006,10 +2035,14 @@ export class WorkbenchStore {
     let terminal = false;
     let accepted = false;
     try {
+      const messages = thread.wireMessages;
       for await (const ev of streamAguiRun(opts, {
-        ...run,
+        runId: run.runId,
+        traceparent: run.traceparent,
+        resume: run.resume,
         threadId: thread.id,
-        messages: thread.wireMessages,
+        messages,
+        ...(run.a2uiAction ? { forwardedProps: { a2uiAction: run.a2uiAction } } : {}),
         signal: controller.signal,
       })) {
         accepted = true;
@@ -2163,20 +2196,33 @@ export class WorkbenchStore {
     this.syncThreadStatus(thread.projectId, thread.id, thread.status);
   }
 
-  async triggerA2UIAction(surfaceId: string, actionId: string, label: string, payload?: unknown) {
+  updateA2UIDataModel(surfaceId: string, nextDataModel: Record<string, unknown>) {
+    const thread = this.activeThread;
+    const item = thread.items.find((it) => it.kind === 'a2ui' && it.id === surfaceId);
+    if (item && item.kind === 'a2ui') {
+      item.surface = { ...item.surface, dataModel: nextDataModel };
+    }
+  }
+
+  async triggerA2UIAction(actionMsg: {
+    version: '1.0';
+    action: {
+      name: string;
+      surfaceId: string;
+      sourceComponentId: string;
+      timestamp: string;
+      context: Record<string, unknown>;
+      userMessage?: string;
+    };
+  }) {
+    const { action } = actionMsg;
     // Plugin-owned namespaced surfaces (`<plugin>:<local>`) dispatch directly (0 LLM tokens).
-    if (surfaceId.includes(':')) {
+    if (action.surfaceId.includes(':')) {
       const thread = this.activeThread;
-      const objPayload =
-        payload && typeof payload === 'object' && !Array.isArray(payload)
-          ? (payload as Record<string, unknown>)
-          : {};
       try {
         for await (const ev of dispatchA2UIAction(this.reqOpts, {
-          surfaceId,
-          actionId,
-          label,
-          payload: objPayload,
+          version: '1.0',
+          action,
           threadId: thread.id,
         })) {
           thread.applyEvent(ev, { isActive: true });
@@ -2196,9 +2242,21 @@ export class WorkbenchStore {
       return;
     }
 
-    const detail = payload !== undefined ? ` payload=${JSON.stringify(payload)}` : '';
-    const prompt = `[A2UI surface=${surfaceId} action=${actionId}] ${label}${detail}`;
-    await this.sendPrompt(prompt);
+    // Model-authored surface action: NEVER route through `sendPrompt` / `handleSlashCommand`
+    // (a model-controlled `userMessage` starting with `/` must not invoke local commands!).
+    const projectId = this.activeProjectId;
+    const thread = this.activeThread;
+    if (thread.isRunning) {
+      this.showToast('Wait for the current turn to finish before triggering this action.', 'info');
+      return;
+    }
+    const opts = this.reqOptsFor(projectId);
+    this.ensureProjectExpanded(projectId);
+    this.ensureThreadInProjectSessions(projectId, thread, { touchUpdatedAt: true });
+    this.syncDocumentTitle();
+    await this.dispatchThreadRun(projectId, thread, opts, {
+      a2uiAction: actionMsg,
+    });
   }
 
   private async handleSlashCommand(raw: string) {

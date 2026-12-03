@@ -12,7 +12,12 @@ from hypothesis import HealthCheck, given, settings, strategies as st
 from pydantic import ValidationError
 from pydantic_ai import ModelRetry
 
-from ara.core.a2ui import A2UICapability, Button, Card, Heading, dump_component
+from ara.core.a2ui import (
+    A2UICapability,
+    BASIC_CATALOG_ID,
+    build_create_surface,
+    ui,
+)
 from ara.settings import _PROTECTED_DOTENV_KEYS, load_dotenv_into_environ
 from ara.themes import BUILTIN_THEME_NAMES, HEX_COLOR_RE, THEME_SLUG_RE, AraTheme
 
@@ -118,8 +123,10 @@ def test_model_surface_ids_reject_colon_namespace_spoofing(surface_id: str) -> N
     cap = A2UICapability()
     toolset = cap.get_toolset()
     assert toolset is not None
-    render_fn = toolset.tools["render_surface"].function
-    patch_fn = toolset.tools["patch_surface"].function
+    create_fn = toolset.tools["a2ui_create_surface"].function
+    update_comp_fn = toolset.tools["a2ui_update_components"].function
+    update_data_fn = toolset.tools["a2ui_update_data_model"].function
+    delete_fn = toolset.tools["a2ui_delete_surface"].function
 
     class _FakeCtx:
         def __init__(self) -> None:
@@ -129,25 +136,44 @@ def test_model_surface_ids_reject_colon_namespace_spoofing(surface_id: str) -> N
             self.events.append(ev)
 
     ctx = _FakeCtx()
+    valid_components = [{"id": "root", "component": "Text", "text": "hi"}]
     if ":" in surface_id or not surface_id.strip():
         with pytest.raises(ModelRetry):
-            asyncio.run(render_fn(ctx, surface_id, components=[{"type": "text", "text": "hi"}]))
+            asyncio.run(create_fn(ctx, surface_id, components=valid_components))
         with pytest.raises(ModelRetry):
-            asyncio.run(patch_fn(ctx, surface_id, [{"op": "replace", "path": "/title", "value": "x"}]))
+            asyncio.run(update_comp_fn(ctx, surface_id, components=valid_components))
+        with pytest.raises(ModelRetry):
+            asyncio.run(update_data_fn(ctx, surface_id, value=1, path="/x"))
+        with pytest.raises(ModelRetry):
+            asyncio.run(delete_fn(ctx, surface_id))
     else:
-        res = asyncio.run(render_fn(ctx, surface_id, components=[{"type": "text", "text": "hi"}]))
-        assert surface_id in res
+        res = asyncio.run(create_fn(ctx, surface_id, components=valid_components))
+        assert surface_id in res.return_value
         assert len(ctx.events) == 1
 
-    # Typed components dump cleanly with camelCase actionId alias.
-    dumped = dump_component(
-        Card(
-            title=surface_id,
-            children=[Heading(text=surface_id), Button(label="Go", action_id="go")],
+    # Official Basic Catalog v1.0 builder produces spec-validated flat wire messages.
+    if surface_id.strip():
+        msg = build_create_surface(
+            surface_id.strip(),
+            root=ui.Card(
+                child=ui.Column(
+                    children=[
+                        ui.Text(text=surface_id or "hi"),
+                        ui.Button(
+                            child=ui.Text(text="Go"),
+                            action=ui.Action(event=ui.ActionEvent(name="go")),
+                        ),
+                    ]
+                )
+            ),
         )
-    )
-    assert dumped["type"] == "card"
-    assert dumped["children"][1]["actionId"] == "go"
+        assert msg["version"] == "1.0"
+        cs = msg["createSurface"]
+        assert cs["catalogId"] == BASIC_CATALOG_ID
+        by_id = {c["id"]: c for c in cs["components"]}
+        assert by_id["root"]["component"] == "Card"
+        btn = next(c for c in cs["components"] if c["component"] == "Button")
+        assert btn["action"]["event"]["name"] == "go"
 
 
 @bounded

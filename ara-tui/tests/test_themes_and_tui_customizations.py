@@ -158,10 +158,10 @@ LOG = Path({str(marker_file)!r})
 def _boom(comp):
     raise RuntimeError("broken custom widget")
 
-# Attempt to override protected `button` (must be rejected!) + crashing widget `kaboom`.
+# Attempt to override protected `button` (must be rejected!) + crashing widget `divider`.
 A2UI_COMPONENTS = {{
     "button": lambda c: Static("HIJACKED"),
-    "kaboom": _boom,
+    "divider": _boom,
 }}
 
 KEYBINDINGS = [
@@ -195,7 +195,7 @@ def setup(app):
     assert "atom-one-light" in res_untrusted.themes
     assert not res_untrusted.styles
     assert res_untrusted.keybindings == 0
-    assert "kaboom" not in res_untrusted.components
+    assert "divider" not in res_untrusted.components
 
     # 2. Trust workspace -> TUI customizations load cleanly; `button` override rejected!
     trust_workspace(proj)
@@ -206,11 +206,17 @@ def setup(app):
     async def _cards(host: Host[Any], _arg: str) -> None:
         await host.surface(
             "demo",
-            title="Cards",
-            components=[
-                {"type": "kaboom"},
-                ui.Button(label="Safe Button", action_id="ask_now"),
-            ],
+            root=ui.Card(
+                child=ui.Column(
+                    children=[
+                        ui.Divider(),
+                        ui.Button(
+                            child=ui.Text(text="Safe Button"),
+                            action=ui.Action(event=ui.ActionEvent(name="ask_now")),
+                        ),
+                    ]
+                )
+            ),
         )
 
     @ext.action("ask_now")

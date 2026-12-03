@@ -38,7 +38,8 @@ from pydantic_ai.capabilities import AbstractCapability, Capability, Hooks
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 from pydantic_core import to_json
 
-from ara.core.a2ui import ActionEvent, ComponentLike, StatusChip
+lazy from a2ui.builder.core.base_node import ComponentBuilderNode
+from ara.core.a2ui import ActionEvent, StatusChip
 from ara.plugin_config import is_plugin_enabled, plugin_raw_config, read_plugin_configs
 from ara.trust import discover_untrusted_project_items, is_workspace_trusted
 
@@ -105,17 +106,35 @@ class Host(Protocol[ConfigT]):
         self,
         local_id: str,
         *,
-        title: str | None = None,
-        components: Sequence[ComponentLike] | None = None,
-        data: dict[str, Any] | None = None,
+        root: ComponentBuilderNode | None = None,
+        components: Sequence[dict[str, Any] | ComponentBuilderNode] | None = None,
+        data_model: dict[str, Any] | None = None,
+        send_data_model: bool = False,
         replace: bool = True,
         thread_id: str | None = None,
     ) -> str: ...
 
-    async def patch_surface(
+    async def update_components(
         self,
         local_id: str,
-        patch: list[dict[str, Any]],
+        *,
+        root: ComponentBuilderNode | None = None,
+        components: Sequence[dict[str, Any] | ComponentBuilderNode] | None = None,
+        thread_id: str | None = None,
+    ) -> None: ...
+
+    async def update_data_model(
+        self,
+        local_id: str,
+        *,
+        value: Any,
+        path: str | None = None,
+        thread_id: str | None = None,
+    ) -> None: ...
+
+    async def delete_surface(
+        self,
+        local_id: str,
         *,
         thread_id: str | None = None,
     ) -> None: ...

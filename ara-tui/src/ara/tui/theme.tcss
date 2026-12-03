@@ -242,6 +242,18 @@ MarkdownFence {
     border: none;
 }
 
+.approval-actions {
+    layout: grid;
+    grid-size: 4 1;
+}
+
+.approval-actions > Button {
+    width: 1fr;
+    min-width: 0;
+    padding: 0;
+    margin: 0;
+}
+
 .interrupt-actions {
     height: 1;
     margin-top: 1;
@@ -271,6 +283,10 @@ MarkdownFence {
 }
 
 .a2ui-row,
+.a2ui-field,
+.a2ui-modal,
+.a2ui-modal-content,
+.a2ui-tabs-container,
 .a2ui-choice,
 .a2ui-card,
 .a2ui-column {
@@ -278,8 +294,32 @@ MarkdownFence {
 }
 
 .a2ui-row {
-    height: 1;
     margin-top: 1;
+}
+
+.a2ui-row > Static, .a2ui-row > Markdown {
+    width: 1fr;
+    min-width: 0;
+    height: auto;
+}
+
+.a2ui-row > Button, .a2ui-scroll-row > Button {
+    width: auto;
+    min-width: 3;
+}
+
+.a2ui-scroll-row {
+    height: auto;
+    max-height: 3;
+    overflow-y: hidden;
+}
+
+.a2ui-divider {
+    margin: 0;
+}
+
+.a2ui-validation-err {
+    height: auto;
 }
 
 .a2ui-callout {
@@ -321,7 +361,7 @@ MarkdownFence {
 /* Inline filterable picker panel (`/model`, `/resume`) */
 .inline-picker {
     height: auto;
-    max-height: 14;
+    max-height: 60vh;
     border-left: outer $accent;
     background: $surface;
     margin: 0 2 1 2;
@@ -343,7 +383,7 @@ MarkdownFence {
 
 .picker-list {
     height: auto;
-    max-height: 9;
+    max-height: 33vh;
     border: none;
     background: transparent;
     padding: 0;
