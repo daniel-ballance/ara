@@ -1844,6 +1844,15 @@ export class WorkbenchStore {
     const projectId = this.activeProjectId;
     const thread = this.activeThread;
     const opts = this.reqOptsFor(projectId);
+    const health = this.projectHealth[projectId];
+
+    if (hasContentParts && health && health.multimodalInput !== true) {
+      this.showToast(
+        'Connected Ara server needs a restart to accept image/file attachments.',
+        'error',
+      );
+      return;
+    }
 
     // If this thread is ALREADY running, enqueue as mid-run steer (Enter) or follow-up (Alt+Enter)!
     if (thread.isRunning) {
@@ -1872,7 +1881,6 @@ export class WorkbenchStore {
     this.syncDocumentTitle();
     await this.dispatchThreadRun(projectId, thread, opts, {
       ...(hasContentParts ? { content: contentParts } : { prompt: text }),
-      ...(hasContentParts && text ? { prompt: text } : {}),
       messageId,
       queueMode,
     });

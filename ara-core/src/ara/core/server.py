@@ -347,6 +347,7 @@ def create_agui_app(
             "commands": [c.model_dump(mode="json") for c in runtime.list_commands()],
             "statusChips": [c.model_dump(mode="json") for c in runtime.status_chips()],
             "hubEnabled": hub is not None,
+            "multimodalInput": True,
         }
         if client_perf_enabled():
             payload["clientPerfVersion"] = 1

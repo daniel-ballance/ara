@@ -97,6 +97,7 @@ export interface HealthResponse {
   commands: CommandSpec[];
   statusChips: StatusChip[];
   hubEnabled?: boolean;
+  multimodalInput?: boolean;
   primaryProjectId?: string;
   projects?: ProjectInfo[];
 }

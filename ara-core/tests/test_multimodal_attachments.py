@@ -224,6 +224,10 @@ def test_server_thread_run_accepts_multimodal_content(tmp_path: Path) -> None:
     app = create_agui_app(runtime, serve_web=False)
 
     with TestClient(app) as client:
+        health = client.get("/health")
+        assert health.status_code == 200
+        assert health.json().get("multimodalInput") is True
+
         resp = client.post(
             "/threads/thread-mm/runs",
             json={
