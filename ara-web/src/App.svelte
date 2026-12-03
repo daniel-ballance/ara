@@ -554,6 +554,8 @@
   <div class="workspace-body">
   <div
     class="workspace-column"
+    role="region"
+    aria-label="Conversation workspace"
     data-workspace-area="conversation"
     data-drag-over={isWorkspaceDragOver}
     ondragenter={handleWorkspaceDragEnter}
