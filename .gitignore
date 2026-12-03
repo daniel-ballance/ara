@@ -22,3 +22,13 @@ ara-web/dist/
 
 # UI QA skill run dirs (`.agents/skills/ui-qa-web`, `ui-qa-tui`)
 .qa-runs/
+
+# Formal verification working files (Hypothesis, TLC state/trace dirs, JARs, /statechart scratch output)
+.hypothesis/
+verification/**/states/
+verification/**/*_TTrace_*.tla
+verification/**/*_TTrace_*.bin
+verification/**/*.jar
+verification/**/graph.dot
+verification/**/chart.mmd
+verification/**/report.md

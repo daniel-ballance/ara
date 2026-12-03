@@ -41,8 +41,23 @@ jobs:
           npm test
           npm run build
 
-      - name: Run Python test suite (core, TUI, MCP, HTTP, concurrency)
+      - name: Run Python test suite (core, TUI, MCP, HTTP, concurrency, properties)
         run: uv run pytest
+
+      - name: Set up Java for TLA+ checks
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache TLA+ tools JAR
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ara-tla
+          key: ara-tla-1.7.4
+
+      - name: Run TLA+ formal verification models
+        run: ./verification/run-tla.sh
 
       - name: CLI smoke checks
         run: |

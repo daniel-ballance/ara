@@ -66,6 +66,7 @@ It prioritizes small, readable, well-commented modules serving as a reference fo
 - `ara-mcp/` — Pure, portable FastMCP 4 (MCP 2.0 `2026-07-28`) reference servers with **zero `ara-core` deps and zero Ara shims** (`ara-mcp/src/ara/mcp/` + `ara-mcp/tests/`):
   - `workbench.py` — SQLite-backed workspace notes & durable background job server (`ara-mcp-workbench`, stdio + Streamable HTTP) demonstrating typed Pydantic `outputSchema`, `ToolAnnotations`, `TasksExtension` (SEP-2663) + `EventsExtension` (SEP-3415 push completion), `ctx.elicit()`, `SkillCatalogProvider` (`io.modelcontextprotocol/skills`), resources/templates, and prompts.
 - `benchmarks/run.py` — Offline cold-start, YAML, persistence, SSE, web rendering, and gzip benchmarks with JSON baseline comparison (dual gate: `>15%` AND `>5 ms` floor; `8 KiB` gzip bundle growth; `--skip-web` baselines compare only against `--skip-web` runs).
+- `verification/` — Formal verification models & runner (`verification/run-tla.sh` pinned to TLC 2.19 / `tla2tools.jar` `v1.7.4`, with TLA+ specs for `ProjectHub` worker lifecycle and `FastMCPToolBridge` tool handoff; paired with Hypothesis/`fast-check` property suites and `.agents/skills/formal-verify-*` skills).
 - `docs/performance.md` & `.agents/skills/ara-performance/SKILL.md` — End-to-end performance monitoring guide (Phoenix traces, `ARA_OTEL_PERF_LOCAL`, `ARA_OTEL_CLIENT_PERF`, `ara perf`, `/perf`, `GET /debug/perf`, `ara eval` perf metrics, and offline benchmark workflow).
 
 ## Important Invariants
@@ -122,8 +123,11 @@ It prioritizes small, readable, well-commented modules serving as a reference fo
 # Install / sync all provider extras + dev tools (pytest)
 uv sync --extra all
 
-# Run fast offline test suite (settings, CLI, core/TUI, extensions, MCP, providers, YAML specs)
+# Run fast offline test suite (settings, CLI, core/TUI, extensions, MCP, providers, YAML specs, Hypothesis properties)
 uv run pytest
+
+# Run TLA+ formal verification models (ProjectHub worker lifecycle & FastMCPToolBridge handoff)
+./verification/run-tla.sh
 
 # CLI & provider smoke checks
 uv run ara --help
