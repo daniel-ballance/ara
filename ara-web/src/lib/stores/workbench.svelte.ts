@@ -688,6 +688,7 @@ export class WorkbenchStore {
     } else {
       root.setAttribute('data-preset', this.preset);
     }
+    this.syncThemeColorMeta();
     // Keep pre-paint inline seed overrides & localStorage cache intact until customizations load
     // (or user explicitly switches presets), preventing FOUC on reload!
     if (!this.customizations.loaded && !opts?.forceSeedSync) {
@@ -714,6 +715,41 @@ export class WorkbenchStore {
         );
       } else {
         localStorage.removeItem(CUSTOM_SEEDS_STORAGE_KEY);
+      }
+    } catch {
+      // ignore
+    }
+    this.syncThemeColorMeta();
+  }
+
+  private syncThemeColorMeta() {
+    if (
+      typeof document === 'undefined' ||
+      typeof window === 'undefined' ||
+      typeof window.getComputedStyle !== 'function' ||
+      typeof document.querySelectorAll !== 'function'
+    ) {
+      return;
+    }
+    try {
+      const resolvedBg = window.getComputedStyle(document.documentElement).backgroundColor;
+      if (!resolvedBg || resolvedBg === 'rgba(0, 0, 0, 0)' || resolvedBg === 'transparent') {
+        return;
+      }
+      const metas = document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]');
+      if (this.theme === 'light' || this.theme === 'dark') {
+        for (const el of metas) {
+          el.setAttribute('content', resolvedBg);
+        }
+      } else {
+        for (const el of metas) {
+          const media = el.getAttribute('media') ?? '';
+          if (media.includes('dark')) {
+            el.setAttribute('content', '#17181c');
+          } else if (media.includes('light')) {
+            el.setAttribute('content', '#ffffff');
+          }
+        }
       }
     } catch {
       // ignore

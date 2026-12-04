@@ -482,3 +482,74 @@ async def test_cancelling_second_turn_keeps_first_turn_prompt_and_reply(tmp_path
             ]
         finally:
             await runtime.aclose()
+
+
+@pytest.mark.anyio
+async def test_failed_turn_persists_user_prompt_and_logs_safe_error_diagnostics(tmp_path):
+    """A mid-turn error must keep the submitted prompt on disk and log HTTP/error metadata without content capture."""
+    from ag_ui.core import RunErrorEvent
+    from pydantic_ai.messages import UserPromptPart
+
+    from ara.settings import TelemetrySettings
+    from ara.telemetry import LogEntry, configure_telemetry, shutdown_telemetry
+
+    log_path = tmp_path / "ara-test-err.jsonl"
+    configure_telemetry(
+        settings=TelemetrySettings(
+            enabled=False,
+            log_file=log_path,
+            log_level="INFO",
+            capture_content=False,
+        ),
+    )
+
+    async def failing_stream(messages, _info):
+        if False:  # pragma: no cover - keep async generator signature
+            yield ""
+        raise RuntimeError("ModelHTTPError: status_code: 502 Bad Gateway upstream")
+
+    store = SessionStore(tmp_path / "sessions")
+    runtime = AraRuntime(
+        Agent(FunctionModel(stream_function=failing_stream)),
+        workspace_dir=tmp_path,
+        session_store=store,
+        plugins=PluginRegistry(load_entry_points=False),
+        enable_workspace=False,
+        enable_permissions=False,
+        enable_ask_user=False,
+    )
+    try:
+        events = [ev async for ev in runtime.stream_run("Build my budget tracker")]
+        assert any(isinstance(ev, RunErrorEvent) for ev in events)
+
+        # Prompt must survive both on disk (across server restart) and in thread snapshot.
+        _meta, persisted = store.load(runtime.thread_id)
+        prompts = [
+            part.content
+            for msg in persisted
+            for part in msg.parts
+            if isinstance(part, UserPromptPart)
+        ]
+        assert prompts == ["Build my budget tracker"]
+
+        snap = runtime.get_thread_snapshot(runtime.thread_id)
+        snap_user_msgs = [
+            m for m in snap["snapshot"]["messages"] if m.get("role") == "user"
+        ]
+        assert len(snap_user_msgs) == 1
+        assert snap_user_msgs[0]["content"] == "Build my budget tracker"
+
+        # Structured log must include safe error metadata even with capture_content=False.
+        entries = [
+            LogEntry.model_validate_json(line)
+            for line in log_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        err_entries = [e for e in entries if e.fields.get("event") == "turn.error"]
+        assert err_entries, f"Expected turn.error entry in {entries!r}"
+        assert err_entries[-1].fields.get("http_status") == 502
+        assert err_entries[-1].fields.get("error_type") == "ModelHTTPError"
+        assert "Build my budget tracker" not in err_entries[-1].msg
+    finally:
+        await runtime.aclose()
+        shutdown_telemetry()

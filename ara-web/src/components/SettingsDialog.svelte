@@ -49,6 +49,73 @@
   let dialogEl: HTMLDialogElement | undefined = $state();
   let tokenDraft = $state('');
 
+  interface BeforeInstallPromptEvent extends Event {
+    prompt: () => Promise<void>;
+    userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+  }
+
+  let deferredInstallPrompt: BeforeInstallPromptEvent | null = $state(null);
+  let installing = $state(false);
+  let installStatus = $state('');
+  let isStandalone = $state(false);
+  const supportsWebInstall =
+    typeof Navigator !== 'undefined' &&
+    typeof (Navigator.prototype as { install?: () => Promise<void> }).install === 'function';
+  const canInstallApp = $derived(
+    !isStandalone && (supportsWebInstall || deferredInstallPrompt !== null),
+  );
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    isStandalone =
+      window.matchMedia?.('(display-mode: standalone)').matches ||
+      Boolean((navigator as { standalone?: boolean }).standalone);
+    const onBeforeInstall = (event: Event) => {
+      event.preventDefault();
+      deferredInstallPrompt = event as BeforeInstallPromptEvent;
+    };
+    const onInstalled = () => {
+      deferredInstallPrompt = null;
+      isStandalone = true;
+      installStatus = 'Ara was installed.';
+    };
+    window.addEventListener('beforeinstallprompt', onBeforeInstall);
+    window.addEventListener('appinstalled', onInstalled);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+      window.removeEventListener('appinstalled', onInstalled);
+    };
+  });
+
+  async function handleInstallApp() {
+    if (installing) return;
+    installing = true;
+    installStatus = '';
+    try {
+      if (supportsWebInstall) {
+        const nav = navigator as Navigator & { install: () => Promise<void> };
+        await nav.install();
+        installStatus = 'Ara was installed or opened.';
+        isStandalone = true;
+      } else if (deferredInstallPrompt) {
+        const promptEvent = deferredInstallPrompt;
+        deferredInstallPrompt = null;
+        await promptEvent.prompt();
+        const { outcome } = await promptEvent.userChoice;
+        installStatus =
+          outcome === 'accepted' ? 'Ara was installed.' : 'Installation canceled.';
+      }
+    } catch (err) {
+      const name = err instanceof Error ? err.name : '';
+      installStatus =
+        name === 'AbortError'
+          ? 'Installation was canceled.'
+          : 'Installation could not start.';
+    } finally {
+      installing = false;
+    }
+  }
+
   const SCHEMES: Array<{ id: ThemeChoice; label: string; icon: IconName }> = [
     { id: 'system', label: 'System', icon: 'monitor' },
     { id: 'light', label: 'Light', icon: 'sun' },
@@ -211,6 +278,24 @@
     </form>
 
     <div class="section">
+      {#if canInstallApp || installStatus}
+        <div class="meta-row">
+          <span class="field-label">App installation</span>
+          {#if canInstallApp}
+            <button
+              type="button"
+              class="btn btn-sm"
+              aria-disabled={installing ? 'true' : undefined}
+              onclick={handleInstallApp}
+            >
+              <span>Install Ara</span>
+            </button>
+          {/if}
+        </div>
+        {#if installStatus}
+          <p class="hint" role="status">{installStatus}</p>
+        {/if}
+      {/if}
       <div class="meta-row">
         <span class="field-label">Permission policy</span>
         <span class="chip" data-tone="muted">{permissionMode}</span>

@@ -302,8 +302,18 @@ def _resolve_web_dir(explicit: Path | None = None) -> Path | None:
 def _is_public_web_shell_path(path: str) -> bool:
     """Static UI shell paths served before the browser submits a Bearer token."""
     return (
-        path in ("/", "/index.html", "/favicon.ico", "/favicon.svg")
+        path
+        in (
+            "/",
+            "/index.html",
+            "/favicon.ico",
+            "/favicon.svg",
+            "/apple-touch-icon.png",
+            "/manifest.webmanifest",
+            "/sw.js",
+        )
         or path.startswith("/assets/")
+        or path.startswith("/icons/")
     )
 
 
@@ -1601,6 +1611,45 @@ def create_agui_app(
 
         routes.append(Route("/", web_index, methods=["GET", "HEAD"]))
         routes.append(Route("/index.html", web_index, methods=["GET", "HEAD"]))
+        manifest_file = resolved_web_dir / "manifest.webmanifest"
+        if manifest_file.is_file():
+            async def web_manifest(_request: Request) -> FileResponse:
+                return FileResponse(
+                    manifest_file,
+                    media_type="application/manifest+json; charset=utf-8",
+                    headers={"Cache-Control": "no-cache"},
+                )
+
+            routes.append(Route("/manifest.webmanifest", web_manifest, methods=["GET", "HEAD"]))
+        sw_file = resolved_web_dir / "sw.js"
+        if sw_file.is_file():
+            async def web_sw(_request: Request) -> FileResponse:
+                return FileResponse(
+                    sw_file,
+                    media_type="application/javascript; charset=utf-8",
+                    headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"},
+                )
+
+            routes.append(Route("/sw.js", web_sw, methods=["GET", "HEAD"]))
+        icons_dir = resolved_web_dir / "icons"
+        if icons_dir.is_dir():
+            routes.append(
+                Mount("/icons", app=StaticFiles(directory=str(icons_dir)), name="web-icons")
+            )
+            favicon_svg = icons_dir / "favicon.svg"
+            if favicon_svg.is_file():
+                async def web_favicon(_request: Request) -> FileResponse:
+                    return FileResponse(favicon_svg, media_type="image/svg+xml")
+
+                routes.append(Route("/favicon.svg", web_favicon, methods=["GET", "HEAD"]))
+            apple_icon = icons_dir / "apple-touch-icon.png"
+            if apple_icon.is_file():
+                async def web_apple_icon(_request: Request) -> FileResponse:
+                    return FileResponse(apple_icon, media_type="image/png")
+
+                routes.append(
+                    Route("/apple-touch-icon.png", web_apple_icon, methods=["GET", "HEAD"])
+                )
         assets_dir = resolved_web_dir / "assets"
         if assets_dir.is_dir():
             routes.append(

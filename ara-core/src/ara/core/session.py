@@ -15,6 +15,7 @@ import contextvars
 import inspect
 import logging
 import os
+import re
 import time
 from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Callable, Sequence
@@ -420,6 +421,38 @@ USER_CANCELLED_TOOL_RETURN_CONTENT = (
     "Cancelled by the user before it finished; any partial effects may remain. "
     "Do not run this call again unless the user asks for it."
 )
+
+
+_HTTP_STATUS_RE = re.compile(
+    r"(?i)(?:status[_ ]?code|http(?:/\d(?:\.\d)?)?)\s*[:=]?\s*([45]\d{2})\b"
+    r"|\b(400|401|403|404|408|409|413|422|429|500|502|503|504|520|522|524)\b"
+)
+_ERROR_TYPE_PREFIX_RE = re.compile(r"^\s*([A-Z][A-Za-z0-9_]*(?:Error|Exception|Timeout|Failure))\b")
+
+
+def _classify_run_error(
+    message: str,
+    *,
+    code: str | None = None,
+    exc: BaseException | None = None,
+) -> tuple[str | None, str | None, int | None]:
+    """Extract non-content diagnostics (`error_type`, `error_code`, `http_status`) for safe logging."""
+    error_type: str | None = type(exc).__name__ if exc is not None else None
+    if error_type is None and message:
+        if m := _ERROR_TYPE_PREFIX_RE.match(message):
+            error_type = m.group(1)
+    error_code = code.strip() if isinstance(code, str) and code.strip() else None
+    http_status: int | None = None
+    if exc is not None:
+        raw_status = getattr(exc, "status_code", None)
+        if isinstance(raw_status, int) and 100 <= raw_status <= 599:
+            http_status = raw_status
+    if http_status is None and message:
+        if m := _HTTP_STATUS_RE.search(message):
+            raw = m.group(1) or m.group(2)
+            if raw:
+                http_status = int(raw)
+    return error_type, error_code, http_status
 
 
 def cancelled_run_history(run: RunCancelled, *, prompt_id: str | None) -> list[ModelMessage]:
@@ -2783,15 +2816,17 @@ class AraRuntime:
         reasoning_effort: str | None,
         use_default_effort: bool,
         existing_messages: Sequence[ModelMessage],
+        pending_messages: Sequence[ModelMessage] | None = None,
     ) -> SessionSummary | None:
-        """Persist a new/untitled thread at turn start so it shows up before the run completes."""
+        """Persist a thread (including the submitted user prompt) at turn start so mid-turn errors or crashes never lose it."""
         if self._session_store is None:
             return None
         derived = derive_title_from_text(prompt)
+        messages_to_persist = pending_messages if pending_messages is not None else existing_messages
+        wt = self._thread_worktrees.get(thread_id)
         try:
             existing = self._session_store.load_meta(thread_id, exact=True)
         except FileNotFoundError:
-            wt = self._thread_worktrees.get(thread_id)
             return self._session_store.save(
                 session_id=thread_id,
                 workspace_dir=self.workspace_dir,
@@ -2802,18 +2837,28 @@ class AraRuntime:
                     if (reasoning_effort is None and use_default_effort)
                     else reasoning_effort
                 ),
-                messages=existing_messages,
+                messages=messages_to_persist,
                 title=derived or None,
                 worktree_path=str(wt[0]) if wt else None,
                 branch=wt[1] if wt else None,
                 record_metrics=False,
             )
-        if not existing.title and derived:
-            return self._session_store.update_meta(
-                thread_id,
-                title=derived,
-                touch_updated_at=True,
-                exact=True,
+        if pending_messages is not None or (not existing.title and derived):
+            return self._session_store.save(
+                session_id=thread_id,
+                workspace_dir=self.workspace_dir,
+                agent_name=self._agent.name or "ara",
+                model=model,
+                reasoning_effort=(
+                    self._reasoning_effort
+                    if (reasoning_effort is None and use_default_effort)
+                    else reasoning_effort
+                ),
+                messages=messages_to_persist,
+                title=None if existing.title else (derived or None),
+                worktree_path=str(wt[0]) if wt else None,
+                branch=wt[1] if wt else None,
+                record_metrics=False,
             )
         return None
 
@@ -4181,6 +4226,8 @@ class AraRuntime:
                 contexts.enter_context(timing.activate())
 
             active_gen: PluginGeneration | None = None
+            saved_during_run = False
+            pending_turn_messages: list[ModelMessage] | None = None
             try:
                 await self.start()
                 active_gen = self.plugins.current
@@ -4374,6 +4421,8 @@ class AraRuntime:
                     ))
 
                 async def _save_history(msgs: list[ModelMessage]) -> None:
+                    nonlocal saved_during_run
+                    saved_during_run = True
                     if timing is not None:
                         timing.set_session_messages_count(len(msgs))
                     self._thread_histories[thread_id] = msgs
@@ -4432,6 +4481,18 @@ class AraRuntime:
                         ),
                         run_id=run_id,
                     )
+                    # Keep in-memory thread history pinned to committed pre-turn messages during the
+                    # active run (so mid-run snapshots never duplicate `ara.user.submitted`), while
+                    # writing the submitted prompt to disk so mid-turn errors or restarts never lose it.
+                    committed_before_turn = list(history_arg or ())
+                    self._thread_histories.setdefault(thread_id, list(committed_before_turn))
+                    if input_prompt_text.strip():
+                        from pydantic_ai.messages import ModelRequest, UserPromptPart
+
+                        pending_turn_messages = [
+                            *committed_before_turn,
+                            ModelRequest(parts=[UserPromptPart(content=input_prompt_text)]),
+                        ]
                     if self._session_store is not None:
                         started_summary = await asyncio.to_thread(
                             self._ensure_session_persisted_for_prompt,
@@ -4440,7 +4501,8 @@ class AraRuntime:
                             model=run_model_label,
                             reasoning_effort=run_effort,
                             use_default_effort=not has_effort_override,
-                            existing_messages=list(history_arg or ()),
+                            existing_messages=committed_before_turn,
+                            pending_messages=pending_turn_messages,
                         )
                         if started_summary is not None:
                             self._broadcast_session_updated(started_summary)
@@ -4503,15 +4565,38 @@ class AraRuntime:
                             timing.record_tool_call(agui_event.tool_call_id)
                     if isinstance(agui_event, RunErrorEvent):
                         error = True
-                        record_span_error(span, agui_event.message, error_type="RunError")
+                        err_type, err_code, http_status = _classify_run_error(
+                            agui_event.message, code=agui_event.code,
+                        )
+                        record_span_error(
+                            span, agui_event.message, error_type=err_type or "RunError",
+                        )
+                        if _is_content_enabled():
+                            err_msg = f"Core turn error: {agui_event.message}"
+                        else:
+                            meta_parts = [
+                                part
+                                for part in (
+                                    err_type,
+                                    f"HTTP {http_status}" if http_status is not None else None,
+                                    f"code={err_code}" if err_code else None,
+                                )
+                                if part
+                            ]
+                            err_msg = (
+                                f"Core turn error ({', '.join(meta_parts)})"
+                                if meta_parts
+                                else "Core turn error"
+                            )
                         log_event(
                             logger,
                             logging.ERROR,
-                            "Core turn error"
-                            if not _is_content_enabled()
-                            else f"Core turn error: {agui_event.message}",
+                            err_msg,
                             event="turn.error",
                             model=run_model_label,
+                            error_type=err_type or "RunError",
+                            error_code=err_code,
+                            http_status=http_status,
                             outcome="error",
                         )
                     elif isinstance(agui_event, RunFinishedEvent):
@@ -4539,13 +4624,23 @@ class AraRuntime:
                 queue.put_nowait(cancel_ev)
             except Exception as exc:
                 error = True
-                record_span_error(span, str(exc), error_type=type(exc).__name__)
+                err_type, err_code, http_status = _classify_run_error(str(exc), exc=exc)
+                record_span_error(span, str(exc), error_type=err_type or type(exc).__name__)
                 err_detail = f"Core turn raised {type(exc).__name__}"
+                if http_status is not None and not _is_content_enabled():
+                    err_detail += f" (HTTP {http_status})"
                 if _is_content_enabled():
                     err_detail += f": {exc}"
                 log_event(
-                    logger, logging.ERROR, err_detail, event="turn.exception",
-                    model=run_model_label, error_type=type(exc).__name__, outcome="error",
+                    logger,
+                    logging.ERROR,
+                    err_detail,
+                    event="turn.exception",
+                    model=run_model_label,
+                    error_type=type(exc).__name__,
+                    error_code=err_code,
+                    http_status=http_status,
+                    outcome="error",
                 )
                 err_ev = RunErrorEvent(message=str(exc))
                 self._record_journal_event(thread_id, err_ev, run_id=run_id)
@@ -4558,6 +4653,10 @@ class AraRuntime:
                     "error" if error else "cancelled" if cancelled
                     else "interrupt" if interrupted else "ok"
                 )
+                if outcome == "error" and not saved_during_run and pending_turn_messages is not None:
+                    self._thread_histories[thread_id] = list(pending_turn_messages)
+                    if run_input is None and self._thread_id == thread_id:
+                        self.message_history = list(pending_turn_messages)
                 final_status: ThreadStatus = "idle"
                 if outcome == "error":
                     final_status = "error"

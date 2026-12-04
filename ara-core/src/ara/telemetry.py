@@ -67,6 +67,7 @@ _ALLOWED_LOG_EXTRA_KEYS: frozenset[str] = frozenset(
         "command",
         "count",
         "duration_ms",
+        "error_code",
         "error_type",
         "event",
         "http_method",
@@ -144,7 +145,8 @@ _OTEL_DIAGNOSTIC_LOGGERS: tuple[str, ...] = (
 )
 
 _STATIC_HTTP_PATHS = frozenset({
-    "/", "/index.html", "/health", "/events", "/ag-ui", "/commands", "/a2ui/action", "/reload",
+    "/", "/index.html", "/manifest.webmanifest", "/sw.js", "/favicon.svg", "/apple-touch-icon.png",
+    "/health", "/events", "/ag-ui", "/commands", "/a2ui/action", "/reload",
     "/customizations", "/sessions", "/sessions/fork", "/threads/events", "/models", "/model",
     "/reasoning", "/permission-mode", "/files", "/projects", "/fs/dirs", "/debug/perf", "/telemetry/client",
 })
@@ -265,6 +267,8 @@ def _normalize_http_route(path: str) -> str:
         return prefix + path
     if path.startswith("/assets/") or path == "/assets":
         return prefix + "/assets/*"
+    if path.startswith("/icons/") or path == "/icons":
+        return prefix + "/icons/*"
     for pattern, route in _HTTP_ROUTE_PATTERNS:
         if pattern.fullmatch(path):
             return prefix + route

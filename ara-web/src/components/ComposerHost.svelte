@@ -899,6 +899,7 @@
       bind:this={textareaEl}
       id="ara-prompt-input"
       class="composer-textarea"
+      enterkeyhint="send"
       value={draft}
       oninput={(e) => {
         const el = e.currentTarget as HTMLTextAreaElement;

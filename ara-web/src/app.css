@@ -9,11 +9,14 @@
 
   html {
     -webkit-text-size-adjust: 100%;
+    overscroll-behavior: none;
+    background-color: var(--canvas);
   }
 
   body {
     margin: 0;
     overflow-wrap: break-word;
+    overscroll-behavior: none;
   }
 
   img,
@@ -315,14 +318,17 @@
     color: inherit;
     min-block-size: var(--target-size);
     min-inline-size: var(--target-size);
+    touch-action: manipulation;
   }
 
-  @media (pointer: coarse) {
-    textarea,
-    input,
-    select {
-      font-size: 1rem;
-    }
+  :where(button, a, [role='button'], [role='tab'], summary) {
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  :where(button, [role='button'], [role='tab']) {
+    user-select: none;
+    -webkit-user-select: none;
   }
 
   :where(label:has(input[type='checkbox'], input[type='radio'])) {
@@ -478,6 +484,8 @@
       max(var(--sp-3), env(safe-area-inset-right, 0px));
     background: var(--canvas);
     border-block-end: 1px solid var(--border-faint);
+    user-select: none;
+    -webkit-user-select: none;
   }
 
   .timeline-viewport {
@@ -487,6 +495,7 @@
     overflow-x: hidden;
     overscroll-behavior-y: contain;
     scrollbar-gutter: stable;
+    scroll-padding-bottom: 1.5rem;
     padding-block: var(--sp-5) var(--sp-6);
     padding-inline: max(var(--sp-4), env(safe-area-inset-left, 0px))
       max(var(--sp-4), env(safe-area-inset-right, 0px));
@@ -1169,7 +1178,8 @@
   }
 
   dialog.drawer-dialog {
-    padding: 0;
+    padding: env(safe-area-inset-top, 0px) 0 env(safe-area-inset-bottom, 0px)
+      env(safe-area-inset-left, 0px);
     margin: 0;
     border: 0;
     border-inline-end: 1px solid var(--border-faint);
@@ -1302,4 +1312,27 @@
 .notice-text {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+/* Prevent iOS Safari / mobile WebKit auto-zoom on focus (requires computed font-size >= 16px).
+ * Kept unlayered so it overrides both @layer components and scoped Svelte component styles
+ * without disabling accessible pinch-zoom in the viewport meta tag. */
+@media (pointer: coarse), (hover: none) {
+  :is(
+    textarea,
+    select,
+    input:not([type='checkbox'], [type='radio'], [type='range'], [type='color'], [type='file'], [type='hidden'])
+  ) {
+    font-size: max(1rem, 1em) !important;
+  }
+}
+
+@supports (-webkit-touch-callout: none) {
+  :is(
+    textarea,
+    select,
+    input:not([type='checkbox'], [type='radio'], [type='range'], [type='color'], [type='file'], [type='hidden'])
+  ) {
+    font-size: max(1rem, 1em) !important;
+  }
 }

@@ -648,3 +648,62 @@ async def test_create_session_persists_immediately_and_updates_title_at_turn_sta
     finally:
         release_turn.set()
         await runtime.aclose()
+
+
+@pytest.mark.anyio
+async def test_pwa_shell_assets_served_publicly_with_correct_headers(tmp_path):
+    """PWA manifest, service worker, and icons are served publicly even when Bearer auth is active."""
+    web_dir = tmp_path / "dist"
+    icons_dir = web_dir / "icons"
+    icons_dir.mkdir(parents=True)
+    (web_dir / "index.html").write_text("<!doctype html><title>Ara</title>", encoding="utf-8")
+    (web_dir / "manifest.webmanifest").write_text('{"id":"/","name":"Ara"}', encoding="utf-8")
+    (web_dir / "sw.js").write_text("self.addEventListener('install', () => {});", encoding="utf-8")
+    (icons_dir / "favicon.svg").write_text("<svg/>", encoding="utf-8")
+    (icons_dir / "apple-touch-icon.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    (icons_dir / "icon-192.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    from pydantic_ai.models.test import TestModel
+
+    runtime = AraRuntime(
+        Agent(TestModel(custom_output_text="ok")),
+        workspace_dir=tmp_path,
+        session_store=SessionStore(tmp_path / "sessions"),
+        enable_workspace=False,
+        enable_permissions=False,
+        enable_ask_user=False,
+        enable_a2ui=False,
+    )
+    app = create_agui_app(
+        runtime,
+        auth_token="secret-token",
+        serve_web=True,
+        web_dir=web_dir,
+    )
+    try:
+        async with _asgi_client(app) as client:
+            # Public PWA shell assets require no Bearer token.
+            r_manifest = await client.get("/manifest.webmanifest")
+            assert r_manifest.status_code == 200
+            assert "application/manifest+json" in r_manifest.headers.get("content-type", "")
+
+            r_sw = await client.get("/sw.js")
+            assert r_sw.status_code == 200
+            assert "javascript" in r_sw.headers.get("content-type", "")
+            assert r_sw.headers.get("cache-control") == "no-cache"
+            assert r_sw.headers.get("service-worker-allowed") == "/"
+
+            r_icon = await client.get("/icons/icon-192.png")
+            assert r_icon.status_code == 200
+
+            r_apple = await client.get("/apple-touch-icon.png")
+            assert r_apple.status_code == 200
+
+            r_fav = await client.get("/favicon.svg")
+            assert r_fav.status_code == 200
+
+            # API endpoints remain protected by Bearer auth.
+            r_api = await client.get("/sessions")
+            assert r_api.status_code == 401
+    finally:
+        await runtime.aclose()
