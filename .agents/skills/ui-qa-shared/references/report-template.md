@@ -3,7 +3,7 @@
 - **Run dir:** `<ARA_QA_RUN_DIR>`
 - **Commit under test:** `<git rev-parse --short HEAD>` (+ dirty? y/n)
 - **Model under test:** `<ARA_QA_MODEL>` @ `<ARA_QA_EFFORT>`, agent `<ARA_QA_AGENT>`
-- **Tooling:** Playwright `<version>` / Chromium `<version>`, tmux `<version>`, terminal size(s)
+- **Tooling:** iOS Simulator host (`<macOS / Xcode / iOS ver>`, `agent-device <ver>`), Playwright `<version>` / WebKit & Chromium `<version>`, tmux `<version>`, terminal size(s)
 - **Time spent:** <minutes>, Ara turns used: <n>
 
 ## Summary
@@ -20,7 +20,7 @@
 
 - **Severity:** critical | major | minor | cosmetic
 - **Surface:** web | tui | both. **Charter:** <name>
-- **Environment:** viewport/terminal size, theme, browser, permission mode
+- **Environment:** device, orientation/pose, theme, permission mode, and **verification tier** (for Apple devices, explicitly state `real iOS Simulator (<iOS ver>, Safari tab | standalone PWA)` or `emulation only (Playwright WebKit | Chromium)`)
 - **Reproducibility:** always | n/m attempts | once (say which)
 
 **Steps to reproduce**
@@ -51,12 +51,16 @@ fail today).
 ### Device × orientation grid (web runs only)
 
 One row per device in `ui-qa-web/scripts/devices.json`. Cell = ✅ clean / ❌ QA ids / ⚠️ partial / — not
-applicable. "live" = a real Ara turn was run on that device (not only a matrix replay).
+applicable (or not tested — say which). Keep **real iOS Simulator** coverage separate from
+**Playwright emulation** coverage and **standalone PWA** (Add to Home Screen) coverage. "Live run"
+= a real Ara turn was run on that device (note `sim` or `emul`).
 
-| Device | Portrait | Landscape | Rotate | Fold | Live run | Engine |
-|--------|----------|-----------|--------|------|----------|--------|
-| iPhone 17 | ✅ | ✅ | ✅ | — | portrait | webkit |
-| iPad mini (A20 Pro) | ✅ | ✅ | ❌ QA-4 | — | — | webkit |
+| Device | Simulator (P / L) | Standalone PWA | Emulation (P / L) | Rotate | Fold | Live run |
+|--------|-------------------|----------------|-------------------|--------|------|----------|
+| iPhone 17 | ✅ / ✅ | ✅ | ✅ / ✅ (webkit) | ✅ (sim) | — | portrait (sim) |
+| iPhone Duo | ✅ / ❌ QA-2 | ❌ QA-5 | ✅ / ✅ (webkit) | ✅ (sim) | ✅ (sim) | portrait (sim) |
+| iPad mini (A20 Pro) | ✅ / ❌ QA-4 | — | ✅ / ❌ QA-4 (webkit) | ❌ QA-4 (sim) | — | — |
+| Desktop 1280×800 | — | — | — / ✅ (chromium) | — | — | landscape (emul) |
 
 ## Open leads
 

@@ -275,7 +275,10 @@ export { parseArgs };
 async function main() {
   const argv = process.argv.slice(2);
   if (argv[0] === '--list-devices') {
-    for (const d of DEVICES.devices) console.log(`${d.id.padEnd(26)} ${d.group.padEnd(11)} ${String(d.screen.w + 'x' + d.screen.h).padEnd(10)} @${d.dpr}x  ${d.confidence}  ${d.name}`);
+    for (const d of DEVICES.devices) {
+      const sim = d.simulator ? `  [sim: ${d.simulator}${d.simulatorPose ? ` (${d.simulatorPose})` : ''}]` : '';
+      console.log(`${d.id.padEnd(22)} ${d.group.padEnd(11)} ${String(d.screen.w + 'x' + d.screen.h).padEnd(10)} @${d.dpr}x  ${d.confidence.padEnd(18)}  ${d.name}${sim}`);
+    }
     return;
   }
   const [runDir, ...rest] = argv;

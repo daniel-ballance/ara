@@ -78,6 +78,25 @@ UI bug unless the UI misrepresents it.
   explicitly ruled out (with evidence) before you start something new. "Needs reproduction" in
   a final report means the session failed at its main job.
 
+## Shared infrastructure etiquette
+
+Multiple QA agents or sessions often share the same host, QA server, reverse SSH tunnel, or
+macOS simulator host. Breaking shared infrastructure corrupts everyone's run:
+
+- **Never kill processes by name or pattern** (`pkill`, `killall`, `pkill -f "ara serve"`,
+  `pkill -f ssh`, etc.). To stop your own run's server, use `$SHARED/scripts/stop-ara.sh "$RUN"`,
+  which targets only that run's systemd scope / PID. To stop your own run's reverse tunnel, use
+  `sim-tunnel.sh stop "$RUN"`.
+- **Never start a second `ara serve` for an existing run.** `start-ara.sh "$RUN"` is locked and
+  idempotent and reuses any healthy server for that run dir. If you are joining an already-running
+  shared QA server, reuse its run dir / URL rather than starting another instance.
+- **One booted simulator per agent at a time.** Only boot and drive the simulator(s) assigned to
+  you (or one at a time in solo runs). The macOS host has finite RAM and may be shared across
+  concurrent testers.
+- **Always close simulators with shutdown.** When finished with a simulator, call `device_close`
+  with `shutdown=true` so you don't leave orphaned booted simulators behind — and never shut down
+  a simulator another agent is using.
+
 ## `log.md` format
 
 One bullet per action, so the gate can count them and anyone can replay the session:

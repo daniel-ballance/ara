@@ -16,7 +16,8 @@
 #   ARA_QA_NO_WEB=1         Skip building/serving ara-web (TUI-only sessions)
 #
 # Idempotent: if this run dir already has a healthy server, it is reused (never start a second one).
-# The server is fully detached (setsid), so it survives the shell/tool call that launched it.
+# Uses `systemd-run --user --scope` when available so the server survives agent turn teardown,
+# falling back to `setsid nohup` otherwise. Protected by an exclusive lock per run dir.
 #
 # Prints shell-sourceable `KEY=value` lines, and writes them to <run-dir>/env.
 set -euo pipefail
@@ -31,8 +32,22 @@ REPO_ROOT="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(cd "$RUN_DIR" && pwd)"
 
+# Serialize concurrent starts against the same run dir so we never spawn two servers.
+exec 9>"$RUN_DIR/start-ara.lock"
+flock 9
+
+server_alive() {
+  if [ -f "$RUN_DIR/ara-serve.pid" ] && kill -0 "$(cat "$RUN_DIR/ara-serve.pid")" 2>/dev/null; then
+    return 0
+  fi
+  if [ -f "$RUN_DIR/ara-serve.unit" ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl --user is-active --quiet "$(cat "$RUN_DIR/ara-serve.unit")" 2>/dev/null && return 0
+  fi
+  return 1
+}
+
 # Reuse a healthy server already running for this run dir.
-if [ -f "$RUN_DIR/env" ] && [ -f "$RUN_DIR/ara-serve.pid" ] && kill -0 "$(cat "$RUN_DIR/ara-serve.pid")" 2>/dev/null; then
+if [ -f "$RUN_DIR/env" ] && server_alive; then
   # shellcheck disable=SC1091
   source "$RUN_DIR/env"
   if curl -fsS ${ARA_QA_TOKEN:+-H "Authorization: Bearer $ARA_QA_TOKEN"} "$ARA_QA_URL/health" >/dev/null 2>&1; then
@@ -70,14 +85,30 @@ fi
 
 # Isolated ARA_CONFIG_DIR keeps sessions/projects/logs out of the user's real config.
 # ChatGPT auth still resolves via the OS keyring or ~/.codex/auth.json.
-(
-  cd "$WORKSPACE"
-  ARA_CONFIG_DIR="$CONFIG_DIR" setsid nohup uv run --project "$REPO_ROOT" ara serve \
+# Prefer a transient systemd user scope so the server is not reaped when an agent turn ends.
+RUN_SLUG="$(basename "$RUN_DIR" | tr -cs 'A-Za-z0-9._-' '-' | sed 's/^-//;s/-$//' | cut -c1-48)"
+UNIT_NAME=""
+rm -f "$RUN_DIR/ara-serve.unit" "$RUN_DIR/ara-serve.pid"
+
+LAUNCH_CMD='
+  cd "$1"
+  ARA_CONFIG_DIR="$2" setsid nohup uv run --project "$3" ara serve "${@:6}" >>"$4" 2>&1 </dev/null &
+  echo $! >"$5"
+'
+
+if command -v systemd-run >/dev/null 2>&1 && systemd-run --user --scope --quiet --collect true >/dev/null 2>&1; then
+  UNIT_BASE="ara-qa-serve-${RUN_SLUG:-run}-${PORT}-$$"
+  UNIT_NAME="${UNIT_BASE}.scope"
+  systemd-run --user --scope --quiet --collect --unit="$UNIT_BASE" \
+    bash -c "$LAUNCH_CMD" _ "$WORKSPACE" "$CONFIG_DIR" "$REPO_ROOT" "$LOG" "$RUN_DIR/ara-serve.pid" \
     --agent "$AGENT" --model "$MODEL" --port "$PORT" \
-    --permission-mode "$PERMISSION_MODE" "${TOKEN_ARGS[@]}" "${WEB_ARGS[@]}" \
-    >"$LOG" 2>&1 </dev/null &
-  echo $! >"$RUN_DIR/ara-serve.pid"
-)
+    --permission-mode "$PERMISSION_MODE" "${TOKEN_ARGS[@]}" "${WEB_ARGS[@]}" 9>&-
+  echo "$UNIT_NAME" >"$RUN_DIR/ara-serve.unit"
+else
+  bash -c "$LAUNCH_CMD" _ "$WORKSPACE" "$CONFIG_DIR" "$REPO_ROOT" "$LOG" "$RUN_DIR/ara-serve.pid" \
+    --agent "$AGENT" --model "$MODEL" --port "$PORT" \
+    --permission-mode "$PERMISSION_MODE" "${TOKEN_ARGS[@]}" "${WEB_ARGS[@]}" 9>&-
+fi
 
 AUTH_HEADER=()
 if [ -n "${ARA_QA_TOKEN:-}" ]; then
@@ -113,11 +144,13 @@ BUDGET="${ARA_QA_TURN_BUDGET:-${PREV_BUDGET:-40}}"
 
 cat <<EOF | tee "$RUN_DIR/env"
 ARA_QA_URL=$URL
+ARA_QA_PORT=$PORT
 ARA_QA_RUN_DIR=$RUN_DIR
 ARA_QA_WORKSPACE=$WORKSPACE
 ARA_QA_CONFIG_DIR=$CONFIG_DIR
 ARA_QA_LOG=$LOG
 ARA_QA_PID=$(cat "$RUN_DIR/ara-serve.pid")
+ARA_QA_UNIT=$UNIT_NAME
 ARA_QA_MODEL=$MODEL
 ARA_QA_EFFORT=$EFFORT
 ARA_QA_AGENT=$AGENT
