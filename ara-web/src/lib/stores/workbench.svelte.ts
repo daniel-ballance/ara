@@ -44,6 +44,17 @@ import {
 import * as clientPerf from '../client-perf';
 import { CustomizationManager } from '../customizations.svelte';
 import { formatEffortLabel, formatPermissionMode, formatPrettyModel } from '../format';
+import {
+  DEFAULT_AUTO_SETTLE_DAYS,
+  DEFAULT_SIDEBAR_LAYOUT,
+  type SidebarLayout,
+  buildSidebarModel,
+  hasUnseenCompletion,
+  inboxOrder,
+  nextLifecycleDeadline,
+  nextThreadKey,
+  wokeAt,
+} from '../threadLifecycle';
 import type {
   AGUIEvent,
   AskUserPrompt,
@@ -92,6 +103,9 @@ const PRESET_STORAGE_KEY = 'ara.web.preset';
 const CUSTOM_SEEDS_STORAGE_KEY = 'ara.web.customThemeSeeds';
 const SIDEBAR_STORAGE_KEY = 'ara.web.sidebarCollapsed';
 const SCRATCH_EXPANDED_KEY = 'ara.web.scratchExpanded';
+const AUTO_SETTLE_STORAGE_KEY = 'ara.web.autoSettleDays';
+const SIDEBAR_LAYOUT_STORAGE_KEY = 'ara.web.sidebarLayout';
+const LIFECYCLE_UNDO_MS = 5000;
 const STAGE_SPLIT_STORAGE_KEY = 'ara.web.stageSplitRatio';
 const LAST_ROUTE_STORAGE_KEY = 'ara.web.lastRoute';
 const DRAFTS_STORAGE_KEY = 'ara.web.drafts';
@@ -289,6 +303,26 @@ function readStoredSidebarCollapsed(): boolean {
   }
 }
 
+function readStoredSidebarLayout(): SidebarLayout {
+  try {
+    const raw = localStorage.getItem(SIDEBAR_LAYOUT_STORAGE_KEY);
+    return raw === 'inbox' || raw === 'folders' ? raw : DEFAULT_SIDEBAR_LAYOUT;
+  } catch {
+    return DEFAULT_SIDEBAR_LAYOUT;
+  }
+}
+
+function readStoredAutoSettleDays(): number | null {
+  try {
+    const raw = localStorage.getItem(AUTO_SETTLE_STORAGE_KEY);
+    if (raw === 'off') return null;
+    const val = Number(raw);
+    return raw !== null && Number.isFinite(val) && val > 0 ? val : DEFAULT_AUTO_SETTLE_DAYS;
+  } catch {
+    return DEFAULT_AUTO_SETTLE_DAYS;
+  }
+}
+
 function readStoredScratchExpanded(): boolean {
   try {
     return localStorage.getItem(SCRATCH_EXPANDED_KEY) === 'true';
@@ -344,7 +378,22 @@ export class WorkbenchStore {
   projectFiles = $state<Record<string, string[]>>({});
   projectHealth = $state<Record<string, HealthResponse>>({});
   threadStatusMap = $state<Record<string, ThreadStatus>>({});
-  threadUnreadMap = $state<Record<string, boolean>>({});
+  /** When each working thread's run began (server time when known, else when we saw it start). */
+  threadRunStartedMap = $state<Record<string, string>>({});
+  /** Threads idle for this many days settle on their own (`null` = never). */
+  autoSettleDays = $state<number | null>(readStoredAutoSettleDays());
+  /** One inbox across projects, or a folder per project. */
+  sidebarLayout = $state<SidebarLayout>(readStoredSidebarLayout());
+  /** Clock the sidebar's lifecycle rules read; ticks every minute and when a snooze ends. */
+  lifecycleNow = $state(Date.now());
+  /** The last settle/snooze, offered as Undo in the sidebar for a few seconds. */
+  lifecycleUndo = $state<{ id: number; label: string; run: () => void } | null>(null);
+  private lifecycleUndoSeq = 0;
+  private lifecycleUndoTimer: ReturnType<typeof setTimeout> | null = null;
+  private lifecycleClockTimer: ReturnType<typeof setTimeout> | null = null;
+  private visitInFlight = new Set<string>();
+  /** A thread the user marked unread while it was open: do not re-mark it visited until they leave. */
+  private keepUnreadKey: string | null = null;
   modelsLoading = $state(false);
   sessionsLoading = $state(false);
 
@@ -781,23 +830,19 @@ export class WorkbenchStore {
     return this.threadStatusMap[threadKey(projectId, threadId)] ?? 'idle';
   }
 
-  isThreadUnread(projectId: string, threadId: string): boolean {
-    return Boolean(this.threadUnreadMap[threadKey(projectId, threadId)]);
-  }
-
   private syncThreadStatus(projectId: string, threadId: string, status: ThreadStatus): void {
     const key = threadKey(projectId, threadId);
     if (this.threadStatusMap[key] !== status) {
       this.threadStatusMap = { ...this.threadStatusMap, [key]: status };
     }
-    this.syncDocumentTitle();
-  }
-
-  private syncThreadUnread(projectId: string, threadId: string, unread: boolean): void {
-    const key = threadKey(projectId, threadId);
-    if (Boolean(this.threadUnreadMap[key]) !== unread) {
-      this.threadUnreadMap = { ...this.threadUnreadMap, [key]: unread };
+    const started = this.threadRunStartedMap[key];
+    if (status === 'running' && !started) {
+      this.threadRunStartedMap = { ...this.threadRunStartedMap, [key]: new Date().toISOString() };
+    } else if ((status === 'idle' || status === 'error') && started) {
+      const { [key]: _ended, ...rest } = this.threadRunStartedMap;
+      this.threadRunStartedMap = rest;
     }
+    this.syncDocumentTitle();
   }
 
   syncDocumentTitle(): void {
@@ -967,7 +1012,7 @@ export class WorkbenchStore {
         for (const el of metas) {
           const media = el.getAttribute('media') ?? '';
           if (media.includes('dark')) {
-            el.setAttribute('content', prefersDark ? resolvedBg : '#17181c');
+            el.setAttribute('content', prefersDark ? resolvedBg : '#0a0a0a');
           } else if (media.includes('light')) {
             el.setAttribute('content', prefersDark ? '#ffffff' : resolvedBg);
           }
@@ -1322,6 +1367,7 @@ export class WorkbenchStore {
         const prefix = threadKey(pid, '');
         const reported = health.threadStatuses ?? {};
         const before = this.threadStatusMap;
+        let finished = false;
         // preserveSeq: no events were consumed, so the catch-up cursor must not move.
         this.applyProjectHealth(pid, health, { preserveSeq: true });
         const next = { ...this.threadStatusMap };
@@ -1330,9 +1376,11 @@ export class WorkbenchStore {
           const tid = key.slice(prefix.length);
           // A thread the server no longer reports has gone idle.
           if (!(tid in reported)) next[key] = 'idle';
-          if (prev === 'running' && next[key] !== 'running') this.syncThreadUnread(pid, tid, true);
+          if (prev !== 'idle' && prev !== 'error' && (next[key] === 'idle' || next[key] === 'error')) finished = true;
         }
         this.threadStatusMap = next;
+        // A background run ended: its summary now carries the completion the Done status reads.
+        if (finished) void this.refreshSessionsForProject(pid);
       }),
     );
     this.syncDocumentTitle();
@@ -1532,6 +1580,14 @@ export class WorkbenchStore {
         next[threadKey(projectId, tid)] = status;
       }
       this.threadStatusMap = next;
+    }
+    if (health.threadRunStartedAt) {
+      const prefix = threadKey(projectId, '');
+      const next = Object.fromEntries(
+        Object.entries(this.threadRunStartedMap).filter(([key]) => !key.startsWith(prefix)),
+      );
+      for (const [tid, at] of Object.entries(health.threadRunStartedAt)) next[prefix + tid] = at;
+      this.threadRunStartedMap = next;
     }
   }
 
@@ -1869,10 +1925,6 @@ export class WorkbenchStore {
     ) {
       this.ensureThreadInProjectSessions(projectId, thread);
     }
-    if (!isActive && thread.unread) {
-      this.syncThreadUnread(projectId, tid, true);
-    }
-
     if (type === 'RUN_FINISHED' || type === 'RUN_ERROR') {
       if (ev.runId) clientPerf.finishRun(ev.runId);
       void this.refreshSessionsForProject(projectId);
@@ -2266,7 +2318,7 @@ export class WorkbenchStore {
       if (summary?.title) thread.title = summary.title;
     }
     thread.unread = false;
-    this.syncThreadUnread(projectId, threadId, false);
+    if (this.keepUnreadKey !== threadKey(projectId, threadId)) this.keepUnreadKey = null;
     this.pushLocationHash(projectId, threadId);
     this.versionCounter++;
 
@@ -2424,6 +2476,219 @@ export class WorkbenchStore {
     } catch (err) {
       this.showToast(err instanceof Error ? err.message : String(err), 'error');
     }
+  }
+
+  // ── Thread lifecycle: settle, snooze, unread ──────────────────────────
+
+  /** Project ids in the order the sidebar lists them (Scratch first). */
+  get sidebarProjectIds(): string[] {
+    const isScratch = (p: ProjectInfo) => p.is_scratch || p.id === SCRATCH_PROJECT_ID;
+    return [
+      ...this.projects.filter((p) => this.hubEnabled && isScratch(p)),
+      ...this.projects.filter((p) => !isScratch(p)),
+    ].map((p) => p.id);
+  }
+
+  sessionSummary(projectId: string, sessionId: string): SessionSummary | undefined {
+    return (this.projectSessions[projectId] ?? []).find((s) => s.session_id === sessionId);
+  }
+
+  setSidebarLayout(layout: SidebarLayout) {
+    this.sidebarLayout = layout;
+    try {
+      localStorage.setItem(SIDEBAR_LAYOUT_STORAGE_KEY, layout);
+    } catch {
+      // ignore
+    }
+  }
+
+  getThreadRunStartedAt(projectId: string, threadId: string): string | null {
+    return this.threadRunStartedMap[threadKey(projectId, threadId)] ?? null;
+  }
+
+  setAutoSettleDays(days: number | null) {
+    this.autoSettleDays = days;
+    try {
+      localStorage.setItem(AUTO_SETTLE_STORAGE_KEY, days === null ? 'off' : String(days));
+    } catch {
+      // ignore
+    }
+  }
+
+  /** Keep `lifecycleNow` fresh: every minute, and exactly when the next snooze ends. */
+  startLifecycleClock(): () => void {
+    const schedule = () => {
+      const now = Date.now();
+      const all = Object.values(this.projectSessions).flat();
+      const deadline = nextLifecycleDeadline(all, now);
+      const delay = Math.min(60_000, deadline === null ? 60_000 : Math.max(250, deadline - now + 50));
+      this.lifecycleClockTimer = setTimeout(() => {
+        this.lifecycleNow = Date.now();
+        schedule();
+      }, delay);
+    };
+    schedule();
+    return () => {
+      if (this.lifecycleClockTimer !== null) clearTimeout(this.lifecycleClockTimer);
+      this.lifecycleClockTimer = null;
+    };
+  }
+
+  private offerLifecycleUndo(label: string, run: () => void) {
+    if (this.lifecycleUndoTimer !== null) clearTimeout(this.lifecycleUndoTimer);
+    const id = ++this.lifecycleUndoSeq;
+    this.lifecycleUndo = { id, label, run };
+    this.lifecycleUndoTimer = setTimeout(() => {
+      if (this.lifecycleUndo?.id === id) this.lifecycleUndo = null;
+    }, LIFECYCLE_UNDO_MS);
+  }
+
+  runLifecycleUndo() {
+    const pending = this.lifecycleUndo;
+    this.lifecycleUndo = null;
+    pending?.run();
+  }
+
+  /** Apply a lifecycle change locally at once, then persist it; a failure reloads the truth. */
+  private async patchLifecycle(
+    projectId: string,
+    sessionId: string,
+    optimistic: Partial<SessionSummary>,
+    patch: Parameters<typeof patchSession>[2],
+  ): Promise<boolean> {
+    const current = this.sessionSummary(projectId, sessionId);
+    if (current) this.upsertProjectSession(projectId, { ...current, ...optimistic }, { preserveLocalTitle: true });
+    this.lifecycleNow = Date.now();
+    try {
+      await this.pendingCreatePromises.get(threadKey(projectId, sessionId));
+      const updated = await patchSession(this.reqOptsFor(projectId), sessionId, patch);
+      this.upsertProjectSession(projectId, updated, { preserveLocalTitle: true });
+      return true;
+    } catch (err) {
+      if (err instanceof UnauthorizedError) this.authRequired = true;
+      else this.showToast(err instanceof Error ? err.message : String(err), 'error');
+      void this.refreshSessionsForProject(projectId);
+      return false;
+    }
+  }
+
+  /** When the open thread is about to leave the inbox, move on to the next one below it. */
+  private advanceFromLeavingThread(projectId: string, sessionId: string) {
+    if (projectId !== this.activeProjectId || sessionId !== this.activeThreadId) return;
+    const projectIds = this.sidebarProjectIds;
+    const model = buildSidebarModel({
+      projectIds,
+      projectSessions: this.projectSessions,
+      getStatus: (pid, tid) => this.getThreadStatus(pid, tid),
+      nowMs: Date.now(),
+      autoSettleDays: this.autoSettleDays,
+      layout: this.sidebarLayout,
+    });
+    const next = nextThreadKey(
+      inboxOrder(model, projectIds, this.sidebarLayout),
+      threadKey(projectId, sessionId),
+    );
+    if (next === null) {
+      void this.startNewThreadInProject(projectId);
+      return;
+    }
+    const sep = next.indexOf(':');
+    void this.selectThread(next.slice(0, sep), next.slice(sep + 1));
+  }
+
+  async settleThread(sessionId: string, projectId = this.activeProjectId) {
+    const before = this.sessionSummary(projectId, sessionId);
+    // Leave first, while the thread still has its place in the list to step on from.
+    this.advanceFromLeavingThread(projectId, sessionId);
+    const now = new Date().toISOString();
+    const ok = await this.patchLifecycle(
+      projectId,
+      sessionId,
+      { settled: true, settled_at: before?.settled_at ?? now, snoozed_until: null, last_visited_at: now },
+      { settled: true },
+    );
+    if (!ok) return;
+    this.announce('Thread settled');
+    this.offerLifecycleUndo('Settled', () => {
+      const until = before?.snoozed_until ?? null;
+      if (until && Date.parse(until) > Date.now()) void this.snoozeThread(sessionId, until, projectId, { quiet: true });
+      else void this.unsettleThread(sessionId, projectId);
+    });
+  }
+
+  async unsettleThread(sessionId: string, projectId = this.activeProjectId) {
+    const now = new Date().toISOString();
+    const ok = await this.patchLifecycle(
+      projectId,
+      sessionId,
+      { settled: false, settled_at: null, unsettled_at: now },
+      { settled: false },
+    );
+    if (ok) this.announce('Thread back in the inbox');
+  }
+
+  async snoozeThread(
+    sessionId: string,
+    until: string,
+    projectId = this.activeProjectId,
+    opts?: { quiet?: boolean },
+  ) {
+    const before = this.sessionSummary(projectId, sessionId);
+    if (!opts?.quiet) this.advanceFromLeavingThread(projectId, sessionId);
+    const ok = await this.patchLifecycle(
+      projectId,
+      sessionId,
+      { snoozed_until: until, settled: false, settled_at: null, last_visited_at: new Date().toISOString() },
+      { snoozed_until: until },
+    );
+    if (!ok || opts?.quiet) return;
+    this.announce('Thread snoozed');
+    this.offerLifecycleUndo('Snoozed', () => {
+      if (before?.settled) void this.settleThread(sessionId, projectId);
+      else void this.wakeThread(sessionId, projectId);
+    });
+  }
+
+  async wakeThread(sessionId: string, projectId = this.activeProjectId) {
+    const ok = await this.patchLifecycle(projectId, sessionId, { snoozed_until: null }, { snoozed_until: null });
+    if (ok) this.announce('Thread woken');
+  }
+
+  async markThreadUnread(sessionId: string, projectId = this.activeProjectId) {
+    const key = threadKey(projectId, sessionId);
+    if (projectId === this.activeProjectId && sessionId === this.activeThreadId) this.keepUnreadKey = key;
+    await this.patchLifecycle(projectId, sessionId, { last_visited_at: null }, { unread: true });
+  }
+
+  /** Record that the user has seen a thread's latest result (clears Done / Failed / Woke). */
+  async markThreadVisited(sessionId: string, projectId = this.activeProjectId) {
+    const key = threadKey(projectId, sessionId);
+    const summary = this.sessionSummary(projectId, sessionId);
+    if (!summary || this.visitInFlight.has(key)) return;
+    if (!hasUnseenCompletion(summary) && wokeAt(summary, Date.now()) === null) return;
+    if (this.pendingSessionCreates.has(key) || this.localFallbackSessions.has(key)) return;
+    this.visitInFlight.add(key);
+    try {
+      await this.patchLifecycle(
+        projectId,
+        sessionId,
+        { last_visited_at: new Date().toISOString() },
+        { visited: true },
+      );
+    } finally {
+      this.visitInFlight.delete(key);
+    }
+  }
+
+  /** The open thread counts as seen while the page is visible and focused. */
+  syncActiveThreadVisit() {
+    if (typeof document === 'undefined') return;
+    if (document.visibilityState !== 'visible' || !document.hasFocus()) return;
+    const projectId = this.activeProjectId;
+    const sessionId = this.activeThreadId;
+    if (this.keepUnreadKey === threadKey(projectId, sessionId)) return;
+    if (this.getThreadStatus(projectId, sessionId) === 'running') return;
+    void this.markThreadVisited(sessionId, projectId);
   }
 
   async removeSession(sessionId: string, projectId = this.activeProjectId) {

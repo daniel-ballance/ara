@@ -85,6 +85,8 @@ export interface HealthResponse {
   permissionMode: PermissionMode;
   activeThreads?: string[];
   threadStatuses?: Record<string, ThreadStatus>;
+  /** ISO start time of the run each working thread is executing. */
+  threadRunStartedAt?: Record<string, string>;
   lastSeq?: number;
   workspaceName?: string | null;
   workspaceDir?: string | null;
@@ -123,6 +125,14 @@ export interface SessionSummary {
   message_count: number;
   pinned?: boolean;
   archived?: boolean;
+  /** Thread lifecycle (see `lib/threadLifecycle.ts`). */
+  settled?: boolean;
+  settled_at?: string | null;
+  unsettled_at?: string | null;
+  snoozed_until?: string | null;
+  last_visited_at?: string | null;
+  last_run_status?: 'completed' | 'failed' | 'cancelled' | null;
+  last_run_completed_at?: string | null;
   parent_session_id?: string | null;
   parent_turn_index?: number | null;
   project_id?: string | null;

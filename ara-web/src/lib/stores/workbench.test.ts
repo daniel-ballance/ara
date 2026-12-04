@@ -985,12 +985,16 @@ it('refreshes running / needs-attention status of non-active projects by polling
   otherStatuses = { bg1: 'needs_approval' };
   await store.pollBackgroundProjectStatuses();
   expect(store.getThreadStatus('proj-b', 'bg1')).toBe('needs_approval');
-  expect(store.isThreadUnread('proj-b', 'bg1')).toBe(true);
 
-  // A thread the server stops reporting has gone idle.
+  // A thread the server stops reporting has gone idle; its summary (which carries the
+  // completion the sidebar's Done status reads) is fetched again.
+  const sessionFetches = () =>
+    vi.mocked(fetch).mock.calls.filter(([input]) => String(input).startsWith('/p/proj-b/sessions')).length;
+  const before = sessionFetches();
   otherStatuses = {};
   await store.pollBackgroundProjectStatuses();
   expect(store.getThreadStatus('proj-b', 'bg1')).toBe('idle');
+  await vi.waitFor(() => expect(sessionFetches()).toBeGreaterThan(before));
 
   // Still exactly one long-lived stream, and it belongs to the active project.
   expect(sseUrls.every((u) => !u.startsWith('/p/proj-b'))).toBe(true);

@@ -21,6 +21,7 @@ from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import ExitStack, aclosing, nullcontext
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -141,6 +142,7 @@ from ara.core.plugins import (
 from ara.plugin_config import set_plugin_enabled
 from ara.trust import is_workspace_trusted, trust_workspace
 from ara.core.sessions import (
+    RunOutcome,
     SessionStore,
     SessionSummary,
     TurnNode,
@@ -946,6 +948,8 @@ class AraRuntime:
         self._thread_queues: dict[str, list[QueuedPrompt]] = {}
         self._thread_status: dict[str, ThreadStatus] = {}
         self._thread_active_runs: dict[str, str] = {}
+        # When each thread's current run began, for clients showing a live "Working 12s" timer.
+        self._thread_run_started_at: dict[str, datetime] = {}
         self._client_perf_runs: OrderedDict[str, tuple[str, str | None]] = OrderedDict()
         self._detached_run_responses: dict[str, dict[str, Any]] = {}
         self._thread_live_events: dict[str, list[dict[str, Any]]] = {}
@@ -1039,6 +1043,10 @@ class AraRuntime:
             return "running"
         stored = self._thread_status.get(thread_id, "idle")
         return "idle" if stored in ("needs_answer", "needs_approval", "running") else stored
+
+    def thread_run_started_at(self) -> dict[str, str]:
+        """ISO start time of the run each active thread is executing."""
+        return {tid: at.isoformat() for tid, at in self._thread_run_started_at.items()}
 
     def thread_statuses(self) -> dict[str, ThreadStatus]:
         ids = (
@@ -2702,8 +2710,12 @@ class AraRuntime:
         model: str | None = None,
         reasoning_effort: str | None = None,
         use_default_effort: bool = True,
+        run_outcome: RunOutcome | None = None,
     ) -> SessionSummary | None:
-        """Persist current conversation history when persistence is enabled."""
+        """Persist current conversation history when persistence is enabled.
+
+        `run_outcome` stamps how the run that produced this history ended, in the same write.
+        """
         if self._session_store is None:
             return None
         hist = list(self.message_history if messages is None else messages)
@@ -2726,6 +2738,11 @@ class AraRuntime:
             model_surfaces=surfaces.model_checkpoint() if surfaces is not None else None,
             worktree_path=str(wt[0]) if wt else None,
             branch=wt[1] if wt else None,
+            lifecycle=(
+                {"last_run_status": run_outcome, "last_run_completed_at": datetime.now(UTC)}
+                if run_outcome is not None
+                else None
+            ),
         )
         if not should_measure_op():
             log_event(
@@ -2869,19 +2886,82 @@ class AraRuntime:
         title: str | None = None,
         pinned: bool | None = None,
         archived: bool | None = None,
+        settled: bool | None = None,
+        snoozed_until: datetime | None = None,
+        clear_snooze: bool = False,
+        visited: bool = False,
+        unread: bool = False,
         exact: bool = True,
     ) -> SessionSummary:
-        """Atomically update persisted session metadata (`title`, `pinned`, `archived`)."""
+        """Atomically update persisted session metadata and thread lifecycle state.
+
+        Lifecycle arguments: `settled` folds the thread away (and drops any snooze) or brings
+        it back; `snoozed_until` hides it until then (and un-settles it); `clear_snooze` wakes
+        it now; `visited` marks the latest run as seen; `unread` marks it unseen again.
+        Settling or snoozing is itself an acknowledgement, so both also mark the run as seen.
+        """
         store = self._session_store or SessionStore()
+        now = datetime.now(UTC)
+        lifecycle: dict[str, Any] = {}
+        if settled is not None or unread:
+            existing = store.load_meta(session_id, exact=exact)
+        if settled is True:
+            # Re-settling an already settled thread keeps its place on the shelf.
+            lifecycle.update(
+                settled=True,
+                settled_at=existing.settled_at if existing.settled and existing.settled_at else now,
+                snoozed_until=None,
+            )
+        elif settled is False:
+            lifecycle.update(settled=False, settled_at=None, unsettled_at=now)
+        if snoozed_until is not None:
+            lifecycle.update(snoozed_until=snoozed_until, settled=False, settled_at=None)
+        elif clear_snooze:
+            lifecycle["snoozed_until"] = None
+        if visited or settled is True or snoozed_until is not None:
+            lifecycle["last_visited_at"] = now
+        elif unread:
+            completed_at = existing.last_run_completed_at
+            lifecycle["last_visited_at"] = (
+                completed_at - timedelta(milliseconds=1) if completed_at is not None else None
+            )
         summary = store.update_meta(
             session_id,
             title=title,
             pinned=pinned,
             archived=archived,
+            lifecycle=lifecycle or None,
             exact=exact,
         )
         self._broadcast_session_updated(summary)
         return summary
+
+    def _record_run_lifecycle(self, thread_id: str, outcome: RunOutcome | None) -> None:
+        """Persist run-driven lifecycle changes: a new run brings a settled or snoozed thread
+        back (`outcome=None`), and a finished run stamps what the unread state derives from."""
+        store = self._session_store
+        if store is None:
+            return
+        try:
+            if outcome is None:
+                meta = store.load_meta(thread_id, exact=True)
+                if not meta.settled and meta.snoozed_until is None:
+                    return  # the common case: no file rewrite at run start
+                lifecycle: dict[str, Any] = {
+                    "settled": False,
+                    "settled_at": None,
+                    "unsettled_at": datetime.now(UTC),
+                    "snoozed_until": None,
+                }
+            else:
+                lifecycle = {
+                    "last_run_status": outcome,
+                    "last_run_completed_at": datetime.now(UTC),
+                }
+            summary = store.update_meta(thread_id, lifecycle=lifecycle, exact=True)
+        except (FileNotFoundError, ValueError, OSError):
+            return  # never persisted (or unreadable): there is no thread row to update
+        self._broadcast_session_updated(summary)
 
     def delete_session(self, session_id: str, *, exact: bool = False) -> bool:
         """Delete a persisted session by exact ID (or unambiguous prefix when `exact=False`).
@@ -4227,6 +4307,8 @@ class AraRuntime:
 
             active_gen: PluginGeneration | None = None
             saved_during_run = False
+            # The outcome the turn's own save already recorded, so the common path writes once.
+            stamped_outcome: RunOutcome | None = None
             pending_turn_messages: list[ModelMessage] | None = None
             try:
                 await self.start()
@@ -4238,6 +4320,7 @@ class AraRuntime:
                 self._active_tokens[thread_id] = token
                 self._active_queues[thread_id] = queue
                 self._thread_active_runs[thread_id] = run_id
+                self._thread_run_started_at[thread_id] = datetime.now(UTC)
                 if client_perf_enabled():
                     self._client_perf_runs[run_id] = (thread_id, current_trace_id())
                     self._client_perf_runs.move_to_end(run_id)
@@ -4245,6 +4328,7 @@ class AraRuntime:
                         self._client_perf_runs.popitem(last=False)
                 self._thread_live_events[thread_id] = []
                 self._set_thread_status(thread_id, "running", run_id=run_id)
+                self._record_run_lifecycle(thread_id, None)
                 resume_entries = (
                     run_input.resume if run_input is not None
                     else build_resume_entries(resume) if resume else None
@@ -4413,15 +4497,20 @@ class AraRuntime:
                 workspace = LocalWorkspaceBackend(run_workspace_dir) if self._enable_workspace else None
 
                 async def _on_complete(result: Any) -> None:
-                    await _save_history(list(result.all_messages()))
+                    # A run that stops to ask for approval has not ended: no outcome to stamp.
+                    paused = isinstance(getattr(result, "output", None), DeferredToolRequests)
+                    await _save_history(list(result.all_messages()), None if paused else "completed")
 
                 async def _on_cancel(cancelled: RunCancelled) -> None:
-                    await _save_history(cancelled_run_history(
-                        cancelled, prompt_id=input_msg_id if not effective_input.resume else None,
-                    ))
+                    await _save_history(
+                        cancelled_run_history(
+                            cancelled, prompt_id=input_msg_id if not effective_input.resume else None,
+                        ),
+                        "cancelled",
+                    )
 
-                async def _save_history(msgs: list[ModelMessage]) -> None:
-                    nonlocal saved_during_run
+                async def _save_history(msgs: list[ModelMessage], run_outcome: RunOutcome | None) -> None:
+                    nonlocal saved_during_run, stamped_outcome
                     saved_during_run = True
                     if timing is not None:
                         timing.set_session_messages_count(len(msgs))
@@ -4444,7 +4533,9 @@ class AraRuntime:
                             model=run_model_label,
                             reasoning_effort=run_effort,
                             use_default_effort=not has_effort_override,
+                            run_outcome=run_outcome,
                         )
+                        stamped_outcome = run_outcome
 
                 input_content: UserMessageContent | None = prompt
                 input_msg_id: str | None = None
@@ -4677,8 +4768,17 @@ class AraRuntime:
                     self._active_queues.pop(thread_id, None)
                 if self._thread_active_runs.get(thread_id) == run_id:
                     self._thread_active_runs.pop(thread_id, None)
+                    self._thread_run_started_at.pop(thread_id, None)
                     self._thread_live_events.pop(thread_id, None)
                     self._set_thread_status(thread_id, final_status, run_id=run_id)
+                    run_outcome: RunOutcome = (
+                        "completed" if outcome == "ok"
+                        else "failed" if outcome == "error" else "cancelled"
+                    )
+                    # Paused for approval: the run has not ended. Otherwise stamp it here only
+                    # when the turn's save did not (errors, or nothing was saved).
+                    if outcome != "interrupt" and stamped_outcome != run_outcome:
+                        self._record_run_lifecycle(thread_id, run_outcome)
                 _finish_turn(
                     self._perf, timing, span, outcome,
                     started_at=started_at, run_id=run_id, model=run_model_label,

@@ -17,7 +17,7 @@ import os
 import re
 import time
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -43,6 +43,20 @@ _VALID_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 logger = logging.getLogger(__name__)
 
 
+RunOutcome = Literal["completed", "failed", "cancelled"]
+
+# Metadata fields `SessionStore.save` never derives from messages, so it carries them over.
+_LIFECYCLE_FIELDS = (
+    "settled",
+    "settled_at",
+    "unsettled_at",
+    "snoozed_until",
+    "last_visited_at",
+    "last_run_status",
+    "last_run_completed_at",
+)
+
+
 class SessionSummary(BaseModel):
     """Metadata header for one persisted Ara session."""
 
@@ -55,6 +69,16 @@ class SessionSummary(BaseModel):
     message_count: int = 0
     pinned: bool = False
     archived: bool = False
+    # Thread lifecycle (inbox triage). `settled` = "dealt with, fold it away"; any new run
+    # un-settles. `snoozed_until` hides the thread until that instant. A thread is unread
+    # while `last_run_completed_at` is newer than `last_visited_at`.
+    settled: bool = False
+    settled_at: datetime | None = None
+    unsettled_at: datetime | None = None
+    snoozed_until: datetime | None = None
+    last_visited_at: datetime | None = None
+    last_run_status: RunOutcome | None = None
+    last_run_completed_at: datetime | None = None
     parent_session_id: str | None = None
     parent_turn_index: int | None = None
     project_id: str | None = None
@@ -194,8 +218,13 @@ class SessionStore:
         branch: str | None = None,
         record_metrics: bool = True,
         model_surfaces: Sequence[dict[str, Any]] | None = None,
+        lifecycle: Mapping[str, Any] | None = None,
     ) -> SessionSummary:
-        """Atomically persist `messages` and return the updated `SessionSummary`."""
+        """Atomically persist `messages` and return the updated `SessionSummary`.
+
+        `lifecycle` overrides thread lifecycle fields in the same write (e.g. stamping the run
+        that produced these messages as completed); the rest carry over unchanged.
+        """
         metrics_ctx = measure_operation("session.save", logger) if record_metrics else nullcontext(None)
         with metrics_ctx as timing:
             started = time.monotonic() if timing is not None else 0.0
@@ -253,6 +282,10 @@ class SessionStore:
                 branch=branch if branch is not None else (existing.branch if existing else None),
                 created_at=created_at,
                 updated_at=now,
+                **{
+                    **({name: getattr(existing, name) for name in _LIFECYCLE_FIELDS} if existing else {}),
+                    **{name: value for name, value in (lifecycle or {}).items() if name in _LIFECYCLE_FIELDS},
+                },
             )
 
             meta_bytes = _SessionMetaRecord(summary=summary).model_dump_json().encode("utf-8")
@@ -380,10 +413,15 @@ class SessionStore:
         archived: bool | None = None,
         worktree_path: str | None = None,
         branch: str | None = None,
+        lifecycle: Mapping[str, Any] | None = None,
         touch_updated_at: bool = False,
         exact: bool = True,
     ) -> SessionSummary:
-        """Atomically update session metadata fields without touching messages."""
+        """Atomically update session metadata fields without touching messages.
+
+        `lifecycle` sets thread lifecycle fields verbatim (`None` clears a field), unlike the
+        keyword arguments where `None` means "leave unchanged".
+        """
         target = self._path_for(session_id) if exact else self._resolve_path(session_id)
         if not target.is_file():
             raise FileNotFoundError(f"Session not found: {session_id}")
@@ -404,10 +442,16 @@ class SessionStore:
             updates["worktree_path"] = worktree_path
         if branch is not None:
             updates["branch"] = branch
+        for name, value in (lifecycle or {}).items():
+            if name not in _LIFECYCLE_FIELDS:
+                raise ValueError(f"Not a thread lifecycle field: {name}")
+            if getattr(meta, name) != value:
+                updates[name] = value
         if not updates:
             return meta
         if touch_updated_at:
             updates["updated_at"] = datetime.now(UTC)
+        started = time.monotonic()
         updated = meta.model_copy(update=updates)
         meta_line = _SessionMetaRecord(summary=updated).model_dump_json().encode("utf-8")
         tmp_path = target.with_suffix(f".{uuid4().hex[:8]}.tmp")
@@ -424,6 +468,14 @@ class SessionStore:
             except OSError:
                 pass
             raise
+        # A metadata rewrite during a turn (e.g. stamping the run's completion) is part of
+        # that turn's persistence cost and leaves the file at a new size.
+        if (turn := current_turn()) is not None:
+            turn.add_session_save(
+                (time.monotonic() - started) * 1000,
+                len(meta_line) + 1 + len(body),
+                updated.message_count,
+            )
         return updated
 
     def list(

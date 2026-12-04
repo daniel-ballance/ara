@@ -13,12 +13,14 @@
   import ModelDialog from './components/ModelDialog.svelte';
   import SettingsDialog from './components/SettingsDialog.svelte';
   import SidebarRail from './components/SidebarRail.svelte';
+  import ThreadStatusLine from './components/ThreadStatusLine.svelte';
   import SplitDivider from './components/SplitDivider.svelte';
   import WorkGroup from './components/WorkGroup.svelte';
   import { formatPrettyModel } from './lib/format';
   import { surfaceRecordToA2UIState } from './lib/a2ui';
   import { isTouchCapable } from './lib/sheet';
   import { SCRATCH_PROJECT_ID, store } from './lib/state.svelte';
+  import { canTriage, isSettled } from './lib/threadLifecycle';
   import {
     attachBackdropLightDismiss,
     formatDuration,
@@ -253,7 +255,7 @@
   });
 
   const PRESET_CANVAS_COLORS: Record<string, [string, string]> = {
-    't3-slate': ['#ffffff', '#17181c'],
+    't3-slate': ['#fcfcfc', '#0a0a0a'],
     omarchy: ['#e6e7ed', '#1a1b26'],
     paper: ['#faf8f3', '#1c1a17'],
   };
@@ -319,6 +321,55 @@
     nextMeta.content = activeHex;
     head.appendChild(nextMeta);
   }
+
+  // Thread lifecycle wiring shared by the desktop rail and the mobile drawer.
+  const sidebarLifecycle = $derived({
+    lifecycleNow: store.lifecycleNow,
+    autoSettleDays: store.autoSettleDays,
+    layout: store.sidebarLayout,
+    getRunStartedAt: (pid: string, tid: string) => store.getThreadRunStartedAt(pid, tid),
+    undo: store.lifecycleUndo,
+    onSettle: (pid: string, sid: string) => void store.settleThread(sid, pid),
+    onUnsettle: (pid: string, sid: string) => void store.unsettleThread(sid, pid),
+    onSnooze: (pid: string, sid: string, until: string) => void store.snoozeThread(sid, until, pid),
+    onWake: (pid: string, sid: string) => void store.wakeThread(sid, pid),
+    onMarkUnread: (pid: string, sid: string) => void store.markThreadUnread(sid, pid),
+    onMarkVisited: (pid: string, sid: string) => void store.markThreadVisited(sid, pid),
+    onUndo: () => store.runLifecycleUndo(),
+  });
+
+  const activeSummary = $derived(store.sessionSummary(store.activeProjectId, store.threadId));
+  const activeLive = $derived(store.getThreadStatus(store.activeProjectId, store.threadId));
+  const activeSettled = $derived(
+    activeSummary ? isSettled(activeSummary, activeLive, store.lifecycleNow, store.autoSettleDays) : false,
+  );
+
+  /** Settle the open thread, or bring it back if it is already settled (⌘⇧S). */
+  function toggleSettleActiveThread() {
+    if (!activeSummary || !canTriage(activeLive)) return;
+    if (activeSettled) void store.unsettleThread(store.threadId, store.activeProjectId);
+    else void store.settleThread(store.threadId, store.activeProjectId);
+  }
+
+  // The open thread counts as read while the page is visible and focused.
+  $effect(() => {
+    void store.sessionSummary(store.activeProjectId, store.threadId);
+    void store.getThreadStatus(store.activeProjectId, store.threadId);
+    void store.lifecycleNow;
+    queueMicrotask(() => store.syncActiveThreadVisit());
+  });
+
+  $effect(() => {
+    const stopClock = store.startLifecycleClock();
+    const onAttention = () => store.syncActiveThreadVisit();
+    window.addEventListener('focus', onAttention);
+    document.addEventListener('visibilitychange', onAttention);
+    return () => {
+      stopClock();
+      window.removeEventListener('focus', onAttention);
+      document.removeEventListener('visibilitychange', onAttention);
+    };
+  });
 
   $effect(() => {
     void store.theme;
@@ -683,6 +734,12 @@
       return;
     }
 
+    if (mod && event.shiftKey && key === 's') {
+      event.preventDefault();
+      toggleSettleActiveThread();
+      return;
+    }
+
     if (mod && key === ',') {
       event.preventDefault();
       settingsDialogOpen = true;
@@ -890,7 +947,7 @@
       authRequired={store.authRequired}
       {connectionState}
       getThreadStatus={(pid, tid) => store.getThreadStatus(pid, tid)}
-      isThreadUnread={(pid, tid) => store.isThreadUnread(pid, tid)}
+      {...sidebarLifecycle}
       onQuickWork={() => {
         void store.startQuickWork();
         composerRef?.focusInput();
@@ -1278,6 +1335,15 @@
     {/if}
 
     <footer class="composer-dock" class:hydrating={hideWhileHydrating}>
+      <ThreadStatusLine
+        summary={activeSummary}
+        live={activeLive}
+        now={store.lifecycleNow}
+        settled={activeSettled}
+        onWake={() => void store.wakeThread(store.threadId, store.activeProjectId)}
+        onUnsettle={() => void store.unsettleThread(store.threadId, store.activeProjectId)}
+        onDismissWoke={() => void store.markThreadVisited(store.threadId, store.activeProjectId)}
+      />
       <ComposerHost
         bind:this={composerRef}
         draft={store.composerDraft}
@@ -1353,7 +1419,7 @@
     authRequired={store.authRequired}
     {connectionState}
     getThreadStatus={(pid, tid) => store.getThreadStatus(pid, tid)}
-    isThreadUnread={(pid, tid) => store.isThreadUnread(pid, tid)}
+    {...sidebarLifecycle}
     onQuickWork={() => {
       void store.startQuickWork();
       closeMobileDrawer();
@@ -1429,6 +1495,9 @@
     addProjectDialogOpen = true;
   }}
   onForkSession={() => void store.createFork()}
+  canSettleThread={Boolean(activeSummary) && canTriage(activeLive)}
+  threadSettled={activeSettled}
+  onToggleSettle={toggleSettleActiveThread}
   onCompactThread={() => void store.compactActiveThread()}
   onExportThread={(fmt) => void store.exportActiveThread(fmt)}
   onIsolateWorktree={() => void store.isolateActiveThreadWorktree()}
@@ -1485,6 +1554,10 @@
     settingsDialogOpen = false;
   }}
   rememberToken={store.rememberAuthToken}
+  autoSettleDays={store.autoSettleDays}
+  sidebarLayout={store.sidebarLayout}
+  onSidebarLayoutChange={(layout) => store.setSidebarLayout(layout)}
+  onAutoSettleChange={(days) => store.setAutoSettleDays(days)}
   onSaveToken={(token, remember) => {
     store.setAuthToken(token, remember);
     void store.connect();

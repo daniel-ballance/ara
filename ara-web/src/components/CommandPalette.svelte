@@ -72,6 +72,10 @@
     onNewThreadInProject: (projectId: string) => void;
     onAddProject: () => void;
     onForkSession: () => void;
+    /** The open thread is saved and idle, so it can be settled or brought back. */
+    canSettleThread?: boolean;
+    threadSettled?: boolean;
+    onToggleSettle?: () => void;
     onCompactThread: () => void;
     onExportThread: (format: 'html' | 'jsonl') => void;
     onIsolateWorktree: () => void;
@@ -115,6 +119,9 @@
     onNewThreadInProject,
     onAddProject,
     onForkSession,
+    canSettleThread = false,
+    threadSettled = false,
+    onToggleSettle,
     onCompactThread,
     onExportThread,
     onIsolateWorktree,
@@ -249,6 +256,18 @@
               label: 'Add project workspace…',
               icon: 'folder-plus' as IconName,
               run: onAddProject,
+            },
+          ]
+        : []),
+      ...(canSettleThread && onToggleSettle
+        ? [
+            {
+              id: 'act-settle',
+              group: 'Actions',
+              label: threadSettled ? 'Un-settle thread' : 'Settle thread',
+              subtitle: '⌘⇧S',
+              icon: (threadSettled ? 'undo-2' : 'circle-check') as IconName,
+              run: onToggleSettle,
             },
           ]
         : []),
@@ -431,7 +450,7 @@
     }
 
     const presets: Array<{ id: PresetChoice; label: string; subtitle?: string }> = [
-      { id: 't3-slate', label: 'Preset: T3 Slate' },
+      { id: 't3-slate', label: 'Preset: T3 Code' },
       { id: 'omarchy', label: 'Preset: Omarchy (Tokyo Night)' },
       { id: 'paper', label: 'Preset: Paper' },
       ...customThemes.map((t) => {

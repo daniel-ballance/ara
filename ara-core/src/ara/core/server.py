@@ -20,7 +20,7 @@ from typing import Any, Literal, cast
 
 from ag_ui.core import BaseEvent, CustomEvent, InputContent, ResumeEntry, RunAgentInput
 from ag_ui.encoder import EventEncoder
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import AwareDatetime, BaseModel, Field, ValidationError, field_validator
 from pydantic_core import to_json
 from starlette.applications import Starlette
 from starlette.middleware.cors import CORSMiddleware
@@ -112,6 +112,11 @@ class SessionMetaPatchRequest(BaseModel):
     title: str | None = None
     pinned: bool | None = None
     archived: bool | None = None
+    # Thread lifecycle. `snoozed_until: null` (sent explicitly) wakes a snoozed thread.
+    settled: bool | None = None
+    snoozed_until: AwareDatetime | None = None
+    visited: bool = False
+    unread: bool = False
 
 
 class StartThreadRunRequest(BaseModel):
@@ -413,6 +418,7 @@ def create_agui_app(
             "permissionMode": runtime.permission_mode,
             "activeThreads": runtime.active_thread_ids,
             "threadStatuses": runtime.thread_statuses(),
+            "threadRunStartedAt": runtime.thread_run_started_at(),
             "lastSeq": runtime.last_seq,
             "workspaceName": workspace_name,
             "workspaceDir": str(runtime.workspace_dir),
@@ -576,6 +582,11 @@ def create_agui_app(
                 title=req.title,
                 pinned=req.pinned,
                 archived=req.archived,
+                settled=req.settled,
+                snoozed_until=req.snoozed_until,
+                clear_snooze="snoozed_until" in req.model_fields_set and req.snoozed_until is None,
+                visited=req.visited,
+                unread=req.unread,
                 exact=True,
             )
         except FileNotFoundError as exc:

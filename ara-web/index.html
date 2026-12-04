@@ -17,8 +17,8 @@
          applies top scroll-edge blur over the header). -->
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <meta name="apple-mobile-web-app-title" content="Ara" />
-    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#17181c" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#fcfcfc" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" type="image/svg+xml" href="/icons/favicon.svg" />
     <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
@@ -27,18 +27,18 @@
        * while app.css overrides html background-color with var(--canvas) as soon as it loads. */
       @layer reset {
         html {
-          background-color: #ffffff;
+          background-color: #fcfcfc;
         }
         @media (prefers-color-scheme: dark) {
           html {
-            background-color: #17181c;
+            background-color: #0a0a0a;
           }
         }
         html[data-theme='light'] {
-          background-color: #ffffff;
+          background-color: #fcfcfc;
         }
         html[data-theme='dark'] {
-          background-color: #17181c;
+          background-color: #0a0a0a;
         }
       }
     </style>
@@ -49,7 +49,7 @@
         var p = localStorage.getItem('ara.web.preset');
         var meta = document.querySelector('meta[name="color-scheme"]');
         var presetCanvas = {
-          't3-slate': ['#ffffff', '#17181c'],
+          't3-slate': ['#fcfcfc', '#0a0a0a'],
           omarchy: ['#e6e7ed', '#1a1b26'],
           paper: ['#faf8f3', '#1c1a17'],
         };

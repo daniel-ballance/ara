@@ -164,7 +164,16 @@ export async function fetchSession(
 export async function patchSession(
   opts: AGUIRequestOptions,
   sessionId: string,
-  patch: { title?: string; pinned?: boolean; archived?: boolean },
+  patch: {
+    title?: string;
+    pinned?: boolean;
+    archived?: boolean;
+    settled?: boolean;
+    /** ISO instant to snooze until; `null` wakes the thread now. */
+    snoozed_until?: string | null;
+    visited?: boolean;
+    unread?: boolean;
+  },
 ): Promise<SessionSummary> {
   const resp = await fetch(
     buildUrl(opts.baseUrl ?? '', `/sessions/${encodeURIComponent(sessionId)}`),

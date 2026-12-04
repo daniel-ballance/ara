@@ -41,7 +41,18 @@ function makeSidebarProps(idPrefix: string) {
     connectionState: 'connected' as const,
     idPrefix,
     getThreadStatus: () => 'idle' as const,
-    isThreadUnread: () => false,
+    lifecycleNow: Date.parse('2026-12-04T09:05:00Z'),
+    autoSettleDays: 7,
+    layout: 'folders' as 'folders' | 'inbox',
+    getRunStartedAt: () => null,
+    undo: null,
+    onSettle: noop,
+    onUnsettle: noop,
+    onSnooze: noop,
+    onWake: noop,
+    onMarkUnread: noop,
+    onMarkVisited: noop,
+    onUndo: noop,
     onQuickWork: noop,
     onNewThreadInProject: noop,
     onSelectThread: noop,
@@ -68,5 +79,57 @@ describe('SidebarRail structure and accessibility', () => {
     expect(body).toContain('data-drawer-mode="mobile"');
     expect(body).toContain('class="sidebar-body');
     expect(body).toContain('aria-label="Projects and threads"');
+  });
+
+  it('sorts threads into pinned, project, snoozed and settled sections with their status', () => {
+    const props = makeSidebarProps('desktop');
+    const base = props.projectSessions['workspace-1'][0];
+    props.projectSessions['workspace-1'] = [
+      base,
+      { ...base, session_id: 't2', title: 'Pinned thread', pinned: true },
+      {
+        ...base,
+        session_id: 't3',
+        title: 'Finished thread',
+        last_run_status: 'completed',
+        last_run_completed_at: '2026-12-04T09:01:00Z',
+      },
+      { ...base, session_id: 't4', title: 'Settled thread', settled: true, settled_at: '2026-12-04T09:02:00Z' },
+      { ...base, session_id: 't5', title: 'Snoozed thread', snoozed_until: '2026-12-04T10:05:00Z' },
+      { ...base, session_id: 't6', title: 'Stale thread', created_at: '2026-11-01T08:00:00Z', updated_at: '2026-11-01T09:00:00Z' },
+    ] as typeof props.projectSessions['workspace-1'];
+    const { body } = render(SidebarRail, { props });
+
+    const section = (title: string) =>
+      new RegExp(`data-section="(\\w+)"[^>]*>(?:(?!</li>)[\\s\\S])*?${title}`).exec(body)?.[1];
+    expect(section('First thread')).toBe('active');
+    expect(section('Pinned thread')).toBe('pinned');
+    expect(section('Finished thread')).toBe('active');
+    // Folded shelves list their count but not their rows.
+    expect(body).not.toContain('Settled thread');
+    expect(body).not.toContain('Snoozed thread');
+    expect(body).not.toContain('Stale thread');
+    expect(body).toMatch(/Snoozed<\/span>\s*<span class="shelf-count[^"]*">1</);
+    expect(body).toMatch(/Settled<\/span>\s*<span class="shelf-count[^"]*">2</);
+    expect(body).toMatch(/data-status="done"/);
+    expect(body).toContain('Done');
+  });
+
+  it('renders the inbox layout flat, with a Working section and a live run timer', () => {
+    const props = makeSidebarProps('desktop');
+    const base = props.projectSessions['workspace-1'][0];
+    props.layout = 'inbox';
+    props.projectSessions['workspace-1'] = [base, { ...base, session_id: 't2', title: 'Busy thread' }];
+    const { body } = render(SidebarRail, {
+      props: {
+        ...props,
+        getThreadStatus: (_pid: string, sid: string) => (sid === 't2' ? ('running' as const) : ('idle' as const)),
+        getRunStartedAt: (_pid: string, sid: string) => (sid === 't2' ? new Date(Date.now() - 65_000).toISOString() : null),
+      },
+    });
+    expect(body).toContain('aria-label="Inbox"');
+    expect(body).not.toContain('class="project-section');
+    expect(body).toMatch(/data-shelf="working"/);
+    expect(body).toMatch(/1m 0\ds/);
   });
 });

@@ -7,6 +7,7 @@
     restoreOpener,
     watchMedia,
   } from '../lib/sheet';
+  import { AUTO_SETTLE_DAY_CHOICES, type SidebarLayout } from '../lib/threadLifecycle';
   import { attachBackdropLightDismiss } from '../lib/timeline';
   import type {
     CustomThemeMeta,
@@ -35,6 +36,11 @@
     onThemeChange: (theme: ThemeChoice) => void;
     onPresetChange: (preset: PresetChoice) => void;
     onReloadPlugins: () => void;
+    /** Idle threads settle after this many days; `null` = never. */
+    autoSettleDays?: number | null;
+    sidebarLayout?: SidebarLayout;
+    onSidebarLayoutChange?: (layout: SidebarLayout) => void;
+    onAutoSettleChange?: (days: number | null) => void;
   }
 
   let {
@@ -54,6 +60,10 @@
     onThemeChange,
     onPresetChange,
     onReloadPlugins,
+    autoSettleDays = null,
+    sidebarLayout = 'inbox',
+    onSidebarLayoutChange,
+    onAutoSettleChange,
   }: Props = $props();
 
   let dialogEl: HTMLDialogElement | undefined = $state();
@@ -142,7 +152,7 @@
   ];
 
   const BUILTIN_PRESETS: Array<{ id: PresetChoice; label: string; note: string }> = [
-    { id: 't3-slate', label: 'T3 Slate', note: 'Neutral crisp' },
+    { id: 't3-slate', label: 'T3 Code', note: 'Neutral near-black' },
     { id: 'omarchy', label: 'Omarchy', note: 'Tokyo Night' },
     { id: 'paper', label: 'Paper', note: 'Warm ink' },
   ];
@@ -288,6 +298,56 @@
         </p>
       {/if}
     </fieldset>
+
+    {#if onSidebarLayoutChange}
+      <fieldset class="section fieldset-reset">
+        <legend class="field-label">Sidebar threads</legend>
+        <div class="segmented-track two-up">
+          {#each [{ id: 'inbox', label: 'Inbox' }, { id: 'folders', label: 'Project folders' }] as const as opt}
+            <label class="segmented-item">
+              <input
+                type="radio"
+                name="sidebar-layout"
+                class="visually-hidden"
+                value={opt.id}
+                checked={sidebarLayout === opt.id}
+                onchange={() => onSidebarLayoutChange(opt.id)}
+              />
+              <span>{opt.label}</span>
+            </label>
+          {/each}
+        </div>
+        <p class="hint">
+          Inbox lists every project's threads together, with working threads folded into their own
+          section. Project folders groups them under each project.
+        </p>
+      </fieldset>
+    {/if}
+
+    {#if onAutoSettleChange}
+      <div class="section">
+        <label for="auto-settle-select" class="field-label">Settle inactive threads</label>
+        <select
+          id="auto-settle-select"
+          class="field-input"
+          value={autoSettleDays === null ? 'off' : String(autoSettleDays)}
+          onchange={(e) => {
+            const v = e.currentTarget.value;
+            onAutoSettleChange(v === 'off' ? null : Number(v));
+          }}
+        >
+          {#each AUTO_SETTLE_DAY_CHOICES as days}
+            <option value={days === null ? 'off' : String(days)}>
+              {days === null ? 'Never' : days === 1 ? 'After 1 day' : `After ${days} days`}
+            </option>
+          {/each}
+        </select>
+        <p class="hint">
+          Threads with no activity for this long move to Settled in the sidebar. New activity brings
+          them back; pinned and unread threads stay put.
+        </p>
+      </div>
+    {/if}
 
     <form class="section" onsubmit={handleTokenSubmit}>
       <label for="bearer-token-input" class="field-label">
@@ -438,6 +498,10 @@
     padding: 3px;
     border-radius: var(--r-md);
     background: var(--wash-hover);
+  }
+
+  .segmented-track.two-up {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .segmented-item {
