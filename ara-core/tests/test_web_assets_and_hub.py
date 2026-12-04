@@ -122,3 +122,62 @@ def test_customizations_and_assets_require_auth_and_respect_workspace_trust(
     single = check_extensions_isolated(proj, target_path=themes_dir / "atom-one.toml")
     assert single["ok"] is True
     assert single["themes"] == ["atom-one"]
+
+
+def test_web_shell_static_cache_headers(tmp_path: Path) -> None:
+    """`/`, `/index.html`, `/sw.js`, `/manifest.webmanifest` use `no-cache`; `/assets/*` is immutable."""
+    web_dist = tmp_path / "dist"
+    (web_dist / "assets").mkdir(parents=True)
+    (web_dist / "icons").mkdir(parents=True)
+    (web_dist / "index.html").write_text(
+        '<!doctype html><script type="module" src="/assets/index-ABC123.js"></script>',
+        encoding="utf-8",
+    )
+    (web_dist / "manifest.webmanifest").write_text('{"name":"Ara"}', encoding="utf-8")
+    (web_dist / "sw.js").write_text("// sw\n", encoding="utf-8")
+    (web_dist / "assets" / "index-ABC123.js").write_text("console.log('hi');\n", encoding="utf-8")
+    (web_dist / "icons" / "favicon.svg").write_text("<svg/>", encoding="utf-8")
+
+    rt = AraRuntime(
+        Agent(FunctionModel(lambda _m, _i: ModelResponse(parts=[TextPart("ok")])), name="ara"),
+        workspace_dir=tmp_path,
+        enable_workspace=False,
+        enable_permissions=False,
+        enable_ask_user=False,
+    )
+    app = create_agui_app(rt, auth_token="tok-123", web_dir=web_dist, serve_web=True)
+
+    async def _run() -> None:
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app),
+            base_url="http://ara.local",
+        ) as client:
+            for path in ("/", "/index.html", "/manifest.webmanifest", "/sw.js"):
+                resp = await client.get(path)
+                assert resp.status_code == 200, path
+                assert resp.headers.get("cache-control") == "no-cache", path
+                head = await client.head(path)
+                assert head.status_code == 200, path
+                assert head.headers.get("cache-control") == "no-cache", path
+
+            sw_resp = await client.get("/sw.js")
+            assert sw_resp.headers.get("service-worker-allowed") == "/"
+
+            asset_resp = await client.get("/assets/index-ABC123.js")
+            assert asset_resp.status_code == 200
+            assert asset_resp.headers.get("cache-control") == "public, max-age=31536000, immutable"
+            etag = asset_resp.headers.get("etag")
+            if etag:
+                not_mod = await client.get(
+                    "/assets/index-ABC123.js", headers={"If-None-Match": etag}
+                )
+                assert not_mod.status_code == 304
+                assert not_mod.headers.get("cache-control") == "public, max-age=31536000, immutable"
+
+            missing_asset = await client.get("/assets/index-MISSING.js")
+            assert missing_asset.status_code == 404
+            assert "immutable" not in (missing_asset.headers.get("cache-control") or "")
+
+        await rt.aclose()
+
+    asyncio.run(_run())

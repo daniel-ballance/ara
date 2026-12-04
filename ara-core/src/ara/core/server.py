@@ -299,6 +299,16 @@ def _resolve_web_dir(explicit: Path | None = None) -> Path | None:
     return None
 
 
+class _ImmutableStaticFiles(StaticFiles):
+    """StaticFiles mount setting immutable caching on Vite content-hashed `/assets/*`."""
+
+    async def get_response(self, path: str, scope: Any) -> Response:
+        response = await super().get_response(path, scope)
+        if response.status_code in (200, 304):
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return response
+
+
 def _is_public_web_shell_path(path: str) -> bool:
     """Static UI shell paths served before the browser submits a Bearer token."""
     return (
@@ -1607,7 +1617,11 @@ def create_agui_app(
         index_html = resolved_web_dir / "index.html"
 
         async def web_index(_request: Request) -> FileResponse:
-            return FileResponse(index_html, media_type="text/html; charset=utf-8")
+            return FileResponse(
+                index_html,
+                media_type="text/html; charset=utf-8",
+                headers={"Cache-Control": "no-cache"},
+            )
 
         routes.append(Route("/", web_index, methods=["GET", "HEAD"]))
         routes.append(Route("/index.html", web_index, methods=["GET", "HEAD"]))
@@ -1653,7 +1667,7 @@ def create_agui_app(
         assets_dir = resolved_web_dir / "assets"
         if assets_dir.is_dir():
             routes.append(
-                Mount("/assets", app=StaticFiles(directory=str(assets_dir)), name="web-assets")
+                Mount("/assets", app=_ImmutableStaticFiles(directory=str(assets_dir)), name="web-assets")
             )
 
     starlette_app = Starlette(

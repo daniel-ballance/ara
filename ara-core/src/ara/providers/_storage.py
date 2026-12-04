@@ -49,38 +49,55 @@ def _write_private(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
-def _keyring_get(account: str) -> str | None:
-    """Read from OS keyring, returning `None` if keyring is unavailable or empty."""
+def _load_keyring() -> tuple[Any, type[Exception]] | None:
+    """Lazily import `keyring` and `KeyringError`, returning `None` if unavailable."""
     try:
         import keyring
         from keyring.errors import KeyringError
+    except ImportError:
+        return None
+    return keyring, KeyringError
 
+
+def _keyring_get(account: str) -> str | None:
+    """Read from OS keyring, returning `None` if keyring is unavailable or empty."""
+    loaded = _load_keyring()
+    if loaded is None:
+        return None
+    keyring, keyring_error = loaded
+    try:
         return keyring.get_password(_SERVICE, account)
-    except (ImportError, KeyringError, RuntimeError):
+    except (ImportError, keyring_error, RuntimeError):
         return None
 
 
 def _keyring_set(account: str, value: str) -> bool:
     """Write to OS keyring; return False when no usable keyring backend exists."""
+    loaded = _load_keyring()
+    if loaded is None:
+        _logger.debug(
+            "OS keyring unavailable for %s (keyring not installed); falling back to 0600 file.",
+            account,
+        )
+        return False
+    keyring, keyring_error = loaded
     try:
-        import keyring
-        from keyring.errors import KeyringError
-
         keyring.set_password(_SERVICE, account, value)
         return True
-    except (ImportError, KeyringError, RuntimeError) as exc:
+    except (ImportError, keyring_error, RuntimeError) as exc:
         _logger.debug("OS keyring unavailable for %s (%s); falling back to 0600 file.", account, exc)
         return False
 
 
 def _keyring_delete(account: str) -> None:
     """Best-effort delete from OS keyring."""
+    loaded = _load_keyring()
+    if loaded is None:
+        return
+    keyring, keyring_error = loaded
     try:
-        import keyring
-        from keyring.errors import KeyringError
-
         keyring.delete_password(_SERVICE, account)
-    except (ImportError, KeyringError, RuntimeError):
+    except (ImportError, keyring_error, RuntimeError):
         pass
 
 

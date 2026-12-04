@@ -47,6 +47,30 @@ def test_credential_store_pydantic_round_trip(tmp_path: Path) -> None:
     assert not store.has("x")
 
 
+def test_credential_store_falls_back_when_keyring_unimportable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    monkeypatch.setitem(sys.modules, "keyring", None)
+    monkeypatch.setitem(sys.modules, "keyring.errors", None)
+
+    store = JsonCredentialStore(fallback_dir=tmp_path, use_keyring=True)
+    assert store.load_json("chatgpt") is None
+
+    store.save_json("chatgpt", {"token": "abc"})
+    assert store.has("chatgpt")
+    assert store.load_json("chatgpt") == {"token": "abc"}
+
+    cred_file = tmp_path / "credentials-chatgpt.json"
+    assert cred_file.is_file()
+    assert (cred_file.stat().st_mode & 0o777) == 0o600
+
+    store.delete("chatgpt")
+    assert not store.has("chatgpt")
+    assert not cred_file.exists()
+
+
 def test_chatgpt_discover_models_parses_catalog_and_falls_back() -> None:
     from ara.providers.chatgpt.model import DEFAULT_MODELS, discover_models
 
