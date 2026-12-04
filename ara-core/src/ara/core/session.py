@@ -3849,11 +3849,11 @@ class AraRuntime:
                 label=(user_message or action_name),
                 status="failed" if errors else "completed",
             )
-            event = None
+            commit_ev = None
             if commit is not None:
-                event = await self._commit_surface_state(target_tid, next_state, commit, via_active_stream=False)
-        if event is not None:
-            yield event
+                commit_ev = await self._commit_surface_state(target_tid, next_state, commit, via_active_stream=False)
+        if commit_ev is not None:
+            yield commit_ev
 
     async def dispatch_model_surface_action(
         self,
@@ -3914,7 +3914,7 @@ class AraRuntime:
             "timestamp": timestamp,
             "mode": "steer" if currently_running else "turn",
         }
-        header = to_json(metadata).decode("utf-8").replace("]]", r"]]")
+        header = to_json(metadata).decode("utf-8").replace("]]", r"]\u005d")
         details = to_json({**metadata, "placement": rec_placement, "payload": payload}).decode("utf-8")
         prompt_text = (
             f"[[ara:surface-action {header}]]\n"

@@ -102,12 +102,6 @@ function unescapePyLiteral(raw: string): string {
     .replaceAll('\\\\', '\\');
 }
 
-/**
- * Conservatively scan simple top-level Code Mode Python calls (`await read_file(...)`,
- * `edit_file(...)`, `write_file(...)`, `shell(...)`, `a2ui_create_surface(...)`) while
- * skipping comments and string bodies. Falls back to `null` for control flow or
- * dynamic expressions so we never fabricate intent.
- */
 const surfaceToolVerbs: Record<string, string> = {
   render_surface: 'Render',
   update_surface: 'Update',
@@ -129,6 +123,12 @@ function describeSurfaceTool(name: string, surfaceId: string | null, isCodeMode:
   return { icon: 'layout-dashboard', verb, target, label: verb + ' ' + (target ?? fallback), category: 'surface', isCodeMode };
 }
 
+/**
+ * Conservatively scan simple top-level Code Mode Python calls (`await read_file(...)`,
+ * `edit_file(...)`, `write_file(...)`, `shell(...)`, `a2ui_create_surface(...)`) while
+ * skipping comments and string bodies. Falls back to `null` for control flow or
+ * dynamic expressions so we never fabricate intent.
+ */
 function inspectRunCodeLiteral(code: string): ToolIntent | null {
   const trimmed = code.trim();
   if (!trimmed) return null;

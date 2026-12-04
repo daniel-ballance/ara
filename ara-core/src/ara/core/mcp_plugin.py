@@ -12,8 +12,8 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import hashlib
-import re
 import logging
+import re
 from collections import deque
 from collections.abc import AsyncIterator, Sequence
 from contextlib import AsyncExitStack

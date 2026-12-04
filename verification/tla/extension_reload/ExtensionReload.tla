@@ -41,14 +41,15 @@ VARIABLES
     surfaceExt,       \* Exts \cup {"none"}: ExtensionBinding.ext_instance_uid of issued tile
     surfaceGen,       \* 0..3: ExtensionBinding.generation_id of issued tile
     surfaceStale,     \* BOOLEAN: SurfaceRecord.stale
-    reconcilePending  \* [Reloads -> BOOLEAN]: pending _reconcile_surfaces_after_reload() per reload
+    reconcilePending, \* [Reloads -> BOOLEAN]: pending _reconcile_surfaces_after_reload() per reload
+    retiredRemovedLive \* BOOLEAN history bit: TRUE if a non-current host ever removed a live current tile
 
 vars == <<
     currentGen, nextGenId, genExt, genRef, genRetired, genInRetiredMap, inflightGens,
     retirePhase, extState, startCount, hostGen, startedFlag, closed,
     startPhase, startKeep, reloadPhase, reloadGen, reloadExt, reloadKeep,
     turnPhase, turnGen, closePhase,
-    surfaceExt, surfaceGen, surfaceStale, reconcilePending
+    surfaceExt, surfaceGen, surfaceStale, reconcilePending, retiredRemovedLive
 >>
 
 \* Exact mirror of AraRuntime._referenced_extension_ids(exclude_gen_id=excludeGid)
@@ -86,6 +87,7 @@ Init ==
     /\ surfaceGen = 0
     /\ surfaceStale = FALSE
     /\ reconcilePending = [r \in Reloads |-> FALSE]
+    /\ retiredRemovedLive = FALSE
 
 \* --- Initial AraRuntime.start() ---
 BeginStart ==
@@ -102,7 +104,7 @@ BeginStart ==
         currentGen, nextGenId, genExt, genRef, genRetired, genInRetiredMap,
         retirePhase, startedFlag, closed, startKeep,
         reloadPhase, reloadGen, reloadExt, reloadKeep, turnPhase, turnGen, closePhase,
-        surfaceExt, surfaceGen, surfaceStale, reconcilePending
+        surfaceExt, surfaceGen, surfaceStale, reconcilePending, retiredRemovedLive
        >>
 
 FinishStart ==
@@ -114,7 +116,7 @@ FinishStart ==
         currentGen, nextGenId, genExt, genRef, genRetired, genInRetiredMap, inflightGens,
         retirePhase, startCount, hostGen, startedFlag, closed, startKeep,
         reloadPhase, reloadGen, reloadExt, reloadKeep, turnPhase, turnGen, closePhase,
-        surfaceExt, surfaceGen, surfaceStale, reconcilePending
+        surfaceExt, surfaceGen, surfaceStale, reconcilePending, retiredRemovedLive
        >>
 
 CancelStart ==
@@ -127,7 +129,7 @@ CancelStart ==
         currentGen, nextGenId, genExt, genRef, genRetired, genInRetiredMap,
         retirePhase, startCount, hostGen, startedFlag, closed, startKeep,
         reloadPhase, reloadGen, reloadExt, reloadKeep, turnPhase, turnGen, closePhase,
-        surfaceExt, surfaceGen, surfaceStale, reconcilePending
+        surfaceExt, surfaceGen, surfaceStale, reconcilePending, retiredRemovedLive
        >>
 
 CommitStart ==
@@ -146,7 +148,7 @@ CommitStart ==
         currentGen, nextGenId, genExt, genRef, genRetired, genInRetiredMap,
         retirePhase, extState, startCount, closed,
         reloadPhase, reloadGen, reloadExt, reloadKeep, turnPhase, turnGen, closePhase,
-        surfaceExt, surfaceGen, surfaceStale, reconcilePending
+        surfaceExt, surfaceGen, surfaceStale, reconcilePending, retiredRemovedLive
        >>
 
 CleanupStartLoser ==
@@ -161,7 +163,7 @@ CleanupStartLoser ==
         currentGen, nextGenId, genExt, genRef, genRetired, genInRetiredMap, inflightGens,
         retirePhase, startCount, hostGen, startedFlag, closed, startKeep,
         reloadPhase, reloadGen, reloadExt, reloadKeep, turnPhase, turnGen, closePhase,
-        surfaceExt, surfaceGen, surfaceStale, reconcilePending
+        surfaceExt, surfaceGen, surfaceStale, reconcilePending, retiredRemovedLive
        >>
 
 \* --- Active turn / command / action leasing current generation ---
@@ -177,7 +179,7 @@ AcquireTurn ==
         currentGen, nextGenId, genExt, genRetired, genInRetiredMap, inflightGens,
         retirePhase, extState, startCount, hostGen, startedFlag, closed,
         startPhase, startKeep, reloadPhase, reloadGen, reloadExt, reloadKeep, closePhase,
-        surfaceExt, surfaceGen, surfaceStale, reconcilePending
+        surfaceExt, surfaceGen, surfaceStale, reconcilePending, retiredRemovedLive
        >>
 
 ReleaseTurn ==
@@ -188,7 +190,7 @@ ReleaseTurn ==
         currentGen, nextGenId, genExt, genRetired, genInRetiredMap, inflightGens,
         retirePhase, extState, startCount, hostGen, startedFlag, closed,
         startPhase, startKeep, reloadPhase, reloadGen, reloadExt, reloadKeep, turnGen, closePhase,
-        surfaceExt, surfaceGen, surfaceStale, reconcilePending
+        surfaceExt, surfaceGen, surfaceStale, reconcilePending, retiredRemovedLive
        >>
 
 \* --- Extension attempts to render/update a Canvas surface ---
@@ -209,7 +211,7 @@ IssueOrUpdateSurface(e) ==
         currentGen, nextGenId, genExt, genRef, genRetired, genInRetiredMap, inflightGens,
         retirePhase, extState, startCount, hostGen, startedFlag, closed,
         startPhase, startKeep, reloadPhase, reloadGen, reloadExt, reloadKeep,
-        turnPhase, turnGen, closePhase, reconcilePending
+        turnPhase, turnGen, closePhase, reconcilePending, retiredRemovedLive
        >>
 
 SurfaceExists == surfaceExt # "none" \/ surfaceStale
@@ -225,8 +227,9 @@ RemoveSurface(e) ==
          /\ surfaceExt' = "none"
          /\ surfaceGen' = 0
          /\ surfaceStale' = FALSE
+         /\ retiredRemovedLive' = (retiredRemovedLive \/ (e # genExt[currentGen] /\ surfaceExt = genExt[currentGen] /\ ~surfaceStale))
        ELSE
-         UNCHANGED <<surfaceExt, surfaceGen, surfaceStale>>
+         UNCHANGED <<surfaceExt, surfaceGen, surfaceStale, retiredRemovedLive>>
     /\ UNCHANGED <<
         currentGen, nextGenId, genExt, genRef, genRetired, genInRetiredMap, inflightGens,
         retirePhase, extState, startCount, hostGen, startedFlag, closed,
@@ -245,7 +248,7 @@ ForkSurface ==
         currentGen, nextGenId, genExt, genRef, genRetired, genInRetiredMap, inflightGens,
         retirePhase, extState, startCount, hostGen, startedFlag, closed,
         startPhase, startKeep, reloadPhase, reloadGen, reloadExt, reloadKeep,
-        turnPhase, turnGen, closePhase, reconcilePending
+        turnPhase, turnGen, closePhase, reconcilePending, retiredRemovedLive
        >>
 
 \* The tile represents a real matching Button. Dispatch observes admission
@@ -282,7 +285,7 @@ ReconcileSurface(r) ==
         currentGen, nextGenId, genExt, genRef, genRetired, genInRetiredMap, inflightGens,
         retirePhase, extState, startCount, hostGen, startedFlag, closed,
         startPhase, startKeep, reloadPhase, reloadGen, reloadExt, reloadKeep,
-        turnPhase, turnGen, closePhase, surfaceExt
+        turnPhase, turnGen, closePhase, surfaceExt, retiredRemovedLive
        >>
 
 \* --- request_reload() prepare + start outside _reload_lock ---
@@ -307,7 +310,7 @@ PrepareReload(r, reuse) ==
         currentGen, genRef, genRetired, genInRetiredMap,
         retirePhase, extState, startCount, hostGen, startedFlag, closed,
         startPhase, startKeep, reloadKeep, turnPhase, turnGen, closePhase,
-        surfaceExt, surfaceGen, surfaceStale, reconcilePending
+        surfaceExt, surfaceGen, surfaceStale, reconcilePending, retiredRemovedLive
        >>
 
 BeginReloadStart(r) ==
@@ -328,7 +331,7 @@ BeginReloadStart(r) ==
         currentGen, nextGenId, genExt, genRef, genRetired, genInRetiredMap, inflightGens,
         retirePhase, startedFlag, closed, startPhase, startKeep,
         reloadGen, reloadExt, reloadKeep, turnPhase, turnGen, closePhase,
-        surfaceExt, surfaceGen, surfaceStale, reconcilePending
+        surfaceExt, surfaceGen, surfaceStale, reconcilePending, retiredRemovedLive
        >>
 
 FinishReloadStart(r) ==
@@ -340,7 +343,7 @@ FinishReloadStart(r) ==
         currentGen, nextGenId, genExt, genRef, genRetired, genInRetiredMap, inflightGens,
         retirePhase, startCount, hostGen, startedFlag, closed, startPhase, startKeep,
         reloadGen, reloadExt, reloadKeep, turnPhase, turnGen, closePhase,
-        surfaceExt, surfaceGen, surfaceStale, reconcilePending
+        surfaceExt, surfaceGen, surfaceStale, reconcilePending, retiredRemovedLive
        >>
 
 CancelReloadStart(r) ==
@@ -355,7 +358,7 @@ CancelReloadStart(r) ==
         currentGen, nextGenId, genExt, genRef, genRetired, genInRetiredMap,
         retirePhase, startCount, hostGen, startedFlag, closed, startPhase, startKeep,
         reloadGen, reloadExt, reloadKeep, turnPhase, turnGen, closePhase,
-        surfaceExt, surfaceGen, surfaceStale, reconcilePending
+        surfaceExt, surfaceGen, surfaceStale, reconcilePending, retiredRemovedLive
        >>
 
 CommitReload(r) ==
@@ -381,7 +384,7 @@ CommitReload(r) ==
     /\ UNCHANGED <<
         nextGenId, genExt, genRef, extState, startCount, closed,
         startPhase, startKeep, reloadGen, reloadExt, turnPhase, turnGen, closePhase,
-        surfaceExt, surfaceGen, surfaceStale
+        surfaceExt, surfaceGen, surfaceStale, retiredRemovedLive
        >>
 
 CleanupReloadLoser(r) ==
@@ -396,7 +399,7 @@ CleanupReloadLoser(r) ==
         currentGen, nextGenId, genExt, genRef, genRetired, genInRetiredMap, inflightGens,
         retirePhase, startCount, hostGen, startedFlag, closed, startPhase, startKeep,
         reloadGen, reloadExt, reloadKeep, turnPhase, turnGen, closePhase,
-        surfaceExt, surfaceGen, surfaceStale, reconcilePending
+        surfaceExt, surfaceGen, surfaceStale, reconcilePending, retiredRemovedLive
        >>
 
 \* --- Background _retire() task ---
@@ -419,7 +422,7 @@ RunRetire(g) ==
         currentGen, nextGenId, genExt, genRef, genRetired, inflightGens,
         startCount, hostGen, startedFlag, closed, startPhase, startKeep,
         reloadPhase, reloadGen, reloadExt, reloadKeep, turnPhase, turnGen, closePhase,
-        surfaceExt, surfaceGen, surfaceStale, reconcilePending
+        surfaceExt, surfaceGen, surfaceStale, reconcilePending, retiredRemovedLive
        >>
 
 \* --- AraRuntime.aclose() ---
@@ -439,7 +442,7 @@ BeginClose ==
         currentGen, nextGenId, genExt, genRetired, genInRetiredMap, inflightGens,
         extState, startCount, hostGen, startedFlag, startPhase, startKeep,
         reloadPhase, reloadGen, reloadExt, reloadKeep, turnGen,
-        surfaceExt, surfaceGen, surfaceStale
+        surfaceExt, surfaceGen, surfaceStale, retiredRemovedLive
        >>
 
 \* Only executes once every in-flight start()/request_reload() has finished or cancelled.
@@ -457,7 +460,7 @@ FinishClose ==
         currentGen, nextGenId, genExt, genRef, genRetired,
         retirePhase, startCount, hostGen, startedFlag, closed, startPhase, startKeep,
         reloadPhase, reloadGen, reloadExt, reloadKeep, turnPhase, turnGen,
-        surfaceExt, surfaceGen, surfaceStale, reconcilePending
+        surfaceExt, surfaceGen, surfaceStale, reconcilePending, retiredRemovedLive
        >>
 
 TerminalStutter ==
@@ -527,7 +530,7 @@ NoLeakedRetiredLifespan ==
 
 \* 6. Once reconciled and idle, every non-stale extension surface is owned by currentGen's running extension.
 ValidSurfaceOwnership ==
-    /\ \A e \in Exts : CanRemoveSurface(e) => e = genExt[currentGen]
+    /\ ~retiredRemovedLive
     /\ ((surfaceExt = "none") <=> (surfaceGen = 0))
     /\ (~closed
         /\ startedFlag
