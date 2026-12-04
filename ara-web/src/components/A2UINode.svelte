@@ -928,6 +928,18 @@
     gap: var(--sp-3);
   }
 
+  @container stage (inline-size < 34rem) {
+    .a2ui-column {
+      gap: var(--sp-2);
+    }
+  }
+
+  @container workspace (inline-size < 34rem) {
+    .a2ui-column {
+      gap: var(--sp-2);
+    }
+  }
+
   .a2ui-row {
     display: flex;
     flex-wrap: wrap;

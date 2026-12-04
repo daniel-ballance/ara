@@ -137,6 +137,7 @@
   let permKeyboardTarget: 'checked' | 'first' | 'last' = 'checked';
 
   const prettyModel = $derived(formatPrettyModel(modelLabel, modelDisplayName));
+  const compactModel = $derived(prettyModel.replace(/\s*\([^)]*\)\s*$/, '').trim() || prettyModel);
   const effortLabel = $derived(formatEffortLabel(reasoningEffort));
   const permLabel = $derived(formatPermissionMode(permissionMode));
 
@@ -912,9 +913,7 @@
       onkeyup={syncCursor}
       onkeydown={handleKeydown}
       disabled={!connected}
-      placeholder={connected
-        ? 'Ask Ara anything… (/ commands, @ files, paste screenshots or files)'
-        : 'Connect to an Ara server…'}
+      placeholder={connected ? 'Ask Ara… (/ or @)' : 'Connect to an Ara server…'}
     ></textarea>
 
     <div class="composer-footer">
@@ -926,7 +925,8 @@
           disabled={!connected || isRunning}
           title="{prettyModel} ({modelLabel}) · Switch model (⌘⇧M)"
         >
-          <span class="model-pill-text">{prettyModel}</span>
+          <span class="model-pill-text model-pill-full">{prettyModel}</span>
+          <span class="model-pill-text model-pill-short" aria-hidden="true">{compactModel}</span>
           <Icon name="chevron-down" size={12} />
         </button>
 
@@ -947,7 +947,7 @@
         >
           <Icon name="brain" size={13} />
           <span class="effort-pill-text">{effortLabel}</span>
-          <Icon name="chevron-down" size={11} />
+          <span class="pill-chevron" aria-hidden="true"><Icon name="chevron-down" size={11} /></span>
         </button>
         <div
           id={effortMenuId}
@@ -1001,8 +1001,8 @@
           onkeydown={handlePermTriggerKeydown}
         >
           <Icon name="shield" size={12} />
-          <span>{permLabel}</span>
-          <Icon name="chevron-down" size={11} />
+          <span class="perm-pill-text">{permLabel}</span>
+          <span class="pill-chevron" aria-hidden="true"><Icon name="chevron-down" size={11} /></span>
         </button>
         <div
           id={permMenuId}
@@ -1301,6 +1301,15 @@
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
+  }
+
+  .model-pill-short {
+    display: none;
+  }
+
+  .pill-chevron {
+    display: inline-flex;
+    align-items: center;
   }
 
   .effort-pill {
@@ -1644,5 +1653,102 @@
     inline-size: 1.35rem;
     block-size: 1.35rem;
     flex-shrink: 0;
+  }
+
+  @container workspace (inline-size < 34rem) {
+    .composer-box {
+      border-radius: 1.25rem;
+      padding: 0.45rem 0.45rem 0.35rem 0.75rem;
+      gap: 0.2rem;
+    }
+
+    .composer-box :global(.composer-textarea) {
+      min-block-size: 1lh;
+      max-block-size: 5lh;
+      line-height: 1.4;
+    }
+
+    .composer-footer {
+      gap: 4px;
+    }
+
+    .composer-controls-left {
+      flex-wrap: nowrap;
+      gap: 2px;
+      overflow: hidden;
+    }
+
+    .model-pill {
+      max-inline-size: 9rem;
+      min-inline-size: 0;
+      min-block-size: 2rem;
+      block-size: 2rem;
+      padding-inline: 0.4rem;
+      margin-inline-start: -0.4rem;
+    }
+
+    .model-pill-full {
+      display: none;
+    }
+
+    .model-pill-short {
+      display: inline;
+    }
+
+    .effort-pill,
+    .perm-pill-btn {
+      min-inline-size: 2rem;
+      min-block-size: 2rem;
+      block-size: 2rem;
+      padding-inline: 0.35rem;
+      gap: 3px;
+    }
+
+    .effort-pill:not([data-custom='true']) .effort-pill-text,
+    .perm-pill-btn[data-mode='auto'] .perm-pill-text,
+    .effort-pill .pill-chevron,
+    .perm-pill-btn .pill-chevron {
+      display: none;
+    }
+
+    .composer-controls-right {
+      gap: 4px;
+    }
+
+    .attach-btn,
+    .send-btn {
+      min-inline-size: 2rem;
+      min-block-size: 2rem;
+      inline-size: 2rem;
+      block-size: 2rem;
+    }
+
+    /* Collapse into a sleek single-row T3-style pill while the mobile virtual keyboard is open */
+    :global(.app-shell[data-keyboard-open='true']) .composer-box:not(:has(.attachment-strip)),
+    :global(.app-shell[data-vv-pinned='true']) .composer-box:not(:has(.attachment-strip)) {
+      flex-direction: row;
+      align-items: flex-end;
+      padding: 0.3rem 0.35rem 0.3rem 0.75rem;
+      gap: 0.35rem;
+    }
+
+    :global(.app-shell[data-keyboard-open='true']) .composer-box:not(:has(.attachment-strip)) :global(.composer-textarea),
+    :global(.app-shell[data-vv-pinned='true']) .composer-box:not(:has(.attachment-strip)) :global(.composer-textarea) {
+      flex: 1;
+      min-inline-size: 0;
+      max-block-size: 4lh;
+      align-self: center;
+      padding-block: 0.15rem;
+    }
+
+    :global(.app-shell[data-keyboard-open='true']) .composer-controls-left,
+    :global(.app-shell[data-vv-pinned='true']) .composer-controls-left {
+      display: none;
+    }
+
+    :global(.app-shell[data-keyboard-open='true']) .composer-footer,
+    :global(.app-shell[data-vv-pinned='true']) .composer-footer {
+      flex-shrink: 0;
+    }
   }
 </style>

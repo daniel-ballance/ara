@@ -51,6 +51,9 @@
   const focusedTile = $derived(
     focusedId ? (tiles.find((t) => t.instanceId === focusedId) ?? null) : null,
   );
+  const showStageHeader = $derived(
+    mode === 'split' || focusedTile !== null || layout.userArranged,
+  );
 
   function nextSize(cur: TileSize): TileSize {
     const idx = SIZE_CYCLE.indexOf(cur);
@@ -114,8 +117,10 @@
 <section
   class="stage-pane"
   data-stage-mode={mode}
+  data-has-header={showStageHeader}
   aria-label="Canvas workspace"
 >
+  {#if showStageHeader}
   <header class="stage-header">
     <div class="stage-header-left">
       <Icon name="layout-dashboard" size={14} />
@@ -159,6 +164,7 @@
       {/if}
     </div>
   </header>
+  {/if}
 
   <div class="stage-scroll">
     {#if tiles.length === 0}
@@ -356,6 +362,10 @@
     container: stage / inline-size;
   }
 
+  .stage-pane[data-has-header='false'] {
+    grid-template-rows: minmax(0, 1fr);
+  }
+
   @media (prefers-reduced-motion: no-preference) {
     .stage-pane[data-stage-mode='split'] {
       animation: stage-enter var(--dur-2, 180ms) var(--ease-out, ease-out) both;
@@ -379,7 +389,8 @@
     justify-content: space-between;
     gap: var(--sp-2);
     min-block-size: var(--h-topbar, 3rem);
-    padding-inline: var(--sp-3);
+    padding-inline: max(var(--sp-3), env(safe-area-inset-left, 0px))
+      max(var(--sp-3), env(safe-area-inset-right, 0px));
     border-block-end: 1px solid var(--border-faint);
     background: var(--canvas);
   }
@@ -433,7 +444,10 @@
     overflow-x: hidden;
     overscroll-behavior: contain;
     scrollbar-gutter: stable;
-    padding: var(--stage-gap, var(--sp-4));
+    scroll-padding-bottom: 1.5rem;
+    padding-block: var(--stage-gap, var(--sp-4));
+    padding-inline: max(var(--stage-gap, var(--sp-4)), env(safe-area-inset-left, 0px))
+      max(var(--stage-gap, var(--sp-4)), env(safe-area-inset-right, 0px));
     min-block-size: 0;
   }
 
@@ -599,5 +613,31 @@
     font-family: var(--font-mono);
     font-size: var(--text-xs);
     color: var(--text-muted);
+  }
+
+  @container stage (inline-size < 34rem) {
+    .stage-header {
+      min-block-size: 2.35rem;
+    }
+
+    .stage-scroll {
+      padding-block: var(--sp-2);
+      padding-inline: max(var(--sp-2h), env(safe-area-inset-left, 0px))
+        max(var(--sp-2h), env(safe-area-inset-right, 0px));
+    }
+
+    .stage-grid {
+      gap: var(--sp-2);
+    }
+
+    .stage-tile-header {
+      min-block-size: 2rem;
+    }
+  }
+
+  @media (pointer: coarse) {
+    .stage-drag-handle {
+      display: none;
+    }
   }
 </style>

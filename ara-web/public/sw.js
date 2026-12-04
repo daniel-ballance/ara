@@ -1,5 +1,5 @@
 /* Ara PWA Service Worker — minimal, SSE-safe network-first shell handler. */
-const SHELL_CACHE = 'ara-shell-v1';
+const SHELL_CACHE = 'ara-shell-v2';
 
 const SHELL_PATH_PREFIXES = ['/assets/', '/icons/'];
 const SHELL_EXACT_PATHS = new Set([

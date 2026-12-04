@@ -224,4 +224,16 @@
   .a2ui-body {
     padding: var(--sp-3) var(--sp-4) var(--sp-4);
   }
+
+  @container stage (inline-size < 34rem) {
+    .a2ui-body {
+      padding: var(--sp-2h) var(--sp-3);
+    }
+  }
+
+  @container workspace (inline-size < 34rem) {
+    .a2ui-body {
+      padding: var(--sp-2h) var(--sp-3);
+    }
+  }
 </style>

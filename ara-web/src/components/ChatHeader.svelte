@@ -110,7 +110,14 @@
 
     <div class="title-cluster">
       <span class="status-dot mobile-dot" data-state={connectionState} aria-hidden="true"></span>
-      <h1 class="thread-title">{title}</h1>
+      <div class="title-stack">
+        <h1 class="thread-title">{title}</h1>
+        {#if isScratch}
+          <span class="mobile-subtitle">Scratch</span>
+        {:else if workspaceName}
+          <span class="mobile-subtitle">{gitBranch ? `${workspaceName} · ${gitBranch}` : workspaceName}</span>
+        {/if}
+      </div>
       {#if isScratch}
         <span class="scratch-chip desktop-only">Scratch</span>
       {:else if gitBranch}
@@ -206,7 +213,7 @@
     {#if hasWorkGroups}
       <button
         type="button"
-        class="icon-btn"
+        class="icon-btn compact-hide"
         onclick={onToggleAllWork}
         aria-label={allWorkExpanded ? 'Collapse all tool work' : 'Expand all tool work'}
         title={allWorkExpanded ? 'Collapse all work (⌘.)' : 'Expand all work (⌘.)'}
@@ -218,7 +225,7 @@
     {#if hasMessages}
       <button
         type="button"
-        class="icon-btn"
+        class="icon-btn compact-hide"
         disabled={isRunning}
         onclick={onFork}
         aria-label="Fork current thread"
@@ -346,12 +353,30 @@
     }
   }
 
-  .thread-title {
+  .title-stack {
+    display: flex;
+    flex-direction: column;
+    min-inline-size: 0;
     flex: 1;
+  }
+
+  .thread-title {
     min-inline-size: 0;
     font-size: var(--text-sm);
-    font-weight: 500;
+    font-weight: 600;
     color: var(--text);
+    line-height: 1.25;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .mobile-subtitle {
+    display: none;
+    min-inline-size: 0;
+    font-size: 0.68rem;
+    line-height: 1.15;
+    color: var(--text-muted);
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
@@ -513,5 +538,40 @@
   .palette-trigger:hover {
     background: var(--wash-hover);
     color: var(--text);
+  }
+
+  @container workspace (inline-size < 34rem) {
+    .header-left {
+      gap: var(--sp-1h);
+    }
+
+    .title-cluster {
+      gap: var(--sp-1h);
+    }
+
+    .mobile-subtitle {
+      display: block;
+    }
+
+    .compact-hide {
+      display: none;
+    }
+
+    .stage-tab-btn {
+      padding: 0.16rem 0.45rem;
+      font-size: 0.72rem;
+      min-block-size: 1.85rem;
+      min-inline-size: 0;
+    }
+
+    .palette-trigger,
+    .header-left :global(.icon-btn),
+    .header-right :global(.icon-btn) {
+      min-inline-size: 2.15rem;
+      min-block-size: 2.15rem;
+      inline-size: 2.15rem;
+      block-size: 2.15rem;
+      padding-inline: 0;
+    }
   }
 </style>

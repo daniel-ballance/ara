@@ -63,6 +63,7 @@
 
   // Mobile visualViewport pinning for iOS virtual keyboard clearance
   let vvPinned = $state(false);
+  let mobileKeyboardOpen = $state(false);
   let shellHeight = $state<string | null>(null);
   let shellTop = $state<string | null>(null);
 
@@ -226,13 +227,23 @@
       return tag === 'TEXTAREA' || tag === 'INPUT' || (el as HTMLElement).isContentEditable;
     };
 
+    const isComposerFocused = () => document.activeElement?.id === 'ara-prompt-input';
+
     const syncViewport = () => {
       vvRaf = null;
-      if (!vv) return;
       const mobile = !desktop.matches;
+      const editable = isEditableFocused();
+      if (!vv) {
+        vvPinned = false;
+        mobileKeyboardOpen = mobile && isComposerFocused() && window.innerHeight < 540;
+        shellHeight = null;
+        shellTop = null;
+        return;
+      }
       const unzoomed = Math.abs(vv.scale - 1) < 0.05;
       const keyboardOpen = vv.height < window.innerHeight - 80;
-      if (mobile && unzoomed && isEditableFocused() && keyboardOpen) {
+      mobileKeyboardOpen = mobile && isComposerFocused() && (keyboardOpen || vv.height < 540);
+      if (mobile && unzoomed && editable && keyboardOpen) {
         vvPinned = true;
         shellHeight = `${Math.round(vv.height)}px`;
         shellTop = `${Math.round(vv.offsetTop)}px`;
@@ -529,6 +540,7 @@
   data-sidebar-collapsed={store.sidebarCollapsed}
   data-has-rail={store.sidebarCollapsed && store.projects.length > 1}
   data-vv-pinned={vvPinned}
+  data-keyboard-open={mobileKeyboardOpen}
   style:--shell-height={shellHeight ?? undefined}
   style:--shell-top={shellTop ?? undefined}
 >

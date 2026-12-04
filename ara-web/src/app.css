@@ -501,19 +501,30 @@
       max(var(--sp-4), env(safe-area-inset-right, 0px));
   }
 
-  @container workspace (inline-size < 34rem) {
-    .timeline-viewport {
-      padding-inline: max(var(--sp-3), env(safe-area-inset-left, 0px))
-        max(var(--sp-3), env(safe-area-inset-right, 0px));
-    }
-  }
-
   .transcript-inner {
     inline-size: min(100%, var(--content-max));
     margin-inline: auto;
     display: flex;
     flex-direction: column;
     gap: var(--sp-4);
+  }
+
+  @container workspace (inline-size < 34rem) {
+    .topbar {
+      min-block-size: calc(2.55rem + env(safe-area-inset-top, 0px));
+      padding-inline: max(var(--sp-2), env(safe-area-inset-left, 0px))
+        max(var(--sp-2), env(safe-area-inset-right, 0px));
+    }
+
+    .timeline-viewport {
+      padding-block: var(--sp-3) var(--sp-4);
+      padding-inline: max(var(--sp-2h), env(safe-area-inset-left, 0px))
+        max(var(--sp-2h), env(safe-area-inset-right, 0px));
+    }
+
+    .transcript-inner {
+      gap: var(--sp-3);
+    }
   }
 
   .composer-dock {
@@ -526,9 +537,15 @@
 
   @container workspace (inline-size < 34rem) {
     .composer-dock {
-      padding-inline: max(var(--sp-3), env(safe-area-inset-left, 0px))
-        max(var(--sp-3), env(safe-area-inset-right, 0px));
+      padding-block: var(--sp-1) max(var(--sp-2), env(safe-area-inset-bottom, 0px));
+      padding-inline: max(var(--sp-2h), env(safe-area-inset-left, 0px))
+        max(var(--sp-2h), env(safe-area-inset-right, 0px));
     }
+  }
+
+  .app-shell[data-vv-pinned='true'] .composer-dock,
+  .app-shell[data-keyboard-open='true'] .composer-dock {
+    padding-block: var(--sp-1) var(--sp-1);
   }
 
   .composer-inner {
