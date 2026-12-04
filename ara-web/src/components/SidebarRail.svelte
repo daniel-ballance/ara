@@ -141,6 +141,18 @@
     confirmingDeleteKey = null;
   }
 
+  /** The inline action menu can open below the visible part of the list (last row). */
+  function revealInList(node: HTMLElement) {
+    node.scrollIntoView({ block: 'nearest' });
+  }
+
+  /** Focus the rename field as soon as it mounts, while the tap that opened it still counts
+   *  as a user gesture (iOS only raises the keyboard for gesture-driven focus). */
+  function focusOnMount(node: HTMLInputElement) {
+    node.focus();
+    node.select();
+  }
+
   function cancelRename() {
     editingKey = null;
     editingDraft = '';
@@ -379,7 +391,6 @@
                           commitRename(proj.id, s.session_id);
                         }}
                       >
-                        <!-- svelte-ignore a11y_autofocus -->
                         <input
                           type="text"
                           class="rename-input"
@@ -395,8 +406,34 @@
                             }
                           }}
                           onblur={() => commitRename(proj.id, s.session_id)}
-                          autofocus
+                          onfocus={(e) => {
+                            // iOS: wait for the keyboard, then keep the field above it.
+                            const el = e.currentTarget;
+                            setTimeout(() => el.isConnected && el.scrollIntoView({ block: 'center' }), 350);
+                          }}
+                          use:focusOnMount
                         />
+                        <!-- Touch has no Escape key. preventDefault on pointerdown keeps focus in the
+                             input, so the blur handler does not save before Cancel runs. -->
+                        <button
+                          type="button"
+                          class="icon-btn rename-action"
+                          title="Cancel rename"
+                          aria-label="Cancel rename"
+                          onpointerdown={(e) => e.preventDefault()}
+                          onclick={cancelRename}
+                        >
+                          <Icon name="x" size={14} />
+                        </button>
+                        <button
+                          type="submit"
+                          class="icon-btn rename-action"
+                          title="Save name"
+                          aria-label="Save name"
+                          onpointerdown={(e) => e.preventDefault()}
+                        >
+                          <Icon name="check" size={14} />
+                        </button>
                       </form>
                     {:else}
                       <button
@@ -464,7 +501,7 @@
                           ···
                         </button>
                         {#if actionMenuKey === rowKey}
-                          <div class="row-actions" role="group" aria-label="Thread actions">
+                          <div class="row-actions" role="group" aria-label="Thread actions" use:revealInList>
                             <button
                               type="button"
                               class="row-action-btn"
@@ -1073,7 +1110,29 @@
     display: flex;
   }
 
+  .rename-form {
+    align-items: center;
+    gap: 2px;
+  }
+
+  /* Explicit Cancel / Save only where there is no Escape key or hover. */
+  .rename-action {
+    display: none;
+    flex-shrink: 0;
+  }
+
+  @media (hover: none), (pointer: coarse) {
+    .rename-action {
+      display: inline-grid;
+      place-items: center;
+      min-inline-size: 2rem;
+      min-block-size: 2rem;
+    }
+  }
+
   .rename-input {
+    flex: 1;
+    min-inline-size: 0;
     inline-size: 100%;
     block-size: 1.65rem;
     padding-inline: var(--sp-1h);

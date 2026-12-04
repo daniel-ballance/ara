@@ -2306,7 +2306,9 @@
     flex: 1;
     min-inline-size: 0;
     min-block-size: 1lh;
-    max-block-size: clamp(1.5lh, calc((var(--vv-height, 100dvh) - 9rem) * 0.28), 4lh);
+    /* Whole lines plus the block padding, so no line is cut off at the top or bottom. */
+    max-block-size: calc(round(down, clamp(2lh, calc((var(--vv-height, 100dvh) - 9rem) * 0.28), 4lh), 1lh) + 0.3rem);
+    scroll-padding-block: 0.15rem;
     line-height: 1.4;
     align-self: center;
     padding-block: 0.15rem;
@@ -2343,7 +2345,7 @@
   @media (max-height: 30rem) {
     :global(:root[data-keyboard-open='true']) .composer-box:not(:has(.attachment-strip)) :global(.composer-textarea),
     :global(.app-shell[data-keyboard-open='true']) .composer-box:not(:has(.attachment-strip)) :global(.composer-textarea) {
-      max-block-size: 2lh;
+      max-block-size: calc(2lh + 0.3rem);
     }
   }
 </style>
