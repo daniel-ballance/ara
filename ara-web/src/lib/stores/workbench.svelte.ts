@@ -86,13 +86,136 @@ const JOURNAL_BOOKKEEPING = new Set([
 ]);
 
 const TOKEN_STORAGE_KEY = 'ara.web.authToken';
+const TOKEN_REMEMBER_KEY = 'ara.web.rememberAuthToken';
 const THEME_STORAGE_KEY = 'ara.web.theme';
 const PRESET_STORAGE_KEY = 'ara.web.preset';
 const CUSTOM_SEEDS_STORAGE_KEY = 'ara.web.customThemeSeeds';
 const SIDEBAR_STORAGE_KEY = 'ara.web.sidebarCollapsed';
 const SCRATCH_EXPANDED_KEY = 'ara.web.scratchExpanded';
 const STAGE_SPLIT_STORAGE_KEY = 'ara.web.stageSplitRatio';
+const LAST_ROUTE_STORAGE_KEY = 'ara.web.lastRoute';
+const DRAFTS_STORAGE_KEY = 'ara.web.drafts';
+const MAX_PERSISTED_DRAFTS = 24;
+const MAX_DRAFT_CHARS = 16_384;
+const DRAFT_SAVE_DEBOUNCE_MS = 250;
 const PRESET_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,47}$/;
+
+export type ConnectionStatus = 'connected' | 'reconnecting' | 'offline';
+
+export interface WorkbenchStoreOptions {
+  requestTimeoutMs?: number;
+  streamOpenTimeoutMs?: number;
+  streamStallTimeoutMs?: number;
+  initialBackoffMs?: number;
+  draftDebounceMs?: number;
+}
+
+function isBrowserOffline(): boolean {
+  return typeof navigator !== 'undefined' && navigator.onLine === false;
+}
+
+function isPageVisible(): boolean {
+  return typeof document === 'undefined' || document.visibilityState !== 'hidden';
+}
+
+function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function readPersistedLastRoute(): { projectId: string; threadId: string } | null {
+  try {
+    const raw = localStorage.getItem(LAST_ROUTE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { projectId?: unknown; threadId?: unknown };
+    if (
+      typeof parsed?.projectId === 'string' &&
+      parsed.projectId.trim() &&
+      typeof parsed?.threadId === 'string' &&
+      parsed.threadId.trim()
+    ) {
+      return { projectId: parsed.projectId, threadId: parsed.threadId };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function persistLastRoute(projectId: string, threadId: string): void {
+  if (!projectId || !threadId) return;
+  try {
+    localStorage.setItem(
+      LAST_ROUTE_STORAGE_KEY,
+      JSON.stringify({ projectId, threadId, updatedAt: Date.now() }),
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+type DraftMap = Record<string, { text: string; updatedAt: number }>;
+
+function readDraftMap(): DraftMap {
+  try {
+    const raw = localStorage.getItem(DRAFTS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const out: DraftMap = {};
+    for (const [key, entry] of Object.entries(parsed)) {
+      if (typeof entry === 'string') {
+        if (entry) out[key] = { text: entry.slice(0, MAX_DRAFT_CHARS), updatedAt: 0 };
+      } else if (entry && typeof entry === 'object') {
+        const rec = entry as { text?: unknown; updatedAt?: unknown };
+        if (typeof rec.text === 'string' && rec.text) {
+          out[key] = {
+            text: rec.text.slice(0, MAX_DRAFT_CHARS),
+            updatedAt: typeof rec.updatedAt === 'number' && Number.isFinite(rec.updatedAt) ? rec.updatedAt : 0,
+          };
+        }
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeDraftMap(map: DraftMap): void {
+  try {
+    const entries = Object.entries(map)
+      .filter(([, v]) => Boolean(v.text))
+      .sort((a, b) => b[1].updatedAt - a[1].updatedAt)
+      .slice(0, MAX_PERSISTED_DRAFTS);
+    if (entries.length === 0) {
+      localStorage.removeItem(DRAFTS_STORAGE_KEY);
+      return;
+    }
+    const bounded: DraftMap = {};
+    for (const [k, v] of entries) {
+      bounded[k] = { text: v.text.slice(0, MAX_DRAFT_CHARS), updatedAt: v.updatedAt };
+    }
+    localStorage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(bounded));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function readPersistedDraft(projectId: string, threadId: string): string {
+  const map = readDraftMap();
+  return map[threadKey(projectId, threadId)]?.text ?? '';
+}
 
 function readStoredStageSplitRatio(): number {
   try {
@@ -114,9 +237,25 @@ const EFFORT_CYCLE: Array<ReasoningEffort | null> = [
   'max',
 ];
 
+/** Opt-in "remember on this device": iOS clears sessionStorage whenever an installed PWA is killed. */
+function readRememberToken(): boolean {
+  try {
+    return localStorage.getItem(TOKEN_REMEMBER_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
 function readStoredToken(): string {
   try {
-    return sessionStorage.getItem(TOKEN_STORAGE_KEY) ?? '';
+    const session = sessionStorage.getItem(TOKEN_STORAGE_KEY);
+    if (session) return session;
+  } catch {
+    // fall through to the remembered copy
+  }
+  if (!readRememberToken()) return '';
+  try {
+    return localStorage.getItem(TOKEN_STORAGE_KEY) ?? '';
   } catch {
     return '';
   }
@@ -176,9 +315,11 @@ function threadKey(projectId: string, threadId: string): string {
 export class WorkbenchStore {
   // ── Connection & preferences ──────────────────────────────────────────
   connected = $state(false);
+  connectionStatus = $state<ConnectionStatus>(isBrowserOffline() ? 'offline' : 'reconnecting');
   authRequired = $state(false);
   connectionError = $state<string | null>(null);
   authToken = $state(readStoredToken());
+  rememberAuthToken = $state(readRememberToken());
   theme = $state<ThemeChoice>(readStoredTheme());
   preset = $state<PresetChoice>(readStoredPreset());
   sidebarCollapsed = $state(readStoredSidebarCollapsed());
@@ -236,11 +377,41 @@ export class WorkbenchStore {
   private toastSeq = 0;
   private hashListener: (() => void) | null = null;
   private beforeUnloadListener: ((e: BeforeUnloadEvent) => void) | null = null;
+  private visibilityListener: (() => void) | null = null;
+  private pageShowListener: ((e: PageTransitionEvent) => void) | null = null;
+  private pageHideListener: (() => void) | null = null;
+  private onlineListener: (() => void) | null = null;
+  private offlineListener: (() => void) | null = null;
+  private colorSchemeMedia: MediaQueryList | null = null;
+  private colorSchemeListener: (() => void) | null = null;
+  private hasConnectedOnce = false;
+  private connectInFlight: Promise<boolean> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectBackoffMs: number;
+  private hydrationRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private pausedForBackground = false;
+  private backgroundStatusTimer: ReturnType<typeof setTimeout> | null = null;
+  private activeStreamProjectId: string | null = null;
+  private pendingDraftWrites = new Map<string, string>();
+  private draftSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly requestTimeoutMs: number;
+  private readonly streamOpenTimeoutMs: number;
+  private readonly streamStallTimeoutMs: number;
+  private readonly initialBackoffMs: number;
+  private readonly initialConnectBackoffMs: number;
+  private readonly draftDebounceMs: number;
   private versionCounter = $state(0);
 
   readonly customizations: CustomizationManager;
 
-  constructor() {
+  constructor(opts?: WorkbenchStoreOptions) {
+    this.requestTimeoutMs = opts?.requestTimeoutMs ?? 10_000;
+    this.streamOpenTimeoutMs = opts?.streamOpenTimeoutMs ?? 8_000;
+    this.streamStallTimeoutMs = opts?.streamStallTimeoutMs ?? 45_000;
+    this.initialBackoffMs = opts?.initialBackoffMs ?? 800;
+    this.initialConnectBackoffMs = opts?.initialBackoffMs ?? 1500;
+    this.reconnectBackoffMs = this.initialConnectBackoffMs;
+    this.draftDebounceMs = opts?.draftDebounceMs ?? DRAFT_SAVE_DEBOUNCE_MS;
     this.customizations = new CustomizationManager({
       runCommand: async (raw) => {
         const cleaned = raw.trim();
@@ -278,6 +449,12 @@ export class WorkbenchStore {
     let ts = this.threadMap.get(key);
     if (!ts) {
       ts = new ThreadStore(projectId, threadId);
+      const savedDraft = this.pendingDraftWrites.has(key)
+        ? (this.pendingDraftWrites.get(key) ?? '')
+        : readPersistedDraft(projectId, threadId);
+      if (savedDraft) {
+        ts.composerDraft = savedDraft;
+      }
       const health = this.projectHealth[projectId];
       if (health) {
         ts.modelLabel = health.model;
@@ -495,6 +672,48 @@ export class WorkbenchStore {
 
   set composerDraft(val: string) {
     this.activeThread.composerDraft = val;
+    this.scheduleDraftPersist(this.activeProjectId, this.activeThreadId, val);
+  }
+
+  /** Synchronously flush any debounced composer drafts into localStorage (safe before suspend/reload). */
+  flushDrafts(): void {
+    if (this.draftSaveTimer !== null) {
+      clearTimeout(this.draftSaveTimer);
+      this.draftSaveTimer = null;
+    }
+    if (this.pendingDraftWrites.size === 0) return;
+    const map = readDraftMap();
+    const now = Date.now();
+    for (const [key, text] of this.pendingDraftWrites) {
+      if (text) {
+        map[key] = { text: text.slice(0, MAX_DRAFT_CHARS), updatedAt: now };
+      } else {
+        delete map[key];
+      }
+    }
+    this.pendingDraftWrites.clear();
+    writeDraftMap(map);
+  }
+
+  private scheduleDraftPersist(projectId: string, threadId: string, text: string): void {
+    const key = threadKey(projectId, threadId);
+    this.pendingDraftWrites.set(key, text);
+    // Clearing a draft (e.g. on send) commits immediately so a quick kill never resurrects sent text.
+    if (!text) {
+      this.flushDrafts();
+      return;
+    }
+    if (this.draftSaveTimer !== null) clearTimeout(this.draftSaveTimer);
+    this.draftSaveTimer = setTimeout(() => {
+      this.draftSaveTimer = null;
+      this.flushDrafts();
+    }, this.draftDebounceMs);
+  }
+
+  private clearPersistedDraft(projectId: string, threadId: string): void {
+    const key = threadKey(projectId, threadId);
+    this.pendingDraftWrites.set(key, '');
+    this.flushDrafts();
   }
 
   // ── Aggregate attention & running counters across ALL projects ────────
@@ -742,12 +961,15 @@ export class WorkbenchStore {
           el.setAttribute('content', resolvedBg);
         }
       } else {
+        const prefersDark =
+          typeof window.matchMedia === 'function' &&
+          window.matchMedia('(prefers-color-scheme: dark)').matches;
         for (const el of metas) {
           const media = el.getAttribute('media') ?? '';
           if (media.includes('dark')) {
-            el.setAttribute('content', '#17181c');
+            el.setAttribute('content', prefersDark ? resolvedBg : '#17181c');
           } else if (media.includes('light')) {
-            el.setAttribute('content', '#ffffff');
+            el.setAttribute('content', prefersDark ? '#ffffff' : resolvedBg);
           }
         }
       }
@@ -756,13 +978,23 @@ export class WorkbenchStore {
     }
   }
 
-  setAuthToken(token: string) {
+  setAuthToken(token: string, remember: boolean = this.rememberAuthToken) {
     const next = token.trim();
     if (this.authToken !== next) clientPerf.resetQueueForAuthChange();
     this.authToken = next;
+    this.rememberAuthToken = remember;
     try {
       if (this.authToken) sessionStorage.setItem(TOKEN_STORAGE_KEY, this.authToken);
       else sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    try {
+      // The token is copied to localStorage only while the user has opted in; opting out removes it.
+      if (remember) localStorage.setItem(TOKEN_REMEMBER_KEY, '1');
+      else localStorage.removeItem(TOKEN_REMEMBER_KEY);
+      if (remember && this.authToken) localStorage.setItem(TOKEN_STORAGE_KEY, this.authToken);
+      else localStorage.removeItem(TOKEN_STORAGE_KEY);
     } catch {
       // ignore
     }
@@ -799,14 +1031,141 @@ export class WorkbenchStore {
 
   // ── Lifecycle: bootstrap, project connections, multiplexed SSE ────────
 
+  private clearReconnectTimer() {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private clearHydrationRetryTimer() {
+    if (this.hydrationRetryTimer !== null) {
+      clearTimeout(this.hydrationRetryTimer);
+      this.hydrationRetryTimer = null;
+    }
+  }
+
+  private stopAllStreams() {
+    for (const st of this.projectInternal.values()) {
+      st.streamAbort?.abort();
+      st.streamAbort = null;
+    }
+    this.activeStreamProjectId = null;
+  }
+
+  private async fetchWithTimeout<T>(fn: (signal: AbortSignal) => Promise<T>, timeoutMs = this.requestTimeoutMs): Promise<T> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fn(controller.signal);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private scheduleConnectRetry() {
+    if (this.reconnectTimer !== null || this.authRequired || this.pausedForBackground || !isPageVisible() || isBrowserOffline()) {
+      return;
+    }
+    const delay = this.reconnectBackoffMs;
+    this.reconnectBackoffMs = Math.min(this.reconnectBackoffMs * 2, 10_000);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.pausedForBackground || !isPageVisible() || isBrowserOffline() || this.authRequired) return;
+      if (!this.hasConnectedOnce) {
+        void this.connect();
+      } else {
+        void this.resyncAndReconnectActiveProject();
+      }
+    }, delay);
+  }
+
+  private scheduleHydrationRetry(projectId: string, threadId: string) {
+    this.clearHydrationRetryTimer();
+    if (this.authRequired || this.pausedForBackground || !isPageVisible() || isBrowserOffline()) {
+      return;
+    }
+    const delay = this.reconnectBackoffMs;
+    this.reconnectBackoffMs = Math.min(this.reconnectBackoffMs * 2, 10_000);
+    this.hydrationRetryTimer = setTimeout(() => {
+      this.hydrationRetryTimer = null;
+      if (
+        this.pausedForBackground ||
+        !isPageVisible() ||
+        isBrowserOffline() ||
+        this.authRequired ||
+        this.activeProjectId !== projectId ||
+        this.activeThreadId !== threadId
+      ) {
+        return;
+      }
+      void (async () => {
+        const ok = await this.hydrateThread(projectId, threadId);
+        if (ok) {
+          this.reconnectBackoffMs = this.initialConnectBackoffMs;
+          this.connected = true;
+          this.connectionStatus = 'connected';
+          this.connectionError = null;
+          this.versionCounter++;
+          this.startMultiplexedStream(projectId);
+        }
+      })();
+    }, delay);
+  }
+
+  private restoreStandaloneOfflineRoute() {
+    if (this.parseLocationHash().threadId) return;
+    const saved = readPersistedLastRoute();
+    if (!saved) return;
+    this.activeProjectId = saved.projectId;
+    this.activeThreadId = saved.threadId;
+    this.ensureThread(saved.projectId, saved.threadId);
+    this.versionCounter++;
+  }
+
   async connect(): Promise<boolean> {
+    if (this.connectInFlight) return this.connectInFlight;
+    const run = this.performConnect();
+    this.connectInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (this.connectInFlight === run) {
+        this.connectInFlight = null;
+      }
+    }
+  }
+
+  private async performConnect(): Promise<boolean> {
     clientPerf.configure();
     this.applyThemeAttribute();
+    this.installWindowListeners();
+    this.clearReconnectTimer();
+    this.clearHydrationRetryTimer();
+    this.pausedForBackground = !isPageVisible();
+
+    if (isBrowserOffline()) {
+      this.connected = false;
+      this.connectionStatus = 'offline';
+      this.connectionError = 'Offline — waiting for network connection.';
+      if (!this.hasConnectedOnce) {
+        this.restoreStandaloneOfflineRoute();
+      }
+      return false;
+    }
+
     this.connectionError = null;
+    this.connectionStatus = 'reconnecting';
     try {
-      const health = await fetchHealth({ baseUrl: '', token: this.authToken || null });
+      const health = await this.fetchWithTimeout((signal) =>
+        fetchHealth({ baseUrl: '', token: this.authToken || null }, signal),
+      );
+      this.hasConnectedOnce = true;
       this.connected = true;
+      this.connectionStatus = 'connected';
       this.authRequired = false;
+      this.connectionError = null;
+      this.reconnectBackoffMs = this.initialConnectBackoffMs;
 
       if (health.hubEnabled && Array.isArray(health.projects) && health.projects.length > 0) {
         this.hubEnabled = true;
@@ -831,25 +1190,41 @@ export class WorkbenchStore {
         ];
       }
 
-      const route = this.parseLocationHash();
+      const hashRoute = this.parseLocationHash();
+      let effectiveRoute: { projectId?: string; threadId?: string } = hashRoute;
+      // Browser tabs and the installed PWA behave the same: a bare `/` reopens the last thread.
+      if (!hashRoute.threadId) {
+        const saved = readPersistedLastRoute();
+        if (saved) {
+          const validProject = !this.hubEnabled || this.projects.some((p) => p.id === saved.projectId);
+          if (validProject) {
+            effectiveRoute = {
+              projectId: this.hubEnabled ? saved.projectId : this.primaryProjectId,
+              threadId: saved.threadId,
+            };
+          }
+        }
+      }
+
       const targetProject =
-        route.projectId && this.projects.some((p) => p.id === route.projectId)
-          ? route.projectId
+        effectiveRoute.projectId && this.projects.some((p) => p.id === effectiveRoute.projectId)
+          ? effectiveRoute.projectId
           : this.primaryProjectId;
 
       this.activeProjectId = targetProject;
       this.applyProjectHealth(this.primaryProjectId, health);
       await this.refreshSessionsForProject(this.primaryProjectId);
-      await this.refreshWorkspaceFiles(undefined, this.primaryProjectId);
-      this.startMultiplexedStream(this.primaryProjectId);
+      void this.refreshWorkspaceFiles(undefined, this.primaryProjectId);
 
-      // If hash targeted a secondary project or Scratch, connect it too!
+      // If hash or saved standalone route targeted a secondary project or Scratch, connect it first.
       if (targetProject !== this.primaryProjectId) {
         await this.connectProject(targetProject);
       }
 
-      if (route.threadId) {
-        await this.selectThread(targetProject, route.threadId);
+      // Hydrate the active thread BEFORE opening the long-lived SSE stream so HTTP/1.1
+      // connection slots are not held by SSE while the initial snapshot is still loading.
+      if (effectiveRoute.threadId) {
+        await this.selectThread(targetProject, effectiveRoute.threadId);
       } else {
         const freshId = health.threadId || makeId('thread');
         this.activeThreadId = freshId;
@@ -858,12 +1233,16 @@ export class WorkbenchStore {
         this.pushLocationHash(targetProject, freshId);
       }
 
-      // If Scratch is expanded, pre-connect it quietly in the background.
+      // Hold at most one long-lived SSE stream per tab (active project only).
+      if (this.connected) {
+        this.startMultiplexedStream(this.activeProjectId);
+      }
+
+      // If Scratch is expanded, pre-load its metadata quietly (without opening a second SSE stream).
       if (this.hubEnabled && this.scratchExpanded && targetProject !== SCRATCH_PROJECT_ID) {
         void this.connectProject(SCRATCH_PROJECT_ID);
       }
 
-      this.installWindowListeners();
       void this.loadActiveCustomizations(targetProject, true);
       this.syncDocumentTitle();
       this.announce(`Connected to ${this.workspaceName}`);
@@ -872,11 +1251,194 @@ export class WorkbenchStore {
       if (err instanceof UnauthorizedError) {
         this.authRequired = true;
         this.connected = false;
+        this.connectionStatus = 'offline';
         return false;
       }
       this.connected = false;
-      this.connectionError = err instanceof Error ? err.message : String(err);
+      const offline = isBrowserOffline();
+      this.connectionStatus = offline ? 'offline' : 'reconnecting';
+      this.connectionError = offline
+        ? 'Offline — waiting for network connection.'
+        : err instanceof Error && err.name === 'AbortError'
+          ? 'Timed out connecting to server — retrying…'
+          : err instanceof Error
+            ? err.message
+            : String(err);
+      if (!this.hasConnectedOnce) {
+        this.restoreStandaloneOfflineRoute();
+      }
+      this.scheduleConnectRetry();
       return false;
+    }
+  }
+
+  /**
+   * Only the active project holds an SSE stream (one long-lived connection per tab), so the sidebar's
+   * running / needs-attention indicators for the other connected projects come from a cheap `/health`
+   * poll while the page is visible: every few seconds while one of them is busy, rarely otherwise.
+   */
+  private scheduleBackgroundStatusPoll() {
+    if (this.backgroundStatusTimer !== null) return;
+    if (this.pausedForBackground || !isPageVisible()) return;
+    const others = this.backgroundProjectIds();
+    if (others.length === 0) return;
+    const busy = others.some((pid) =>
+      Object.entries(this.threadStatusMap).some(
+        ([key, status]) => status !== 'idle' && key.startsWith(threadKey(pid, '')),
+      ),
+    );
+    const timer = setTimeout(() => {
+      this.backgroundStatusTimer = null;
+      void this.pollBackgroundProjectStatuses().finally(() => this.scheduleBackgroundStatusPoll());
+    }, busy ? 4000 : 20000);
+    (timer as { unref?: () => void }).unref?.();
+    this.backgroundStatusTimer = timer;
+  }
+
+  private clearBackgroundStatusPoll() {
+    if (this.backgroundStatusTimer !== null) clearTimeout(this.backgroundStatusTimer);
+    this.backgroundStatusTimer = null;
+  }
+
+  private backgroundProjectIds(): string[] {
+    const ids: string[] = [];
+    for (const [pid, st] of this.projectInternal) {
+      if (pid !== this.activeProjectId && st.connected) ids.push(pid);
+    }
+    return ids;
+  }
+
+  async pollBackgroundProjectStatuses(): Promise<void> {
+    if (this.pausedForBackground || !isPageVisible() || isBrowserOffline()) return;
+    await Promise.all(
+      this.backgroundProjectIds().map(async (pid) => {
+        let health: HealthResponse;
+        try {
+          health = await this.fetchWithTimeout((signal) => fetchHealth(this.reqOptsFor(pid), signal));
+        } catch {
+          return; // transient; the next poll or an explicit connect reports real failures
+        }
+        if (pid === this.activeProjectId) return; // became active while the request was in flight
+        const prefix = threadKey(pid, '');
+        const reported = health.threadStatuses ?? {};
+        const before = this.threadStatusMap;
+        // preserveSeq: no events were consumed, so the catch-up cursor must not move.
+        this.applyProjectHealth(pid, health, { preserveSeq: true });
+        const next = { ...this.threadStatusMap };
+        for (const [key, prev] of Object.entries(before)) {
+          if (!key.startsWith(prefix)) continue;
+          const tid = key.slice(prefix.length);
+          // A thread the server no longer reports has gone idle.
+          if (!(tid in reported)) next[key] = 'idle';
+          if (prev === 'running' && next[key] !== 'running') this.syncThreadUnread(pid, tid, true);
+        }
+        this.threadStatusMap = next;
+      }),
+    );
+    this.syncDocumentTitle();
+  }
+
+  private pauseForBackground() {
+    this.flushDrafts();
+    this.pausedForBackground = true;
+    this.clearBackgroundStatusPoll();
+    this.clearReconnectTimer();
+    this.clearHydrationRetryTimer();
+    this.stopAllStreams();
+  }
+
+  private async resumeFromBackground() {
+    this.pausedForBackground = false;
+    if (isBrowserOffline()) {
+      this.handleOffline();
+      return;
+    }
+    if (this.authRequired) return;
+    if (!this.hasConnectedOnce) {
+      this.reconnectBackoffMs = this.initialConnectBackoffMs;
+      await this.connect();
+      return;
+    }
+    await this.resyncAndReconnectActiveProject();
+    void this.pollBackgroundProjectStatuses().finally(() => this.scheduleBackgroundStatusPoll());
+  }
+
+  private handleOffline() {
+    this.clearReconnectTimer();
+    this.clearHydrationRetryTimer();
+    this.stopAllStreams();
+    this.connected = false;
+    this.connectionStatus = 'offline';
+    this.connectionError = 'Offline — waiting for network connection.';
+  }
+
+  private async handleOnline() {
+    if (this.pausedForBackground || !isPageVisible() || this.authRequired) return;
+    this.clearReconnectTimer();
+    this.clearHydrationRetryTimer();
+    this.reconnectBackoffMs = this.initialConnectBackoffMs;
+    if (!this.hasConnectedOnce) {
+      await this.connect();
+      return;
+    }
+    await this.resyncAndReconnectActiveProject();
+  }
+
+  private async resyncAndReconnectActiveProject(): Promise<void> {
+    if (this.pausedForBackground || !isPageVisible() || isBrowserOffline() || this.authRequired) {
+      return;
+    }
+    const projectId = this.activeProjectId;
+    this.stopAllStreams();
+    this.connectionStatus = 'reconnecting';
+    try {
+      const health = await this.fetchWithTimeout((signal) =>
+        fetchHealth(this.reqOptsFor(projectId), signal),
+      );
+      if (this.pausedForBackground || !isPageVisible()) return;
+      const st = this.getProjectInternal(projectId);
+      if (typeof health.lastSeq === 'number' && st.lastSeq > 0 && health.lastSeq < st.lastSeq) {
+        this.resetProjectJournal(projectId);
+      }
+      // Preserve `st.lastSeq` across reconnects so `/threads/events?after=<lastSeq>` replays
+      // every missed event (while ThreadStore deduplicates against the refreshed snapshot).
+      this.applyProjectHealth(projectId, health, { preserveSeq: true });
+      this.connected = true;
+      this.connectionStatus = 'connected';
+      this.connectionError = null;
+      this.reconnectBackoffMs = this.initialConnectBackoffMs;
+      await this.resyncAfterReconnect(projectId);
+      if (this.activeProjectId === projectId && !this.pausedForBackground && isPageVisible()) {
+        this.startMultiplexedStream(projectId);
+      }
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        this.connected = false;
+        this.connectionStatus = 'offline';
+        return;
+      }
+      this.connected = false;
+      const offline = isBrowserOffline();
+      this.connectionStatus = offline ? 'offline' : 'reconnecting';
+      this.connectionError = offline
+        ? 'Offline — waiting for network connection.'
+        : 'Connection lost — reconnecting…';
+      this.scheduleConnectRetry();
+    }
+  }
+
+  private async resyncAfterReconnect(projectId: string): Promise<void> {
+    void this.refreshSessionsForProject(projectId);
+    if (projectId !== this.activeProjectId) return;
+    const threadId = this.activeThreadId;
+    if (this.fallbackRunAborts.has(threadKey(projectId, threadId))) return;
+    const thread = this.threadMap.get(threadKey(projectId, threadId));
+    const isKnownSession = (this.projectSessions[projectId] ?? []).some((s) => s.session_id === threadId);
+    const hasActivity = Boolean(thread && (thread.items.length > 0 || thread.isRunning || !thread.hydrated));
+    if (isKnownSession || hasActivity) {
+      await this.hydrateThread(projectId, threadId);
+      this.versionCounter++;
     }
   }
 
@@ -895,6 +1457,7 @@ export class WorkbenchStore {
     }
     if (!this.beforeUnloadListener) {
       this.beforeUnloadListener = (e: BeforeUnloadEvent) => {
+        this.flushDrafts();
         // Only warn if a non-detached fallback stream is active
         if (this.fallbackRunAborts.size > 0) {
           e.preventDefault();
@@ -902,14 +1465,65 @@ export class WorkbenchStore {
       };
       window.addEventListener('beforeunload', this.beforeUnloadListener);
     }
+    if (!this.visibilityListener && typeof document !== 'undefined') {
+      this.visibilityListener = () => {
+        if (document.visibilityState === 'hidden') {
+          this.pauseForBackground();
+        } else {
+          void this.resumeFromBackground();
+        }
+      };
+      document.addEventListener('visibilitychange', this.visibilityListener);
+    }
+    if (!this.pageHideListener) {
+      this.pageHideListener = () => {
+        this.pauseForBackground();
+      };
+      window.addEventListener('pagehide', this.pageHideListener);
+    }
+    if (!this.pageShowListener) {
+      this.pageShowListener = (e: PageTransitionEvent) => {
+        if (isPageVisible() && (e.persisted || this.pausedForBackground || !this.connected)) {
+          void this.resumeFromBackground();
+        }
+      };
+      window.addEventListener('pageshow', this.pageShowListener);
+    }
+    if (!this.onlineListener) {
+      this.onlineListener = () => {
+        void this.handleOnline();
+      };
+      window.addEventListener('online', this.onlineListener);
+    }
+    if (!this.offlineListener) {
+      this.offlineListener = () => {
+        this.handleOffline();
+      };
+      window.addEventListener('offline', this.offlineListener);
+    }
+    if (!this.colorSchemeListener && typeof window.matchMedia === 'function') {
+      try {
+        this.colorSchemeMedia = window.matchMedia('(prefers-color-scheme: dark)');
+        this.colorSchemeListener = () => {
+          if (this.theme === 'system') this.syncThemeColorMeta();
+        };
+        this.colorSchemeMedia.addEventListener('change', this.colorSchemeListener);
+      } catch {
+        // ignore matchMedia quirks
+      }
+    }
   }
 
-  private applyProjectHealth(projectId: string, health: HealthResponse) {
+  private applyProjectHealth(
+    projectId: string,
+    health: HealthResponse,
+    opts?: { preserveSeq?: boolean },
+  ) {
     this.projectHealth = { ...this.projectHealth, [projectId]: health };
     const st = this.getProjectInternal(projectId);
     st.health = health;
     st.connected = true;
-    if (typeof health.lastSeq === 'number' && health.lastSeq > st.lastSeq) {
+    if (!opts?.preserveSeq && typeof health.lastSeq === 'number' && health.lastSeq > st.lastSeq) {
       st.lastSeq = health.lastSeq;
     }
     if (health.threadStatuses) {
@@ -926,11 +1540,17 @@ export class WorkbenchStore {
     if (st.loading) return st.connected;
     st.loading = true;
     try {
-      const health = await fetchHealth(this.reqOptsFor(projectId));
+      const health = await this.fetchWithTimeout((signal) =>
+        fetchHealth(this.reqOptsFor(projectId), signal),
+      );
       this.applyProjectHealth(projectId, health);
       await this.refreshSessionsForProject(projectId);
       void this.refreshWorkspaceFiles(undefined, projectId);
-      this.startMultiplexedStream(projectId);
+      // Only hold a long-lived SSE stream for the active project so a tab uses at most one connection.
+      if (projectId === this.activeProjectId && this.hasConnectedOnce) {
+        this.startMultiplexedStream(projectId);
+      }
+      this.scheduleBackgroundStatusPoll();
       return true;
     } catch (err) {
       if (err instanceof UnauthorizedError) {
@@ -948,38 +1568,148 @@ export class WorkbenchStore {
   }
 
   private startMultiplexedStream(projectId: string) {
+    if (this.pausedForBackground || !isPageVisible()) return;
+    if (isBrowserOffline()) {
+      this.handleOffline();
+      return;
+    }
+    // Enforce a single long-lived SSE connection per tab: close any other project's stream first.
+    for (const [pid, other] of this.projectInternal) {
+      if (pid !== projectId && other.streamAbort) {
+        other.streamAbort.abort();
+        other.streamAbort = null;
+      }
+    }
     const st = this.getProjectInternal(projectId);
     if (st.streamAbort) return;
 
     const controller = new AbortController();
     st.streamAbort = controller;
+    this.activeStreamProjectId = projectId;
 
     void (async () => {
-      let backoffMs = 800;
+      let backoffMs = this.initialBackoffMs;
+      let hadDropped = false;
       while (!controller.signal.aborted) {
+        if (this.pausedForBackground || !isPageVisible() || isBrowserOffline()) {
+          break;
+        }
+        const attemptAbort = new AbortController();
+        const onOuterAbort = () => attemptAbort.abort();
+        controller.signal.addEventListener('abort', onOuterAbort, { once: true });
+
+        let timedOutOpening = false;
+        let openTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+          timedOutOpening = true;
+          attemptAbort.abort();
+        }, this.streamOpenTimeoutMs);
+        let stallTimer: ReturnType<typeof setTimeout> | null = null;
+
+        const armStallWatchdog = () => {
+          if (stallTimer !== null) clearTimeout(stallTimer);
+          stallTimer = setTimeout(() => {
+            attemptAbort.abort();
+          }, this.streamStallTimeoutMs);
+        };
+        const clearTimers = () => {
+          if (openTimer !== null) {
+            clearTimeout(openTimer);
+            openTimer = null;
+          }
+          if (stallTimer !== null) {
+            clearTimeout(stallTimer);
+            stallTimer = null;
+          }
+          controller.signal.removeEventListener('abort', onOuterAbort);
+        };
+
         try {
           for await (const ev of streamMultiplexedThreadEvents(
             this.reqOptsFor(projectId),
             st.lastSeq,
-            controller.signal,
+            attemptAbort.signal,
+            {
+              onOpen: () => {
+                if (openTimer !== null) {
+                  clearTimeout(openTimer);
+                  openTimer = null;
+                }
+                backoffMs = this.initialBackoffMs;
+                armStallWatchdog();
+                st.connected = true;
+                if (projectId === this.activeProjectId) {
+                  const shouldResync = hadDropped || !this.connected;
+                  this.connected = true;
+                  this.connectionStatus = 'connected';
+                  this.connectionError = null;
+                  if (shouldResync && hadDropped) {
+                    void this.resyncAfterReconnect(projectId);
+                  }
+                }
+                hadDropped = false;
+              },
+              onActivity: () => {
+                armStallWatchdog();
+              },
+            },
           )) {
-            backoffMs = 800;
+            backoffMs = this.initialBackoffMs;
             if (typeof ev.seq === 'number') {
               if (ev.seq <= st.lastSeq) continue;
               st.lastSeq = ev.seq;
             }
             this.handleProjectEvent(projectId, ev);
           }
+          clearTimers();
+          if (controller.signal.aborted) return;
+          // Clean EOF from server/proxy (without client abort) is a disconnect: reconnect with backoff.
+          hadDropped = true;
+          st.connected = false;
+          if (projectId === this.activeProjectId) {
+            const offline = isBrowserOffline();
+            this.connected = false;
+            this.connectionStatus = offline ? 'offline' : 'reconnecting';
+            this.connectionError = offline
+              ? 'Offline — waiting for network connection.'
+              : 'Connection lost — reconnecting…';
+          }
+          if (isBrowserOffline()) break;
+          await abortableDelay(backoffMs, controller.signal);
+          backoffMs = Math.min(backoffMs * 2, 10_000);
         } catch (err) {
+          clearTimers();
           if (controller.signal.aborted) return;
           if (err instanceof UnauthorizedError) {
             this.authRequired = true;
-            st.streamAbort = null;
+            this.connected = false;
+            this.connectionStatus = 'offline';
+            st.connected = false;
+            if (st.streamAbort === controller) st.streamAbort = null;
+            if (this.activeStreamProjectId === projectId) this.activeStreamProjectId = null;
             return;
           }
-          await new Promise((r) => setTimeout(r, backoffMs));
+          hadDropped = true;
+          st.connected = false;
+          if (projectId === this.activeProjectId) {
+            const offline = isBrowserOffline();
+            this.connected = false;
+            this.connectionStatus = offline ? 'offline' : 'reconnecting';
+            this.connectionError = offline
+              ? 'Offline — waiting for network connection.'
+              : timedOutOpening
+                ? 'Live connection unavailable (too many open tabs or server unreachable) — retrying…'
+                : 'Connection lost — reconnecting…';
+          }
+          if (isBrowserOffline()) break;
+          await abortableDelay(backoffMs, controller.signal);
           backoffMs = Math.min(backoffMs * 2, 10_000);
         }
+      }
+      if (st.streamAbort === controller) {
+        st.streamAbort = null;
+      }
+      if (this.activeStreamProjectId === projectId) {
+        this.activeStreamProjectId = null;
       }
     })();
   }
@@ -1151,12 +1881,13 @@ export class WorkbenchStore {
   }
 
   disconnect() {
+    this.flushDrafts();
+    this.clearBackgroundStatusPoll();
+    this.clearReconnectTimer();
+    this.clearHydrationRetryTimer();
     this.customizations.dispose();
     clientPerf.resetQueueForAuthChange();
-    for (const st of this.projectInternal.values()) {
-      st.streamAbort?.abort();
-      st.streamAbort = null;
-    }
+    this.stopAllStreams();
     for (const ac of this.fallbackRunAborts.values()) {
       ac.abort();
     }
@@ -1170,6 +1901,31 @@ export class WorkbenchStore {
         window.removeEventListener('beforeunload', this.beforeUnloadListener);
         this.beforeUnloadListener = null;
       }
+      if (this.pageHideListener) {
+        window.removeEventListener('pagehide', this.pageHideListener);
+        this.pageHideListener = null;
+      }
+      if (this.pageShowListener) {
+        window.removeEventListener('pageshow', this.pageShowListener);
+        this.pageShowListener = null;
+      }
+      if (this.onlineListener) {
+        window.removeEventListener('online', this.onlineListener);
+        this.onlineListener = null;
+      }
+      if (this.offlineListener) {
+        window.removeEventListener('offline', this.offlineListener);
+        this.offlineListener = null;
+      }
+    }
+    if (typeof document !== 'undefined' && this.visibilityListener) {
+      document.removeEventListener('visibilitychange', this.visibilityListener);
+      this.visibilityListener = null;
+    }
+    if (this.colorSchemeMedia && this.colorSchemeListener) {
+      this.colorSchemeMedia.removeEventListener('change', this.colorSchemeListener);
+      this.colorSchemeMedia = null;
+      this.colorSchemeListener = null;
     }
   }
 
@@ -1338,13 +2094,18 @@ export class WorkbenchStore {
     if (projectChanged) {
       void this.loadActiveCustomizations(projectId);
     }
+    this.clearHydrationRetryTimer();
     const newId = makeId('thread');
     this.activeProjectId = projectId;
     this.activeThreadId = newId;
     clientPerf.setForeground(this.reqOptsFor(projectId).baseUrl ?? '', newId);
     const ts = this.ensureThread(projectId, newId);
     ts.hydrated = true;
+    persistLastRoute(projectId, newId);
     this.pushLocationHash(projectId, newId);
+    if (projectChanged && this.hasConnectedOnce && this.connected) {
+      this.startMultiplexedStream(projectId);
+    }
     this.versionCounter++;
     this.syncDocumentTitle();
     return newId;
@@ -1442,11 +2203,36 @@ export class WorkbenchStore {
   async hydrateThread(projectId: string, threadId: string): Promise<boolean> {
     const thread = this.ensureThread(projectId, threadId);
     try {
-      await thread.hydrate(fetchThreadSnapshot(this.reqOptsFor(projectId), threadId));
+      await thread.hydrate(
+        this.fetchWithTimeout((signal) =>
+          fetchThreadSnapshot(this.reqOptsFor(projectId), threadId, signal),
+        ),
+      );
       this.syncThreadStatus(projectId, threadId, thread.status);
       return true;
-    } catch {
-      // Thread may be brand new and unpersisted yet — keep local state.
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        return false;
+      }
+      // If an unhydrated active thread stalled or could not reach the server, surface a clear
+      // disconnected/retrying state instead of leaving a misleading empty "Getting started" screen.
+      if (
+        this.hasConnectedOnce &&
+        projectId === this.activeProjectId &&
+        threadId === this.activeThreadId &&
+        !thread.hydrated
+      ) {
+        const offline = isBrowserOffline();
+        this.connected = false;
+        this.connectionStatus = offline ? 'offline' : 'reconnecting';
+        this.connectionError = offline
+          ? 'Offline — waiting for network connection.'
+          : err instanceof Error && err.name === 'AbortError'
+            ? 'Timed out loading thread (too many open tabs or server busy) — retrying…'
+            : 'Could not load thread — retrying…';
+        this.scheduleHydrationRetry(projectId, threadId);
+      }
       return false;
     }
   }
@@ -1463,6 +2249,7 @@ export class WorkbenchStore {
 
   async selectThread(projectId: string, threadId: string): Promise<void> {
     const projectChanged = projectId !== this.activeProjectId;
+    this.clearHydrationRetryTimer();
     if (projectChanged) {
       void this.loadActiveCustomizations(projectId);
     }
@@ -1471,6 +2258,7 @@ export class WorkbenchStore {
     }
     this.activeProjectId = projectId;
     this.activeThreadId = threadId;
+    persistLastRoute(projectId, threadId);
     clientPerf.setForeground(this.reqOptsFor(projectId).baseUrl ?? '', threadId);
     const thread = this.ensureThread(projectId, threadId);
     if (!thread.title) {
@@ -1489,6 +2277,9 @@ export class WorkbenchStore {
       await this.hydrateThread(projectId, threadId);
       this.versionCounter++;
     }
+    if (projectChanged && this.hasConnectedOnce && this.connected) {
+      this.startMultiplexedStream(projectId);
+    }
     this.stageOpen = thread.canvasTiles.length > 0;
     thread.canvasUnreadCount = 0;
     this.syncDocumentTitle();
@@ -1496,6 +2287,7 @@ export class WorkbenchStore {
 
   async startNewThreadInProject(projectId: string): Promise<string> {
     const projectChanged = projectId !== this.activeProjectId;
+    this.clearHydrationRetryTimer();
     if (projectChanged) {
       void this.loadActiveCustomizations(projectId);
     }
@@ -1504,6 +2296,7 @@ export class WorkbenchStore {
     this.ensureProjectExpanded(projectId);
     this.activeProjectId = projectId;
     this.activeThreadId = newId;
+    persistLastRoute(projectId, newId);
     clientPerf.setForeground(this.reqOptsFor(projectId).baseUrl ?? '', newId);
     const ts = this.ensureThread(projectId, newId);
     ts.hydrated = true;
@@ -1515,6 +2308,9 @@ export class WorkbenchStore {
     this.pendingSessionCreates.set(key, optimistic);
     this.upsertProjectSession(projectId, optimistic);
     this.pushLocationHash(projectId, newId);
+    if (projectChanged && this.hasConnectedOnce && this.connected) {
+      this.startMultiplexedStream(projectId);
+    }
     this.versionCounter++;
     this.syncDocumentTitle();
     this.announce(`Started new thread in ${this.workspaceName}`);
@@ -1644,6 +2440,7 @@ export class WorkbenchStore {
         return;
       }
       this.threadMap.delete(key);
+      this.clearPersistedDraft(projectId, sessionId);
       const nextStatus = { ...this.threadStatusMap };
       delete nextStatus[key];
       this.threadStatusMap = nextStatus;
@@ -1965,6 +2762,7 @@ export class WorkbenchStore {
     if (thread.isRunning) {
       try {
         const entry = await enqueueThreadPrompt(opts, thread.id, text, queueMode, contentParts);
+        this.clearPersistedDraft(projectId, thread.id);
         if (!thread.queue.some((q) => q.id === entry.id)) {
           thread.queue = [...thread.queue, entry];
         }
@@ -1978,6 +2776,8 @@ export class WorkbenchStore {
       return;
     }
 
+    this.clearPersistedDraft(projectId, thread.id);
+    persistLastRoute(projectId, thread.id);
     const messageId = thread.appendUserPrompt(
       hasContentParts ? contentParts! : text,
       undefined,
@@ -2202,6 +3002,7 @@ export class WorkbenchStore {
     const last = thread.queue[thread.queue.length - 1];
     await this.removeQueueItem(last.id);
     thread.composerDraft = last.text;
+    this.scheduleDraftPersist(thread.projectId, thread.id, last.text);
     return last.text;
   }
 

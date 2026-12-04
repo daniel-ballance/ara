@@ -76,9 +76,13 @@ async function readErrorDetail(resp: Response): Promise<string> {
   }
 }
 
-export async function fetchHealth(opts: AGUIRequestOptions): Promise<HealthResponse> {
+export async function fetchHealth(
+  opts: AGUIRequestOptions,
+  signal?: AbortSignal,
+): Promise<HealthResponse> {
   const resp = await fetch(buildUrl(opts.baseUrl ?? '', '/health'), {
     headers: buildHeaders(opts.token, { Accept: 'application/json' }),
+    signal,
   });
   if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
   if (!resp.ok) throw new Error(await readErrorDetail(resp));
@@ -253,10 +257,11 @@ export async function deleteSession(
 export async function fetchThreadSnapshot(
   opts: AGUIRequestOptions,
   threadId: string,
+  signal?: AbortSignal,
 ): Promise<ThreadSnapshotResponse> {
   const resp = await fetch(
     buildUrl(opts.baseUrl ?? '', `/threads/${encodeURIComponent(threadId)}/snapshot`),
-    { headers: buildHeaders(opts.token, { Accept: 'application/json' }) },
+    { headers: buildHeaders(opts.token, { Accept: 'application/json' }), signal },
   );
   if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
   if (!resp.ok) throw new Error(await readErrorDetail(resp));
@@ -715,6 +720,7 @@ export async function reloadPlugins(opts: AGUIRequestOptions): Promise<Record<st
 async function* parseSseStream(
   response: Response,
   signal?: AbortSignal,
+  onActivity?: () => void,
 ): AsyncGenerator<AGUIEvent> {
   if (!response.body) return;
   const reader = response.body.getReader();
@@ -727,6 +733,7 @@ async function* parseSseStream(
       if (signal?.aborted) break;
       const { value, done } = await reader.read();
       if (done) break;
+      onActivity?.();
       buffer += decoder.decode(value, { stream: true });
 
       let newlineIdx = buffer.indexOf('\n');
@@ -777,6 +784,10 @@ export async function* streamMultiplexedThreadEvents(
   opts: AGUIRequestOptions,
   afterSeq: number,
   signal?: AbortSignal,
+  callbacks?: {
+    onOpen?: () => void;
+    onActivity?: () => void;
+  },
 ): AsyncGenerator<AGUIEvent> {
   const resp = await fetch(
     buildUrl(opts.baseUrl ?? '', `/threads/events?after=${Math.max(0, afterSeq)}`),
@@ -790,7 +801,8 @@ export async function* streamMultiplexedThreadEvents(
   );
   if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
   if (!resp.ok) throw new Error(await readErrorDetail(resp));
-  yield* parseSseStream(resp, signal);
+  callbacks?.onOpen?.();
+  yield* parseSseStream(resp, signal, callbacks?.onActivity);
 }
 
 export async function* streamAguiRun(

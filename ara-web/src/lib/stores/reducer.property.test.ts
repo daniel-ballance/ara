@@ -824,3 +824,53 @@ it('resets revision, layout, records, pending gap and drafts on a thread reset',
     expect(applyCanvasCommit(slice, canvasCommit(1))).toBe('applied');
   }), options);
 });
+
+it('re-hydrates cleanly on reconnect without duplicating or losing messages or unsent draft', async () => {
+  await fc.assert(
+    fc.asyncProperty(
+      fc.integer({ min: 1, max: 5 }),
+      fc.integer({ min: 0, max: 5 }),
+      fc.integer({ min: 0, max: 5 }),
+      shortText,
+      async (beforeCount, missedInSnap, afterSnap, draft) => {
+        const thread = new ThreadStore('project', 'thread');
+        thread.composerDraft = draft;
+
+        // 1. Live session before disconnect receives seq 1..beforeCount.
+        for (let seq = 1; seq <= beforeCount; seq++) {
+          thread.applyEvent(notice(seq, `ev-${seq}`), { isActive: true });
+        }
+        thread.hydrated = true;
+
+        // 2. Disconnect, then reconnect: snapshot covers 1..(beforeCount + missedInSnap),
+        //    and SSE replays overlapping missedInSnap + fresh afterSnap events.
+        const snapWatermark = beforeCount + missedInSnap;
+        const liveEvents: AGUIEvent[] = [];
+        for (let seq = 1; seq <= snapWatermark; seq++) {
+          liveEvents.push(notice(seq, `ev-${seq}`));
+        }
+        await thread.hydrate(
+          Promise.resolve({
+            threadId: 'thread',
+            lastSeq: snapWatermark,
+            status: 'idle',
+            summary: null,
+            snapshot: { type: 'MESSAGES_SNAPSHOT', messages: [] },
+            liveEvents,
+            pendingAskUser: null,
+            pendingInterrupts: [],
+            queue: [],
+          }),
+        );
+        for (let seq = beforeCount + 1; seq <= snapWatermark + afterSnap; seq++) {
+          thread.applyEvent(notice(seq, `ev-${seq}`), { isActive: true });
+        }
+
+        const expected = Array.from({ length: snapWatermark + afterSnap }, (_, i) => `ev-${i + 1}`);
+        expect(notices(thread)).toEqual(expected);
+        expect(thread.composerDraft).toBe(draft);
+      },
+    ),
+    options,
+  );
+});
