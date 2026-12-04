@@ -1,5 +1,7 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { formatAttachmentSize } from '../lib/attachments';
+  import { copyTextToClipboard } from '../lib/format';
   import { safeMarkdown } from '../lib/markdown';
   import { attachBackdropLightDismiss } from '../lib/timeline';
   import type { UserAttachmentPreview } from '../lib/types';
@@ -18,13 +20,18 @@
   let { role, text, attachments = [], done = true, perfRunId, onReusePrompt, onCopied }: Props =
     $props();
 
-  let copied = $state(false);
+  let copyState = $state<'idle' | 'copied' | 'failed'>('idle');
+  let copyTimer: number | null = null;
   let previewImage = $state<{ src: string; name: string } | null>(null);
   let lightboxEl: HTMLDialogElement | undefined = $state();
 
   $effect(() => {
     if (!lightboxEl) return;
     return attachBackdropLightDismiss(lightboxEl);
+  });
+
+  onDestroy(() => {
+    if (copyTimer !== null) window.clearTimeout(copyTimer);
   });
 
   function openLightbox(att: UserAttachmentPreview) {
@@ -44,15 +51,18 @@
     previewImage = null;
   }
 
-  function copyMessage() {
-    if (!navigator.clipboard?.writeText) return;
-    void navigator.clipboard.writeText(text).then(() => {
-      copied = true;
-      onCopied?.('Message copied');
-      window.setTimeout(() => {
-        copied = false;
-      }, 1500);
-    });
+  async function copyMessage() {
+    const ok = await copyTextToClipboard(text);
+    copyState = ok ? 'copied' : 'failed';
+    onCopied?.(ok ? 'Message copied' : 'Copy failed');
+    if (copyTimer !== null) window.clearTimeout(copyTimer);
+    copyTimer = window.setTimeout(
+      () => {
+        copyState = 'idle';
+        copyTimer = null;
+      },
+      ok ? 1500 : 2400,
+    );
   }
 </script>
 
@@ -105,30 +115,42 @@
         ></div>
       {/if}
     </div>
-    <div class="msg-actions msg-actions-user">
-      {#if text.trim()}
+    {#if text.trim()}
+      <div class="msg-actions msg-actions-user" data-copy-state={copyState}>
+        {#if copyState === 'failed'}
+          <span class="copy-failed-label" role="status">Copy failed</span>
+        {/if}
         <button
           type="button"
-          class="icon-btn"
-          onclick={copyMessage}
+          class="icon-btn msg-copy-btn"
+          data-copied={copyState === 'copied' ? 'true' : undefined}
+          data-failed={copyState === 'failed' ? 'true' : undefined}
+          onclick={() => void copyMessage()}
           aria-label="Copy message"
-          title="Copy"
+          title={copyState === 'failed' ? 'Copy failed' : 'Copy'}
         >
-          <Icon name={copied ? 'check' : 'copy'} size={13} />
+          <Icon
+            name={copyState === 'copied'
+              ? 'check'
+              : copyState === 'failed'
+                ? 'triangle-alert'
+                : 'copy'}
+            size={13}
+          />
         </button>
-      {/if}
-      {#if onReusePrompt && text.trim()}
-        <button
-          type="button"
-          class="icon-btn"
-          onclick={() => onReusePrompt(text)}
-          aria-label="Reuse in composer"
-          title="Reuse in composer"
-        >
-          <Icon name="corner-down-left" size={13} />
-        </button>
-      {/if}
-    </div>
+        {#if onReusePrompt}
+          <button
+            type="button"
+            class="icon-btn"
+            onclick={() => onReusePrompt(text)}
+            aria-label="Reuse in composer"
+            title="Reuse in composer"
+          >
+            <Icon name="corner-down-left" size={13} />
+          </button>
+        {/if}
+      </div>
+    {/if}
   </article>
 
   {#if previewImage}
@@ -176,16 +198,28 @@
       use:safeMarkdown={{ text, done, onCopied, perfRunId }}
     ></div>
     {#if done && text.trim()}
-      <div class="msg-actions msg-actions-assistant">
+      <div class="msg-actions msg-actions-assistant" data-copy-state={copyState}>
         <button
           type="button"
-          class="icon-btn"
-          onclick={copyMessage}
+          class="icon-btn msg-copy-btn"
+          data-copied={copyState === 'copied' ? 'true' : undefined}
+          data-failed={copyState === 'failed' ? 'true' : undefined}
+          onclick={() => void copyMessage()}
           aria-label="Copy markdown response"
-          title="Copy markdown"
+          title={copyState === 'failed' ? 'Copy failed' : 'Copy markdown'}
         >
-          <Icon name={copied ? 'check' : 'copy'} size={13} />
+          <Icon
+            name={copyState === 'copied'
+              ? 'check'
+              : copyState === 'failed'
+                ? 'triangle-alert'
+                : 'copy'}
+            size={13}
+          />
         </button>
+        {#if copyState === 'failed'}
+          <span class="copy-failed-label" role="status">Copy failed</span>
+        {/if}
       </div>
     {/if}
   </article>
@@ -240,8 +274,15 @@
     transition: border-color var(--dur-1) var(--ease-out);
   }
 
-  .user-attach-image-btn:hover {
+  @media (hover: hover) {
+    .user-attach-image-btn:hover {
+      border-color: var(--ring);
+    }
+  }
+
+  .user-attach-image-btn:active {
     border-color: var(--ring);
+    opacity: 0.9;
   }
 
   .user-attach-image-btn:focus-visible {
@@ -380,13 +421,80 @@
     justify-content: flex-start;
   }
 
-  .msg-row:is(:hover, :focus-within) .msg-actions {
+  .msg-row:focus-within .msg-actions,
+  .msg-actions[data-copy-state='copied'],
+  .msg-actions[data-copy-state='failed'] {
     opacity: 1;
   }
 
+  .msg-copy-btn[data-copied='true'] {
+    color: var(--ok-text);
+  }
+
+  .msg-copy-btn[data-failed='true'] {
+    color: var(--err-text);
+  }
+
+  .copy-failed-label {
+    font-size: var(--text-2xs);
+    font-weight: 500;
+    color: var(--err-text);
+    white-space: nowrap;
+    padding-inline: var(--sp-1);
+  }
+
+  @media (hover: hover) {
+    .msg-row:hover .msg-actions {
+      opacity: 1;
+    }
+  }
+
   @media (pointer: coarse) {
+    .lightbox-header :global(.icon-btn),
+    .markdown-body :global(.code-copy-btn) {
+      inline-size: var(--target-size);
+      block-size: var(--target-size);
+      min-inline-size: var(--target-size);
+      min-block-size: var(--target-size);
+    }
+
+    .markdown-body :global(.code-head) {
+      min-block-size: max(2rem, var(--target-size));
+      block-size: auto;
+    }
+  }
+
+  @media (pointer: coarse), (hover: none) {
+    .msg-row {
+      gap: 2px;
+    }
+
     .msg-actions {
-      opacity: 0.75;
+      opacity: 0.72;
+      gap: var(--sp-1);
+      block-size: 1.5rem;
+      overflow: visible;
+    }
+
+    .msg-actions-user {
+      margin-inline-end: -0.5rem;
+    }
+
+    .msg-actions-assistant {
+      margin-inline-start: -0.5rem;
+    }
+
+    .msg-actions :global(.icon-btn) {
+      inline-size: var(--target-size);
+      block-size: var(--target-size);
+      min-inline-size: var(--target-size);
+      min-block-size: var(--target-size);
+      margin-block: -0.625rem;
+      border-radius: var(--r-md);
+    }
+
+    .msg-actions:has(:active, :focus-visible) {
+      opacity: 1;
     }
   }
 </style>

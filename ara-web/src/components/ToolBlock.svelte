@@ -1,7 +1,13 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
+  import { copyTextToClipboard } from '../lib/format';
   import { highlightToHtml, inferLanguageFromPath } from '../lib/highlight';
-  import { extractStructuredDiff } from '../lib/markdown';
-  import { describeToolIntent, formatDuration } from '../lib/timeline';
+  import {
+    REVEAL_STEP_EVENT,
+    describeToolIntent,
+    extractStructuredDiff,
+    formatDuration,
+  } from '../lib/timeline';
   import Icon from './Icon.svelte';
 
   interface Props {
@@ -31,17 +37,38 @@
   }: Props = $props();
 
   const intent = $derived(describeToolIntent(name, argsRaw));
-  const diff = $derived(extractStructuredDiff(name, argsRaw, result));
+  const diff = $derived(
+    status === 'error' ? null : extractStructuredDiff(name, argsRaw, result, status),
+  );
+  const showOutput = $derived(
+    result !== null && (!diff || result.trimStart().startsWith('Runtime error:')),
+  );
   const duration = $derived(
     startedAtMs && endedAtMs && endedAtMs >= startedAtMs
       ? formatDuration(endedAtMs - startedAtMs)
       : null,
   );
 
+  let detailsEl: HTMLDetailsElement | undefined = $state();
   let userToggled = $state<boolean | null>(null);
-  let copiedBlock = $state<'args' | 'result' | 'diff' | null>(null);
+  let copyFeedback = $state<{ block: 'args' | 'result' | 'diff'; ok: boolean } | null>(null);
+  let copyTimer: number | null = null;
 
   const isOpen = $derived(userToggled ?? (defaultOpen || status === 'error'));
+
+  $effect(() => {
+    const el = detailsEl;
+    if (!el) return;
+    const onReveal = () => {
+      userToggled = true;
+    };
+    el.addEventListener(REVEAL_STEP_EVENT, onReveal);
+    return () => el.removeEventListener(REVEAL_STEP_EVENT, onReveal);
+  });
+
+  onDestroy(() => {
+    if (copyTimer !== null) window.clearTimeout(copyTimer);
+  });
 
   const formattedArgs = $derived.by(() => {
     const raw = argsRaw.trim();
@@ -80,19 +107,23 @@
     userToggled = el.open;
   }
 
-  function copyText(which: 'args' | 'result' | 'diff', text: string) {
-    if (!navigator.clipboard?.writeText) return;
-    void navigator.clipboard.writeText(text).then(() => {
-      copiedBlock = which;
-      onCopied?.('Copied to clipboard');
-      window.setTimeout(() => {
-        if (copiedBlock === which) copiedBlock = null;
-      }, 1500);
-    });
+  async function copyText(which: 'args' | 'result' | 'diff', text: string) {
+    const ok = await copyTextToClipboard(text);
+    copyFeedback = { block: which, ok };
+    onCopied?.(ok ? 'Copied to clipboard' : 'Copy failed');
+    if (copyTimer !== null) window.clearTimeout(copyTimer);
+    copyTimer = window.setTimeout(
+      () => {
+        if (copyFeedback?.block === which) copyFeedback = null;
+        copyTimer = null;
+      },
+      ok ? 1500 : 2400,
+    );
   }
 </script>
 
 <details
+  bind:this={detailsEl}
   class="tool-row"
   data-step-id={id}
   data-status={status}
@@ -116,7 +147,10 @@
 
     <span class="tool-trailing">
       {#if diff}
-        <span class="diff-mini-stats" aria-label="{diff.added} additions, {diff.removed} deletions">
+        <span
+          class="diff-mini-stats"
+          aria-label="{diff.added} {diff.added === 1 ? 'addition' : 'additions'}, {diff.removed} {diff.removed === 1 ? 'deletion' : 'deletions'}"
+        >
           {#if diff.added > 0}<span class="diff-stat-add">+{diff.added}</span>{/if}
           {#if diff.removed > 0}<span class="diff-stat-del">−{diff.removed}</span>{/if}
         </span>
@@ -141,14 +175,26 @@
           {/if}
           {#if diff.added > 0}<span class="diff-stat-add">+{diff.added}</span>{/if}
           {#if diff.removed > 0}<span class="diff-stat-del">−{diff.removed}</span>{/if}
+          {#if copyFeedback?.block === 'diff' && !copyFeedback.ok}
+            <span class="copy-failed-label" role="status">Copy failed</span>
+          {/if}
           <button
             type="button"
-            class="icon-btn"
+            class="icon-btn tool-copy-btn"
+            data-copied={copyFeedback?.block === 'diff' && copyFeedback.ok ? 'true' : undefined}
+            data-failed={copyFeedback?.block === 'diff' && !copyFeedback.ok ? 'true' : undefined}
             aria-label="Copy diff"
-            title="Copy diff"
-            onclick={() => copyText('diff', diff.lines.map((l) => l.text).join('\n'))}
+            title={copyFeedback?.block === 'diff' && !copyFeedback.ok ? 'Copy failed' : 'Copy diff'}
+            onclick={() => void copyText('diff', diff.lines.map((l) => l.text).join('\n'))}
           >
-            <Icon name={copiedBlock === 'diff' ? 'check' : 'copy'} size={13} />
+            <Icon
+              name={copyFeedback?.block === 'diff'
+                ? copyFeedback.ok
+                  ? 'check'
+                  : 'triangle-alert'
+                : 'copy'}
+              size={13}
+            />
           </button>
         </div>
         <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -165,15 +211,29 @@
               <span class="streaming-hint">streaming…</span>
             {/if}
           </span>
-          <button
-            type="button"
-            class="icon-btn"
-            aria-label="Copy arguments"
-            title="Copy"
-            onclick={() => copyText('args', formattedArgs)}
-          >
-            <Icon name={copiedBlock === 'args' ? 'check' : 'copy'} size={13} />
-          </button>
+          <span class="copy-control">
+            {#if copyFeedback?.block === 'args' && !copyFeedback.ok}
+              <span class="copy-failed-label" role="status">Copy failed</span>
+            {/if}
+            <button
+              type="button"
+              class="icon-btn tool-copy-btn"
+              data-copied={copyFeedback?.block === 'args' && copyFeedback.ok ? 'true' : undefined}
+              data-failed={copyFeedback?.block === 'args' && !copyFeedback.ok ? 'true' : undefined}
+              aria-label="Copy arguments"
+              title={copyFeedback?.block === 'args' && !copyFeedback.ok ? 'Copy failed' : 'Copy'}
+              onclick={() => void copyText('args', formattedArgs)}
+            >
+              <Icon
+                name={copyFeedback?.block === 'args'
+                  ? copyFeedback.ok
+                    ? 'check'
+                    : 'triangle-alert'
+                  : 'copy'}
+                size={13}
+              />
+            </button>
+          </span>
         </div>
         <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
         <pre
@@ -185,20 +245,34 @@
       </div>
     {/if}
 
-    {#if !diff && result !== null}
+    {#if showOutput}
       <div class="tool-section">
         <div class="section-head">
           <span class="section-label">Output</span>
           {#if result}
-            <button
-              type="button"
-              class="icon-btn"
-              aria-label="Copy output"
-              title="Copy"
-              onclick={() => copyText('result', result ?? '')}
-            >
-              <Icon name={copiedBlock === 'result' ? 'check' : 'copy'} size={13} />
-            </button>
+            <span class="copy-control">
+              {#if copyFeedback?.block === 'result' && !copyFeedback.ok}
+                <span class="copy-failed-label" role="status">Copy failed</span>
+              {/if}
+              <button
+                type="button"
+                class="icon-btn tool-copy-btn"
+                data-copied={copyFeedback?.block === 'result' && copyFeedback.ok ? 'true' : undefined}
+                data-failed={copyFeedback?.block === 'result' && !copyFeedback.ok ? 'true' : undefined}
+                aria-label="Copy output"
+                title={copyFeedback?.block === 'result' && !copyFeedback.ok ? 'Copy failed' : 'Copy'}
+                onclick={() => void copyText('result', result ?? '')}
+              >
+                <Icon
+                  name={copyFeedback?.block === 'result'
+                    ? copyFeedback.ok
+                      ? 'check'
+                      : 'triangle-alert'
+                    : 'copy'}
+                  size={13}
+                />
+              </button>
+            </span>
           {/if}
         </div>
         <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -219,6 +293,9 @@
   .tool-row {
     border: 0;
     background: none;
+    inline-size: 100%;
+    min-inline-size: 0;
+    scroll-margin-block-start: var(--sp-3);
   }
 
   .tool-summary {
@@ -226,9 +303,10 @@
     grid-template-columns: var(--icon-sm) minmax(0, 1fr) auto;
     align-items: center;
     gap: var(--sp-2);
+    inline-size: 100%;
     min-block-size: max(1.75rem, var(--target-size));
     padding-inline: var(--sp-2);
-    margin-inline: calc(-1 * var(--sp-2));
+    margin-inline: 0;
     border-radius: var(--r-sm);
     color: var(--text-muted);
     font-size: var(--text-sm);
@@ -244,8 +322,15 @@
     display: none;
   }
 
-  .tool-summary:hover {
-    background: var(--wash-hover);
+  @media (hover: hover) {
+    .tool-summary:hover {
+      background: var(--wash-hover);
+      color: var(--text);
+    }
+  }
+
+  .tool-summary:active {
+    background: var(--wash-press);
     color: var(--text);
   }
 
@@ -268,6 +353,7 @@
   }
 
   .tool-label {
+    min-inline-size: 0;
     font-family: var(--font-mono);
     font-size: var(--text-xs);
     font-weight: 500;
@@ -282,6 +368,7 @@
     align-items: center;
     gap: var(--sp-2);
     flex-shrink: 0;
+    white-space: nowrap;
   }
 
   .diff-mini-stats {
@@ -307,6 +394,12 @@
       opacity var(--dur-1) var(--ease-out);
   }
 
+  @media (hover: none), (pointer: coarse) {
+    .chev {
+      opacity: 0.7;
+    }
+  }
+
   .tool-summary:is(:hover, :focus-visible) .chev,
   .tool-row[open] > .tool-summary .chev {
     opacity: 1;
@@ -316,17 +409,68 @@
     rotate: 90deg;
   }
 
+  .copy-control {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-1);
+    flex-shrink: 0;
+  }
+
+  .copy-failed-label {
+    font-family: var(--font-sans);
+    font-size: var(--text-2xs);
+    font-weight: 500;
+    color: var(--err-text);
+    white-space: nowrap;
+  }
+
+  .tool-copy-btn[data-copied='true'] {
+    color: var(--ok-text);
+  }
+
+  .tool-copy-btn[data-failed='true'] {
+    color: var(--err-text);
+  }
+
+  @media (pointer: coarse) {
+    .tool-copy-btn {
+      inline-size: var(--target-size);
+      block-size: var(--target-size);
+      min-inline-size: var(--target-size);
+      min-block-size: var(--target-size);
+    }
+  }
+
   .tool-body {
     padding: var(--sp-1) 0 var(--sp-2) calc(var(--icon-sm) + var(--sp-2));
     display: flex;
     flex-direction: column;
     gap: var(--sp-2);
+    min-inline-size: 0;
+    max-inline-size: 100%;
   }
 
   .tool-section {
     display: flex;
     flex-direction: column;
     gap: var(--sp-1);
+    min-inline-size: 0;
+    max-inline-size: 100%;
+  }
+
+  @container work-cluster (inline-size < 34rem) {
+    .tool-summary {
+      padding-inline: var(--sp-1h);
+      gap: var(--sp-1h);
+    }
+
+    .tool-trailing {
+      gap: var(--sp-1h);
+    }
+
+    .tool-body {
+      padding-inline-start: var(--sp-2);
+    }
   }
 
   .section-head {

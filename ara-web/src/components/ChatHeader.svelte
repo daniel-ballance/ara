@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { TOUCH_ONLY_MEDIA_QUERY, isTouchOnly, watchMedia } from '../lib/sheet';
   import { makeMonogram } from '../lib/timeline';
   import Icon from './Icon.svelte';
 
@@ -70,9 +71,30 @@
     onOpenSettings,
   }: Props = $props();
 
+  let touchOnly = $state(isTouchOnly());
+
+  $effect(() =>
+    watchMedia(TOUCH_ONLY_MEDIA_QUERY, (matches) => {
+      touchOnly = matches;
+    }),
+  );
+
   const activityLabel = $derived(attentionCount > 0 ? `, ${attentionCount} awaiting input`
     : runningCount > 0 ? `, ${runningCount} running` : '');
   const monogram = $derived(isScratch ? '✦' : makeMonogram(workspaceName));
+  const changedFilesWord = $derived(changedFileCount === 1 ? 'file' : 'files');
+  const canvasAccessibleName = $derived(
+    canvasTileCount > 0
+      ? `Canvas ${canvasTileCount}, ${stageOpen ? 'hide' : 'show'} panel`
+      : `Canvas, ${stageOpen ? 'hide' : 'show'} panel`,
+  );
+  const canvasTitle = $derived(
+    stageOpen
+      ? 'Hide Canvas'
+      : canvasTileCount > 0
+        ? `Show Canvas (${canvasTileCount} ${canvasTileCount === 1 ? 'tile' : 'tiles'})`
+        : 'Show Canvas',
+  );
 </script>
 
 <header class="topbar" data-chat-header="">
@@ -98,7 +120,7 @@
         class="expand-sidebar-btn desktop-only badge-anchor"
         onclick={onToggleDesktopSidebar}
         aria-label={`${monogram}${attentionCount > 0 ? ` ${attentionCount} awaiting input` : ''}, Expand sidebar`}
-        title="Expand sidebar (⌘B)"
+        title={touchOnly ? 'Expand sidebar' : 'Expand sidebar (⌘B)'}
       >
         <span class="mini-monogram" aria-hidden="true">{monogram}</span>
         <Icon name="panel-left" size={14} />
@@ -168,7 +190,10 @@
               <span class="stage-tab-count">{canvasTileCount}</span>
             {/if}
             {#if canvasUnreadCount > 0 && stageMobileTab !== 'canvas'}
-              <span class="stage-unread-dot" aria-label="{canvasUnreadCount} unread Canvas updates"></span>
+              <span
+                class="stage-unread-dot"
+                aria-label={`${canvasUnreadCount} unread Canvas ${canvasUnreadCount === 1 ? 'update' : 'updates'}`}
+              ></span>
             {/if}
           </button>
         </div>
@@ -179,8 +204,8 @@
           data-active={stageOpen}
           onclick={onToggleStage}
           aria-pressed={stageOpen}
-          aria-label="Toggle Canvas ({canvasTileCount} tiles)"
-          title={stageOpen ? 'Hide Canvas' : `Show Canvas (${canvasTileCount})`}
+          aria-label={canvasAccessibleName}
+          title={canvasTitle}
         >
           <Icon name="layout-dashboard" size={14} />
           <span class="canvas-trigger-label">Canvas</span>
@@ -200,8 +225,8 @@
         class="files-trigger"
         data-active={filesDrawerOpen}
         onclick={onToggleFilesDrawer}
-        aria-label={`${changedFileCount} changed files, toggle drawer`}
-        title="Changed files ({changedFileCount})"
+        aria-label={`${changedFileCount} changed ${changedFilesWord}, toggle drawer`}
+        title={`${changedFileCount} changed ${changedFilesWord}`}
       >
         <Icon name="file-diff" size={14} />
         {#if changedFileCount > 0}
@@ -216,7 +241,13 @@
         class="icon-btn compact-hide"
         onclick={onToggleAllWork}
         aria-label={allWorkExpanded ? 'Collapse all tool work' : 'Expand all tool work'}
-        title={allWorkExpanded ? 'Collapse all work (⌘.)' : 'Expand all work (⌘.)'}
+        title={allWorkExpanded
+          ? touchOnly
+            ? 'Collapse all work'
+            : 'Collapse all work (⌘.)'
+          : touchOnly
+            ? 'Expand all work'
+            : 'Expand all work (⌘.)'}
       >
         <Icon name="chevrons-up-down" size={15} />
       </button>
@@ -239,11 +270,13 @@
       type="button"
       class="palette-trigger"
       onclick={onOpenPalette}
-      aria-label="⌘K Open command palette"
-      title="Command palette (⌘K)"
+      aria-label={touchOnly ? 'Open command palette' : '⌘K Open command palette'}
+      title={touchOnly ? 'Command palette' : 'Command palette (⌘K)'}
     >
       <Icon name="search" size={14} />
-      <span class="kbd-hint desktop-only">⌘K</span>
+      {#if !touchOnly}
+        <span class="kbd-hint desktop-only">⌘K</span>
+      {/if}
     </button>
 
     {#if sidebarCollapsed || authRequired}
@@ -253,7 +286,7 @@
         class:desktop-only={!authRequired}
         onclick={onOpenSettings}
         aria-label={authRequired ? 'Sign in with token' : 'Settings'}
-        title="Settings (⌘,)"
+        title={touchOnly ? 'Settings' : 'Settings (⌘,)'}
       >
         <Icon name={authRequired ? 'key-round' : 'settings'} size={15} />
       </button>
@@ -267,6 +300,7 @@
     align-items: center;
     gap: var(--sp-2);
     min-inline-size: 0;
+    min-block-size: var(--h-control-sm);
     flex: 1;
   }
 
@@ -276,18 +310,25 @@
 
   .btn-badge {
     position: absolute;
-    inset-block-start: 0;
-    inset-inline-end: -4px;
+    inset-block-start: -3px;
+    inset-inline-end: -3px;
     min-inline-size: 1rem;
     block-size: 1rem;
     padding-inline: 0.25rem;
     border-radius: var(--r-full);
+    box-shadow: 0 0 0 2px var(--canvas);
+    pointer-events: none;
     font-family: var(--font-mono);
     font-size: 0.62rem;
     font-weight: 700;
     display: grid;
     place-items: center;
     line-height: 1;
+  }
+
+  .mobile-only.badge-anchor .btn-badge {
+    inset-block-start: 2px;
+    inset-inline-end: 2px;
   }
 
   .btn-badge.attention {
@@ -303,7 +344,7 @@
   .expand-sidebar-btn {
     align-items: center;
     gap: var(--sp-1h);
-    block-size: var(--h-control-sm);
+    block-size: max(var(--h-control-sm), var(--target-size));
     padding-inline: var(--sp-1) var(--sp-2);
     border: 1px solid var(--border-faint);
     border-radius: var(--r-md);
@@ -316,8 +357,15 @@
       color var(--dur-1) var(--ease-out);
   }
 
-  .expand-sidebar-btn:hover {
-    background: var(--wash-hover);
+  @media (hover: hover) {
+    .expand-sidebar-btn:hover {
+      background: var(--wash-hover);
+      color: var(--text);
+    }
+  }
+
+  .expand-sidebar-btn:active {
+    background: var(--wash-press);
     color: var(--text);
   }
 
@@ -406,7 +454,15 @@
     cursor: pointer;
   }
 
-  .branch-chip:not(:disabled):hover {
+  @media (hover: hover) {
+    .branch-chip:not(:disabled):hover {
+      border-color: var(--border);
+      color: var(--text);
+    }
+  }
+
+  .branch-chip:not(:disabled):active {
+    background: var(--wash-press);
     border-color: var(--border);
     color: var(--text);
   }
@@ -434,7 +490,7 @@
     display: inline-flex;
     align-items: center;
     gap: 0.35rem;
-    block-size: var(--h-control-sm);
+    block-size: max(var(--h-control-sm), var(--target-size));
     padding-inline: var(--sp-2);
     border-radius: var(--r-sm);
     border: 1px solid var(--border-faint);
@@ -442,15 +498,29 @@
     color: var(--text-muted);
     font-size: var(--text-xs);
     font-weight: 500;
+    white-space: nowrap;
+    flex-shrink: 0;
     cursor: pointer;
     transition: color var(--dur-1), border-color var(--dur-1), background var(--dur-1);
   }
 
-  .canvas-trigger:hover,
   .canvas-trigger[data-active='true'] {
     color: var(--text);
     border-color: var(--accent);
     background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  }
+
+  @media (hover: hover) {
+    .canvas-trigger:hover {
+      color: var(--text);
+      border-color: var(--accent);
+      background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+    }
+  }
+
+  .canvas-trigger:active {
+    background: var(--wash-press);
+    color: var(--text);
   }
 
   .stage-switcher {
@@ -478,6 +548,11 @@
     cursor: pointer;
   }
 
+  .stage-tab-btn:active {
+    background: var(--wash-press);
+    color: var(--text);
+  }
+
   .stage-tab-btn[data-active='true'] {
     background: var(--wash-hover);
     color: var(--text);
@@ -501,7 +576,7 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    block-size: var(--h-control-sm);
+    block-size: max(var(--h-control-sm), var(--target-size));
     padding-inline: var(--sp-2);
     border-radius: var(--r-sm);
     border: 1px solid transparent;
@@ -509,12 +584,24 @@
     color: var(--text-muted);
     font-size: var(--text-2xs);
     font-family: var(--font-mono);
+    flex-shrink: 0;
     cursor: pointer;
   }
 
-  .files-trigger:hover,
   .files-trigger[data-active='true'] {
     background: var(--wash-hover);
+    color: var(--text);
+  }
+
+  @media (hover: hover) {
+    .files-trigger:hover {
+      background: var(--wash-hover);
+      color: var(--text);
+    }
+  }
+
+  .files-trigger:active {
+    background: var(--wash-press);
     color: var(--text);
   }
 
@@ -523,34 +610,75 @@
     align-items: center;
     justify-content: center;
     gap: var(--sp-1h);
-    block-size: var(--h-control-sm);
+    block-size: max(var(--h-control-sm), var(--target-size));
     padding-inline: var(--sp-2);
     border-radius: var(--r-sm);
     border: 1px solid transparent;
     background: transparent;
     color: var(--icon-muted);
+    flex-shrink: 0;
     cursor: pointer;
     transition:
       background-color var(--dur-1) var(--ease-out),
       color var(--dur-1) var(--ease-out);
   }
 
-  .palette-trigger:hover {
-    background: var(--wash-hover);
+  @media (hover: hover) {
+    .palette-trigger:hover {
+      background: var(--wash-hover);
+      color: var(--text);
+    }
+  }
+
+  .palette-trigger:active {
+    background: var(--wash-press);
     color: var(--text);
+  }
+
+  @media (hover: none) and (pointer: coarse) {
+    .palette-trigger .kbd-hint {
+      display: none;
+    }
+  }
+
+  @media (pointer: coarse) {
+    .header-left :global(.icon-btn),
+    .header-right :global(.icon-btn) {
+      inline-size: var(--target-size);
+      block-size: var(--target-size);
+      min-inline-size: var(--target-size);
+      min-block-size: var(--target-size);
+    }
+
+    .stage-tab-btn {
+      min-block-size: var(--target-size);
+      min-inline-size: var(--target-size);
+    }
   }
 
   @container workspace (inline-size < 34rem) {
     .header-left {
-      gap: var(--sp-1h);
+      gap: var(--sp-2);
     }
 
     .title-cluster {
-      gap: var(--sp-1h);
+      gap: var(--sp-2);
+    }
+
+    .header-right {
+      gap: var(--sp-1);
     }
 
     .mobile-subtitle {
       display: block;
+    }
+
+    /* When workspace-column is narrow (e.g. desktop/iPad Canvas split), hide viewport-gated
+     * desktop branch/scratch chips and the ⌘K pill so nothing duplicates or collides. */
+    .branch-chip,
+    .scratch-chip,
+    .palette-trigger .kbd-hint {
+      display: none;
     }
 
     .compact-hide {
@@ -560,17 +688,23 @@
     .stage-tab-btn {
       padding: 0.16rem 0.45rem;
       font-size: 0.72rem;
-      min-block-size: 1.85rem;
-      min-inline-size: 0;
+      min-block-size: max(1.85rem, var(--target-size));
+      min-inline-size: var(--target-size);
+    }
+
+    .canvas-trigger,
+    .files-trigger {
+      min-block-size: max(2.25rem, var(--target-size));
+      block-size: max(2.25rem, var(--target-size));
     }
 
     .palette-trigger,
     .header-left :global(.icon-btn),
     .header-right :global(.icon-btn) {
-      min-inline-size: 2.15rem;
-      min-block-size: 2.15rem;
-      inline-size: 2.15rem;
-      block-size: 2.15rem;
+      min-inline-size: max(2.25rem, var(--target-size));
+      min-block-size: max(2.25rem, var(--target-size));
+      inline-size: max(2.25rem, var(--target-size));
+      block-size: max(2.25rem, var(--target-size));
       padding-inline: 0;
     }
   }

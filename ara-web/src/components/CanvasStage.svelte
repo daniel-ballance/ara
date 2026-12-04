@@ -360,6 +360,7 @@
     block-size: 100%;
     background: var(--stage-bg, color-mix(in srgb, var(--canvas) 94%, var(--surface)));
     container: stage / inline-size;
+    contain: layout style;
   }
 
   .stage-pane[data-has-header='false'] {
@@ -434,7 +435,15 @@
     cursor: pointer;
   }
 
-  .stage-chip-btn:hover {
+  @media (hover: hover) {
+    .stage-chip-btn:hover {
+      color: var(--text);
+      border-color: var(--border);
+    }
+  }
+
+  .stage-chip-btn:active {
+    background: var(--wash-press);
     color: var(--text);
     border-color: var(--border);
   }
@@ -497,6 +506,7 @@
     background: var(--surface);
     overflow: clip;
     min-inline-size: 0;
+    contain: layout style;
     transition: border-color var(--dur-1), box-shadow var(--dur-1), opacity var(--dur-1);
   }
 
@@ -577,8 +587,8 @@
   .tile-size-btn {
     display: inline-grid;
     place-items: center;
-    min-inline-size: 1.5rem;
-    min-block-size: 1.5rem;
+    min-inline-size: max(1.5rem, var(--target-size));
+    min-block-size: max(1.5rem, var(--target-size));
     padding-inline: 0.25rem;
     border: none;
     border-radius: var(--r-sm);
@@ -589,9 +599,17 @@
     cursor: pointer;
   }
 
-  .tile-icon-btn:hover:not(:disabled),
-  .tile-size-btn:hover:not(:disabled) {
-    background: var(--surface-hover, var(--border-faint));
+  @media (hover: hover) {
+    .tile-icon-btn:hover:not(:disabled),
+    .tile-size-btn:hover:not(:disabled) {
+      background: var(--surface-hover, var(--border-faint));
+      color: var(--text);
+    }
+  }
+
+  .tile-icon-btn:active:not(:disabled),
+  .tile-size-btn:active:not(:disabled) {
+    background: var(--wash-press);
     color: var(--text);
   }
 
@@ -638,6 +656,21 @@
   @media (pointer: coarse) {
     .stage-drag-handle {
       display: none;
+    }
+
+    .stage-close-btn {
+      inline-size: var(--target-size);
+      block-size: var(--target-size);
+      min-inline-size: var(--target-size);
+      min-block-size: var(--target-size);
+    }
+
+    .stage-chip-btn {
+      min-block-size: var(--target-size);
+    }
+
+    .stage-tile-controls {
+      gap: 0.25rem;
     }
   }
 </style>

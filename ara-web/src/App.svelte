@@ -17,6 +17,7 @@
   import WorkGroup from './components/WorkGroup.svelte';
   import { formatPrettyModel } from './lib/format';
   import { surfaceRecordToA2UIState } from './lib/a2ui';
+  import { isTouchCapable } from './lib/sheet';
   import { SCRATCH_PROJECT_ID, store } from './lib/state.svelte';
   import {
     attachBackdropLightDismiss,
@@ -40,6 +41,7 @@
   );
   const hideWhileHydrating = $derived(rawHydrating && !hydrateTimedOut);
   let timelineEl: HTMLElement | undefined = $state();
+  let transcriptInnerEl: HTMLElement | undefined = $state();
   let composerRef: ComposerHost | undefined = $state();
 
   // Dynamic Canvas responsive geometry (`>= 58rem` / 928px enables side-by-side split)
@@ -190,28 +192,157 @@
     return attachBackdropLightDismiss(mobileDrawerEl);
   });
 
-  // Smart internal follow-bottom scrolling (never forces scroll once user scrolls up)
+  // Smart internal follow-bottom scrolling (never forces scroll once user scrolls up).
+  // Re-runs on threadId / hydration completion and uses a double-rAF so WebKit/Safari
+  // reliably lands at the latest message after layout & visibility settle.
   $effect(() => {
+    void store.threadId;
+    const hydrating = hideWhileHydrating;
+    const hydrated = store.activeThread.hydrated;
     const count = store.items.length;
     const last = store.items[count - 1];
     const tailLen =
       last && (last.kind === 'assistant' || last.kind === 'reasoning') ? last.text.length : 0;
     const isRunning = store.isRunning;
 
-    if (isFollowingBottom && (count > 0 || tailLen > 0 || isRunning)) {
-      void tick().then(() => {
-        if (timelineEl && isFollowingBottom) {
-          timelineEl.scrollTop = timelineEl.scrollHeight;
-        }
+    if (hydrating) return;
+    void hydrated; // re-run when hydration completes
+    // An empty thread shows the welcome screen, which must start at its top (it can be taller than
+    // a short viewport, e.g. the folded Duo in landscape), so only follow the bottom of real content.
+    if (!isFollowingBottom || !(count > 0 || tailLen > 0 || isRunning)) return;
+
+    let cancelled = false;
+    let raf1: number | null = null;
+    let raf2: number | null = null;
+
+    const pin = () => {
+      if (cancelled || !timelineEl || !isFollowingBottom) return;
+      timelineEl.scrollTop = timelineEl.scrollHeight;
+    };
+
+    void tick().then(() => {
+      pin();
+      raf1 = requestAnimationFrame(() => {
+        pin();
+        raf2 = requestAnimationFrame(pin);
       });
+    });
+
+    return () => {
+      cancelled = true;
+      if (raf1 !== null) cancelAnimationFrame(raf1);
+      if (raf2 !== null) cancelAnimationFrame(raf2);
+    };
+  });
+
+  // Keep pinned to the bottom when async content (markdown, highlight.js, tables) or viewport
+  // geometry changes while following bottom — without disturbing scrolled-up readers.
+  $effect(() => {
+    const scroller = timelineEl;
+    const inner = transcriptInnerEl;
+    if (!scroller || !inner || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      const hasTranscript = store.items.length > 0 || store.isRunning;
+      if (isFollowingBottom && hasTranscript && !hideWhileHydrating && timelineEl) {
+        timelineEl.scrollTop = timelineEl.scrollHeight;
+      }
+    });
+    ro.observe(inner);
+    ro.observe(scroller);
+    return () => ro.disconnect();
+  });
+
+  const PRESET_CANVAS_COLORS: Record<string, [string, string]> = {
+    't3-slate': ['#ffffff', '#17181c'],
+    omarchy: ['#e6e7ed', '#1a1b26'],
+    paper: ['#faf8f3', '#1c1a17'],
+  };
+
+  // Sync <meta name="theme-color"> with the actual resolved canvas color whenever theme,
+  // preset, custom themes, or OS color-scheme change (including system mode on non-default presets).
+  function rgbToHex(color: string): string {
+    const m = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(color.trim());
+    if (!m) return color.trim();
+    const hex = (n: string) => Math.max(0, Math.min(255, Number(n))).toString(16).padStart(2, '0');
+    return `#${hex(m[1])}${hex(m[2])}${hex(m[3])}`;
+  }
+
+  function resolvePresetCanvasPair(): [string, string] {
+    const preset = store.preset;
+    const builtin = PRESET_CANVAS_COLORS[preset];
+    if (builtin) return builtin;
+    const custom = store.customThemes.find((t) => t.id === preset);
+    const rawCanvas = custom?.seeds?.['--canvas'];
+    if (typeof rawCanvas === 'string') {
+      const ld = /light-dark\(\s*([^,]+)\s*,\s*([^)]+)\s*\)/i.exec(rawCanvas);
+      if (ld) return [ld[1].trim(), ld[2].trim()];
+      const trimmed = rawCanvas.trim();
+      if (trimmed) return [trimmed, trimmed];
     }
+    return PRESET_CANVAS_COLORS['t3-slate'];
+  }
+
+  let lastAppliedThemeColor: string | null = null;
+
+  function syncResolvedThemeColor() {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return;
+    const resolved = window.getComputedStyle(document.documentElement).backgroundColor;
+    const resolvedHex =
+      resolved && resolved !== 'rgba(0, 0, 0, 0)' && resolved !== 'transparent'
+        ? rgbToHex(resolved)
+        : null;
+    const [lightBg, darkBg] = resolvePresetCanvasPair();
+    const custom = store.customThemes.find((t) => t.id === store.preset);
+    const singleMode =
+      custom && Array.isArray(custom.modes) && custom.modes.length === 1 ? custom.modes[0] : null;
+    const explicitMode =
+      store.theme === 'light' || store.theme === 'dark' ? store.theme : singleMode;
+    const prefersDark = Boolean(window.matchMedia?.('(prefers-color-scheme: dark)').matches);
+
+    const activeHex = explicitMode
+      ? (resolvedHex ?? (explicitMode === 'dark' ? darkBg : lightBg))
+      : prefersDark
+        ? darkBg
+        : lightBg;
+
+    if (activeHex === lastAppliedThemeColor) return;
+    lastAppliedThemeColor = activeHex;
+
+    // Replace <meta name="theme-color"> with a fresh un-media-scoped tag so iOS Safari and
+    // standalone Web.app immediately repaint the status bar / browser chrome on theme or OS change.
+    const head = document.head;
+    if (!head) return;
+    const existing = head.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]');
+    for (const el of existing) el.remove();
+    const nextMeta = document.createElement('meta');
+    nextMeta.name = 'theme-color';
+    nextMeta.content = activeHex;
+    head.appendChild(nextMeta);
+  }
+
+  $effect(() => {
+    void store.theme;
+    void store.preset;
+    void store.customThemes.length;
+    void store.customizations.componentVersion;
+    const raf = requestAnimationFrame(syncResolvedThemeColor);
+    const mql = window.matchMedia?.('(prefers-color-scheme: dark)');
+    const onSchemeChange = () => requestAnimationFrame(syncResolvedThemeColor);
+    mql?.addEventListener('change', onSchemeChange);
+    return () => {
+      cancelAnimationFrame(raf);
+      mql?.removeEventListener('change', onSchemeChange);
+    };
   });
 
   onMount(() => {
     store.applyThemeAttribute();
     void store.connect().finally(() => { bootstrapping = false; });
 
-    // Coalesced visualViewport handling for iOS virtual keyboard when an input is focused
+    // Coalesced visualViewport handling for touch keyboards (phones + iPads at any width).
+    // Publishes --vv-height, --vv-top, data-keyboard-open, data-vv-pinned on <html> so top-layer
+    // dialogs, sheets, drawers, and sibling components can share one source of truth.
+    const root = document.documentElement;
     const desktop = window.matchMedia('(min-width: 60rem)');
     const onLayoutChange = () => {
       if (desktop.matches) closeMobileDrawer();
@@ -219,6 +350,27 @@
     desktop.addEventListener('change', onLayoutChange);
     const vv = window.visualViewport;
     let vvRaf: number | null = null;
+    let settleTimers: number[] = [];
+    let wasPinned = false;
+    // Track resting viewport height per width so iOS Safari shrinking both innerHeight and
+    // clientHeight alongside visualViewport (e.g. closed landscape with position:fixed shell)
+    // still detects the on-screen keyboard reliably.
+    let baselineWidth = Math.round(vv?.width ?? window.innerWidth);
+    let baselineHeight = Math.max(window.innerHeight, root.clientHeight, Math.round(vv?.height ?? 0));
+
+    const clearSettleTimers = () => {
+      for (const id of settleTimers) window.clearTimeout(id);
+      settleTimers = [];
+    };
+
+    const resetOuterScroll = () => {
+      if (window.scrollY !== 0 || window.scrollX !== 0) {
+        window.scrollTo(0, 0);
+      }
+      if (root.scrollTop !== 0) root.scrollTop = 0;
+      if (document.body && document.body.scrollTop !== 0) document.body.scrollTop = 0;
+      if (workspaceBodyEl && workspaceBodyEl.scrollTop !== 0) workspaceBodyEl.scrollTop = 0;
+    };
 
     const isEditableFocused = () => {
       const el = document.activeElement;
@@ -231,26 +383,96 @@
 
     const syncViewport = () => {
       vvRaf = null;
-      const mobile = !desktop.matches;
+      const touch = isTouchCapable();
       const editable = isEditableFocused();
       if (!vv) {
+        const kb = touch && isComposerFocused() && window.innerHeight < 540;
         vvPinned = false;
-        mobileKeyboardOpen = mobile && isComposerFocused() && window.innerHeight < 540;
+        mobileKeyboardOpen = kb;
         shellHeight = null;
         shellTop = null;
+        root.dataset.vvPinned = 'false';
+        root.dataset.keyboardOpen = String(kb);
+        root.dataset.vvCramped = 'false';
+        root.style.removeProperty('--vv-height');
+        root.style.removeProperty('--vv-top');
+        if (wasPinned) {
+          wasPinned = false;
+          resetOuterScroll();
+        }
         return;
       }
+
       const unzoomed = Math.abs(vv.scale - 1) < 0.05;
-      const keyboardOpen = vv.height < window.innerHeight - 80;
-      mobileKeyboardOpen = mobile && isComposerFocused() && (keyboardOpen || vv.height < 540);
-      if (mobile && unzoomed && editable && keyboardOpen) {
+      const curWidth = Math.round(vv.width);
+      const curMeasuredHeight = Math.max(window.innerHeight, root.clientHeight, Math.round(vv.height));
+      if (Math.abs(curWidth - baselineWidth) > 16) {
+        // Orientation or fold changed: reset baseline to the new pose's height.
+        baselineWidth = curWidth;
+        baselineHeight = curMeasuredHeight;
+      } else if (!editable && unzoomed) {
+        // Resting state (no input focused): keep baseline synced with Safari's toolbar height.
+        baselineHeight = curMeasuredHeight;
+      } else if (curMeasuredHeight > baselineHeight) {
+        baselineHeight = curMeasuredHeight;
+      }
+
+      // Recent iOS Safari can shrink both window.innerHeight and clientHeight together with
+      // visualViewport when the keyboard opens; comparing against baselineHeight catches it reliably.
+      const layoutHeight = Math.max(window.innerHeight, root.clientHeight, baselineHeight);
+      const heightDelta = layoutHeight - vv.height;
+      const softKeyboardOpen = heightDelta > 80;
+      // On iPadOS, a minimized floating keyboard shortcut bar (~55-68px) can shift vv.offsetTop
+      // and/or shrink vv.height by less than 80px; pin in either case so the header stays visible.
+      const floatingBarShifted = vv.offsetTop > 4 || heightDelta > 40;
+      const shouldPin = touch && unzoomed && editable && (softKeyboardOpen || floatingBarShifted);
+      const keyboardOpen = touch && unzoomed && editable && softKeyboardOpen;
+      // Only collapse .topbar when visual height is too short to fit both header (44px) and
+      // compact composer (~48px) with breathing room (e.g. iPhone 17e / 18 Pro Safari landscape).
+      const cramped = shouldPin && isComposerFocused() && vv.height < 115;
+
+      if (shouldPin) {
+        // If Safari shifted vv.offsetTop without shrinking vv.height (floating shortcut bar),
+        // clamp the pinned height to the visible band above the bottom inset.
+        const effectiveHeight =
+          vv.offsetTop > 4 && vv.offsetTop + vv.height > layoutHeight + 2
+            ? Math.max(120, layoutHeight - vv.offsetTop)
+            : vv.height;
+        const hPx = `${Math.round(effectiveHeight)}px`;
+        const topPx = `${Math.round(vv.offsetTop)}px`;
         vvPinned = true;
-        shellHeight = `${Math.round(vv.height)}px`;
-        shellTop = `${Math.round(vv.offsetTop)}px`;
+        mobileKeyboardOpen = keyboardOpen;
+        shellHeight = hPx;
+        shellTop = topPx;
+        root.dataset.vvPinned = 'true';
+        root.dataset.keyboardOpen = String(keyboardOpen);
+        root.dataset.vvCramped = String(cramped);
+        root.style.setProperty('--vv-height', hPx);
+        root.style.setProperty('--vv-top', topPx);
+        if (workspaceBodyEl && workspaceBodyEl.scrollTop !== 0) {
+          workspaceBodyEl.scrollTop = 0;
+        }
+        if (isFollowingBottom && timelineEl && !hideWhileHydrating) {
+          timelineEl.scrollTop = timelineEl.scrollHeight;
+        }
+        wasPinned = true;
       } else {
         vvPinned = false;
+        mobileKeyboardOpen = false;
         shellHeight = null;
         shellTop = null;
+        root.dataset.vvPinned = 'false';
+        root.dataset.keyboardOpen = 'false';
+        root.dataset.vvCramped = 'false';
+        root.style.removeProperty('--vv-height');
+        root.style.removeProperty('--vv-top');
+        if (wasPinned || root.scrollTop !== 0 || window.scrollY !== 0 || (workspaceBodyEl && workspaceBodyEl.scrollTop !== 0)) {
+          wasPinned = false;
+          resetOuterScroll();
+        }
+        if (isFollowingBottom && timelineEl && !hideWhileHydrating) {
+          timelineEl.scrollTop = timelineEl.scrollHeight;
+        }
       }
     };
 
@@ -258,24 +480,65 @@
       if (vvRaf === null) vvRaf = requestAnimationFrame(syncViewport);
     };
 
+    // iOS reports visualViewport changes late after focusin/focusout/orientation/fold/pageshow.
+    const scheduleViewportSyncWithSettle = () => {
+      scheduleViewportSync();
+      clearSettleTimers();
+      settleTimers.push(
+        window.setTimeout(scheduleViewportSync, 120),
+        window.setTimeout(scheduleViewportSync, 350),
+      );
+    };
+
+    // Publish initial root attributes immediately
+    syncViewport();
+
     vv?.addEventListener('resize', scheduleViewportSync);
     vv?.addEventListener('scroll', scheduleViewportSync);
-    document.addEventListener('focusin', scheduleViewportSync);
-    document.addEventListener('focusout', scheduleViewportSync);
+    window.addEventListener('scroll', scheduleViewportSync, { passive: true });
+    window.addEventListener('resize', scheduleViewportSyncWithSettle);
+    window.addEventListener('orientationchange', scheduleViewportSyncWithSettle);
+    window.addEventListener('pageshow', scheduleViewportSyncWithSettle);
+    document.addEventListener('visibilitychange', scheduleViewportSyncWithSettle);
+    document.addEventListener('focusin', scheduleViewportSyncWithSettle);
+    document.addEventListener('focusout', scheduleViewportSyncWithSettle);
 
     return () => {
       desktop.removeEventListener('change', onLayoutChange);
       if (vvRaf !== null) cancelAnimationFrame(vvRaf);
+      clearSettleTimers();
       vv?.removeEventListener('resize', scheduleViewportSync);
       vv?.removeEventListener('scroll', scheduleViewportSync);
-      document.removeEventListener('focusin', scheduleViewportSync);
-      document.removeEventListener('focusout', scheduleViewportSync);
+      window.removeEventListener('scroll', scheduleViewportSync);
+      window.removeEventListener('resize', scheduleViewportSyncWithSettle);
+      window.removeEventListener('orientationchange', scheduleViewportSyncWithSettle);
+      window.removeEventListener('pageshow', scheduleViewportSyncWithSettle);
+      document.removeEventListener('visibilitychange', scheduleViewportSyncWithSettle);
+      document.removeEventListener('focusin', scheduleViewportSyncWithSettle);
+      document.removeEventListener('focusout', scheduleViewportSyncWithSettle);
+      root.style.removeProperty('--vv-height');
+      root.style.removeProperty('--vv-top');
+      delete root.dataset.vvPinned;
+      delete root.dataset.keyboardOpen;
+      delete root.dataset.vvCramped;
       store.disconnect();
     };
   });
 
+  let lastTimelineClientHeight = 0;
+
   function handleTimelineScroll() {
-    if (!timelineEl) return;
+    if (!timelineEl || hideWhileHydrating) return;
+    // If container height changed (fold, rotation, keyboard), keep following bottom rather than
+    // mistaking a shrink-induced scroll event for the user scrolling up.
+    if (lastTimelineClientHeight > 0 && timelineEl.clientHeight !== lastTimelineClientHeight) {
+      lastTimelineClientHeight = timelineEl.clientHeight;
+      if (isFollowingBottom) {
+        timelineEl.scrollTop = timelineEl.scrollHeight;
+        return;
+      }
+    }
+    lastTimelineClientHeight = timelineEl.clientHeight;
     const distanceFromBottom =
       timelineEl.scrollHeight - timelineEl.scrollTop - timelineEl.clientHeight;
     isFollowingBottom = distanceFromBottom < 48;
@@ -364,10 +627,36 @@
     const mod = event.metaKey || event.ctrlKey;
     const key = event.key.toLowerCase();
 
+    // Ignore global shortcuts while any modal dialog is open (except Escape, handled natively
+    // by <dialog>, and the shortcut that toggles the currently open surface closed).
+    const anyModalOpen =
+      paletteOpen ||
+      modelDialogOpen ||
+      settingsDialogOpen ||
+      addProjectDialogOpen ||
+      Boolean(mobileDrawerEl?.open) ||
+      Boolean(document.querySelector('dialog[open]'));
+
+    if (anyModalOpen) {
+      if (mod && key === 'k' && paletteOpen) {
+        event.preventDefault();
+        paletteOpen = false;
+      } else if (mod && key === 'b' && mobileDrawerEl?.open) {
+        event.preventDefault();
+        closeMobileDrawer();
+      } else if (mod && event.shiftKey && key === 'm' && modelDialogOpen) {
+        event.preventDefault();
+        modelDialogOpen = false;
+      } else if (mod && key === ',' && settingsDialogOpen) {
+        event.preventDefault();
+        settingsDialogOpen = false;
+      }
+      return;
+    }
+
     if (mod && key === 'k') {
       event.preventDefault();
-      if (paletteOpen) paletteOpen = false;
-      else openPalette();
+      openPalette();
       return;
     }
 
@@ -375,8 +664,6 @@
       event.preventDefault();
       if (window.matchMedia('(min-width: 60rem)').matches) {
         store.toggleSidebar();
-      } else if (mobileDrawerEl?.open) {
-        closeMobileDrawer();
       } else {
         openMobileDrawer();
       }
@@ -407,12 +694,6 @@
       if (hasWorkGroups) toggleAllWork();
       return;
     }
-
-    // Ignore unmodified keys (Escape cancel, `/` focus) while any modal is open, including
-    // AddProjectDialog and A2UI `Modal`; Ctrl+K / Ctrl+B above must still close their dialogs.
-    const anyModalOpen =
-      paletteOpen || modelDialogOpen || settingsDialogOpen || Boolean(document.querySelector('dialog[open]'));
-    if (anyModalOpen) return;
 
     const activeEl = document.activeElement;
     const inInput =
@@ -731,17 +1012,17 @@
       }}
     />
 
-    <!-- svelte-ignore a11y_no_noninteractive_tabindex (keyboard access to the scroll container) -->
-    <main
-      bind:this={timelineEl}
-      id="main-content"
-      tabindex="0"
-      class="timeline-viewport messages-timeline-scroll"
-      hidden={tabStageActive}
-      class:hydrating={hideWhileHydrating}
-      onscroll={handleTimelineScroll}
-    >
-      <div class="transcript-inner">
+    <div class="timeline-stage" hidden={tabStageActive}>
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex (keyboard access to the scroll container) -->
+      <main
+        bind:this={timelineEl}
+        id="main-content"
+        tabindex="0"
+        class="timeline-viewport messages-timeline-scroll"
+        class:hydrating={hideWhileHydrating}
+        onscroll={handleTimelineScroll}
+      >
+        <div bind:this={transcriptInnerEl} class="transcript-inner">
         {#if store.authRequired || (!store.connected && store.connectionError)}
           <section class="status-banner" role="alert">
             <div class="status-banner-icon">
@@ -790,9 +1071,9 @@
                   disabled={store.isRunning}
                   onclick={() => handleSubmitPrompt(prompt)}
                 >
-                  <span>{prompt}</span>
+                  <span class="starter-label">{prompt}</span>
                   <span class="starter-enter" aria-hidden="true">
-                    <Icon name="corner-down-left" size={14} />
+                    <Icon name="chevron-right" size={15} />
                   </span>
                 </button>
               {/each}
@@ -957,7 +1238,21 @@
           </div>
         {/if}
       </div>
-    </main>
+      </main>
+
+      {#if !isFollowingBottom && timelineRows.length > 0 && !mobileKeyboardOpen && !vvPinned}
+        <button
+          type="button"
+          class="jump-latest-btn"
+          onclick={jumpToLatest}
+          aria-label="Jump to latest message"
+          title="Jump to latest message"
+        >
+          <Icon name="arrow-down" size={15} />
+          <span class="jump-latest-label">Latest</span>
+        </button>
+      {/if}
+    </div>
 
     {#if stageMode === 'tabs' && (stageHasTiles || store.stageOpen)}
       <div class="stage-tab-slot" hidden={!tabStageActive}>
@@ -983,17 +1278,6 @@
     {/if}
 
     <footer class="composer-dock" class:hydrating={hideWhileHydrating}>
-      {#if !tabStageActive && !isFollowingBottom && timelineRows.length > 0}
-        <button
-          type="button"
-          class="jump-latest-btn"
-          onclick={jumpToLatest}
-          aria-label="Jump to latest message"
-        >
-          <Icon name="arrow-down" size={14} />
-          <span>Jump to latest</span>
-        </button>
-      {/if}
       <ComposerHost
         bind:this={composerRef}
         draft={store.composerDraft}
@@ -1200,8 +1484,9 @@
   onClose={() => {
     settingsDialogOpen = false;
   }}
-  onSaveToken={(token) => {
-    store.setAuthToken(token);
+  rememberToken={store.rememberAuthToken}
+  onSaveToken={(token, remember) => {
+    store.setAuthToken(token, remember);
     void store.connect();
   }}
   onThemeChange={(choice) => store.setTheme(choice)}
@@ -1328,10 +1613,23 @@
   }
 
   .welcome-stage {
-    padding-block: clamp(1.5rem, 8vh, 4.5rem) var(--sp-4);
+    padding-block: clamp(1.25rem, 6vh, 3.5rem) var(--sp-4);
     display: flex;
     flex-direction: column;
-    gap: var(--sp-5);
+    gap: var(--sp-4);
+  }
+
+  @container workspace (inline-size < 34rem) {
+    .welcome-stage {
+      padding-block: var(--sp-2) var(--sp-3);
+      gap: var(--sp-3h);
+    }
+  }
+
+  @media (max-block-size: 46rem) {
+    .welcome-stage {
+      padding-block: var(--sp-2) var(--sp-3);
+    }
   }
 
   .welcome-copy h2 {
@@ -1360,46 +1658,78 @@
   .starter-list {
     display: flex;
     flex-direction: column;
-    gap: 2px;
-    border-block-start: 1px solid var(--border-faint);
-    padding-block-start: var(--sp-2);
+    gap: var(--sp-2);
   }
 
   .starter-row {
+    inline-size: 100%;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: var(--sp-3);
-    min-block-size: max(2.4rem, var(--target-size));
-    padding: var(--sp-2) var(--sp-3);
-    margin-inline: calc(-1 * var(--sp-3));
-    border: 0;
-    border-radius: var(--r-md);
-    background: transparent;
-    color: var(--text-muted);
+    min-block-size: max(2.75rem, var(--target-size));
+    padding: var(--sp-2h) var(--sp-3h);
+    border: 1px solid var(--border);
+    border-radius: var(--r-lg);
+    background: var(--surface);
+    color: var(--text);
     font-size: var(--text-sm);
+    line-height: 1.4;
     text-align: start;
     cursor: pointer;
     transition:
       background-color var(--dur-1) var(--ease-out),
-      color var(--dur-1) var(--ease-out);
+      border-color var(--dur-1) var(--ease-out),
+      color var(--dur-1) var(--ease-out),
+      scale var(--dur-1) var(--ease-out);
   }
 
-  .starter-row:hover:not(:disabled) {
-    background: var(--wash-hover);
-    color: var(--text);
+  .starter-label {
+    min-inline-size: 0;
   }
 
   .starter-enter {
     display: grid;
     place-items: center;
+    flex-shrink: 0;
     color: var(--icon-muted);
-    opacity: 0;
-    transition: opacity var(--dur-1) var(--ease-out);
+    opacity: 0.72;
+    transition:
+      opacity var(--dur-1) var(--ease-out),
+      color var(--dur-1) var(--ease-out);
   }
 
-  .starter-row:is(:hover, :focus-visible) .starter-enter {
+  @media (hover: hover) {
+    .starter-row:hover:not(:disabled) {
+      background: var(--surface-raised);
+      border-color: var(--border-strong);
+    }
+
+    .starter-row:hover:not(:disabled) .starter-enter {
+      opacity: 1;
+      color: var(--text);
+    }
+  }
+
+  .starter-row:focus-visible .starter-enter {
     opacity: 1;
+    color: var(--text);
+  }
+
+  .starter-row:active:not(:disabled) {
+    background: var(--wash-press);
+    border-color: var(--border-strong);
+  }
+
+  .starter-row:active:not(:disabled) .starter-enter {
+    opacity: 1;
+    color: var(--text);
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .starter-row:active:not(:disabled) {
+      scale: 0.99;
+    }
   }
 
   .mcp-app-card {
@@ -1485,15 +1815,18 @@
 
   .jump-latest-btn {
     position: absolute;
-    inset-inline-start: 50%;
-    inset-block-end: calc(100% + var(--sp-2));
-    translate: -50% 0;
-    z-index: 8;
+    inset-inline: 0;
+    margin-inline: auto;
+    inline-size: fit-content;
+    inset-block-end: var(--sp-2);
+    z-index: 6;
     display: inline-flex;
     align-items: center;
-    gap: var(--sp-1h);
-    block-size: var(--h-control-sm);
-    padding-inline: var(--sp-3);
+    justify-content: center;
+    gap: var(--sp-1);
+    min-inline-size: max(2.25rem, var(--target-size));
+    min-block-size: max(2rem, var(--target-size));
+    padding-inline: var(--sp-2h);
     border-radius: var(--r-full);
     border: 1px solid var(--border);
     background: var(--surface-overlay);
@@ -1502,10 +1835,52 @@
     font-weight: 500;
     box-shadow: var(--shadow-pop);
     cursor: pointer;
+    transition:
+      background-color var(--dur-1) var(--ease-out),
+      border-color var(--dur-1) var(--ease-out),
+      scale var(--dur-1) var(--ease-out);
   }
 
-  .jump-latest-btn:hover {
-    background: var(--wash-hover);
+  /* When the workspace has an empty right gutter outside --content-max, tuck the jump button
+   * into the gutter so it never sits over transcript prose or code Copy buttons. */
+  @container workspace (inline-size >= 55rem) {
+    .jump-latest-btn {
+      inset-inline-start: auto;
+      inset-inline-end: max(var(--sp-3), calc((100% - var(--content-max)) / 2 - 3rem));
+      margin-inline: 0;
+      inline-size: max(2.25rem, var(--target-size));
+      block-size: max(2.25rem, var(--target-size));
+      padding-inline: 0;
+    }
+
+    .jump-latest-label {
+      display: none;
+    }
+  }
+
+  /* Never show jump-to-latest over a composer autocomplete/menu popover or while keyboard is up. */
+  :global(.workspace-column:has(.slash-popover, [popover]:popover-open)) .jump-latest-btn,
+  :global(:root[data-keyboard-open='true']) .jump-latest-btn,
+  :global(:root[data-vv-pinned='true']) .jump-latest-btn {
+    display: none;
+  }
+
+  @media (hover: hover) {
+    .jump-latest-btn:hover {
+      background: var(--surface-raised);
+      border-color: var(--border-strong);
+    }
+  }
+
+  .jump-latest-btn:active {
+    background: var(--wash-press);
+    border-color: var(--border-strong);
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .jump-latest-btn:active {
+      scale: 0.94;
+    }
   }
 
   .toast-stack {
@@ -1579,11 +1954,24 @@
     cursor: pointer;
   }
 
-  .rail-pill:hover,
   .rail-pill[data-active='true'] {
     background: var(--accent-surface);
     border-color: var(--accent-border);
     color: var(--accent-text);
+  }
+
+  @media (hover: hover) {
+    .rail-pill:hover {
+      background: var(--accent-surface);
+      border-color: var(--accent-border);
+      color: var(--accent-text);
+    }
+  }
+
+  .rail-pill:active {
+    background: var(--wash-press);
+    border-color: var(--border-strong);
+    color: var(--text);
   }
 
   .rail-pill.muted {
@@ -1618,9 +2006,16 @@
     transition: border-color var(--dur-1), background var(--dur-1);
   }
 
-  .promoted-pill:hover:not(.retired) {
+  @media (hover: hover) {
+    .promoted-pill:hover:not(.retired) {
+      border-color: var(--accent);
+      background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+    }
+  }
+
+  .promoted-pill:active:not(.retired) {
     border-color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+    background: var(--wash-press);
   }
 
   .promoted-pill.retired {
@@ -1708,5 +2103,9 @@
     font-size: var(--text-xs);
     font-weight: 600;
     cursor: pointer;
+  }
+
+  .undo-action-btn:active {
+    background: var(--wash-press);
   }
 </style>

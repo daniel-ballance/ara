@@ -1,5 +1,12 @@
 <script lang="ts">
   import type { IconName } from '../lib/icons';
+  import {
+    COARSE_POINTER_MEDIA_QUERY,
+    captureOpener,
+    isCoarsePointer,
+    restoreOpener,
+    watchMedia,
+  } from '../lib/sheet';
   import { attachBackdropLightDismiss } from '../lib/timeline';
   import type {
     CustomThemeMeta,
@@ -14,6 +21,8 @@
     open: boolean;
     authToken: string;
     authRequired: boolean;
+    /** Opt-in: keep a copy of the token in localStorage so it survives an installed-app relaunch. */
+    rememberToken?: boolean;
     theme: ThemeChoice;
     preset: PresetChoice;
     customThemes?: CustomThemeMeta[];
@@ -22,7 +31,7 @@
     pluginErrors?: PluginLoadError[];
     untrustedItems?: string[];
     onClose: () => void;
-    onSaveToken: (token: string) => void;
+    onSaveToken: (token: string, remember: boolean) => void;
     onThemeChange: (theme: ThemeChoice) => void;
     onPresetChange: (preset: PresetChoice) => void;
     onReloadPlugins: () => void;
@@ -32,6 +41,7 @@
     open,
     authToken,
     authRequired,
+    rememberToken = false,
     theme,
     preset,
     customThemes = [],
@@ -48,6 +58,15 @@
 
   let dialogEl: HTMLDialogElement | undefined = $state();
   let tokenDraft = $state('');
+  let rememberDraft = $state(false);
+  let coarsePointer = $state(isCoarsePointer());
+  let openerEl: HTMLElement | null = null;
+
+  $effect(() => {
+    return watchMedia(COARSE_POINTER_MEDIA_QUERY, (matches) => {
+      coarsePointer = matches;
+    });
+  });
 
   interface BeforeInstallPromptEvent extends Event {
     prompt: () => Promise<void>;
@@ -164,6 +183,8 @@
     if (!dialogEl) return;
     if (open && !dialogEl.open) {
       tokenDraft = authToken;
+      rememberDraft = rememberToken;
+      openerEl = captureOpener();
       dialogEl.showModal();
     } else if (!open && dialogEl.open) {
       dialogEl.close();
@@ -172,24 +193,33 @@
 
   function handleClose() {
     if (dialogEl) dialogEl.returnValue = '';
+    const opener = openerEl;
+    openerEl = null;
     onClose();
+    queueMicrotask(() => restoreOpener(opener, dialogEl));
   }
 
   function handleTokenSubmit(event: SubmitEvent) {
     event.preventDefault();
-    onSaveToken(tokenDraft);
+    onSaveToken(tokenDraft, rememberDraft);
     dialogEl?.close();
   }
 </script>
 
 <dialog
   bind:this={dialogEl}
-  class="modal-dialog"
-  closedby="any"
+  class="modal-dialog mobile-sheet"
+  {...{ closedby: 'any' } as Record<string, string>}
   aria-labelledby="settings-dialog-title"
   onclose={handleClose}
 >
-  <header class="dialog-header">
+  <!-- svelte-ignore a11y_autofocus -->
+  <header
+    class="dialog-header"
+    tabindex="-1"
+    data-sheet-focus-root=""
+    autofocus={coarsePointer ? true : undefined}
+  >
     <h2 id="settings-dialog-title">Settings &amp; appearance</h2>
     <button
       type="button"
@@ -274,7 +304,18 @@
         />
         <button type="submit" class="btn btn-primary">Connect</button>
       </div>
-      <p class="hint">Stored only in this tab's sessionStorage.</p>
+      <label class="remember-row">
+        <input type="checkbox" bind:checked={rememberDraft} />
+        <span>Remember on this device</span>
+      </label>
+      <p class="hint">
+        {#if rememberDraft}
+          Kept in this browser's localStorage until you turn this off or clear the token. Trusted
+          <code>.ara/web/</code> customizations can read it.
+        {:else}
+          Stored only for this session; an installed app asks again after it is closed.
+        {/if}
+      </p>
     </form>
 
     <div class="section">
@@ -341,6 +382,7 @@
     min-block-size: 3rem;
     padding-inline: var(--sp-4) var(--sp-3);
     border-block-end: 1px solid var(--border-faint);
+    flex-shrink: 0;
   }
 
   .dialog-header h2 {
@@ -349,12 +391,25 @@
   }
 
   .dialog-body {
+    flex: 1;
+    min-block-size: 0;
     padding: var(--sp-4);
     display: flex;
     flex-direction: column;
     gap: var(--sp-5);
     overflow-y: auto;
     overscroll-behavior-y: contain;
+  }
+
+  :global(:root[data-keyboard-open='true']) .dialog-header,
+  :global(:root[data-vv-pinned='true']) .dialog-header {
+    min-block-size: 2.5rem;
+  }
+
+  :global(:root[data-keyboard-open='true']) .dialog-body,
+  :global(:root[data-vv-pinned='true']) .dialog-body {
+    padding: var(--sp-3);
+    gap: var(--sp-3);
   }
 
   .section {
@@ -388,7 +443,7 @@
   .segmented-item {
     justify-content: center;
     gap: var(--sp-1h);
-    min-block-size: var(--h-control-sm);
+    min-block-size: max(var(--h-control-sm), var(--target-size));
     border-radius: var(--r-sm);
     font-size: var(--text-xs);
     font-weight: 500;
@@ -407,6 +462,10 @@
   .segmented-item:has(input:focus-visible) {
     outline: 2px solid var(--ring);
     outline-offset: 1px;
+  }
+
+  .segmented-item:active {
+    background: var(--wash-press);
   }
 
   .preset-grid {
@@ -430,7 +489,19 @@
     background: var(--canvas);
     color: var(--text);
     cursor: pointer;
-    transition: border-color var(--dur-1) var(--ease-out);
+    transition:
+      border-color var(--dur-1) var(--ease-out),
+      scale var(--dur-1) var(--ease-out);
+  }
+
+  @media (hover: hover) {
+    .preset-card:hover {
+      border-color: var(--border-strong);
+    }
+  }
+
+  .preset-card:active {
+    scale: 0.98;
   }
 
   .preset-card:has(input:checked) {
@@ -491,6 +562,22 @@
   .inline-row {
     display: flex;
     gap: var(--sp-2);
+  }
+
+  .remember-row {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-2);
+    min-block-size: var(--target-size);
+    font-size: var(--text-sm);
+    color: var(--text);
+    cursor: pointer;
+  }
+
+  .remember-row input {
+    inline-size: 1.125rem;
+    block-size: 1.125rem;
+    accent-color: var(--accent);
   }
 
   .hint {

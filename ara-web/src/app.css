@@ -13,6 +13,13 @@
     background-color: var(--canvas);
   }
 
+  /* Opt iOS Safari/WebKit root rem scale into Dynamic Type without affecting desktop browsers. */
+  @supports (-webkit-touch-callout: none) {
+    html {
+      font: -apple-system-body;
+    }
+  }
+
   body {
     margin: 0;
     overflow-wrap: break-word;
@@ -37,12 +44,14 @@
 
     /* Seed tokens (defaults = t3-slate preset) */
     --canvas: light-dark(#ffffff, #17181c);
+    --bg: var(--canvas);
     --sidebar: light-dark(#f5f5f7, #111215);
     --ink: light-dark(#1b1c21, #e6e7eb);
     --accent: light-dark(#3b5bdb, #8aa4ff);
     --accent-ink: light-dark(#ffffff, #0e1220);
     --ok: light-dark(#1a7f4b, #5fcf8b);
     --warn: light-dark(#8f5f00, #e5b454);
+    --warning: var(--warn);
     --err: light-dark(#c9304a, #f47983);
     --code-bg: light-dark(#f6f6f8, #111215);
 
@@ -138,6 +147,7 @@
     --sp-1: 0.25rem;
     --sp-1h: 0.375rem;
     --sp-2: 0.5rem;
+    --sp-2h: 0.625rem;
     --sp-3: 0.75rem;
     --sp-3h: 0.875rem;
     --sp-4: 1rem;
@@ -187,6 +197,7 @@
       --h-control: 2.75rem;
       --h-control-sm: 2.5rem;
       --icon: 1.125rem;
+      --wash-press: color-mix(in oklab, var(--ink) 14%, transparent);
     }
   }
 
@@ -205,12 +216,14 @@
   :root[data-preset='t3-slate'],
   [data-preset='t3-slate'] {
     --canvas: light-dark(#ffffff, #17181c);
+    --bg: var(--canvas);
     --sidebar: light-dark(#f5f5f7, #111215);
     --ink: light-dark(#1b1c21, #e6e7eb);
     --accent: light-dark(#3b5bdb, #8aa4ff);
     --accent-ink: light-dark(#ffffff, #0e1220);
     --ok: light-dark(#1a7f4b, #5fcf8b);
     --warn: light-dark(#8f5f00, #e5b454);
+    --warning: var(--warn);
     --err: light-dark(#c9304a, #f47983);
     --code-bg: light-dark(#f6f6f8, #111215);
   }
@@ -218,12 +231,14 @@
   :root[data-preset='omarchy'],
   [data-preset='omarchy'] {
     --canvas: light-dark(#e6e7ed, #1a1b26);
+    --bg: var(--canvas);
     --sidebar: light-dark(#d8dae2, #13141c);
     --ink: light-dark(#2b3150, #c0caf5);
     --accent: light-dark(#2959aa, #7aa2f7);
     --accent-ink: light-dark(#ffffff, #13141c);
     --ok: light-dark(#33590c, #9ece6a);
     --warn: light-dark(#7a4f0e, #e0af68);
+    --warning: var(--warn);
     --err: light-dark(#8c4351, #f7768e);
     --code-bg: light-dark(#dcdee6, #13141c);
     --k-muted-l: 82%;
@@ -238,12 +253,14 @@
   :root[data-preset='paper'],
   [data-preset='paper'] {
     --canvas: light-dark(#faf8f3, #1c1a17);
+    --bg: var(--canvas);
     --sidebar: light-dark(#f1eee6, #151311);
     --ink: light-dark(#2a2622, #e8e2d6);
     --accent: light-dark(#a8481f, #e08a5b);
     --accent-ink: light-dark(#ffffff, #1c1a17);
     --ok: light-dark(#3d6b35, #9bbf7a);
     --warn: light-dark(#8a6100, #d9b061);
+    --warning: var(--warn);
     --err: light-dark(#b3352b, #e8776a);
     --code-bg: light-dark(#f3f0e8, #151311);
     --k-muted-l: 77%;
@@ -309,8 +326,10 @@
     text-decoration-color: var(--accent-border);
   }
 
-  a:hover {
-    text-decoration-color: currentColor;
+  @media (hover: hover) {
+    a:hover {
+      text-decoration-color: currentColor;
+    }
   }
 
   :where(button, select, textarea, input:not([type='checkbox'], [type='radio']), [role='button']) {
@@ -376,20 +395,35 @@
 
 @layer layout {
   .app-shell {
+    position: fixed;
+    inset: 0;
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: minmax(0, 1fr);
-    block-size: 100vh;
-    block-size: var(--shell-height, 100dvh);
     min-block-size: 0;
     inline-size: 100%;
+    overflow: clip;
     background: var(--canvas);
   }
 
   .app-shell[data-vv-pinned='true'] {
     position: fixed;
     inset-inline: 0;
-    inset-block-start: var(--shell-top, 0px);
+    inset-block-start: var(--vv-top, var(--shell-top, 0px));
+    inset-block-end: auto;
+    block-size: var(--vv-height, var(--shell-height, 100dvh));
+  }
+
+  /* On ultra-cramped phone landscape in Safari with full keyboard (< 180px visual height),
+   * collapse the topbar while typing in the composer so typed text and Send stay visible. */
+  :root[data-vv-cramped='true'] .topbar {
+    display: none;
+  }
+
+  /* With the topbar gone the column has two children; drop its row too, or the transcript lands in
+   * the `auto` track, grows to its full height and pushes the composer out of view. */
+  :root[data-vv-cramped='true'] .workspace-column {
+    grid-template-rows: minmax(0, 1fr) auto;
   }
 
   @media (min-width: 60rem) {
@@ -411,7 +445,7 @@
     display: flex;
     min-inline-size: 0;
     min-block-size: 0;
-    overflow: hidden;
+    overflow: clip;
     position: relative;
   }
 
@@ -422,7 +456,7 @@
     min-block-size: 0;
     display: flex;
     flex-direction: column;
-    overflow: hidden;
+    overflow: clip;
   }
 
   .stage-tab-slot {
@@ -430,10 +464,21 @@
     min-inline-size: 0;
     display: flex;
     flex-direction: column;
-    overflow: hidden;
+    overflow: clip;
+  }
+
+  .timeline-stage {
+    position: relative;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+    min-block-size: 0;
+    min-inline-size: 0;
+    overflow: clip;
   }
 
   .stage-tab-slot[hidden],
+  .timeline-stage[hidden],
   .timeline-viewport[hidden] {
     display: none;
   }
@@ -448,7 +493,7 @@
       flex-direction: column;
       min-block-size: 0;
       min-inline-size: 0;
-      overflow: hidden;
+      overflow: clip;
       background: var(--sidebar);
       border-inline-end: 1px solid var(--border-faint);
     }
@@ -467,17 +512,20 @@
     min-block-size: 0;
     min-inline-size: 0;
     position: relative;
+    overflow: clip;
     container: workspace / inline-size;
   }
 
   .topbar {
+    position: relative;
+    z-index: 10;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: var(--sp-2);
     min-inline-size: 0;
     max-inline-size: 100%;
-    overflow: hidden;
+    overflow: clip;
     min-block-size: calc(var(--h-topbar) + env(safe-area-inset-top, 0px));
     padding-block: env(safe-area-inset-top, 0px) 0;
     padding-inline: max(var(--sp-3), env(safe-area-inset-left, 0px))
@@ -511,9 +559,9 @@
 
   @container workspace (inline-size < 34rem) {
     .topbar {
-      min-block-size: calc(2.55rem + env(safe-area-inset-top, 0px));
-      padding-inline: max(var(--sp-2), env(safe-area-inset-left, 0px))
-        max(var(--sp-2), env(safe-area-inset-right, 0px));
+      min-block-size: calc(2.75rem + env(safe-area-inset-top, 0px));
+      padding-inline: max(var(--sp-1h), env(safe-area-inset-left, 0px))
+        max(var(--sp-1h), env(safe-area-inset-right, 0px));
     }
 
     .timeline-viewport {
@@ -543,6 +591,8 @@
     }
   }
 
+  :root[data-vv-pinned='true'] .composer-dock,
+  :root[data-keyboard-open='true'] .composer-dock,
   .app-shell[data-vv-pinned='true'] .composer-dock,
   .app-shell[data-keyboard-open='true'] .composer-dock {
     padding-block: var(--sp-1) var(--sp-1);
@@ -577,16 +627,20 @@
     transition:
       background-color var(--dur-1) var(--ease-out),
       border-color var(--dur-1) var(--ease-out),
-      color var(--dur-1) var(--ease-out);
+      color var(--dur-1) var(--ease-out),
+      scale var(--dur-1) var(--ease-out);
   }
 
-  .btn:hover:not(:disabled) {
-    background: var(--wash-hover);
-    border-color: var(--border-strong);
+  @media (hover: hover) {
+    .btn:hover:not(:disabled) {
+      background: var(--wash-hover);
+      border-color: var(--border-strong);
+    }
   }
 
   .btn:active:not(:disabled) {
     background: var(--wash-press);
+    border-color: var(--border-strong);
   }
 
   .btn-primary:disabled {
@@ -605,8 +659,15 @@
     color: var(--accent-ink);
   }
 
-  .btn-primary:hover:not(:disabled) {
-    background: color-mix(in oklab, var(--accent) 88%, var(--ink));
+  @media (hover: hover) {
+    .btn-primary:hover:not(:disabled) {
+      background: color-mix(in oklab, var(--accent) 88%, var(--ink));
+      border-color: transparent;
+    }
+  }
+
+  .btn-primary:active:not(:disabled) {
+    background: color-mix(in oklab, var(--accent) 80%, var(--ink));
     border-color: transparent;
   }
 
@@ -616,8 +677,16 @@
     color: var(--text-muted);
   }
 
-  .btn-ghost:hover:not(:disabled) {
-    background: var(--wash-hover);
+  @media (hover: hover) {
+    .btn-ghost:hover:not(:disabled) {
+      background: var(--wash-hover);
+      border-color: transparent;
+      color: var(--text);
+    }
+  }
+
+  .btn-ghost:active:not(:disabled) {
+    background: var(--wash-press);
     border-color: transparent;
     color: var(--text);
   }
@@ -628,9 +697,16 @@
     color: var(--err-text);
   }
 
-  .btn-danger:hover:not(:disabled) {
-    background: var(--error-surface);
-    border-color: color-mix(in oklab, var(--err) 35%, transparent);
+  @media (hover: hover) {
+    .btn-danger:hover:not(:disabled) {
+      background: var(--error-surface);
+      border-color: color-mix(in oklab, var(--err) 35%, transparent);
+    }
+  }
+
+  .btn-danger:active:not(:disabled) {
+    background: color-mix(in oklab, var(--err) 20%, transparent);
+    border-color: color-mix(in oklab, var(--err) 45%, transparent);
   }
 
   .btn-sm {
@@ -652,21 +728,37 @@
     cursor: pointer;
     transition:
       background-color var(--dur-1) var(--ease-out),
-      color var(--dur-1) var(--ease-out);
+      color var(--dur-1) var(--ease-out),
+      scale var(--dur-1) var(--ease-out);
   }
 
-  .icon-btn:hover:not(:disabled) {
-    background: var(--wash-hover);
-    color: var(--text);
+  @media (hover: hover) {
+    .icon-btn:hover:not(:disabled) {
+      background: var(--wash-hover);
+      color: var(--text);
+    }
   }
 
   .icon-btn:active:not(:disabled) {
     background: var(--wash-press);
+    color: var(--text);
   }
 
   .icon-btn:disabled {
     color: var(--text-faint);
     cursor: default;
+  }
+
+  @media (pointer: coarse) {
+    :where(.btn, .icon-btn):active:not(:disabled) {
+      opacity: 0.88;
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      :where(.btn, .icon-btn):active:not(:disabled) {
+        scale: 0.96;
+      }
+    }
   }
 
   .mobile-only {
@@ -783,6 +875,8 @@
 
   /* Calm assistant markdown typography */
   .markdown-body {
+    min-inline-size: 0;
+    max-inline-size: 100%;
     font-size: var(--text-md);
     line-height: var(--leading-prose);
     color: var(--text);
@@ -909,6 +1003,8 @@
     line-height: var(--leading-code);
     tab-size: 2;
     overflow-x: auto;
+    overscroll-behavior-x: contain;
+    -webkit-overflow-scrolling: touch;
   }
 
   /* Theme-harmonized syntax highlighting tokens (light & dark via color-mix) */
@@ -979,13 +1075,18 @@
 
   .md-table-wrap {
     overflow-x: auto;
+    overscroll-behavior-x: contain;
+    -webkit-overflow-scrolling: touch;
     max-inline-size: 100%;
     margin-block: var(--sp-3);
+    border: 1px solid var(--border-faint);
+    border-radius: var(--r-md);
   }
 
   .markdown-body table {
     border-collapse: collapse;
-    inline-size: 100%;
+    min-inline-size: 100%;
+    inline-size: auto;
     font-size: var(--text-sm);
   }
 
@@ -994,12 +1095,26 @@
     padding: var(--sp-2) var(--sp-3);
     border-block-end: 1px solid var(--border-faint);
     text-align: start;
+    vertical-align: top;
+    min-inline-size: 5.5rem;
+    max-inline-size: 24rem;
+    overflow-wrap: break-word;
   }
 
   .markdown-body th {
     font-size: var(--text-xs);
     font-weight: 500;
     color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .markdown-body :is(th, td) code {
+    white-space: nowrap;
+    overflow-wrap: normal;
+  }
+
+  .markdown-body tbody tr:last-child td {
+    border-block-end: 0;
   }
 
   /* Code scroll container for tool args/results */
@@ -1329,6 +1444,46 @@
 .notice-text {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+/* Keep modal headers/search bars pinned when top-layer dialogs shrink above a touch keyboard.
+ * Pin top-layer drawers & centered modals inside the visual viewport when data-vv-pinned='true'.
+ * Kept unlayered so it wins over scoped Svelte component dialog sizing. */
+dialog.modal-dialog > header,
+dialog.modal-dialog > :first-child {
+  flex-shrink: 0;
+}
+
+:root[data-vv-pinned='true'] dialog.drawer-dialog {
+  position: fixed;
+  inset-block-start: var(--vv-top, 0px);
+  inset-block-end: auto;
+  block-size: var(--vv-height, 100dvh);
+  max-block-size: var(--vv-height, 100dvh);
+  padding-block-end: 0;
+}
+
+@media (width > 34rem) {
+  :root[data-vv-pinned='true'] dialog.modal-dialog {
+    position: fixed;
+    inset-block-start: calc(var(--vv-top, 0px) + max(env(safe-area-inset-top, 0px), 0.75rem));
+    inset-block-end: auto;
+    inset-inline: 0;
+    margin-block: 0;
+    margin-inline: auto;
+    max-block-size: calc(
+      var(--vv-height, 100dvh) - max(env(safe-area-inset-top, 0px), 0.75rem) - 0.75rem
+    );
+  }
+
+  :root[data-vv-pinned='true'] dialog.files-dialog {
+    position: fixed;
+    inset-block-start: var(--vv-top, 0px);
+    inset-block-end: auto;
+    block-size: var(--vv-height, 100dvh);
+    max-block-size: var(--vv-height, 100dvh);
+    padding-block-end: 0;
+  }
 }
 
 /* Prevent iOS Safari / mobile WebKit auto-zoom on focus (requires computed font-size >= 16px).

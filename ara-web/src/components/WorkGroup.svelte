@@ -1,6 +1,6 @@
 <script lang="ts">
   import { tick } from 'svelte';
-  import { formatDuration, type WorkGroupRow } from '../lib/timeline';
+  import { formatDuration, revealEditStep, type WorkGroupRow } from '../lib/timeline';
   import Icon from './Icon.svelte';
   import ToolBlock from './ToolBlock.svelte';
 
@@ -22,6 +22,23 @@
     group.isActive && group.liveText ? group.liveText : group.summaryText,
   );
 
+  const editMenuRows = $derived.by(() => {
+    const totals = new Map<string, number>();
+    for (const ed of group.edits) {
+      totals.set(ed.path, (totals.get(ed.path) ?? 0) + 1);
+    }
+    const seen = new Map<string, number>();
+    return group.edits.map((ed) => {
+      const n = (seen.get(ed.path) ?? 0) + 1;
+      seen.set(ed.path, n);
+      const repeated = (totals.get(ed.path) ?? 0) > 1;
+      return {
+        ...ed,
+        ordinal: repeated ? n : null,
+      };
+    });
+  });
+
   function handleToggle(event: Event) {
     const el = event.currentTarget as HTMLDetailsElement;
     onToggleOverride?.(group.id, el.open);
@@ -32,11 +49,7 @@
     showEditMenu = false;
     onToggleOverride?.(group.id, true);
     await tick();
-    const target = containerEl?.querySelector(`[data-step-id="${CSS.escape(stepId)}"]`);
-    if (target instanceof HTMLDetailsElement) {
-      target.open = true;
-      target.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    }
+    revealEditStep(stepId, containerEl ?? document);
   }
 </script>
 
@@ -142,22 +155,26 @@
             <button
               type="button"
               class="btn btn-ghost btn-sm edit-jump-btn"
+              title="View edit"
               onclick={() => void jumpToEdit(group.edits[0].stepId)}
             >
-              <Icon name="file-diff" size={13} />
-              <span>View edit</span>
+              <Icon name="file-diff" size={14} />
+              <span class="edit-jump-label">View edit</span>
+              <span class="edit-jump-compact-count" aria-hidden="true">1</span>
             </button>
           {:else}
             <button
               type="button"
               class="btn btn-ghost btn-sm edit-jump-btn"
               aria-expanded={showEditMenu}
+              title={`View edits (${group.edits.length})`}
               onclick={() => {
                 showEditMenu = !showEditMenu;
               }}
             >
-              <Icon name="file-diff" size={13} />
-              <span>View edits ({group.edits.length})</span>
+              <Icon name="file-diff" size={14} />
+              <span class="edit-jump-label">View edits ({group.edits.length})</span>
+              <span class="edit-jump-compact-count" aria-hidden="true">{group.edits.length}</span>
             </button>
           {/if}
         </div>
@@ -166,14 +183,22 @@
 
     {#if showEditMenu && group.edits.length > 1}
       <div class="edit-index" role="region" aria-label="Edits in this turn">
-        {#each group.edits as ed}
+        {#each editMenuRows as ed, idx (`${ed.stepId}:${idx}`)}
           <button
             type="button"
             class="edit-index-row"
             onclick={() => void jumpToEdit(ed.stepId)}
           >
             <Icon name="file-pen-line" size={13} />
-            <span class="edit-index-path">{ed.path}</span>
+            <span class="edit-index-main">
+              <span class="edit-index-path">{ed.path}</span>
+              {#if ed.ordinal !== null}
+                <span class="edit-index-ordinal">#{ed.ordinal}</span>
+              {/if}
+              {#if ed.detail}
+                <span class="edit-index-detail">{ed.detail}</span>
+              {/if}
+            </span>
             <span class="diff-mini">
               {#if ed.added > 0}<span class="diff-stat-add">+{ed.added}</span>{/if}
               {#if ed.removed > 0}<span class="diff-stat-del">−{ed.removed}</span>{/if}
@@ -184,23 +209,27 @@
     {/if}
   {/if}
 
-  {#if !group.isActive && group.edits.length > 0 && !showEditMenu}
+  {#if !group.isActive && group.editedFiles.length > 0 && !showEditMenu}
     <div class="changed-files-strip" role="region" aria-label="Files edited in this turn">
       <span class="changed-files-label">
         <Icon name="file-diff" size={12} />
-        <span>{group.edits.length === 1 ? '1 file edited' : `${group.edits.length} files edited`}</span>
+        <span>
+          {group.editedFiles.length === 1
+            ? '1 file edited'
+            : `${group.editedFiles.length} files edited`}
+        </span>
       </span>
       <div class="changed-files-chips">
-        {#each group.edits as ed, idx (`${ed.stepId}:${idx}`)}
+        {#each group.editedFiles as file (file.path)}
           <button
             type="button"
             class="changed-file-chip"
-            title="Inspect diff for {ed.path}"
-            onclick={() => void jumpToEdit(ed.stepId)}
+            title="Inspect diff for {file.path}"
+            onclick={() => void jumpToEdit(file.latestStepId)}
           >
-            <span class="changed-file-name">{ed.path.split('/').pop() || ed.path}</span>
-            {#if ed.added > 0}<span class="diff-stat-add">+{ed.added}</span>{/if}
-            {#if ed.removed > 0}<span class="diff-stat-del">−{ed.removed}</span>{/if}
+            <span class="changed-file-name">{file.displayName}</span>
+            {#if file.added > 0}<span class="diff-stat-add">+{file.added}</span>{/if}
+            {#if file.removed > 0}<span class="diff-stat-del">−{file.removed}</span>{/if}
           </button>
         {/each}
       </div>
@@ -210,15 +239,20 @@
 
 <style>
   .work-cluster {
+    container: work-cluster / inline-size;
     display: flex;
     flex-direction: column;
     gap: var(--sp-1);
+    inline-size: 100%;
+    min-inline-size: 0;
   }
 
   .work-header-wrap {
     display: flex;
-    align-items: flex-start;
+    align-items: center;
     gap: var(--sp-1);
+    inline-size: 100%;
+    min-inline-size: 0;
   }
 
   .work-details {
@@ -230,10 +264,11 @@
     display: grid;
     grid-template-columns: var(--icon-sm) minmax(0, 1fr) auto;
     align-items: center;
-    gap: var(--sp-2);
+    gap: var(--sp-1h);
+    inline-size: 100%;
     min-block-size: max(1.85rem, var(--target-size));
-    padding-inline: var(--sp-2);
-    margin-inline: calc(-1 * var(--sp-2));
+    padding-inline: var(--sp-1h);
+    margin-inline: 0;
     border-radius: var(--r-sm);
     color: var(--text-muted);
     font-size: var(--text-sm);
@@ -249,8 +284,15 @@
     display: none;
   }
 
-  .work-summary:hover {
-    background: var(--wash-hover);
+  @media (hover: hover) {
+    .work-summary:hover {
+      background: var(--wash-hover);
+      color: var(--text);
+    }
+  }
+
+  .work-summary:active {
+    background: var(--wash-press);
     color: var(--text);
   }
 
@@ -273,6 +315,7 @@
   }
 
   .work-summary-text {
+    min-inline-size: 0;
     font-weight: 500;
     overflow: hidden;
     white-space: nowrap;
@@ -282,8 +325,9 @@
   .work-meta {
     display: inline-flex;
     align-items: center;
-    gap: var(--sp-2);
+    gap: var(--sp-1h);
     flex-shrink: 0;
+    white-space: nowrap;
   }
 
   .diff-mini {
@@ -292,11 +336,13 @@
     font-family: var(--font-mono);
     font-size: var(--text-2xs);
     font-weight: 500;
+    white-space: nowrap;
   }
 
   .work-dur {
     font-size: var(--text-2xs);
     color: var(--text-muted);
+    white-space: nowrap;
   }
 
   .work-chev {
@@ -315,23 +361,31 @@
   }
 
   .work-rail {
-    margin-inline-start: 6px;
-    padding-inline-start: var(--sp-3);
+    margin-inline-start: 12px;
+    padding-inline-start: var(--sp-1h);
+    padding-inline-end: 0;
     padding-block: var(--sp-1) var(--sp-1);
     border-inline-start: 1px solid var(--border-faint);
     display: flex;
     flex-direction: column;
     gap: 2px;
+    min-inline-size: 0;
+  }
+
+  .reason-step {
+    inline-size: 100%;
+    min-inline-size: 0;
   }
 
   .reason-summary {
     display: grid;
     grid-template-columns: var(--icon-sm) minmax(0, 1fr) auto;
     align-items: center;
-    gap: var(--sp-2);
+    gap: var(--sp-1h);
+    inline-size: 100%;
     min-block-size: max(1.75rem, var(--target-size));
-    padding-inline: var(--sp-2);
-    margin-inline: calc(-1 * var(--sp-2));
+    padding-inline: var(--sp-1h);
+    margin-inline: 0;
     border-radius: var(--r-sm);
     font-size: var(--text-sm);
     color: var(--text-muted);
@@ -343,8 +397,15 @@
     display: none;
   }
 
-  .reason-summary:hover {
-    background: var(--wash-hover);
+  @media (hover: hover) {
+    .reason-summary:hover {
+      background: var(--wash-hover);
+      color: var(--text);
+    }
+  }
+
+  .reason-summary:active {
+    background: var(--wash-press);
     color: var(--text);
   }
 
@@ -357,6 +418,12 @@
       opacity var(--dur-1) var(--ease-out);
   }
 
+  @media (hover: none), (pointer: coarse) {
+    .reason-chev {
+      opacity: 0.7;
+    }
+  }
+
   .reason-summary:is(:hover, :focus-visible) .reason-chev,
   .reason-step[open] > .reason-summary .reason-chev {
     opacity: 1;
@@ -367,13 +434,14 @@
   }
 
   .reason-body {
-    padding: var(--sp-1) 0 var(--sp-2) calc(var(--icon-sm) + var(--sp-2));
+    padding: var(--sp-1) 0 var(--sp-2) var(--sp-2);
     font-size: var(--text-sm);
     line-height: 1.5;
     color: var(--text-muted);
     white-space: pre-wrap;
     max-block-size: 16rem;
     overflow-y: auto;
+    min-inline-size: 0;
   }
 
   .work-notice {
@@ -391,6 +459,28 @@
 
   .edit-jump-btn {
     color: var(--accent-text);
+    block-size: auto;
+    min-block-size: max(var(--h-control-sm), var(--target-size));
+    min-inline-size: var(--target-size);
+    padding-inline: var(--sp-1h);
+    gap: var(--sp-1);
+  }
+
+  /* Narrow: keep the full label for assistive tech, show only icon + count. */
+  .edit-jump-label {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .edit-jump-compact-count {
+    display: inline;
+    font-family: var(--font-mono);
+    font-size: var(--text-2xs);
+    font-weight: 600;
   }
 
   .edit-index {
@@ -401,13 +491,16 @@
     border-radius: var(--r-md);
     border: 1px solid var(--border);
     background: var(--surface);
+    min-inline-size: 0;
   }
 
   .edit-index-row {
     display: flex;
     align-items: center;
     gap: var(--sp-2);
-    min-block-size: var(--h-control-sm);
+    inline-size: 100%;
+    min-inline-size: 0;
+    min-block-size: max(var(--h-control-sm), var(--target-size));
     padding-inline: var(--sp-2);
     border: 0;
     border-radius: var(--r-sm);
@@ -419,13 +512,47 @@
     cursor: pointer;
   }
 
-  .edit-index-row:hover {
-    background: var(--wash-hover);
+  @media (hover: hover) {
+    .edit-index-row:hover {
+      background: var(--wash-hover);
+    }
+  }
+
+  .edit-index-row:active {
+    background: var(--wash-press);
+  }
+
+  .edit-index-main {
+    flex: 1;
+    min-inline-size: 0;
+    display: inline-flex;
+    align-items: baseline;
+    gap: var(--sp-1h);
+    overflow: hidden;
   }
 
   .edit-index-path {
+    flex-shrink: 0;
+    max-inline-size: 55%;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .edit-index-ordinal {
+    flex-shrink: 0;
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
+    padding: 0 0.3rem;
+    border-radius: var(--r-xs);
+    background: var(--wash-hover);
+  }
+
+  .edit-index-detail {
     flex: 1;
     min-inline-size: 0;
+    color: var(--text-muted);
+    font-size: var(--text-2xs);
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
@@ -437,6 +564,8 @@
     align-items: center;
     gap: var(--sp-1h);
     padding-block: 2px;
+    padding-inline: var(--sp-1h);
+    min-inline-size: 0;
   }
 
   .changed-files-label {
@@ -459,8 +588,9 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    max-inline-size: 16rem;
-    min-block-size: 1.55rem;
+    max-inline-size: min(16rem, 100%);
+    position: relative;
+    min-block-size: 1.75rem;
     padding: 0 var(--sp-2);
     border: 1px solid var(--border-faint);
     border-radius: var(--r-full);
@@ -474,14 +604,79 @@
       border-color var(--dur-1) var(--ease-out);
   }
 
-  .changed-file-chip:hover {
-    background: var(--wash-hover);
-    border-color: var(--border);
+  /* Keep the pill visually compact while its hit area still reaches the touch-target size. */
+  .changed-file-chip::after {
+    content: '';
+    position: absolute;
+    inset-inline: 0;
+    inset-block: calc((1.75rem - max(1.75rem, var(--target-size, 1.75rem))) / 2);
+  }
+
+  @media (hover: hover) {
+    .changed-file-chip:hover {
+      background: var(--wash-hover);
+      border-color: var(--border);
+    }
+  }
+
+  .changed-file-chip:active {
+    background: var(--wash-press, var(--wash-hover));
   }
 
   .changed-file-name {
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
+  }
+
+  @container work-cluster (inline-size >= 30rem) {
+    .edit-jump-btn {
+      padding-inline: var(--sp-2);
+      gap: var(--sp-1h);
+    }
+
+    .edit-jump-label {
+      position: static;
+      inline-size: auto;
+      block-size: auto;
+      overflow: visible;
+      clip-path: none;
+    }
+
+    .edit-jump-compact-count {
+      display: none;
+    }
+  }
+
+  @container work-cluster (inline-size >= 34rem) {
+    .work-summary {
+      gap: var(--sp-2);
+      inline-size: auto;
+      padding-inline: var(--sp-2);
+      margin-inline-start: calc(-1 * var(--sp-2));
+      margin-inline-end: 0;
+    }
+
+    .work-meta {
+      gap: var(--sp-2);
+    }
+
+    .work-rail {
+      margin-inline-start: 6px;
+      padding-inline-start: var(--sp-2);
+    }
+
+    .reason-summary {
+      gap: var(--sp-2);
+      padding-inline: var(--sp-2);
+    }
+
+    .reason-body {
+      padding-inline-start: calc(var(--icon-sm) + var(--sp-2));
+    }
+
+    .changed-files-strip {
+      padding-inline: 0;
+    }
   }
 </style>

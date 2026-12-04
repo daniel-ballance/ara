@@ -36,3 +36,28 @@ it('exposes a named keyboard stop for approval details', () => {
   expect(body).toMatch(/<section[^>]*aria-label="Approval details"[^>]*tabindex="0"/);
   expect(body.match(/<li>/g)).toHaveLength(2);
 });
+
+it('renders scrollable question area with sticky actions and compact summary when composer is focused', () => {
+  const { body } = render(InterruptCards, {
+    props: {
+      interrupts: [],
+      composerFocused: true,
+      askUser: {
+        request_id: 'q6',
+        questions: [
+          {
+            question: 'Pick one',
+            options: Array.from({ length: 6 }, (_, i) => ({ label: `Option ${i + 1}` })),
+          },
+        ],
+      },
+      onInterruptDecision: () => {},
+      onAskUserSubmit: () => {},
+    },
+  });
+  expect(body).toContain('data-composer-collapsed="true"');
+  expect(body).toContain('6 options');
+  expect(body).toContain('class="ask-scroll');
+  expect(body).toContain('>Show</button>');
+  expect(body).toContain('>Submit</button>');
+});

@@ -1,3 +1,42 @@
+<script module lang="ts">
+  export interface ComposerEnterContext {
+    key: string;
+    shiftKey: boolean;
+    metaKey?: boolean;
+    ctrlKey?: boolean;
+    altKey?: boolean;
+    isComposing?: boolean;
+    keyCode?: number;
+    touchKeyboardPrimary: boolean;
+  }
+
+  /**
+   * Decide how Enter behaves in the composer textarea.
+   *
+   * - Touch-keyboard-primary devices (phones, touch-only iPads, or any coarse-pointer
+   *   device while the soft keyboard is open): plain Return inserts a newline so users
+   *   never send half-finished messages; Cmd/Ctrl+Enter still submits (for plain
+   *   Bluetooth keyboards on iPad) and the Send button submits.
+   * - Hardware keyboards (desktops, laptops, and iPads with a fine-pointer trackpad/mouse
+   *   such as Magic Keyboard while the soft keyboard is closed): Enter submits,
+   *   Shift+Enter inserts a newline, Alt+Enter queues a follow-up.
+   */
+  export function decideComposerEnterAction(
+    ctx: ComposerEnterContext,
+  ): 'ignore' | 'newline' | 'submit-steer' | 'submit-followup' {
+    if (ctx.isComposing || ctx.keyCode === 229) return 'ignore';
+    if (ctx.key !== 'Enter') return 'ignore';
+    if (ctx.touchKeyboardPrimary) {
+      if (ctx.metaKey || ctx.ctrlKey) {
+        return ctx.altKey ? 'submit-followup' : 'submit-steer';
+      }
+      return 'newline';
+    }
+    if (ctx.shiftKey) return 'newline';
+    return ctx.altKey ? 'submit-followup' : 'submit-steer';
+  }
+</script>
+
 <script lang="ts">
   import {
     MAX_ATTACHMENTS_PER_MESSAGE,
@@ -14,8 +53,18 @@
     formatPermissionMode,
     formatPrettyModel,
   } from '../lib/format';
+  import {
+    COARSE_POINTER_MEDIA_QUERY,
+    PHONE_MEDIA_QUERY,
+    TOUCH_ONLY_MEDIA_QUERY,
+    isCoarsePointer,
+    isNarrowViewport,
+    isTouchOnly,
+    restoreOpener,
+    watchMedia,
+  } from '../lib/sheet';
   import { parseSurfaceActionPrompt } from '../lib/stores/reducer';
-  import { formatTokens } from '../lib/timeline';
+  import { attachBackdropLightDismiss, formatTokens } from '../lib/timeline';
   import type {
     AskUserPrompt,
     CommandSpec,
@@ -115,10 +164,10 @@
   let textareaEl: HTMLTextAreaElement | undefined = $state();
   let fileInputEl: HTMLInputElement | undefined = $state();
   let effortTriggerEl: HTMLButtonElement | undefined = $state();
-  let effortMenuEl: HTMLDivElement | undefined = $state();
+  let effortMenuEl: HTMLDialogElement | undefined = $state();
   let effortGroupEl: HTMLDivElement | undefined = $state();
   let permTriggerEl: HTMLButtonElement | undefined = $state();
-  let permMenuEl: HTMLDivElement | undefined = $state();
+  let permMenuEl: HTMLDialogElement | undefined = $state();
   let permGroupEl: HTMLDivElement | undefined = $state();
   let activeSlashIdx = $state(0);
   let slashDismissed = $state(false);
@@ -131,31 +180,100 @@
   let effortBusy = $state(false);
   let permOpen = $state(false);
   let permBusy = $state(false);
+  let coarsePointer = $state(isCoarsePointer());
+  let touchOnly = $state(isTouchOnly());
+  const ANY_FINE_HOVER_QUERY = '(any-pointer: fine) and (any-hover: hover)';
+  let hasFineHoverPointer = $state(
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia(ANY_FINE_HOVER_QUERY).matches
+      : false,
+  );
+  let composerFocused = $state(false);
   let openEffortViaKeyboard = false;
   let keyboardOpenTarget: 'checked' | 'first' | 'last' = 'checked';
   let openPermViaKeyboard = false;
   let permKeyboardTarget: 'checked' | 'first' | 'last' = 'checked';
+  let caretRaf: number | null = null;
+  let caretRaf2: number | null = null;
+
+  // Coarse-pointer devices without a fine hover pointer (phones, touch-only iPads)
+  // use Return for newline; desktops and iPads with Magic Keyboard/trackpad use Enter to send.
+  const touchKeyboardPrimary = $derived(coarsePointer && !hasFineHoverPointer);
 
   const prettyModel = $derived(formatPrettyModel(modelLabel, modelDisplayName));
   const compactModel = $derived(prettyModel.replace(/\s*\([^)]*\)\s*$/, '').trim() || prettyModel);
   const effortLabel = $derived(formatEffortLabel(reasoningEffort));
   const permLabel = $derived(formatPermissionMode(permissionMode));
 
-  const supportsNativeFocusgroup =
-    typeof HTMLElement !== 'undefined' && 'focusGroup' in HTMLElement.prototype;
-
   $effect(() => {
-    if (supportsNativeFocusgroup) return;
-    if (effortGroupEl) effortGroupEl.setAttribute('role', 'menu');
-    if (permGroupEl) permGroupEl.setAttribute('role', 'menu');
+    const unsubCoarse = watchMedia(COARSE_POINTER_MEDIA_QUERY, (matches) => {
+      coarsePointer = matches;
+    });
+    const unsubTouchOnly = watchMedia(TOUCH_ONLY_MEDIA_QUERY, (matches) => {
+      touchOnly = matches;
+    });
+    const unsubFineHover = watchMedia(ANY_FINE_HOVER_QUERY, (matches) => {
+      hasFineHoverPointer = matches;
+    });
+    const unsubPhone = watchMedia(PHONE_MEDIA_QUERY, () => {
+      closeEffortMenu(false);
+      closePermMenu(false);
+    });
+    return () => {
+      unsubCoarse();
+      unsubTouchOnly();
+      unsubFineHover();
+      unsubPhone();
+      if (caretRaf !== null) cancelAnimationFrame(caretRaf);
+      if (caretRaf2 !== null) cancelAnimationFrame(caretRaf2);
+    };
   });
 
   $effect(() => {
-    if ((isRunning || !connected) && effortOpen && effortMenuEl?.matches(':popover-open')) {
+    if (!effortMenuEl) return;
+    return attachBackdropLightDismiss(effortMenuEl);
+  });
+
+  $effect(() => {
+    if (!permMenuEl) return;
+    return attachBackdropLightDismiss(permMenuEl);
+  });
+
+  function isMenuOpen(el: HTMLDialogElement | undefined): boolean {
+    if (!el) return false;
+    return el.open || el.matches(':popover-open');
+  }
+
+  function closeEffortMenu(restoreFocus = false) {
+    if (!effortMenuEl) return;
+    if (effortMenuEl.open) {
+      effortMenuEl.close();
+    } else if (effortMenuEl.matches(':popover-open')) {
       effortMenuEl.hidePopover();
     }
-    if ((isRunning || !connected) && permOpen && permMenuEl?.matches(':popover-open')) {
+    if (restoreFocus) {
+      queueMicrotask(() => restoreOpener(effortTriggerEl ?? null, effortMenuEl));
+    }
+  }
+
+  function closePermMenu(restoreFocus = false) {
+    if (!permMenuEl) return;
+    if (permMenuEl.open) {
+      permMenuEl.close();
+    } else if (permMenuEl.matches(':popover-open')) {
       permMenuEl.hidePopover();
+    }
+    if (restoreFocus) {
+      queueMicrotask(() => restoreOpener(permTriggerEl ?? null, permMenuEl));
+    }
+  }
+
+  $effect(() => {
+    if ((isRunning || !connected) && isMenuOpen(effortMenuEl)) {
+      closeEffortMenu(false);
+    }
+    if ((isRunning || !connected) && isMenuOpen(permMenuEl)) {
+      closePermMenu(false);
     }
   });
 
@@ -166,21 +284,46 @@
     ).filter((btn) => !btn.disabled);
   }
 
-  function positionEffortFallback() {
-    if (!effortTriggerEl || !effortMenuEl) return;
-    if (typeof CSS !== 'undefined' && CSS.supports('position-area: block-start')) return;
-    const triggerRect = effortTriggerEl.getBoundingClientRect();
-    const menuRect = effortMenuEl.getBoundingClientRect();
+  /**
+   * Bound an anchored non-modal popover to the visible vertical space above (or below)
+   * its trigger so tall menus scroll internally instead of clipping off-screen (e.g.
+   * iPhone Duo closed landscape 678x466), and position manually when CSS Anchor
+   * Positioning is unsupported.
+   */
+  function positionAnchoredPopover(
+    triggerEl: HTMLButtonElement | undefined,
+    menuEl: HTMLDialogElement | undefined,
+  ) {
+    if (!triggerEl || !menuEl) return;
+    if (menuEl.open || isNarrowViewport()) {
+      menuEl.style.top = '';
+      menuEl.style.left = '';
+      menuEl.style.removeProperty('--popover-max-h');
+      return;
+    }
+    const vv = window.visualViewport;
+    const vvHeight = vv ? vv.height : window.innerHeight;
+    const vvTop = vv ? vv.offsetTop : 0;
+    const triggerRect = triggerEl.getBoundingClientRect();
     const gap = 8;
     const margin = 8;
+    const spaceAbove = triggerRect.top - vvTop - gap - margin;
+    const spaceBelow = vvTop + vvHeight - triggerRect.bottom - gap - margin;
+    const avail = Math.max(spaceAbove, spaceBelow);
+    const maxPx = Math.max(120, Math.min(Math.floor(avail), Math.floor(vvHeight - margin * 2)));
+    menuEl.style.setProperty('--popover-max-h', `${maxPx}px`);
+
+    if (typeof CSS !== 'undefined' && CSS.supports('position-area: block-start')) return;
+    const menuRect = menuEl.getBoundingClientRect();
     let top = triggerRect.top - menuRect.height - gap;
-    if (top < margin) {
-      top = Math.min(window.innerHeight - menuRect.height - margin, triggerRect.bottom + gap);
+    if (top < vvTop + margin) {
+      top = Math.min(vvTop + vvHeight - menuRect.height - margin, triggerRect.bottom + gap);
     }
+    top = Math.max(vvTop + margin, top);
     const maxLeft = Math.max(margin, window.innerWidth - menuRect.width - margin);
     const left = Math.min(maxLeft, Math.max(margin, triggerRect.left));
-    effortMenuEl.style.top = `${Math.round(top)}px`;
-    effortMenuEl.style.left = `${Math.round(left)}px`;
+    menuEl.style.top = `${Math.round(top)}px`;
+    menuEl.style.left = `${Math.round(left)}px`;
   }
 
   function focusEffortItem(target: 'checked' | 'first' | 'last') {
@@ -200,11 +343,24 @@
     items[0].focus({ preventScroll: true });
   }
 
-  function handleEffortToggle(event: ToggleEvent) {
-    const isNowOpen = event.newState === 'open';
-    effortOpen = isNowOpen;
-    if (isNowOpen) {
-      positionEffortFallback();
+  function toggleEffortMenu() {
+    if (!effortMenuEl) return;
+    if (isMenuOpen(effortMenuEl)) {
+      closeEffortMenu(false);
+      return;
+    }
+    if (isMenuOpen(permMenuEl)) {
+      closePermMenu(false);
+    }
+    // Sheet vs popover is determined by viewport width (<= 34rem), never by the
+    // chat pane width (e.g. desktop 1440px Canvas split stays a compact popover).
+    if (isNarrowViewport()) {
+      effortMenuEl.style.top = '';
+      effortMenuEl.style.left = '';
+      effortMenuEl.style.removeProperty('--popover-max-h');
+      effortMenuEl.removeAttribute('popover');
+      effortMenuEl.showModal();
+      effortOpen = true;
       if (openEffortViaKeyboard) {
         openEffortViaKeyboard = false;
         const target = keyboardOpenTarget;
@@ -212,7 +368,41 @@
         queueMicrotask(() => focusEffortItem(target));
       }
     } else {
+      effortMenuEl.setAttribute('popover', 'auto');
+      positionAnchoredPopover(effortTriggerEl, effortMenuEl);
+      effortMenuEl.showPopover();
+    }
+  }
+
+  function handleEffortClose() {
+    if (effortMenuEl) {
+      effortMenuEl.returnValue = '';
+      effortMenuEl.style.removeProperty('--popover-max-h');
+    }
+    effortOpen = false;
+    openEffortViaKeyboard = false;
+    queueMicrotask(() => restoreOpener(effortTriggerEl ?? null, effortMenuEl));
+  }
+
+  function handleEffortToggle(event: ToggleEvent) {
+    const isNowOpen = event.newState === 'open';
+    effortOpen = isNowOpen;
+    if (isNowOpen) {
+      positionAnchoredPopover(effortTriggerEl, effortMenuEl);
+      if (openEffortViaKeyboard) {
+        openEffortViaKeyboard = false;
+        const target = keyboardOpenTarget;
+        keyboardOpenTarget = 'checked';
+        queueMicrotask(() => focusEffortItem(target));
+      } else {
+        // Keep focus on the non-ringed menu container on pointer/touch opens so
+        // WebKit does not paint a keyboard focus ring on the first item.
+        queueMicrotask(() => effortGroupEl?.focus({ preventScroll: true }));
+      }
+    } else {
+      effortMenuEl?.style.removeProperty('--popover-max-h');
       openEffortViaKeyboard = false;
+      queueMicrotask(() => restoreOpener(effortTriggerEl ?? null, effortMenuEl));
     }
   }
 
@@ -229,29 +419,27 @@
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
       const target = event.key === 'ArrowUp' ? 'last' : 'first';
-      if (effortMenuEl?.matches(':popover-open')) {
+      if (isMenuOpen(effortMenuEl)) {
         focusEffortItem(target);
       } else {
         openEffortViaKeyboard = true;
         keyboardOpenTarget = target;
-        effortTriggerEl?.click();
+        toggleEffortMenu();
       }
     }
   }
 
   function handleEffortMenuKeydown(event: KeyboardEvent) {
-    if (event.key === 'Tab') {
-      if (effortMenuEl?.matches(':popover-open')) effortMenuEl.hidePopover();
+    if (event.key === 'Tab' && !effortMenuEl?.open) {
+      closeEffortMenu(false);
       return;
     }
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
-      if (effortMenuEl?.matches(':popover-open')) effortMenuEl.hidePopover();
-      effortTriggerEl?.focus({ preventScroll: true });
+      closeEffortMenu(true);
       return;
     }
-    if (supportsNativeFocusgroup) return;
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
     const items = effortOptionButtons();
     if (items.length === 0) return;
@@ -262,7 +450,9 @@
         : event.key === 'End'
           ? items.length - 1
           : current < 0
-            ? 0
+            ? event.key === 'ArrowUp'
+              ? items.length - 1
+              : 0
             : (current + (event.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length;
     event.preventDefault();
     items[next].focus({ preventScroll: true });
@@ -275,9 +465,7 @@
       await onSetReasoningEffort(nextEffort);
     } finally {
       effortBusy = false;
-      if (effortMenuEl?.matches(':popover-open')) {
-        effortMenuEl.hidePopover();
-      }
+      closeEffortMenu(true);
     }
   }
 
@@ -286,23 +474,6 @@
     return Array.from(
       permGroupEl.querySelectorAll<HTMLButtonElement>('button[role="menuitemradio"]'),
     ).filter((btn) => !btn.disabled);
-  }
-
-  function positionPermFallback() {
-    if (!permTriggerEl || !permMenuEl) return;
-    if (typeof CSS !== 'undefined' && CSS.supports('position-area: block-start')) return;
-    const triggerRect = permTriggerEl.getBoundingClientRect();
-    const menuRect = permMenuEl.getBoundingClientRect();
-    const gap = 8;
-    const margin = 8;
-    let top = triggerRect.top - menuRect.height - gap;
-    if (top < margin) {
-      top = Math.min(window.innerHeight - menuRect.height - margin, triggerRect.bottom + gap);
-    }
-    const maxLeft = Math.max(margin, window.innerWidth - menuRect.width - margin);
-    const left = Math.min(maxLeft, Math.max(margin, triggerRect.left));
-    permMenuEl.style.top = `${Math.round(top)}px`;
-    permMenuEl.style.left = `${Math.round(left)}px`;
   }
 
   function focusPermItem(target: 'checked' | 'first' | 'last') {
@@ -322,11 +493,22 @@
     items[0].focus({ preventScroll: true });
   }
 
-  function handlePermToggle(event: ToggleEvent) {
-    const isNowOpen = event.newState === 'open';
-    permOpen = isNowOpen;
-    if (isNowOpen) {
-      positionPermFallback();
+  function togglePermMenu() {
+    if (!permMenuEl) return;
+    if (isMenuOpen(permMenuEl)) {
+      closePermMenu(false);
+      return;
+    }
+    if (isMenuOpen(effortMenuEl)) {
+      closeEffortMenu(false);
+    }
+    if (isNarrowViewport()) {
+      permMenuEl.style.top = '';
+      permMenuEl.style.left = '';
+      permMenuEl.style.removeProperty('--popover-max-h');
+      permMenuEl.removeAttribute('popover');
+      permMenuEl.showModal();
+      permOpen = true;
       if (openPermViaKeyboard) {
         openPermViaKeyboard = false;
         const target = permKeyboardTarget;
@@ -334,7 +516,39 @@
         queueMicrotask(() => focusPermItem(target));
       }
     } else {
+      permMenuEl.setAttribute('popover', 'auto');
+      positionAnchoredPopover(permTriggerEl, permMenuEl);
+      permMenuEl.showPopover();
+    }
+  }
+
+  function handlePermClose() {
+    if (permMenuEl) {
+      permMenuEl.returnValue = '';
+      permMenuEl.style.removeProperty('--popover-max-h');
+    }
+    permOpen = false;
+    openPermViaKeyboard = false;
+    queueMicrotask(() => restoreOpener(permTriggerEl ?? null, permMenuEl));
+  }
+
+  function handlePermToggle(event: ToggleEvent) {
+    const isNowOpen = event.newState === 'open';
+    permOpen = isNowOpen;
+    if (isNowOpen) {
+      positionAnchoredPopover(permTriggerEl, permMenuEl);
+      if (openPermViaKeyboard) {
+        openPermViaKeyboard = false;
+        const target = permKeyboardTarget;
+        permKeyboardTarget = 'checked';
+        queueMicrotask(() => focusPermItem(target));
+      } else {
+        queueMicrotask(() => permGroupEl?.focus({ preventScroll: true }));
+      }
+    } else {
+      permMenuEl?.style.removeProperty('--popover-max-h');
       openPermViaKeyboard = false;
+      queueMicrotask(() => restoreOpener(permTriggerEl ?? null, permMenuEl));
     }
   }
 
@@ -351,29 +565,27 @@
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
       const target = event.key === 'ArrowUp' ? 'last' : 'first';
-      if (permMenuEl?.matches(':popover-open')) {
+      if (isMenuOpen(permMenuEl)) {
         focusPermItem(target);
       } else {
         openPermViaKeyboard = true;
         permKeyboardTarget = target;
-        permTriggerEl?.click();
+        togglePermMenu();
       }
     }
   }
 
   function handlePermMenuKeydown(event: KeyboardEvent) {
-    if (event.key === 'Tab') {
-      if (permMenuEl?.matches(':popover-open')) permMenuEl.hidePopover();
+    if (event.key === 'Tab' && !permMenuEl?.open) {
+      closePermMenu(false);
       return;
     }
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
-      if (permMenuEl?.matches(':popover-open')) permMenuEl.hidePopover();
-      permTriggerEl?.focus({ preventScroll: true });
+      closePermMenu(true);
       return;
     }
-    if (supportsNativeFocusgroup) return;
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
     const items = permOptionButtons();
     if (items.length === 0) return;
@@ -384,7 +596,9 @@
         : event.key === 'End'
           ? items.length - 1
           : current < 0
-            ? 0
+            ? event.key === 'ArrowUp'
+              ? items.length - 1
+              : 0
             : (current + (event.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length;
     event.preventDefault();
     items[next].focus({ preventScroll: true });
@@ -397,9 +611,7 @@
       await onSetPermissionMode(nextMode);
     } finally {
       permBusy = false;
-      if (permMenuEl?.matches(':popover-open')) {
-        permMenuEl.hidePopover();
-      }
+      closePermMenu(true);
     }
   }
 
@@ -438,9 +650,74 @@
     }
   });
 
+  function keepCaretVisible(el: HTMLTextAreaElement) {
+    if (el.scrollHeight <= el.clientHeight + 1) return;
+    const pos = el.selectionEnd ?? el.value.length;
+    if (pos >= el.value.length) {
+      el.scrollTop = el.scrollHeight;
+      return;
+    }
+    // Measure exact wrapped caret vertical offset for mid-draft edits.
+    const cs = getComputedStyle(el);
+    const mirror = document.createElement('div');
+    mirror.style.position = 'fixed';
+    mirror.style.visibility = 'hidden';
+    mirror.style.pointerEvents = 'none';
+    mirror.style.top = '0';
+    mirror.style.left = '-9999px';
+    mirror.style.boxSizing = 'border-box';
+    mirror.style.width = `${el.clientWidth}px`;
+    mirror.style.font = cs.font;
+    mirror.style.letterSpacing = cs.letterSpacing;
+    mirror.style.lineHeight = cs.lineHeight;
+    mirror.style.padding = cs.padding;
+    mirror.style.whiteSpace = 'pre-wrap';
+    mirror.style.overflowWrap = 'break-word';
+    mirror.style.wordBreak = cs.wordBreak;
+    mirror.textContent = el.value.slice(0, pos);
+    const marker = document.createElement('span');
+    marker.textContent = '\u200b';
+    mirror.appendChild(marker);
+    document.body.appendChild(mirror);
+    const caretTop = marker.offsetTop;
+    const lineHeight = parseFloat(cs.lineHeight) || marker.offsetHeight || 20;
+    mirror.remove();
+
+    const paddingBottom = parseFloat(cs.paddingBottom) || 0;
+    if (caretTop < el.scrollTop) {
+      el.scrollTop = Math.max(0, caretTop);
+    } else if (caretTop + lineHeight + paddingBottom > el.scrollTop + el.clientHeight) {
+      el.scrollTop = Math.max(0, caretTop + lineHeight + paddingBottom - el.clientHeight);
+    }
+  }
+
+  function scheduleKeepCaretVisible() {
+    if (typeof requestAnimationFrame === 'undefined') return;
+    if (caretRaf !== null) cancelAnimationFrame(caretRaf);
+    if (caretRaf2 !== null) cancelAnimationFrame(caretRaf2);
+    // Run across two animation frames: iOS Safari with `field-sizing: content`
+    // can defer updating scrollHeight past the first frame after an input event.
+    caretRaf = requestAnimationFrame(() => {
+      caretRaf = null;
+      if (textareaEl) keepCaretVisible(textareaEl);
+      caretRaf2 = requestAnimationFrame(() => {
+        caretRaf2 = null;
+        if (textareaEl) keepCaretVisible(textareaEl);
+      });
+    });
+  }
+
+  $effect(() => {
+    void draft;
+    if (textareaEl) {
+      scheduleKeepCaretVisible();
+    }
+  });
+
   function syncCursor() {
     if (!textareaEl) return;
     cursorPos = textareaEl.selectionStart ?? draft.length;
+    scheduleKeepCaretVisible();
   }
 
   function applyFileMention(path: string) {
@@ -636,6 +913,10 @@
     // IME-safe check before acting on navigation or Enter.
     if (event.isComposing || event.keyCode === 229) return;
 
+    const softKbOpen =
+      typeof document !== 'undefined' && document.documentElement.dataset.keyboardOpen === 'true';
+    const effectiveTouchPrimary = touchKeyboardPrimary || (coarsePointer && softKbOpen);
+
     if (fileSuggestions.length > 0) {
       if (event.key === 'ArrowDown') {
         event.preventDefault();
@@ -647,7 +928,7 @@
         activeFileIdx = (activeFileIdx - 1 + fileSuggestions.length) % fileSuggestions.length;
         return;
       }
-      if (event.key === 'Tab' || (event.key === 'Enter' && !event.shiftKey)) {
+      if (event.key === 'Tab' || (event.key === 'Enter' && !event.shiftKey && !effectiveTouchPrimary)) {
         event.preventDefault();
         const picked = fileSuggestions[activeFileIdx];
         if (picked) applyFileMention(picked);
@@ -682,7 +963,7 @@
         slashDismissed = true;
         return;
       }
-      if (event.key === 'Enter' && !event.shiftKey) {
+      if (event.key === 'Enter' && !event.shiftKey && !effectiveTouchPrimary) {
         event.preventDefault();
         const picked = slashSuggestions[activeSlashIdx];
         if (picked) applySlash(picked, true);
@@ -702,10 +983,20 @@
       return;
     }
 
-    if (event.key === 'Enter' && !event.shiftKey) {
+    const enterAction = decideComposerEnterAction({
+      key: event.key,
+      shiftKey: event.shiftKey,
+      metaKey: event.metaKey,
+      ctrlKey: event.ctrlKey,
+      altKey: event.altKey,
+      isComposing: event.isComposing,
+      keyCode: event.keyCode,
+      touchKeyboardPrimary: effectiveTouchPrimary,
+    });
+    if (enterAction === 'submit-steer' || enterAction === 'submit-followup') {
       event.preventDefault();
       if (draft.trim() || attachedFiles.length > 0) {
-        submitComposer(event.altKey ? 'followUp' : 'steer');
+        submitComposer(enterAction === 'submit-followup' ? 'followUp' : 'steer');
       }
     }
   }
@@ -737,6 +1028,7 @@
     {interrupts}
     {askUser}
     {isRunning}
+    {composerFocused}
     {onInterruptDecision}
     {submittingRequestId}
     {onAskUserSubmit}
@@ -796,12 +1088,12 @@
           class="slash-row"
           data-active={idx === activeFileIdx}
           onmouseenter={() => {
-            activeFileIdx = idx;
+            if (!coarsePointer) activeFileIdx = idx;
           }}
           onclick={() => applyFileMention(relPath)}
         >
           <Icon name="file-text" size={13} />
-          <span class="slash-name">@{relPath}</span>
+          <span class="slash-name slash-file-name">@{relPath}</span>
         </button>
       {/each}
     </div>
@@ -815,11 +1107,11 @@
           class="slash-row"
           data-active={idx === activeSlashIdx}
           onmouseenter={() => {
-            activeSlashIdx = idx;
+            if (!coarsePointer) activeSlashIdx = idx;
           }}
           onclick={() => applySlash(cmd, true)}
         >
-          <span class="slash-name">{cmd.name}</span>
+          <span class="slash-name slash-cmd-name">{cmd.name}</span>
           {#if cmd.description}
             <span class="slash-desc">{cmd.description}</span>
           {/if}
@@ -887,9 +1179,9 @@
       bind:this={fileInputEl}
       type="file"
       multiple
-      class="visually-hidden"
+      hidden
       tabindex="-1"
-      aria-label="Attach images or files"
+      aria-hidden="true"
       onchange={handleFileInputChange}
     />
 
@@ -900,13 +1192,21 @@
       bind:this={textareaEl}
       id="ara-prompt-input"
       class="composer-textarea"
-      enterkeyhint="send"
+      enterkeyhint={touchKeyboardPrimary ? 'enter' : 'send'}
       value={draft}
+      onfocus={() => {
+        composerFocused = true;
+        scheduleKeepCaretVisible();
+      }}
+      onblur={() => {
+        composerFocused = false;
+      }}
       oninput={(e) => {
         const el = e.currentTarget as HTMLTextAreaElement;
         fileMentionDismissed = false;
         cursorPos = el.selectionStart ?? el.value.length;
         onDraftChange(el.value);
+        scheduleKeepCaretVisible();
       }}
       onpaste={handleTextareaPaste}
       onclick={syncCursor}
@@ -923,7 +1223,9 @@
           class="btn btn-ghost btn-sm model-pill"
           onclick={onOpenModelPicker}
           disabled={!connected || isRunning}
-          title="{prettyModel} ({modelLabel}) · Switch model (⌘⇧M)"
+          title={touchOnly
+            ? `${prettyModel} (${modelLabel}) · Switch model`
+            : `${prettyModel} (${modelLabel}) · Switch model (⌘⇧M)`}
         >
           <span class="model-pill-text model-pill-full">{prettyModel}</span>
           <span class="model-pill-text model-pill-short" aria-hidden="true">{compactModel}</span>
@@ -940,8 +1242,8 @@
           aria-expanded={effortOpen}
           aria-label="Reasoning effort: {effortLabel}"
           title="Reasoning effort: {effortLabel}"
-          popovertarget={effortMenuId}
           disabled={!connected || isRunning}
+          onclick={toggleEffortMenu}
           onpointerdown={handleEffortTriggerPointerDown}
           onkeydown={handleEffortTriggerKeydown}
         >
@@ -949,16 +1251,42 @@
           <span class="effort-pill-text">{effortLabel}</span>
           <span class="pill-chevron" aria-hidden="true"><Icon name="chevron-down" size={11} /></span>
         </button>
-        <div
+        <dialog
           id={effortMenuId}
           bind:this={effortMenuEl}
-          popover="auto"
-          class="effort-popover"
+          class="effort-popover mobile-sheet"
+          {...{ closedby: 'any' } as Record<string, string>}
+          aria-labelledby="effort-sheet-title"
           ontoggle={handleEffortToggle}
+          onclose={handleEffortClose}
         >
+          <!-- svelte-ignore a11y_autofocus -->
+          <header
+            class="sheet-menu-head"
+            tabindex="-1"
+            data-sheet-focus-root=""
+            autofocus={coarsePointer ? true : undefined}
+          >
+            <div class="sheet-menu-title-wrap">
+              <h2 id="effort-sheet-title">Reasoning effort</h2>
+              <span class="sheet-current-badge">{effortLabel}</span>
+            </div>
+            <button
+              type="button"
+              class="icon-btn"
+              onclick={() => closeEffortMenu(true)}
+              aria-label="Close reasoning effort menu"
+            >
+              <Icon name="x" size={16} />
+            </button>
+          </header>
+          <!-- svelte-ignore a11y_autofocus -->
           <div
             bind:this={effortGroupEl}
-            {...({ focusgroup: 'menu nomemory' } as Record<string, string>)}
+            role="menu"
+            tabindex="-1"
+            data-sheet-focus-root=""
+            autofocus={coarsePointer ? true : undefined}
             aria-labelledby={effortTriggerId}
             class="effort-menu"
             onkeydown={handleEffortMenuKeydown}
@@ -983,7 +1311,7 @@
               {/each}
             </div>
           </div>
-        </div>
+        </dialog>
 
         <button
           id={permTriggerId}
@@ -995,8 +1323,8 @@
           aria-expanded={permOpen}
           aria-label="Permission mode: {permLabel}"
           title="Permission mode: {permLabel}"
-          popovertarget={permMenuId}
           disabled={!connected || isRunning}
+          onclick={togglePermMenu}
           onpointerdown={handlePermTriggerPointerDown}
           onkeydown={handlePermTriggerKeydown}
         >
@@ -1004,16 +1332,42 @@
           <span class="perm-pill-text">{permLabel}</span>
           <span class="pill-chevron" aria-hidden="true"><Icon name="chevron-down" size={11} /></span>
         </button>
-        <div
+        <dialog
           id={permMenuId}
           bind:this={permMenuEl}
-          popover="auto"
-          class="effort-popover perm-popover"
+          class="effort-popover perm-popover mobile-sheet"
+          {...{ closedby: 'any' } as Record<string, string>}
+          aria-labelledby="perm-sheet-title"
           ontoggle={handlePermToggle}
+          onclose={handlePermClose}
         >
+          <!-- svelte-ignore a11y_autofocus -->
+          <header
+            class="sheet-menu-head"
+            tabindex="-1"
+            data-sheet-focus-root=""
+            autofocus={coarsePointer ? true : undefined}
+          >
+            <div class="sheet-menu-title-wrap">
+              <h2 id="perm-sheet-title">Permission mode</h2>
+              <span class="sheet-current-badge" data-mode={permissionMode}>{permLabel}</span>
+            </div>
+            <button
+              type="button"
+              class="icon-btn"
+              onclick={() => closePermMenu(true)}
+              aria-label="Close permission mode menu"
+            >
+              <Icon name="x" size={16} />
+            </button>
+          </header>
+          <!-- svelte-ignore a11y_autofocus -->
           <div
             bind:this={permGroupEl}
-            {...({ focusgroup: 'menu nomemory' } as Record<string, string>)}
+            role="menu"
+            tabindex="-1"
+            data-sheet-focus-root=""
+            autofocus={coarsePointer ? true : undefined}
             aria-labelledby={permTriggerId}
             class="effort-menu"
             onkeydown={handlePermMenuKeydown}
@@ -1035,7 +1389,7 @@
               {/each}
             </div>
           </div>
-        </div>
+        </dialog>
 
         {#if contextMetrics}
           <span
@@ -1077,13 +1431,15 @@
           onclick={() => fileInputEl?.click()}
           disabled={!connected}
           aria-label="Attach images or files"
-          title="Attach images or files (or paste from clipboard)"
+          title={touchOnly ? 'Attach images or files' : 'Attach images or files (or paste from clipboard)'}
         >
           <Icon name="paperclip" size={15} />
         </button>
-        <span class="enter-hint">
-          {isRunning ? 'Enter steers · ⌥Enter queues' : 'Enter to send · ⇧Tab effort'}
-        </span>
+        {#if !touchKeyboardPrimary}
+          <span class="enter-hint">
+            {isRunning ? 'Enter steers · ⌥Enter queues' : 'Enter to send · ⇧Tab effort'}
+          </span>
+        {/if}
         {#if isRunning && (draft.trim() || attachedFiles.length > 0)}
           <button
             type="button"
@@ -1091,7 +1447,7 @@
             data-mode="steer"
             onclick={() => submitComposer('steer')}
             aria-label="Steer running turn"
-            title="Steer mid-run (Enter)"
+            title={touchOnly ? 'Steer running turn' : 'Steer mid-run (Enter)'}
           >
             <Icon name="zap" size={14} />
           </button>
@@ -1103,7 +1459,7 @@
             data-mode="stop"
             onclick={onCancel}
             aria-label="Stop generation"
-            title="Stop (Esc)"
+            title={touchOnly ? 'Stop generation' : 'Stop (Esc)'}
           >
             <Icon name="square" size={11} />
           </button>
@@ -1113,7 +1469,7 @@
             class="send-btn"
             disabled={!connected || (!draft.trim() && attachedFiles.length === 0)}
             aria-label="Send message"
-            title="Send (Enter)"
+            title={touchOnly ? 'Send message' : 'Send (Enter)'}
           >
             <Icon name="arrow-up" size={16} />
           </button>
@@ -1125,8 +1481,9 @@
 
 <style>
   .slash-popover {
-    max-block-size: min(18rem, 27dvh, calc(var(--shell-height, 100dvh) * 0.27));
+    max-block-size: min(18rem, calc(var(--vv-height, 100dvh) - 11rem));
     overflow: auto;
+    overscroll-behavior-y: contain;
     border: 1px solid var(--border);
     border-radius: var(--r-lg);
     background: var(--surface-overlay);
@@ -1135,6 +1492,18 @@
     display: flex;
     flex-direction: column;
     gap: 1px;
+  }
+
+  /* When the virtual keyboard is open, use all available visible space above the
+   * compact composer (several rows) without pushing the topbar under Safari chrome. */
+  :global(:root[data-keyboard-open='true']) .slash-popover,
+  :global(:root[data-vv-pinned='true']) .slash-popover,
+  :global(.app-shell[data-keyboard-open='true']) .slash-popover {
+    max-block-size: clamp(
+      3rem,
+      calc(var(--vv-height, 100dvh) - 8.5rem - env(safe-area-inset-top, 0px)),
+      18rem
+    );
   }
 
   .slash-row {
@@ -1152,9 +1521,18 @@
     cursor: pointer;
   }
 
-  .slash-row[data-active='true'],
-  .slash-row:hover {
+  .slash-row[data-active='true'] {
     background: var(--wash-hover);
+  }
+
+  @media (hover: hover) {
+    .slash-row:hover {
+      background: var(--wash-hover);
+    }
+  }
+
+  .slash-row:active {
+    background: var(--wash-press);
   }
 
   .slash-name {
@@ -1162,18 +1540,33 @@
     font-size: var(--text-xs);
     font-weight: 500;
     color: var(--accent-text);
+    white-space: nowrap;
+  }
+
+  .slash-cmd-name {
+    flex-shrink: 0;
+  }
+
+  .slash-file-name {
+    flex: 1;
     min-inline-size: 0;
     overflow: hidden;
-    white-space: nowrap;
     text-overflow: ellipsis;
   }
 
   .slash-desc {
+    flex: 1;
+    min-inline-size: 0;
     font-size: var(--text-xs);
     color: var(--text-muted);
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
+  }
+
+  .composer-box :global(.composer-textarea) {
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
   }
 
   .composer-box {
@@ -1263,7 +1656,14 @@
     cursor: pointer;
   }
 
-  .attachment-remove:hover {
+  @media (hover: hover) {
+    .attachment-remove:hover {
+      background: var(--wash-press);
+      color: var(--text);
+    }
+  }
+
+  .attachment-remove:active {
     background: var(--wash-press);
     color: var(--text);
   }
@@ -1293,7 +1693,16 @@
     margin-inline-start: calc(-1 * var(--sp-2));
   }
 
-  .model-pill:hover:not(:disabled) {
+  @media (hover: hover) {
+    .model-pill:hover:not(:disabled) {
+      color: var(--text);
+    }
+  }
+
+  .model-pill:active:not(:disabled),
+  .effort-pill:active:not(:disabled),
+  .perm-pill-btn:active:not(:disabled) {
+    background: var(--wash-press);
     color: var(--text);
   }
 
@@ -1328,6 +1737,13 @@
     background: var(--accent-surface);
   }
 
+  @media (hover: hover) {
+    .effort-pill[data-custom='true']:hover:not(:disabled) {
+      color: var(--accent-text);
+      background: color-mix(in oklab, var(--accent) 20%, transparent);
+    }
+  }
+
   .effort-pill[aria-expanded='true'] {
     background: var(--wash-hover);
     color: var(--text);
@@ -1335,10 +1751,10 @@
 
   .effort-pill[data-custom='true'][aria-expanded='true'] {
     color: var(--accent-text);
-    background: var(--accent-surface);
+    background: color-mix(in oklab, var(--accent) 20%, transparent);
   }
 
-  .effort-popover {
+  .effort-popover:not(:modal) {
     border: 1px solid var(--border);
     border-radius: var(--r-lg);
     background: var(--surface-overlay);
@@ -1347,10 +1763,13 @@
     padding: var(--sp-1);
     min-inline-size: 13.75rem;
     max-inline-size: min(17rem, calc(100vw - 1rem));
+    max-block-size: min(var(--popover-max-h, 28rem), calc(var(--vv-height, 100dvh) - 1.5rem));
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
   }
 
   @supports (position-area: block-start) {
-    .effort-popover {
+    .effort-popover:not(:modal) {
       position-anchor: --ara-effort-trigger;
       position-area: block-start span-inline-end;
       position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
@@ -1360,17 +1779,94 @@
   }
 
   @supports not (position-area: block-start) {
-    .effort-popover {
+    .effort-popover:not(:modal) {
       position: fixed;
       inset: auto;
       margin: 0;
     }
   }
 
+  .sheet-menu-head {
+    display: none;
+  }
+
+  .effort-popover:modal .sheet-menu-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-2);
+    min-block-size: 2.75rem;
+    padding: var(--sp-1) var(--sp-3) var(--sp-2) var(--sp-4);
+    border-block-end: 1px solid var(--border-faint);
+    flex-shrink: 0;
+  }
+
+  .sheet-menu-title-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-2);
+    min-inline-size: 0;
+  }
+
+  .sheet-menu-title-wrap h2 {
+    margin: 0;
+    font-size: var(--text-base);
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .sheet-current-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.125rem 0.5rem;
+    border-radius: var(--r-full);
+    background: var(--accent-surface);
+    color: var(--accent-text);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    white-space: nowrap;
+  }
+
+  .sheet-current-badge[data-mode='read-only'] {
+    background: var(--warning-surface);
+    color: var(--warn-text);
+  }
+
+  .sheet-current-badge[data-mode='auto'] {
+    background: var(--wash-hover);
+    color: var(--text-muted);
+  }
+
+  .effort-popover:modal .effort-menu-heading {
+    display: none;
+  }
+
+  .effort-popover:modal .effort-menu {
+    flex: 1;
+    min-block-size: 0;
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+    padding: var(--sp-2) var(--sp-3) var(--sp-3);
+  }
+
+  .effort-popover:modal .effort-option {
+    min-block-size: max(2.75rem, var(--target-size));
+    padding: var(--sp-2) var(--sp-3);
+    font-size: var(--text-sm);
+  }
+
+  .effort-popover:modal .effort-option-desc {
+    font-size: var(--text-xs);
+  }
+
   .effort-menu {
     display: flex;
     flex-direction: column;
     --menu-check-size: 1rem;
+  }
+
+  .effort-menu:focus {
+    outline: none;
   }
 
   .effort-menu-heading {
@@ -1426,12 +1922,18 @@
     background: var(--accent-surface);
   }
 
-  .effort-option:hover:not(:disabled) {
-    background: var(--wash-hover);
+  @media (hover: hover) {
+    .effort-option:hover:not(:disabled) {
+      background: var(--wash-hover);
+    }
+
+    .effort-option[aria-checked='true']:hover:not(:disabled) {
+      background: var(--accent-surface);
+    }
   }
 
-  .effort-option[aria-checked='true']:hover:not(:disabled) {
-    background: var(--accent-surface);
+  .effort-option:active:not(:disabled) {
+    background: var(--wash-press);
   }
 
   .effort-option:focus-visible {
@@ -1475,13 +1977,25 @@
     background: var(--accent-surface);
   }
 
+  @media (hover: hover) {
+    .perm-pill-btn[data-mode='read-only']:hover:not(:disabled) {
+      color: var(--warn-text);
+      background: color-mix(in oklab, var(--warn) 20%, transparent);
+    }
+
+    .perm-pill-btn[data-mode='full']:hover:not(:disabled) {
+      color: var(--accent-text);
+      background: color-mix(in oklab, var(--accent) 20%, transparent);
+    }
+  }
+
   .perm-pill-btn[aria-expanded='true'] {
     background: var(--wash-hover);
     color: var(--text);
   }
 
   @supports (position-area: block-start) {
-    .perm-popover {
+    .perm-popover:not(:modal) {
       position-anchor: --ara-perm-trigger;
     }
   }
@@ -1528,9 +2042,16 @@
     color: var(--text-faint);
   }
 
-  @container workspace (inline-size < 30rem) {
+  @container workspace (inline-size < 36rem) {
     .enter-hint,
     .ctx-tok-extra {
+      display: none;
+    }
+  }
+
+  @media (hover: none) and (pointer: coarse) {
+    .enter-hint,
+    .queue-tray-hint {
       display: none;
     }
   }
@@ -1550,8 +2071,10 @@
       scale var(--dur-1) var(--ease-out);
   }
 
-  .send-btn:hover:not(:disabled) {
-    background: color-mix(in oklab, var(--accent) 88%, var(--ink));
+  @media (hover: hover) {
+    .send-btn:hover:not(:disabled) {
+      background: color-mix(in oklab, var(--accent) 88%, var(--ink));
+    }
   }
 
   .send-btn:active:not(:disabled) {
@@ -1634,6 +2157,10 @@
     flex-shrink: 0;
   }
 
+  .queue-kind-pill:active {
+    background: var(--wash-press);
+  }
+
   .queue-kind-pill[data-kind='steer'] {
     background: var(--warning-surface);
     border-color: color-mix(in oklab, var(--warn) 35%, transparent);
@@ -1675,7 +2202,7 @@
     .composer-controls-left {
       flex-wrap: nowrap;
       gap: 2px;
-      overflow: hidden;
+      overflow: visible;
     }
 
     .model-pill {
@@ -1704,8 +2231,6 @@
       gap: 3px;
     }
 
-    .effort-pill:not([data-custom='true']) .effort-pill-text,
-    .perm-pill-btn[data-mode='auto'] .perm-pill-text,
     .effort-pill .pill-chevron,
     .perm-pill-btn .pill-chevron {
       display: none;
@@ -1722,33 +2247,103 @@
       inline-size: 2rem;
       block-size: 2rem;
     }
+  }
 
-    /* Collapse into a sleek single-row T3-style pill while the mobile virtual keyboard is open */
-    :global(.app-shell[data-keyboard-open='true']) .composer-box:not(:has(.attachment-strip)),
-    :global(.app-shell[data-vv-pinned='true']) .composer-box:not(:has(.attachment-strip)) {
-      flex-direction: row;
-      align-items: flex-end;
-      padding: 0.3rem 0.35rem 0.3rem 0.75rem;
-      gap: 0.35rem;
-    }
-
-    :global(.app-shell[data-keyboard-open='true']) .composer-box:not(:has(.attachment-strip)) :global(.composer-textarea),
-    :global(.app-shell[data-vv-pinned='true']) .composer-box:not(:has(.attachment-strip)) :global(.composer-textarea) {
-      flex: 1;
-      min-inline-size: 0;
-      max-block-size: 4lh;
-      align-self: center;
-      padding-block: 0.15rem;
-    }
-
-    :global(.app-shell[data-keyboard-open='true']) .composer-controls-left,
-    :global(.app-shell[data-vv-pinned='true']) .composer-controls-left {
+  /* Only drop default effort/permission text labels on phone-narrow panes, keeping
+   * labels readable on desktop split-view panes (~510px / 31.875rem). */
+  @container workspace (inline-size < 28rem) {
+    .effort-pill:not([data-custom='true']) .effort-pill-text,
+    .perm-pill-btn[data-mode='auto'] .perm-pill-text {
       display: none;
     }
+  }
 
-    :global(.app-shell[data-keyboard-open='true']) .composer-footer,
-    :global(.app-shell[data-vv-pinned='true']) .composer-footer {
-      flex-shrink: 0;
+  /* Expand hit area to 44pt on coarse pointers while keeping compact visual pills. */
+  @media (pointer: coarse) {
+    .model-pill,
+    .effort-pill,
+    .perm-pill-btn,
+    .attach-btn,
+    .send-btn,
+    .attachment-remove,
+    .queue-rm {
+      position: relative;
+    }
+
+    .model-pill::after,
+    .effort-pill::after,
+    .perm-pill-btn::after,
+    .attach-btn::after,
+    .send-btn::after {
+      content: '';
+      position: absolute;
+      inset-block: -6px;
+      inset-inline: -3px;
+    }
+
+    .attachment-remove::after,
+    .queue-rm::after {
+      content: '';
+      position: absolute;
+      inset: -12px;
+    }
+  }
+
+  /* Collapse into a compact single-row pill whenever the on-screen keyboard is open
+   * (portrait phones, landscape phones, and unfolded Duo 951x669 alike), preserving
+   * several lines of transcript above the composer. */
+  :global(:root[data-keyboard-open='true']) .composer-box:not(:has(.attachment-strip)),
+  :global(.app-shell[data-keyboard-open='true']) .composer-box:not(:has(.attachment-strip)) {
+    flex-direction: row;
+    align-items: flex-end;
+    border-radius: 1.25rem;
+    padding: 0.25rem 0.35rem 0.25rem 0.75rem;
+    gap: 0.35rem;
+  }
+
+  :global(:root[data-keyboard-open='true']) .composer-box:not(:has(.attachment-strip)) :global(.composer-textarea),
+  :global(.app-shell[data-keyboard-open='true']) .composer-box:not(:has(.attachment-strip)) :global(.composer-textarea) {
+    flex: 1;
+    min-inline-size: 0;
+    min-block-size: 1lh;
+    max-block-size: clamp(1.5lh, calc((var(--vv-height, 100dvh) - 9rem) * 0.28), 4lh);
+    line-height: 1.4;
+    align-self: center;
+    padding-block: 0.15rem;
+  }
+
+  :global(:root[data-keyboard-open='true']) .composer-controls-left,
+  :global(.app-shell[data-keyboard-open='true']) .composer-controls-left,
+  :global(:root[data-keyboard-open='true']) .enter-hint,
+  :global(.app-shell[data-keyboard-open='true']) .enter-hint {
+    display: none;
+  }
+
+  :global(:root[data-keyboard-open='true']) .composer-footer,
+  :global(.app-shell[data-keyboard-open='true']) .composer-footer {
+    flex-shrink: 0;
+    gap: 4px;
+  }
+
+  :global(:root[data-keyboard-open='true']) .composer-controls-right,
+  :global(.app-shell[data-keyboard-open='true']) .composer-controls-right {
+    gap: 4px;
+  }
+
+  :global(:root[data-keyboard-open='true']) .attach-btn,
+  :global(.app-shell[data-keyboard-open='true']) .attach-btn,
+  :global(:root[data-keyboard-open='true']) .send-btn,
+  :global(.app-shell[data-keyboard-open='true']) .send-btn {
+    min-inline-size: 2rem;
+    min-block-size: 2rem;
+    inline-size: 2rem;
+    block-size: 2rem;
+  }
+
+  @media (max-height: 30rem) {
+    :global(:root[data-keyboard-open='true']) .composer-box:not(:has(.attachment-strip)) :global(.composer-textarea),
+    :global(.app-shell[data-keyboard-open='true']) .composer-box:not(:has(.attachment-strip)) :global(.composer-textarea) {
+      max-block-size: 2lh;
     }
   }
 </style>

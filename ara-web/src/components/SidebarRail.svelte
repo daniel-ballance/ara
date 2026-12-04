@@ -1,4 +1,20 @@
+<script module lang="ts">
+  // Shared across desktop and mobile SidebarRail instances so rotating across
+  // the 60rem breakpoint never leaves one instance with an empty search box over
+  // a server-filtered list (ipads F-3).
+  let sharedSearchQuery = $state('');
+
+  export function resetSidebarSearchQuery() {
+    sharedSearchQuery = '';
+  }
+
+  export function getSidebarSearchQuery(): string {
+    return sharedSearchQuery;
+  }
+</script>
+
 <script lang="ts">
+  import { TOUCH_ONLY_MEDIA_QUERY, isTouchOnly, watchMedia } from '../lib/sheet';
   import { formatRelativeTime, makeMonogram } from '../lib/timeline';
   import type { ProjectInfo, SessionSummary, ThreadStatus } from '../lib/types';
   import { SCRATCH_PROJECT_ID } from '../lib/state.svelte';
@@ -66,18 +82,25 @@
     onClose,
   }: Props = $props();
 
-  let searchQuery = $state('');
+  let searchInputEl: HTMLInputElement | undefined = $state();
+  let touchOnly = $state(isTouchOnly());
   let actionMenuKey = $state<string | null>(null);
   let confirmingDeleteKey = $state<string | null>(null);
   let editingKey = $state<string | null>(null);
   let editingDraft = $state('');
+
+  $effect(() => {
+    return watchMedia(TOUCH_ONLY_MEDIA_QUERY, (matches) => {
+      touchOnly = matches;
+    });
+  });
 
   const scratchProject = $derived(projects.find((p) => p.is_scratch || p.id === SCRATCH_PROJECT_ID) ?? null);
   const workspaceProjects = $derived(projects.filter((p) => !p.is_scratch && p.id !== SCRATCH_PROJECT_ID));
 
   function filteredSessions(projectId: string): SessionSummary[] {
     const raw = projectSessions[projectId] ?? [];
-    const q = searchQuery.trim().toLowerCase();
+    const q = sharedSearchQuery.trim().toLowerCase();
     const visible = raw.filter((s) => {
       if (!showArchived && s.archived) return false;
       if (q) {
@@ -105,13 +128,27 @@
     return { attention, running };
   }
 
+  function clearSearch() {
+    sharedSearchQuery = '';
+    onSearch('');
+    searchInputEl?.focus();
+  }
+
   function startRename(projectId: string, s: SessionSummary) {
     editingKey = `${projectId}:${s.session_id}`;
     editingDraft = s.title || '';
+    actionMenuKey = null;
     confirmingDeleteKey = null;
   }
 
+  function cancelRename() {
+    editingKey = null;
+    editingDraft = '';
+  }
+
   function commitRename(projectId: string, sessionId: string) {
+    const expectedKey = `${projectId}:${sessionId}`;
+    if (editingKey !== expectedKey) return;
     const cleaned = editingDraft.trim();
     editingKey = null;
     if (cleaned) onRenameSession(projectId, sessionId, cleaned);
@@ -121,14 +158,24 @@
     const key = `${projectId}:${sessionId}`;
     if (confirmingDeleteKey === key) {
       confirmingDeleteKey = null;
+      actionMenuKey = null;
       onDeleteSession(projectId, sessionId);
     } else {
       confirmingDeleteKey = key;
+      actionMenuKey = null;
     }
   }
 </script>
 
-<div class="sidebar-panel" data-slot="sidebar-inner">
+<!-- svelte-ignore a11y_autofocus, a11y_no_noninteractive_tabindex -->
+<div
+  class="sidebar-panel"
+  data-slot="sidebar-inner"
+  data-drawer-mode={idPrefix}
+  tabindex={idPrefix === 'mobile' ? -1 : undefined}
+  data-sheet-focus-root={idPrefix === 'mobile' ? '' : undefined}
+  autofocus={idPrefix === 'mobile' ? true : undefined}
+>
   <div class="sidebar-header">
     <div class="brand-cluster">
       <span class="brand-mark" aria-hidden="true">A</span>
@@ -142,7 +189,7 @@
         class="icon-btn"
         onclick={() => onNewThreadInProject(activeProjectId)}
         aria-label="New thread in active project"
-        title="New thread (⌘⇧O)"
+        title={touchOnly ? 'New thread' : 'New thread (⌘⇧O)'}
       >
         <Icon name="square-pen" size={15} />
       </button>
@@ -152,7 +199,7 @@
           class="icon-btn"
           onclick={onCollapse}
           aria-label="Collapse sidebar"
-          title="Collapse sidebar (⌘B)"
+          title={touchOnly ? 'Collapse sidebar' : 'Collapse sidebar (⌘B)'}
         >
           <Icon name="panel-left" size={15} />
         </button>
@@ -171,297 +218,338 @@
     </div>
   </div>
 
-  {#if hubEnabled}
-    <div class="quick-work-bar">
-      <button
-        type="button"
-        class="quick-work-btn"
-        onclick={onQuickWork}
-        title="Start a quick one-off thread in Scratch (not tied to a repo)"
+  <div class="sidebar-body">
+    {#if hubEnabled}
+      <div class="quick-work-bar">
+        <button
+          type="button"
+          class="quick-work-btn"
+          onclick={onQuickWork}
+          title="Start a quick one-off thread in Scratch (not tied to a repo)"
+        >
+          <Icon name="sparkles" size={14} />
+          <span>Quick work</span>
+          <span class="quick-work-sub">Scratch</span>
+        </button>
+      </div>
+    {/if}
+
+    <search class="sidebar-search">
+      <form
+        class="search-wrap"
+        onsubmit={(e) => {
+          e.preventDefault();
+          onSearch(sharedSearchQuery);
+        }}
       >
-        <Icon name="sparkles" size={14} />
-        <span>Quick work</span>
-        <span class="quick-work-sub">Scratch</span>
-      </button>
-    </div>
-  {/if}
-
-  <search class="sidebar-search">
-    <form
-      class="search-wrap"
-      onsubmit={(e) => {
-        e.preventDefault();
-        onSearch(searchQuery);
-      }}
-    >
-      <label for="{idPrefix}-session-search" class="visually-hidden">Filter threads</label>
-      <span class="search-icon" aria-hidden="true">
-        <Icon name="search" size={13} />
-      </span>
-      <input
-        id="{idPrefix}-session-search"
-        type="search"
-        class="search-input"
-        bind:value={searchQuery}
-        oninput={() => onSearch(searchQuery)}
-        placeholder="Filter threads…"
-      />
-      <button
-        type="button"
-        class="archive-filter-btn"
-        data-active={showArchived}
-        onclick={onToggleShowArchived}
-        title={showArchived ? 'Hide archived threads' : 'Show archived threads'}
-        aria-label={showArchived ? 'Hide archived threads' : 'Show archived threads'}
-        aria-pressed={showArchived}
-      >
-        <Icon name="archive" size={12} />
-      </button>
-    </form>
-  </search>
-
-  <nav class="session-list" aria-label="Projects and threads">
-    {#snippet projectSection(proj: ProjectInfo, isScratch: boolean)}
-      {@const collapsed = Boolean(collapsedProjects[proj.id])}
-      {@const threads = filteredSessions(proj.id)}
-      {@const badge = projectActivityBadge(proj.id)}
-      {@const isActiveProject = proj.id === activeProjectId}
-      <section class="project-section" data-scratch={isScratch} data-active-project={isActiveProject}>
-        <div class="project-row">
-          <button
-            type="button"
-            class="project-toggle"
-            aria-expanded={!collapsed}
-            onclick={() => onToggleProject(proj.id)}
-          >
-            <Icon name={collapsed ? 'chevron-right' : 'chevron-down'} size={12} />
-            <span class="project-monogram" data-color={proj.color} aria-hidden="true">
-              {isScratch ? '✦' : makeMonogram(proj.name)}
-            </span>
-            <span class="project-title">{proj.name}</span>
-            {#if !isScratch && proj.git_branch}
-              <span class="project-branch" title={proj.git_branch}>{proj.git_branch}</span>
-            {/if}
-            {#if badge.attention > 0}
-              <span class="proj-badge attention" title="{badge.attention} needing attention">
-                {badge.attention}
-              </span>
-            {:else if badge.running > 0}
-              <span class="proj-badge running" title="{badge.running} running">
-                {badge.running}
-              </span>
-            {/if}
-          </button>
-
-          <div class="project-actions">
+        <div class="search-field">
+          <label for="{idPrefix}-session-search" class="visually-hidden">Filter threads</label>
+          <span class="search-icon" aria-hidden="true">
+            <Icon name="search" size={13} />
+          </span>
+          <input
+            bind:this={searchInputEl}
+            id="{idPrefix}-session-search"
+            type="text"
+            role="searchbox"
+            inputmode="search"
+            enterkeyhint="search"
+            autocomplete="off"
+            spellcheck={false}
+            class="search-input"
+            bind:value={sharedSearchQuery}
+            oninput={() => onSearch(sharedSearchQuery)}
+            placeholder="Filter threads…"
+          />
+          {#if sharedSearchQuery.length > 0}
             <button
               type="button"
-              class="icon-btn xs"
-              onclick={() => onNewThreadInProject(proj.id)}
-              aria-label="New thread in {proj.name}"
-              title="New thread in {proj.name}"
+              class="icon-btn search-clear-btn"
+              onclick={clearSearch}
+              aria-label="Clear filter"
+              title="Clear filter"
             >
-              <Icon name="plus" size={13} />
+              <Icon name="circle-x" size={13} />
             </button>
-            {#if hubEnabled && !isScratch && !proj.is_primary}
+          {/if}
+        </div>
+        <button
+          type="button"
+          class="archive-filter-btn"
+          data-active={showArchived}
+          onclick={onToggleShowArchived}
+          title={showArchived ? 'Hide archived threads' : 'Show archived threads'}
+          aria-label={showArchived ? 'Hide archived threads' : 'Show archived threads'}
+          aria-pressed={showArchived}
+        >
+          <Icon name="archive" size={12} />
+        </button>
+      </form>
+    </search>
+
+    <nav class="session-list" aria-label="Projects and threads">
+      {#snippet projectSection(proj: ProjectInfo, isScratch: boolean)}
+        {@const collapsed = Boolean(collapsedProjects[proj.id])}
+        {@const threads = filteredSessions(proj.id)}
+        {@const badge = projectActivityBadge(proj.id)}
+        {@const isActiveProject = proj.id === activeProjectId}
+        <section class="project-section" data-scratch={isScratch} data-active-project={isActiveProject}>
+          <div class="project-row">
+            <button
+              type="button"
+              class="project-toggle"
+              aria-expanded={!collapsed}
+              onclick={() => onToggleProject(proj.id)}
+            >
+              <Icon name={collapsed ? 'chevron-right' : 'chevron-down'} size={12} />
+              <span class="project-monogram" data-color={proj.color} aria-hidden="true">
+                {isScratch ? '✦' : makeMonogram(proj.name)}
+              </span>
+              <span class="project-title">{proj.name}</span>
+              {#if !isScratch && proj.git_branch}
+                <span class="project-branch" title={proj.git_branch}>{proj.git_branch}</span>
+              {/if}
+              {#if badge.attention > 0}
+                <span class="proj-badge attention" title="{badge.attention} needing attention">
+                  {badge.attention}
+                </span>
+              {:else if badge.running > 0}
+                <span class="proj-badge running" title="{badge.running} running">
+                  {badge.running}
+                </span>
+              {/if}
+            </button>
+
+            <div class="project-actions">
               <button
                 type="button"
-                class="icon-btn xs proj-remove"
-                onclick={() => onRemoveProject(proj.id)}
-                aria-label="Remove {proj.name} from sidebar"
-                title="Remove from sidebar"
+                class="icon-btn xs"
+                onclick={() => onNewThreadInProject(proj.id)}
+                aria-label="New thread in {proj.name}"
+                title="New thread in {proj.name}"
               >
-                <Icon name="x" size={12} />
+                <Icon name="plus" size={13} />
               </button>
-            {/if}
-          </div>
-        </div>
-
-        {#if !collapsed}
-          {#if threads.length === 0}
-            <p class="empty-note">
-              {loading && isActiveProject
-                ? 'Loading…'
-                : searchQuery.trim()
-                  ? 'No matches.'
-                  : isScratch
-                    ? 'No scratch threads yet.'
-                    : 'No saved threads yet.'}
-            </p>
-          {:else}
-            <ul class="thread-ul">
-              {#each threads as s (s.session_id)}
-                {@const rowKey = `${proj.id}:${s.session_id}`}
-                {@const active = proj.id === activeProjectId && s.session_id === activeThreadId}
-                {@const confirming = confirmingDeleteKey === rowKey}
-                {@const editing = editingKey === rowKey}
-                {@const st = getThreadStatus(proj.id, s.session_id)}
-                {@const unread = !active && isThreadUnread(proj.id, s.session_id)}
-                <li
-                  class="session-row"
-                  data-thread-item=""
-                  data-active={active}
-                  data-archived={Boolean(s.archived)}
-                  data-confirming={confirming}
+              {#if hubEnabled && !isScratch && !proj.is_primary}
+                <button
+                  type="button"
+                  class="icon-btn xs proj-remove"
+                  onclick={() => onRemoveProject(proj.id)}
+                  aria-label="Remove {proj.name} from sidebar"
+                  title="Remove from sidebar"
                 >
-                  {#if editing}
-                    <form
-                      class="rename-form"
-                      onsubmit={(e) => {
-                        e.preventDefault();
-                        commitRename(proj.id, s.session_id);
-                      }}
-                    >
-                      <!-- svelte-ignore a11y_autofocus -->
-                      <input
-                        type="text"
-                        class="rename-input"
-                        bind:value={editingDraft}
-                        onkeydown={(e) => {
-                          if (e.key === 'Escape') editingKey = null;
-                        }}
-                        onblur={() => commitRename(proj.id, s.session_id)}
-                        autofocus
-                      />
-                    </form>
-                  {:else}
-                    <button
-                      type="button"
-                      class="session-btn"
-                      aria-current={active ? 'page' : undefined}
-                      onclick={() => {
-                        confirmingDeleteKey = null;
-                        actionMenuKey = null;
-                        onSelectThread(proj.id, s.session_id);
-                      }}
-                      ondblclick={() => startRename(proj.id, s)}
-                    >
-                      {#if st === 'running'}
-                        <span class="glyph running" title="Running" aria-label="Running">
-                          <Icon name="loader-circle" size={12} />
-                        </span>
-                      {:else if st === 'needs_approval'}
-                        <span class="glyph approval" title="Needs approval" aria-label="Needs approval">
-                          <Icon name="shield-alert" size={12} />
-                        </span>
-                      {:else if st === 'needs_answer'}
-                        <span class="glyph answer" title="Waiting for answer" aria-label="Waiting for answer">
-                          <Icon name="message-circle-question" size={12} />
-                        </span>
-                      {:else if unread}
-                        <span class="unread-dot" title="Unread update" aria-label="Unread"></span>
-                      {:else if s.pinned}
-                        <span class="glyph pinned" title="Pinned" aria-hidden="true">
-                          <Icon name="pin" size={11} />
-                        </span>
-                      {/if}
-                      <span class="session-title">{s.title || 'New thread'}</span>
-                    </button>
+                  <Icon name="x" size={12} />
+                </button>
+              {/if}
+            </div>
+          </div>
 
-                    {#if confirming}
-                      <div class="confirm-actions">
-                        <button
-                          type="button"
-                          class="confirm-del"
-                          onclick={() => requestDelete(proj.id, s.session_id)}
-                        >
-                          Delete
-                        </button>
-                        <button
-                          type="button"
-                          class="icon-btn xs"
-                          onclick={() => {
-                            confirmingDeleteKey = null;
+          {#if !collapsed}
+            {#if threads.length === 0}
+              <p class="empty-note">
+                {loading && isActiveProject
+                  ? 'Loading…'
+                  : sharedSearchQuery.trim()
+                    ? 'No matches.'
+                    : isScratch
+                      ? 'No scratch threads yet.'
+                      : 'No saved threads yet.'}
+              </p>
+            {:else}
+              <ul class="thread-ul">
+                {#each threads as s (s.session_id)}
+                  {@const rowKey = `${proj.id}:${s.session_id}`}
+                  {@const active = proj.id === activeProjectId && s.session_id === activeThreadId}
+                  {@const confirming = confirmingDeleteKey === rowKey}
+                  {@const editing = editingKey === rowKey}
+                  {@const st = getThreadStatus(proj.id, s.session_id)}
+                  {@const unread = !active && isThreadUnread(proj.id, s.session_id)}
+                  <li
+                    class="session-row"
+                    data-thread-item=""
+                    data-active={active}
+                    data-archived={Boolean(s.archived)}
+                    data-confirming={confirming}
+                  >
+                    {#if editing}
+                      <form
+                        class="rename-form"
+                        onsubmit={(e) => {
+                          e.preventDefault();
+                          commitRename(proj.id, s.session_id);
+                        }}
+                      >
+                        <!-- svelte-ignore a11y_autofocus -->
+                        <input
+                          type="text"
+                          class="rename-input"
+                          aria-label="Rename thread"
+                          enterkeyhint="done"
+                          bind:value={editingDraft}
+                          onkeydown={(e) => {
+                            if (e.isComposing || e.keyCode === 229) return;
+                            if (e.key === 'Escape') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              cancelRename();
+                            }
                           }}
-                          aria-label="Cancel delete"
-                        >
-                          <Icon name="x" size={12} />
-                        </button>
-                      </div>
+                          onblur={() => commitRename(proj.id, s.session_id)}
+                          autofocus
+                        />
+                      </form>
                     {:else}
-                      <span class="session-time">{formatRelativeTime(s.updated_at)}</span>
                       <button
                         type="button"
-                        class="icon-btn thread-actions-toggle"
-                        aria-label="Thread actions for {s.title || 'New thread'}"
-                        aria-expanded={actionMenuKey === rowKey}
-                        onclick={() => actionMenuKey = actionMenuKey === rowKey ? null : rowKey}
-                      >···</button>
-                      {#if actionMenuKey === rowKey}
-                        <div class="row-actions" role="group" aria-label="Thread actions">
+                        class="session-btn"
+                        aria-current={active ? 'page' : undefined}
+                        onclick={() => {
+                          confirmingDeleteKey = null;
+                          actionMenuKey = null;
+                          onSelectThread(proj.id, s.session_id);
+                        }}
+                        ondblclick={() => startRename(proj.id, s)}
+                      >
+                        {#if st === 'running'}
+                          <span class="glyph running" title="Running" aria-label="Running">
+                            <Icon name="loader-circle" size={12} />
+                          </span>
+                        {:else if st === 'needs_approval'}
+                          <span class="glyph approval" title="Needs approval" aria-label="Needs approval">
+                            <Icon name="shield-alert" size={12} />
+                          </span>
+                        {:else if st === 'needs_answer'}
+                          <span class="glyph answer" title="Waiting for answer" aria-label="Waiting for answer">
+                            <Icon name="message-circle-question" size={12} />
+                          </span>
+                        {:else if unread}
+                          <span class="unread-dot" title="Unread update" aria-label="Unread"></span>
+                        {:else if s.pinned}
+                          <span class="glyph pinned" title="Pinned" aria-hidden="true">
+                            <Icon name="pin" size={11} />
+                          </span>
+                        {/if}
+                        <span class="session-title">{s.title || 'New thread'}</span>
+                      </button>
+
+                      {#if confirming}
+                        <div class="confirm-actions">
                           <button
                             type="button"
-                            class="icon-btn xs"
-                            title="Rename"
-                            aria-label="Rename thread"
-                            onclick={() => startRename(proj.id, s)}
-                          >
-                            <Icon name="pencil" size={12} />
-                          </button>
-                          <button
-                            type="button"
-                            class="icon-btn xs"
-                            title={s.pinned ? 'Unpin' : 'Pin'}
-                            aria-label={s.pinned ? 'Unpin thread' : 'Pin thread'}
-                            onclick={() => onTogglePin(proj.id, s.session_id)}
-                          >
-                            <Icon name="pin" size={12} />
-                          </button>
-                          <button
-                            type="button"
-                            class="icon-btn xs"
-                            title={s.archived ? 'Restore' : 'Archive'}
-                            aria-label={s.archived ? 'Restore thread' : 'Archive thread'}
-                            onclick={() => onToggleArchive(proj.id, s.session_id)}
-                          >
-                            <Icon name="archive" size={12} />
-                          </button>
-                          <button
-                            type="button"
-                            class="icon-btn xs"
-                            title="Delete"
-                            aria-label="Delete thread"
+                            class="confirm-del"
                             onclick={() => requestDelete(proj.id, s.session_id)}
                           >
-                            <Icon name="trash-2" size={12} />
+                            Delete
+                          </button>
+                          <button
+                            type="button"
+                            class="icon-btn xs"
+                            onclick={() => {
+                              confirmingDeleteKey = null;
+                            }}
+                            aria-label="Cancel delete"
+                          >
+                            <Icon name="x" size={12} />
                           </button>
                         </div>
+                      {:else}
+                        <span class="session-time">{formatRelativeTime(s.updated_at)}</span>
+                        <button
+                          type="button"
+                          class="icon-btn thread-actions-toggle"
+                          aria-label="Thread actions for {s.title || 'New thread'}"
+                          aria-expanded={actionMenuKey === rowKey}
+                          onclick={() => (actionMenuKey = actionMenuKey === rowKey ? null : rowKey)}
+                        >
+                          ···
+                        </button>
+                        {#if actionMenuKey === rowKey}
+                          <div class="row-actions" role="group" aria-label="Thread actions">
+                            <button
+                              type="button"
+                              class="row-action-btn"
+                              title="Rename thread"
+                              aria-label="Rename thread"
+                              onclick={() => startRename(proj.id, s)}
+                            >
+                              <Icon name="pencil" size={12} />
+                              <span>Rename</span>
+                            </button>
+                            <button
+                              type="button"
+                              class="row-action-btn"
+                              title={s.pinned ? 'Unpin thread' : 'Pin thread'}
+                              aria-label={s.pinned ? 'Unpin thread' : 'Pin thread'}
+                              onclick={() => {
+                                actionMenuKey = null;
+                                onTogglePin(proj.id, s.session_id);
+                              }}
+                            >
+                              <Icon name="pin" size={12} />
+                              <span>{s.pinned ? 'Unpin' : 'Pin'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              class="row-action-btn"
+                              title={s.archived ? 'Restore thread' : 'Archive thread'}
+                              aria-label={s.archived ? 'Restore thread' : 'Archive thread'}
+                              onclick={() => {
+                                actionMenuKey = null;
+                                onToggleArchive(proj.id, s.session_id);
+                              }}
+                            >
+                              <Icon name="archive" size={12} />
+                              <span>{s.archived ? 'Restore' : 'Archive'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              class="row-action-btn"
+                              data-tone="danger"
+                              title="Delete thread"
+                              aria-label="Delete thread"
+                              onclick={() => requestDelete(proj.id, s.session_id)}
+                            >
+                              <Icon name="trash-2" size={12} />
+                              <span>Delete</span>
+                            </button>
+                          </div>
+                        {/if}
                       {/if}
                     {/if}
-                  {/if}
-                </li>
-              {/each}
-            </ul>
+                  </li>
+                {/each}
+              </ul>
+            {/if}
           {/if}
-        {/if}
-      </section>
-    {/snippet}
+        </section>
+      {/snippet}
 
-    {#if hubEnabled && scratchProject}
-      {@render projectSection(scratchProject, true)}
-    {/if}
+      {#if hubEnabled && scratchProject}
+        {@render projectSection(scratchProject, true)}
+      {/if}
 
-    {#each workspaceProjects as proj (proj.id)}
-      {@render projectSection(proj, false)}
-    {/each}
-  </nav>
+      {#each workspaceProjects as proj (proj.id)}
+        {@render projectSection(proj, false)}
+      {/each}
+    </nav>
 
-  <div class="sidebar-footer">
-    {#if hubEnabled}
-      <button type="button" class="footer-row" onclick={onAddProject}>
-        <Icon name="folder-plus" size={14} />
-        <span>Add project…</span>
+    <div class="sidebar-footer">
+      {#if hubEnabled}
+        <button type="button" class="footer-row" onclick={onAddProject}>
+          <Icon name="folder-plus" size={14} />
+          <span>Add project…</span>
+        </button>
+      {/if}
+      <button
+        type="button"
+        class="footer-row"
+        data-attention={authRequired}
+        onclick={onOpenSettings}
+      >
+        <Icon name={authRequired ? 'key-round' : 'settings'} size={14} />
+        <span>{authRequired ? 'Sign in with token' : 'Settings & themes'}</span>
       </button>
-    {/if}
-    <button
-      type="button"
-      class="footer-row"
-      data-attention={authRequired}
-      onclick={onOpenSettings}
-    >
-      <Icon name={authRequired ? 'key-round' : 'settings'} size={14} />
-      <span>{authRequired ? 'Sign in with token' : 'Settings & themes'}</span>
-    </button>
+    </div>
   </div>
 </div>
 
@@ -480,6 +568,15 @@
     gap: var(--sp-2);
     min-block-size: var(--h-topbar);
     padding: var(--sp-2) var(--sp-2) var(--sp-1) var(--sp-3);
+    flex-shrink: 0;
+  }
+
+  .sidebar-body {
+    flex: 1;
+    min-block-size: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
   }
 
   .brand-cluster {
@@ -518,6 +615,7 @@
 
   .quick-work-bar {
     padding: 0 var(--sp-2) var(--sp-1h);
+    flex-shrink: 0;
   }
 
   .quick-work-btn {
@@ -525,8 +623,10 @@
     align-items: center;
     gap: var(--sp-2);
     inline-size: 100%;
-    block-size: 2rem;
-    padding-inline: var(--sp-2h);
+    min-inline-size: 0;
+    min-block-size: var(--h-control);
+    padding-inline: var(--sp-3);
+    box-sizing: border-box;
     border-radius: var(--r-md);
     border: 1px solid var(--border-faint);
     background: var(--surface);
@@ -539,8 +639,15 @@
       border-color var(--dur-1) var(--ease-out);
   }
 
-  .quick-work-btn:hover {
-    background: var(--wash-hover);
+  @media (hover: hover) {
+    .quick-work-btn:hover {
+      background: var(--wash-hover);
+      border-color: var(--border);
+    }
+  }
+
+  .quick-work-btn:active {
+    background: var(--wash-press);
     border-color: var(--border);
   }
 
@@ -549,17 +656,26 @@
     font-size: var(--text-2xs);
     color: var(--text-muted);
     font-weight: 400;
+    flex-shrink: 0;
   }
 
   .sidebar-search {
     padding: var(--sp-0h) var(--sp-2) var(--sp-2);
+    flex-shrink: 0;
   }
 
   .search-wrap {
-    position: relative;
     display: flex;
     align-items: center;
     gap: var(--sp-1);
+  }
+
+  .search-field {
+    position: relative;
+    flex: 1;
+    min-inline-size: 0;
+    display: flex;
+    align-items: center;
   }
 
   .search-icon {
@@ -572,16 +688,27 @@
   }
 
   .search-input {
-    flex: 1;
+    inline-size: 100%;
     min-inline-size: 0;
     block-size: var(--h-control-sm);
-    padding-inline: 1.75rem var(--sp-2);
+    padding-inline: 1.75rem 2.25rem;
     border-radius: var(--r-md);
     border: 1px solid transparent;
     background: var(--wash-hover);
     color: var(--text);
     font-size: var(--text-xs);
     outline: none;
+  }
+
+  /* Replace WebKit's unlabeled native search cancel button with our labeled button */
+  .search-input::-webkit-search-cancel-button {
+    -webkit-appearance: none;
+    appearance: none;
+  }
+
+  .search-clear-btn {
+    position: absolute;
+    inset-inline-end: 0;
   }
 
   .search-input:focus {
@@ -592,8 +719,10 @@
   .archive-filter-btn {
     display: grid;
     place-items: center;
-    inline-size: var(--h-control-sm);
-    block-size: var(--h-control-sm);
+    min-inline-size: max(var(--h-control-sm), var(--target-size));
+    min-block-size: max(var(--h-control-sm), var(--target-size));
+    inline-size: max(var(--h-control-sm), var(--target-size));
+    block-size: max(var(--h-control-sm), var(--target-size));
     border-radius: var(--r-md);
     border: 1px solid transparent;
     background: transparent;
@@ -602,9 +731,20 @@
     flex-shrink: 0;
   }
 
-  .archive-filter-btn:hover,
   .archive-filter-btn[data-active='true'] {
     background: var(--wash-hover);
+    color: var(--accent-text);
+  }
+
+  @media (hover: hover) {
+    .archive-filter-btn:hover {
+      background: var(--wash-hover);
+      color: var(--accent-text);
+    }
+  }
+
+  .archive-filter-btn:active {
+    background: var(--wash-press);
     color: var(--accent-text);
   }
 
@@ -616,7 +756,7 @@
     padding: 0 var(--sp-2) var(--sp-2);
     display: flex;
     flex-direction: column;
-    gap: var(--sp-2h);
+    gap: var(--sp-2h, 0.625rem);
   }
 
   .project-section {
@@ -632,22 +772,36 @@
     min-block-size: 1.85rem;
     padding-inline: var(--sp-1);
     border-radius: var(--r-md);
+    transition: background-color var(--dur-1) var(--ease-out);
   }
 
-  .project-row:hover {
-    background: var(--wash-hover);
+  @media (hover: hover) {
+    .project-row:hover {
+      background: var(--wash-hover);
+    }
+  }
+
+  .project-row:has(.project-toggle:active) {
+    background: var(--wash-press);
   }
 
   .project-toggle {
     all: unset;
     flex: 1;
     min-inline-size: 0;
+    min-block-size: var(--target-size);
     display: flex;
     align-items: center;
     gap: var(--sp-1h);
     cursor: pointer;
     color: var(--text-muted);
     padding-block: 0.25rem;
+    border-radius: var(--r-sm);
+  }
+
+  .project-toggle:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: -2px;
   }
 
   .project-section[data-active-project='true'] .project-title {
@@ -695,7 +849,7 @@
   .project-branch {
     font-family: var(--font-mono);
     font-size: 0.65rem;
-    color: var(--text-faint);
+    color: var(--text-muted);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -759,11 +913,18 @@
   }
 
   .session-row[data-archived='true'] {
-    opacity: 0.65;
+    opacity: 0.78;
   }
 
-  .session-row:hover {
-    background: var(--sidebar-row-hover);
+  @media (hover: hover) {
+    .session-row:hover {
+      background: var(--sidebar-row-hover);
+      color: var(--text);
+    }
+  }
+
+  .session-row:has(.session-btn:active) {
+    background: var(--sidebar-row-active);
     color: var(--text);
   }
 
@@ -780,6 +941,12 @@
     min-inline-size: 0;
     cursor: pointer;
     min-block-size: var(--h-row);
+    border-radius: var(--r-sm);
+  }
+
+  .session-btn:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: -2px;
   }
 
   .session-title {
@@ -824,20 +991,76 @@
 
   .session-time {
     font-size: var(--text-2xs);
-    color: var(--text-faint);
+    color: var(--text-muted);
     white-space: nowrap;
     padding-inline-end: 2px;
   }
 
   .row-actions {
     grid-column: 1 / -1;
-    display: flex;
-    justify-content: flex-end;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: var(--sp-1);
+    padding: var(--sp-1);
+    margin-block: var(--sp-0h) var(--sp-1);
+    border-radius: var(--r-md);
+    border: 1px solid var(--border-faint);
+    background: var(--surface);
+  }
+
+  .row-action-btn {
+    all: unset;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--sp-1h);
+    min-block-size: max(1.75rem, var(--target-size));
+    padding: var(--sp-1) var(--sp-2);
+    border-radius: var(--r-sm);
+    font-size: var(--text-2xs);
+    font-weight: 500;
+    color: var(--text-muted);
+    cursor: pointer;
+    box-sizing: border-box;
+    transition:
+      background-color var(--dur-1) var(--ease-out),
+      color var(--dur-1) var(--ease-out);
+  }
+
+  .row-action-btn[data-tone='danger'] {
+    color: var(--err-text);
+  }
+
+  @media (hover: hover) {
+    .row-action-btn:hover {
+      background: var(--wash-hover);
+      color: var(--text);
+    }
+
+    .row-action-btn[data-tone='danger']:hover {
+      background: var(--error-surface);
+      color: var(--err-text);
+    }
+  }
+
+  .row-action-btn:active {
+    background: var(--wash-press);
+    color: var(--text);
+  }
+
+  .row-action-btn[data-tone='danger']:active {
+    background: var(--error-surface);
+    color: var(--err-text);
+  }
+
+  .row-action-btn:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: -2px;
   }
 
   .thread-actions-toggle {
     font-weight: 700;
+    color: var(--text-muted);
   }
 
   .icon-btn.xs {
@@ -868,21 +1091,26 @@
   }
 
   .confirm-del {
-    border: none;
+    border: 1px solid color-mix(in oklab, var(--err) 35%, transparent);
     border-radius: var(--r-sm);
-    background: var(--danger, #ef4444);
-    color: #fff;
+    background: var(--error-surface);
+    color: var(--err-text);
     font-size: var(--text-2xs);
     font-weight: 600;
+    min-block-size: max(1.6rem, var(--target-size));
     padding: 0.15rem 0.45rem;
     cursor: pointer;
+  }
+
+  .confirm-del:active {
+    background: color-mix(in oklab, var(--err) 22%, transparent);
   }
 
   .empty-note {
     margin: 0;
     padding: var(--sp-1) var(--sp-3);
     font-size: var(--text-2xs);
-    color: var(--text-faint);
+    color: var(--text-muted);
   }
 
   .sidebar-footer {
@@ -891,6 +1119,54 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+    flex-shrink: 0;
+  }
+
+  /* On short landscape viewports (phones in landscape, Duo closed landscape) and
+   * whenever the virtual keyboard is open inside the mobile drawer, scroll the
+   * entire drawer body as one region so fixed chrome/footer never crush the
+   * projects & threads list to zero rows. */
+  @media (max-height: 34rem) {
+    .sidebar-header {
+      min-block-size: 2.5rem;
+      padding-block: var(--sp-1);
+    }
+
+    .sidebar-body {
+      overflow-y: auto;
+      overscroll-behavior-y: contain;
+    }
+
+    .session-list {
+      flex: 1 0 auto;
+      overflow-y: visible;
+    }
+  }
+
+  :global(:root[data-keyboard-open='true']) .sidebar-panel[data-drawer-mode='mobile'] .sidebar-header,
+  :global(:root[data-vv-pinned='true']) .sidebar-panel[data-drawer-mode='mobile'] .sidebar-header {
+    min-block-size: 2.5rem;
+    padding-block: var(--sp-1);
+  }
+
+  :global(:root[data-keyboard-open='true']) .sidebar-panel[data-drawer-mode='mobile'] .sidebar-body,
+  :global(:root[data-vv-pinned='true']) .sidebar-panel[data-drawer-mode='mobile'] .sidebar-body {
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+  }
+
+  :global(:root[data-keyboard-open='true']) .sidebar-panel[data-drawer-mode='mobile'] .sidebar-search,
+  :global(:root[data-vv-pinned='true']) .sidebar-panel[data-drawer-mode='mobile'] .sidebar-search {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 2;
+    background: var(--sidebar);
+  }
+
+  :global(:root[data-keyboard-open='true']) .sidebar-panel[data-drawer-mode='mobile'] .session-list,
+  :global(:root[data-vv-pinned='true']) .sidebar-panel[data-drawer-mode='mobile'] .session-list {
+    flex: 1 0 auto;
+    overflow-y: visible;
   }
 
   .footer-row {
@@ -898,17 +1174,32 @@
     display: flex;
     align-items: center;
     gap: var(--sp-2);
-    block-size: 2rem;
+    min-block-size: var(--h-row);
     padding-inline: var(--sp-2);
     border-radius: var(--r-md);
     font-size: var(--text-xs);
     color: var(--text-muted);
     cursor: pointer;
+    transition:
+      background-color var(--dur-1) var(--ease-out),
+      color var(--dur-1) var(--ease-out);
   }
 
-  .footer-row:hover {
-    background: var(--wash-hover);
+  @media (hover: hover) {
+    .footer-row:hover {
+      background: var(--wash-hover);
+      color: var(--text);
+    }
+  }
+
+  .footer-row:active {
+    background: var(--wash-press);
     color: var(--text);
+  }
+
+  .footer-row:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: -2px;
   }
 
   .footer-row[data-attention='true'] {

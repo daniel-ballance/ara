@@ -1,5 +1,12 @@
 <script lang="ts">
   import { formatPrettyModel } from '../lib/format';
+  import {
+    COARSE_POINTER_MEDIA_QUERY,
+    captureOpener,
+    isCoarsePointer,
+    restoreOpener,
+    watchMedia,
+  } from '../lib/sheet';
   import { attachBackdropLightDismiss, formatTokens } from '../lib/timeline';
   import type { ModelChoice } from '../lib/types';
   import Icon from './Icon.svelte';
@@ -20,6 +27,14 @@
   let filterText = $state('');
   let customRef = $state('');
   let switching = $state(false);
+  let coarsePointer = $state(isCoarsePointer());
+  let openerEl: HTMLElement | null = null;
+
+  $effect(() => {
+    return watchMedia(COARSE_POINTER_MEDIA_QUERY, (matches) => {
+      coarsePointer = matches;
+    });
+  });
 
   $effect(() => {
     if (!dialogEl) return;
@@ -31,8 +46,11 @@
     if (open && !dialogEl.open) {
       filterText = '';
       customRef = '';
+      openerEl = captureOpener();
       dialogEl.showModal();
-      queueMicrotask(() => filterEl?.focus());
+      if (!isCoarsePointer()) {
+        queueMicrotask(() => filterEl?.focus());
+      }
     } else if (!open && dialogEl.open) {
       dialogEl.close();
     }
@@ -54,7 +72,10 @@
 
   function handleClose() {
     if (dialogEl) dialogEl.returnValue = '';
+    const opener = openerEl;
+    openerEl = null;
     onClose();
+    queueMicrotask(() => restoreOpener(opener, dialogEl));
   }
 
   async function pick(ref: string) {
@@ -74,12 +95,18 @@
 
 <dialog
   bind:this={dialogEl}
-  class="modal-dialog"
-  closedby="any"
+  class="modal-dialog mobile-sheet"
+  {...{ closedby: 'any' } as Record<string, string>}
   aria-labelledby="model-dialog-title"
   onclose={handleClose}
 >
-  <header class="dialog-header">
+  <!-- svelte-ignore a11y_autofocus -->
+  <header
+    class="dialog-header"
+    tabindex="-1"
+    data-sheet-focus-root=""
+    autofocus={coarsePointer ? true : undefined}
+  >
     <h2 id="model-dialog-title">Switch model</h2>
     <button
       type="button"
@@ -91,19 +118,40 @@
     </button>
   </header>
 
-  <div class="dialog-body">
-    <div class="field-group">
-      <label for="model-filter-input" class="field-label">Filter discovered models</label>
+  <div class="dialog-search-bar">
+    <label for="model-filter-input" class="field-label">Filter discovered models</label>
+    <div class="search-input-wrap">
       <input
         bind:this={filterEl}
         id="model-filter-input"
-        type="search"
-        class="field-input"
+        type="text"
+        role="searchbox"
+        inputmode="search"
+        enterkeyhint="search"
+        autocomplete="off"
+        spellcheck={false}
+        class="field-input model-filter-input"
         bind:value={filterText}
         placeholder="Search by provider or model name…"
       />
+      {#if filterText.length > 0}
+        <button
+          type="button"
+          class="icon-btn search-clear-btn"
+          onclick={() => {
+            filterText = '';
+            filterEl?.focus();
+          }}
+          aria-label="Clear model filter"
+          title="Clear model filter"
+        >
+          <Icon name="circle-x" size={14} />
+        </button>
+      {/if}
     </div>
+  </div>
 
+  <div class="dialog-body">
     <div class="model-list" role="region" aria-label="Available models">
       {#if loading && models.length === 0}
         <p class="muted-note">Discovering signed-in provider models…</p>
@@ -149,7 +197,7 @@
           type="text"
           class="field-input"
           bind:value={customRef}
-          placeholder="e.g. chatgpt:gpt-6.2-sol or claude:opus"
+          placeholder="e.g. chatgpt:gpt-6 or claude:opus"
         />
         <button type="submit" class="btn btn-primary" disabled={!customRef.trim() || switching}>
           Use
@@ -167,6 +215,7 @@
     min-block-size: 3rem;
     padding-inline: var(--sp-4) var(--sp-3);
     border-block-end: 1px solid var(--border-faint);
+    flex-shrink: 0;
   }
 
   .dialog-header h2 {
@@ -174,20 +223,53 @@
     font-weight: 600;
   }
 
-  .dialog-body {
-    padding: var(--sp-4);
+  .dialog-search-bar {
     display: flex;
     flex-direction: column;
-    gap: var(--sp-4);
+    gap: var(--sp-1h);
+    padding: var(--sp-3) var(--sp-4) var(--sp-2);
+    border-block-end: 1px solid var(--border-faint);
+    flex-shrink: 0;
+  }
+
+  .search-input-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+
+  .model-filter-input {
+    padding-inline-end: 2.5rem;
+  }
+
+  .model-filter-input::-webkit-search-cancel-button {
+    -webkit-appearance: none;
+    appearance: none;
+  }
+
+  .search-clear-btn {
+    position: absolute;
+    inset-inline-end: 2px;
+  }
+
+  .dialog-body {
+    flex: 1;
+    min-block-size: 0;
+    padding: var(--sp-2) var(--sp-4) var(--sp-4);
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
     overflow-y: auto;
     overscroll-behavior-y: contain;
   }
 
-  .field-group,
   .custom-model-form {
     display: flex;
     flex-direction: column;
     gap: var(--sp-1h);
+    flex-shrink: 0;
+    padding-block-start: var(--sp-2);
+    border-block-start: 1px solid var(--border-faint);
   }
 
   .field-label {
@@ -202,12 +284,37 @@
   }
 
   .model-list {
+    flex: 1 1 auto;
+    min-block-size: 5.5rem;
+    max-block-size: min(18rem, calc(var(--vv-height, 100dvh) - 14rem));
     display: flex;
     flex-direction: column;
     gap: 1px;
-    max-block-size: 18rem;
     overflow-y: auto;
     overscroll-behavior-y: contain;
+  }
+
+  /* Compact header/chrome while the touch keyboard is open so filtered models stay visible */
+  :global(:root[data-keyboard-open='true']) .dialog-header,
+  :global(:root[data-vv-pinned='true']) .dialog-header {
+    min-block-size: 2.5rem;
+  }
+
+  :global(:root[data-keyboard-open='true']) .dialog-search-bar,
+  :global(:root[data-vv-pinned='true']) .dialog-search-bar {
+    padding: var(--sp-2) var(--sp-3);
+    gap: var(--sp-1);
+  }
+
+  :global(:root[data-keyboard-open='true']) .dialog-body,
+  :global(:root[data-vv-pinned='true']) .dialog-body {
+    padding: var(--sp-2) var(--sp-3);
+    gap: var(--sp-2);
+  }
+
+  :global(:root[data-keyboard-open='true']) .model-list,
+  :global(:root[data-vv-pinned='true']) .model-list {
+    max-block-size: none;
   }
 
   .model-row {
@@ -225,8 +332,14 @@
     transition: background-color var(--dur-1) var(--ease-out);
   }
 
-  .model-row:hover:not(:disabled) {
-    background: var(--wash-hover);
+  @media (hover: hover) {
+    .model-row:hover:not(:disabled) {
+      background: var(--wash-hover);
+    }
+  }
+
+  .model-row:active:not(:disabled) {
+    background: var(--wash-press);
   }
 
   .model-row[data-current='true'] {

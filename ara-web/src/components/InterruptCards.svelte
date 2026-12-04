@@ -6,6 +6,7 @@
     interrupts: InterruptPrompt[];
     askUser: AskUserPrompt | null;
     isRunning?: boolean;
+    composerFocused?: boolean;
     onInterruptDecision: (decisions: InterruptDecision[]) => void;
     submittingRequestId?: string | null;
     onAskUserSubmit: (
@@ -20,6 +21,7 @@
     interrupts,
     askUser,
     isRunning = false,
+    composerFocused = false,
     onInterruptDecision,
     submittingRequestId = null,
     onAskUserSubmit,
@@ -27,12 +29,34 @@
 
   let selectedAnswers = $state<Record<string, string[]>>({});
   let customAnswers = $state<Record<string, string>>({});
+  let forceExpanded = $state(false);
 
   $effect(() => {
     if (askUser?.request_id) {
       selectedAnswers = {};
       customAnswers = {};
+      forceExpanded = false;
     }
+  });
+
+  $effect(() => {
+    // Re-collapse into the compact summary bar whenever the user focuses the
+    // main composer again on a keyboard-open touch device.
+    if (composerFocused) {
+      forceExpanded = false;
+    }
+  });
+
+  const composerCollapsed = $derived(composerFocused && !forceExpanded);
+
+  const askSummary = $derived.by(() => {
+    if (!askUser) return '';
+    const first = askUser.questions[0];
+    if (!first) return '';
+    const optCount = first.options?.length ?? 0;
+    if (askUser.questions.length > 1) return `${askUser.questions.length} questions`;
+    if (optCount > 0) return `${optCount} options`;
+    return first.question.trim();
   });
 
   function keyFor(q: { header?: string | null; question: string }): string {
@@ -91,13 +115,28 @@
 </script>
 
 {#if approvalItems.length > 0}
-  <section class="tray-card" aria-label="Tool approval required">
+  <section
+    class="tray-card"
+    data-composer-collapsed={composerCollapsed}
+    aria-label="Tool approval required"
+  >
     <div class="tray-header">
       <span class="tray-icon" data-tone="warn">
         <Icon name="shield-alert" size={15} />
       </span>
       <h2>Approval required</h2>
       <span class="tray-count">{approvalItems.length} pending</span>
+      {#if composerCollapsed}
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm tray-expand-btn"
+          onclick={() => {
+            forceExpanded = true;
+          }}
+        >
+          Show
+        </button>
+      {/if}
     </div>
 
     <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users scroll long approval details here.) -->
@@ -137,68 +176,88 @@
 
 {#if askUser && !askUser.approval_tool}
   <!-- AskUser remains answerable while a run is live (the server awaits this POST). -->
-  <section class="tray-card" aria-label="Question from Ara">
+  <section
+    class="tray-card"
+    data-composer-collapsed={composerCollapsed}
+    aria-label="Question from Ara"
+  >
     <div class="tray-header">
       <span class="tray-icon" data-tone="accent">
         <Icon name="message-circle-question" size={15} />
       </span>
       <h2>Input requested</h2>
+      {#if askSummary}
+        <span class="tray-count tray-summary-note">{askSummary}</span>
+      {/if}
+      {#if composerCollapsed}
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm tray-expand-btn"
+          onclick={() => {
+            forceExpanded = true;
+          }}
+        >
+          Show
+        </button>
+      {/if}
     </div>
 
     <form class="ask-form" onsubmit={handleAskSubmit}>
-      {#each askUser.questions as q, qIdx}
-        {@const ansKey = keyFor(q)}
-        <fieldset class="ask-fieldset">
-          <legend class="ask-legend">
-            {#if q.header}
-              <span class="ask-badge">{q.header}</span>
+      <div class="ask-scroll">
+        {#each askUser.questions as q, qIdx}
+          {@const ansKey = keyFor(q)}
+          <fieldset class="ask-fieldset">
+            <legend class="ask-legend">
+              {#if q.header}
+                <span class="ask-badge">{q.header}</span>
+              {/if}
+              <span>{q.question}</span>
+            </legend>
+
+            {#if q.options && q.options.length > 0}
+              <div class="ask-options">
+                {#each q.options as opt}
+                  {@const checked = (selectedAnswers[ansKey] ?? []).includes(opt.label)}
+                  <label class="ask-option">
+                    <input
+                      type={q.multi_select ? 'checkbox' : 'radio'}
+                      name="ask-q-{qIdx}"
+                      value={opt.label}
+                      {checked}
+                      onchange={() => toggleChoice(ansKey, opt.label, Boolean(q.multi_select))}
+                    />
+                    <span class="ask-option-text">
+                      <span class="ask-option-label">{opt.label}</span>
+                      {#if opt.description}
+                        <span class="ask-option-desc">{opt.description}</span>
+                      {/if}
+                    </span>
+                  </label>
+                {/each}
+              </div>
             {/if}
-            <span>{q.question}</span>
-          </legend>
 
-          {#if q.options && q.options.length > 0}
-            <div class="ask-options">
-              {#each q.options as opt}
-                {@const checked = (selectedAnswers[ansKey] ?? []).includes(opt.label)}
-                <label class="ask-option">
-                  <input
-                    type={q.multi_select ? 'checkbox' : 'radio'}
-                    name="ask-q-{qIdx}"
-                    value={opt.label}
-                    {checked}
-                    onchange={() => toggleChoice(ansKey, opt.label, Boolean(q.multi_select))}
-                  />
-                  <span class="ask-option-text">
-                    <span class="ask-option-label">{opt.label}</span>
-                    {#if opt.description}
-                      <span class="ask-option-desc">{opt.description}</span>
-                    {/if}
-                  </span>
-                </label>
-              {/each}
+            <div class="ask-custom">
+              <label for="ask-custom-{qIdx}" class="ask-custom-label">
+                {q.options && q.options.length > 0 ? 'Or custom response' : 'Response'}
+              </label>
+              <input
+                id="ask-custom-{qIdx}"
+                type="text"
+                class="text-input"
+                value={customAnswers[ansKey] ?? ''}
+                oninput={(e) => {
+                  customAnswers = {
+                    ...customAnswers,
+                    [ansKey]: (e.currentTarget as HTMLInputElement).value,
+                  };
+                }}
+                placeholder="Type your answer…"
+              />
             </div>
-          {/if}
-
-          <div class="ask-custom">
-            <label for="ask-custom-{qIdx}" class="ask-custom-label">
-              {q.options && q.options.length > 0 ? 'Or custom response' : 'Response'}
-            </label>
-            <input
-              id="ask-custom-{qIdx}"
-              type="text"
-              class="text-input"
-              value={customAnswers[ansKey] ?? ''}
-              oninput={(e) => {
-                customAnswers = {
-                  ...customAnswers,
-                  [ansKey]: (e.currentTarget as HTMLInputElement).value,
-                };
-              }}
-              placeholder="Type your answer…"
-            />
-          </div>
-        </fieldset>
-      {/each}
+          </fieldset>
+        {/each}
+      </div>
 
       <div class="tray-actions">
         <button
@@ -225,8 +284,8 @@
     display: flex;
     flex-direction: column;
     gap: var(--sp-3);
-    max-block-size: 42dvh;
-    overflow-y: auto;
+    max-block-size: min(44dvh, calc(var(--vv-height, 100dvh) - 11rem));
+    overflow: hidden;
     overscroll-behavior-y: contain;
   }
 
@@ -234,11 +293,13 @@
     display: flex;
     align-items: center;
     gap: var(--sp-2);
+    flex-shrink: 0;
   }
 
   .tray-icon {
     display: grid;
     place-items: center;
+    flex-shrink: 0;
   }
 
   .tray-icon[data-tone='warn'] {
@@ -252,17 +313,29 @@
   .tray-header h2 {
     font-size: var(--text-sm);
     font-weight: 600;
+    flex-shrink: 0;
   }
 
   .tray-count {
     margin-inline-start: auto;
     font-size: var(--text-xs);
     color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tray-summary-note,
+  .tray-expand-btn {
+    display: none;
   }
 
   .interrupt-list {
-    max-block-size: 22dvh;
+    flex: 1;
+    min-block-size: 0;
+    max-block-size: min(22dvh, calc(var(--vv-height, 100dvh) - 16rem));
     overflow-y: auto;
+    overscroll-behavior-y: contain;
   }
 
   .interrupt-list ul {
@@ -294,9 +367,25 @@
     display: flex;
     justify-content: flex-end;
     gap: var(--sp-2);
+    flex-shrink: 0;
+    padding-block-start: var(--sp-2);
+    border-block-start: 1px solid var(--border-faint);
   }
 
   .ask-form {
+    flex: 1;
+    min-block-size: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+    overflow: hidden;
+  }
+
+  .ask-scroll {
+    flex: 1;
+    min-block-size: 0;
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
     display: flex;
     flex-direction: column;
     gap: var(--sp-3);
@@ -346,8 +435,10 @@
       border-color var(--dur-1) var(--ease-out);
   }
 
-  .ask-option:hover {
-    background: var(--wash-hover);
+  @media (hover: hover) {
+    .ask-option:hover {
+      background: var(--wash-hover);
+    }
   }
 
   .ask-option:has(input:checked) {
@@ -385,5 +476,50 @@
   .ask-custom-label {
     font-size: var(--text-xs);
     color: var(--text-muted);
+  }
+
+  /* When the virtual keyboard is open, bound the card to the remaining visual
+   * viewport above the composer so both Submit/Approve and the composer stay visible. */
+  :global(:root[data-keyboard-open='true']) .tray-card,
+  :global(:root[data-vv-pinned='true']) .tray-card,
+  :global(.app-shell[data-keyboard-open='true']) .tray-card {
+    max-block-size: clamp(
+      8rem,
+      calc(var(--vv-height, 100dvh) - 10rem - env(safe-area-inset-top, 0px)),
+      26rem
+    );
+    padding: var(--sp-2) var(--sp-3);
+    gap: var(--sp-2);
+  }
+
+  /* While the main composer itself is focused with the keyboard open, collapse
+   * the card to a compact summary row so the composer & transcript stay unobstructed;
+   * tapping "Show" expands the card with its sticky Submit/Approve footer. */
+  :global(:root[data-keyboard-open='true']) .tray-card[data-composer-collapsed='true'],
+  :global(:root[data-vv-pinned='true']) .tray-card[data-composer-collapsed='true'],
+  :global(.app-shell[data-keyboard-open='true']) .tray-card[data-composer-collapsed='true'] {
+    padding: var(--sp-1h) var(--sp-3);
+    gap: 0;
+  }
+
+  :global(:root[data-keyboard-open='true']) .tray-card[data-composer-collapsed='true'] .ask-form,
+  :global(:root[data-vv-pinned='true']) .tray-card[data-composer-collapsed='true'] .ask-form,
+  :global(.app-shell[data-keyboard-open='true']) .tray-card[data-composer-collapsed='true'] .ask-form,
+  :global(:root[data-keyboard-open='true']) .tray-card[data-composer-collapsed='true'] .interrupt-list,
+  :global(:root[data-vv-pinned='true']) .tray-card[data-composer-collapsed='true'] .interrupt-list,
+  :global(.app-shell[data-keyboard-open='true']) .tray-card[data-composer-collapsed='true'] .interrupt-list,
+  :global(:root[data-keyboard-open='true']) .tray-card[data-composer-collapsed='true'] .tray-actions,
+  :global(:root[data-vv-pinned='true']) .tray-card[data-composer-collapsed='true'] .tray-actions,
+  :global(.app-shell[data-keyboard-open='true']) .tray-card[data-composer-collapsed='true'] .tray-actions {
+    display: none;
+  }
+
+  :global(:root[data-keyboard-open='true']) .tray-card[data-composer-collapsed='true'] .tray-summary-note,
+  :global(:root[data-vv-pinned='true']) .tray-card[data-composer-collapsed='true'] .tray-summary-note,
+  :global(.app-shell[data-keyboard-open='true']) .tray-card[data-composer-collapsed='true'] .tray-summary-note,
+  :global(:root[data-keyboard-open='true']) .tray-card[data-composer-collapsed='true'] .tray-expand-btn,
+  :global(:root[data-vv-pinned='true']) .tray-card[data-composer-collapsed='true'] .tray-expand-btn,
+  :global(.app-shell[data-keyboard-open='true']) .tray-card[data-composer-collapsed='true'] .tray-expand-btn {
+    display: inline-flex;
   }
 </style>

@@ -6,29 +6,66 @@
       name="viewport"
       content="width=device-width, initial-scale=1, viewport-fit=cover"
     />
+    <meta name="text-scale" content="scale" />
     <meta name="color-scheme" content="light dark" />
     <meta name="application-name" content="Ara" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <!-- Use "default" (not "black-translucent") so iOS 27 Web.app uses modern theme-color status
+         bar styling instead of UIWebClipStatusBarStyleLegacyBlackTranslucent (which doubles top
+         safe area on first launch, leaves a safe-area-tall dead band after keyboard dismiss, and
+         applies top scroll-edge blur over the header). -->
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <meta name="apple-mobile-web-app-title" content="Ara" />
     <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
     <meta name="theme-color" content="#17181c" media="(prefers-color-scheme: dark)" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" type="image/svg+xml" href="/icons/favicon.svg" />
     <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
+    <style>
+      /* Pre-paint canvas fallback inside @layer reset so light-mode cold launches never flash black,
+       * while app.css overrides html background-color with var(--canvas) as soon as it loads. */
+      @layer reset {
+        html {
+          background-color: #ffffff;
+        }
+        @media (prefers-color-scheme: dark) {
+          html {
+            background-color: #17181c;
+          }
+        }
+        html[data-theme='light'] {
+          background-color: #ffffff;
+        }
+        html[data-theme='dark'] {
+          background-color: #17181c;
+        }
+      }
+    </style>
     <script>
       try {
         var d = document.documentElement;
         var t = localStorage.getItem('ara.web.theme');
         var p = localStorage.getItem('ara.web.preset');
         var meta = document.querySelector('meta[name="color-scheme"]');
-        if (t === 'light' || t === 'dark') {
-          d.dataset.theme = t;
-          if (meta) meta.setAttribute('content', t);
+        var presetCanvas = {
+          't3-slate': ['#ffffff', '#17181c'],
+          omarchy: ['#e6e7ed', '#1a1b26'],
+          paper: ['#faf8f3', '#1c1a17'],
+        };
+        var lightBg = presetCanvas['t3-slate'][0];
+        var darkBg = presetCanvas['t3-slate'][1];
+        var effectiveMode = t === 'light' || t === 'dark' ? t : null;
+        if (effectiveMode) {
+          d.dataset.theme = effectiveMode;
+          if (meta) meta.setAttribute('content', effectiveMode);
         }
         if (p && p !== 't3-slate') {
           d.dataset.preset = p;
+          if (presetCanvas[p]) {
+            lightBg = presetCanvas[p][0];
+            darkBg = presetCanvas[p][1];
+          }
           var rawSeeds = localStorage.getItem('ara.web.customThemeSeeds');
           if (rawSeeds) {
             var cached = JSON.parse(rawSeeds);
@@ -45,13 +82,39 @@
                     : null;
               if (singleMode === 'dark' || singleMode === 'light') {
                 d.style.colorScheme = singleMode;
+                effectiveMode = singleMode;
               }
               for (var k in cached.seeds) {
                 if (k.indexOf('--') === 0 && typeof cached.seeds[k] === 'string') {
                   d.style.setProperty(k, cached.seeds[k]);
                 }
               }
+              var rawCanvas = cached.seeds['--canvas'];
+              if (typeof rawCanvas === 'string') {
+                var ld = rawCanvas.match(/light-dark\(\s*([^,]+)\s*,\s*([^)]+)\s*\)/i);
+                if (ld) {
+                  lightBg = ld[1].trim();
+                  darkBg = ld[2].trim();
+                } else {
+                  lightBg = rawCanvas.trim();
+                  darkBg = rawCanvas.trim();
+                }
+              }
             }
+          }
+        }
+        var tcMetas = document.querySelectorAll('meta[name="theme-color"]');
+        for (var i = 0; i < tcMetas.length; i++) {
+          var el = tcMetas[i];
+          var m = el.getAttribute('media') || '';
+          if (effectiveMode === 'light') {
+            el.setAttribute('content', lightBg);
+          } else if (effectiveMode === 'dark') {
+            el.setAttribute('content', darkBg);
+          } else if (m.indexOf('dark') !== -1) {
+            el.setAttribute('content', darkBg);
+          } else if (m.indexOf('light') !== -1) {
+            el.setAttribute('content', lightBg);
           }
         }
       } catch (e) {}

@@ -112,13 +112,25 @@
     content: '';
     position: absolute;
     inset-block: 0;
-    inset-inline-start: 4px;
+    inset-inline-start: 50%;
+    translate: -50% 0;
     inline-size: 1px;
     background: var(--stage-divider, var(--border-faint));
     transition: background var(--dur-1), inline-size var(--dur-1);
   }
 
-  .stage-divider:hover::before,
+  @media (hover: hover) {
+    .stage-divider:hover::before {
+      background: var(--accent);
+      inline-size: 2px;
+    }
+
+    .stage-divider:hover .stage-divider-grip {
+      opacity: 1;
+      background: var(--accent);
+    }
+  }
+
   .stage-divider:focus-visible::before,
   .stage-divider.dragging::before {
     background: var(--accent);
@@ -129,17 +141,40 @@
     inline-size: 3px;
     block-size: 28px;
     border-radius: var(--r-full);
-    background: var(--border);
+    background: var(--border-strong, var(--border));
     opacity: 0;
-    transition: opacity var(--dur-1);
+    transition: opacity var(--dur-1), background-color var(--dur-1);
     position: relative;
     z-index: 1;
   }
 
-  .stage-divider:hover .stage-divider-grip,
   .stage-divider:focus-visible .stage-divider-grip,
   .stage-divider.dragging .stage-divider-grip {
     opacity: 1;
     background: var(--accent);
+  }
+
+  @media (pointer: coarse), (hover: none) {
+    .stage-divider-grip {
+      inline-size: 4px;
+      block-size: 40px;
+      background: var(--text-faint, var(--border-strong));
+      opacity: 0.85;
+    }
+
+    .stage-divider:active .stage-divider-grip {
+      opacity: 1;
+      background: var(--accent);
+    }
+  }
+
+  @media (pointer: coarse) {
+    /* Give touch users a full 44pt drag target without stealing excessive visual width. */
+    .stage-divider {
+      flex: 0 0 var(--target-size, 44px);
+      min-inline-size: var(--target-size, 44px);
+      margin-inline: -10px;
+      z-index: 2;
+    }
   }
 </style>
