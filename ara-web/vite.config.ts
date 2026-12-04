@@ -2,15 +2,29 @@ import { defineConfig } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 
 const backend = process.env.ARA_BACKEND_URL || 'http://127.0.0.1:8000';
+const devPort = Number(process.env.ARA_VITE_PORT) || 5173;
+const allowedHostsEnv = process.env.ARA_VITE_ALLOWED_HOSTS?.trim();
+const allowedHosts = allowedHostsEnv
+  ? allowedHostsEnv
+      .split(',')
+      .map((h) => h.trim())
+      .filter(Boolean)
+  : undefined;
 
 export default defineConfig({
   plugins: [svelte()],
   server: {
-    port: 5173,
+    port: devPort,
+    strictPort: Boolean(process.env.ARA_VITE_PORT),
+    ...(allowedHosts ? { allowedHosts } : {}),
     proxy: {
       '/health': backend,
+      '/debug/perf': backend,
       '/telemetry/client': backend,
       '/ag-ui': backend,
+      '/a2ui': backend,
+      '/customizations': backend,
+      '/ext': backend,
       '/events': backend,
       '/ask-user': backend,
       '/commands': backend,
