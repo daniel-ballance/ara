@@ -189,6 +189,7 @@
       : false,
   );
   let composerFocused = $state(false);
+  let mobileTrayOpen = $state(false);
   let openEffortViaKeyboard = false;
   let keyboardOpenTarget: 'checked' | 'first' | 'last' = 'checked';
   let openPermViaKeyboard = false;
@@ -882,6 +883,29 @@
     return { total, pct, warn: pct !== null && pct >= 80 };
   });
 
+  // Collapse into a sleek single-row pill on phone-narrow panes when idle & empty,
+  // while keeping a 1-tap expand toggle for model/effort/permission controls without raising the keyboard.
+  const isIdlePill = $derived(
+    !mobileTrayOpen &&
+      !composerFocused &&
+      !draft.trim() &&
+      attachedFiles.length === 0 &&
+      !isRunning &&
+      interrupts.length === 0 &&
+      !askUser &&
+      queue.length === 0 &&
+      !effortOpen &&
+      !permOpen &&
+      slashSuggestions.length === 0 &&
+      fileSuggestions.length === 0 &&
+      statusChips.length === 0 &&
+      !contextMetrics?.warn,
+  );
+
+  const hasCustomMobileOptions = $derived(
+    reasoningEffort !== null || permissionMode !== 'auto',
+  );
+
   export function focusInput() {
     textareaEl?.focus();
   }
@@ -1012,6 +1036,7 @@
 
     slashDismissed = false;
     fileMentionDismissed = false;
+    mobileTrayOpen = false;
     attachedFiles = [];
     onDraftChange('');
     onSubmit(promptText, queueMode, contentParts, displayAttachments);
@@ -1124,6 +1149,7 @@
     bind:this={formEl}
     class="composer-box"
     data-chat-composer-form=""
+    data-compact-idle={isIdlePill ? 'true' : undefined}
     data-drag-over={isDragOver}
     onsubmit={handleSubmit}
     onpaste={handleFormPaste}
@@ -1425,6 +1451,22 @@
       </div>
 
       <div class="composer-controls-right">
+        <button
+          type="button"
+          class="compact-options-btn"
+          data-custom={hasCustomMobileOptions ? 'true' : undefined}
+          aria-expanded={mobileTrayOpen}
+          aria-label={mobileTrayOpen
+            ? 'Collapse composer options'
+            : `Composer options (${compactModel}, ${effortLabel}, ${permLabel})`}
+          title={mobileTrayOpen ? 'Collapse options' : `${compactModel} · ${effortLabel} · ${permLabel}`}
+          onclick={() => {
+            mobileTrayOpen = !mobileTrayOpen;
+          }}
+        >
+          <span class="compact-options-label">{compactModel}</span>
+          <Icon name={mobileTrayOpen ? 'chevron-down' : 'chevrons-up-down'} size={11} />
+        </button>
         <button
           type="button"
           class="icon-btn attach-btn"
@@ -2037,6 +2079,46 @@
     flex-shrink: 0;
   }
 
+  .compact-options-btn {
+    display: none;
+    align-items: center;
+    gap: 3px;
+    max-inline-size: 6.25rem;
+    min-inline-size: 0;
+    block-size: 2rem;
+    min-block-size: 2rem;
+    padding-inline: 0.45rem;
+    border: 1px solid var(--border-faint);
+    border-radius: var(--r-full);
+    background: var(--surface);
+    color: var(--text-muted);
+    font-size: var(--text-2xs);
+    font-weight: 500;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition:
+      background-color var(--dur-1) var(--ease-out),
+      border-color var(--dur-1) var(--ease-out),
+      color var(--dur-1) var(--ease-out);
+  }
+
+  .compact-options-btn[data-custom='true'] {
+    border-color: var(--accent-border);
+    background: var(--accent-surface);
+    color: var(--accent-text);
+  }
+
+  .compact-options-btn:active {
+    background: var(--wash-press);
+    color: var(--text);
+  }
+
+  .compact-options-label {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
   .enter-hint {
     font-size: var(--text-2xs);
     color: var(--text-faint);
@@ -2247,6 +2329,75 @@
       inline-size: 2rem;
       block-size: 2rem;
     }
+
+    /* Single-line mobile idle pill (~46px tall) to maximize vertical reading area. */
+    .composer-box[data-compact-idle='true'] {
+      flex-direction: row;
+      align-items: center;
+      border-radius: var(--r-full);
+      padding: 0.35rem 0.4rem;
+      gap: 0.25rem;
+    }
+
+    .composer-box[data-compact-idle='true'] .composer-footer,
+    .composer-box[data-compact-idle='true'] .composer-controls-right {
+      display: contents;
+    }
+
+    .composer-box[data-compact-idle='true'] .composer-controls-left {
+      display: none;
+    }
+
+    .composer-box[data-compact-idle='true'] .attach-btn {
+      order: 1;
+      flex-shrink: 0;
+    }
+
+    .composer-box[data-compact-idle='true'] :global(.composer-textarea) {
+      order: 2;
+      flex: 1 1 0;
+      width: 100%;
+      height: auto;
+      min-inline-size: 0;
+      min-block-size: 1lh;
+      max-block-size: 1lh;
+      padding-block: 0.15rem;
+      padding-inline: 0.2rem;
+      line-height: 1.4;
+      overflow: hidden;
+    }
+
+    .composer-box[data-compact-idle='true'] .compact-options-btn {
+      display: inline-flex;
+      order: 3;
+    }
+
+    .composer-box[data-compact-idle='true'] .send-btn {
+      order: 4;
+      flex-shrink: 0;
+    }
+
+    /* When user explicitly expanded the tray on mobile, offer a compact collapse chevron. */
+    .composer-box:not([data-compact-idle='true']) .compact-options-btn[aria-expanded='true'] {
+      display: inline-grid;
+      place-items: center;
+      inline-size: 2rem;
+      padding-inline: 0;
+      border-color: transparent;
+      background: transparent;
+    }
+
+    .composer-box:not([data-compact-idle='true']) .compact-options-btn[aria-expanded='true'] .compact-options-label {
+      display: none;
+    }
+  }
+
+  /* On ultra-narrow phones (e.g. Duo folded 382px), keep the idle model pill extra trim. */
+  @container workspace (inline-size < 25rem) {
+    .composer-box[data-compact-idle='true'] .compact-options-btn {
+      max-inline-size: 5rem;
+      padding-inline: 0.35rem;
+    }
   }
 
   /* Only drop default effort/permission text labels on phone-narrow panes, keeping
@@ -2263,6 +2414,7 @@
     .model-pill,
     .effort-pill,
     .perm-pill-btn,
+    .compact-options-btn,
     .attach-btn,
     .send-btn,
     .attachment-remove,
@@ -2273,6 +2425,7 @@
     .model-pill::after,
     .effort-pill::after,
     .perm-pill-btn::after,
+    .compact-options-btn::after,
     .attach-btn::after,
     .send-btn::after {
       content: '';

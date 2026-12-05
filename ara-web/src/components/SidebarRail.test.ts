@@ -148,4 +148,32 @@ it('brands the quick action as New chat and suppresses branch metadata for Chat 
   expect(body).toContain('>Chats<');
   expect(body).toContain('>Meeting<');
   expect(body).not.toContain('ancestor-branch');
+  // Code projects render a crisp 2-letter monogram in the folder header.
+  expect(body).toContain('>WO<');
+});
+
+it('combines New chat and project scope on one strip in multi-project Inbox layout and renders row monograms', () => {
+  const props = makeSidebarProps('desktop');
+  const code = props.projects[0];
+  const second = { ...code, id: 'alpha', name: 'Alpha API', is_primary: false, color: 'emerald' };
+  const { body } = render(SidebarRail, {
+    props: {
+      ...props,
+      layout: 'inbox',
+      projects: [code, second],
+      projectSessions: {
+        ...props.projectSessions,
+        alpha: [
+          {
+            ...props.projectSessions['workspace-1'][0],
+            session_id: 'a1',
+            title: 'Alpha thread',
+          },
+        ],
+      },
+    },
+  });
+  expect(body).toContain('data-split="true"');
+  expect(body).toContain('data-color="emerald"');
+  expect(body).toContain('>AA<');
 });

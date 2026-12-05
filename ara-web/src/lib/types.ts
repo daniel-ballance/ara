@@ -445,7 +445,14 @@ export type TranscriptItem =
       label: string;
       mode: 'steer' | 'turn';
     }
-  | { kind: 'assistant'; id: string; text: string; done: boolean; perfRunId?: string }
+  | {
+      kind: 'assistant';
+      id: string;
+      text: string;
+      done: boolean;
+      perfRunId?: string;
+      completedAtMs?: number | null;
+    }
   | {
       kind: 'reasoning';
       id: string;

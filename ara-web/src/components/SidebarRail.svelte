@@ -484,18 +484,68 @@
   </div>
 
   <div class="sidebar-body">
-    {#if hubEnabled}
-      <div class="quick-work-bar">
-        <button
-          type="button"
-          class="quick-work-btn"
-          onclick={onQuickWork}
-          title="Start a new chat"
-        >
-          <Icon name="sparkles" size={14} />
-          <span>New chat</span>
-          <span class="quick-work-sub">Chats</span>
-        </button>
+    {#if hubEnabled || (layout === 'inbox' && multiProject)}
+      <div
+        class="sidebar-quick-strip"
+        data-split={hubEnabled && layout === 'inbox' && multiProject ? 'true' : undefined}
+      >
+        {#if hubEnabled}
+          <button
+            type="button"
+            class="quick-work-btn"
+            onclick={onQuickWork}
+            title="Start a new chat"
+          >
+            <Icon name="sparkles" size={13} />
+            <span>New chat</span>
+            <span class="quick-work-sub">Chats</span>
+          </button>
+        {/if}
+
+        {#if layout === 'inbox' && multiProject}
+          <div class="scope-bar">
+            <label for="{idPrefix}-project-scope" class="visually-hidden">Show threads from</label>
+            <span class="scope-field">
+              {#if scopeProject}
+                <span
+                  class="project-monogram row-monogram"
+                  data-slot="project-monogram"
+                  data-color={scopeProject.color}
+                  aria-hidden="true"
+                >
+                  {scopeProject.is_scratch || scopeProject.id === SCRATCH_PROJECT_ID
+                    ? '✦'
+                    : makeMonogram(scopeProject.name)}
+                </span>
+              {:else}
+                <span class="scope-icon" aria-hidden="true"><Icon name="layers" size={13} /></span>
+              {/if}
+              <select
+                id="{idPrefix}-project-scope"
+                class="scope-select"
+                value={scopeProjectId ?? ''}
+                onchange={(e) => (sharedScopeProjectId = e.currentTarget.value || null)}
+              >
+                <option value="">All projects</option>
+                {#each orderedProjectIds as pid (pid)}
+                  <option value={pid}>{projectsById.get(pid)?.name ?? pid}</option>
+                {/each}
+              </select>
+              <span class="scope-chevron" aria-hidden="true"><Icon name="chevrons-up-down" size={12} /></span>
+            </span>
+            {#if scopeProject && hubEnabled && !scopeProject.is_primary && !scopeProject.is_scratch && scopeProject.id !== SCRATCH_PROJECT_ID}
+              <button
+                type="button"
+                class="icon-btn"
+                onclick={() => onRemoveProject(scopeProject.id)}
+                aria-label="Remove {scopeProject.name} from sidebar"
+                title="Remove project from sidebar"
+              >
+                <Icon name="x" size={13} />
+              </button>
+            {/if}
+          </div>
+        {/if}
       </div>
     {/if}
 
@@ -551,51 +601,6 @@
         </button>
       </form>
     </search>
-
-    {#if layout === 'inbox' && multiProject}
-      <div class="scope-bar">
-        <label for="{idPrefix}-project-scope" class="visually-hidden">Show threads from</label>
-        <span class="scope-field">
-          {#if scopeProject}
-            <span
-              class="project-monogram row-monogram"
-              data-slot="project-monogram"
-              data-color={scopeProject.color}
-              aria-hidden="true"
-            >
-              {scopeProject.is_scratch || scopeProject.id === SCRATCH_PROJECT_ID
-                ? '✦'
-                : makeMonogram(scopeProject.name)}
-            </span>
-          {:else}
-            <span class="scope-icon" aria-hidden="true"><Icon name="layers" size={13} /></span>
-          {/if}
-          <select
-            id="{idPrefix}-project-scope"
-            class="scope-select"
-            value={scopeProjectId ?? ''}
-            onchange={(e) => (sharedScopeProjectId = e.currentTarget.value || null)}
-          >
-            <option value="">All projects</option>
-            {#each orderedProjectIds as pid (pid)}
-              <option value={pid}>{projectsById.get(pid)?.name ?? pid}</option>
-            {/each}
-          </select>
-          <span class="scope-chevron" aria-hidden="true"><Icon name="chevrons-up-down" size={12} /></span>
-        </span>
-        {#if scopeProject && hubEnabled && !scopeProject.is_primary && !scopeProject.is_scratch && scopeProject.id !== SCRATCH_PROJECT_ID}
-          <button
-            type="button"
-            class="icon-btn"
-            onclick={() => onRemoveProject(scopeProject.id)}
-            aria-label="Remove {scopeProject.name} from sidebar"
-            title="Remove project from sidebar"
-          >
-            <Icon name="x" size={13} />
-          </button>
-        {/if}
-      </div>
-    {/if}
 
     <nav class="session-list" aria-label="Projects and threads" onscroll={() => !swipe?.dragging && (swipe = null)}>
       {#snippet threadRow(row: SidebarRow, variant: 'folder' | 'card' | 'slim')}
@@ -1057,7 +1062,7 @@
             >
               <Icon name={collapsed ? 'chevron-right' : 'chevron-down'} size={12} />
               <span class="project-monogram" data-slot="project-monogram" data-color={proj.color} aria-hidden="true">
-                {#if isScratch}✦{:else if proj.mode === 'chat'}<Icon name="message-circle-question" size={13} />{:else}<Icon name="folder" size={13} />{/if}
+                {#if isScratch}✦{:else if proj.mode === 'chat'}<Icon name="message-circle-question" size={12} />{:else}{makeMonogram(proj.name)}{/if}
               </span>
               <span class="project-title">{proj.name}</span>
               {#if !isScratch && proj.mode !== 'chat' && proj.git_branch}
@@ -1182,21 +1187,23 @@
           <button type="button" class="undo-btn" onclick={onUndo}>Undo</button>
         </div>
       {/if}
-      {#if hubEnabled}
-        <button type="button" class="footer-row" onclick={onAddProject}>
-          <Icon name="folder-plus" size={14} />
-          <span>Add project…</span>
+      <div class="footer-actions" data-auth-required={authRequired || undefined}>
+        {#if hubEnabled}
+          <button type="button" class="footer-row" onclick={onAddProject}>
+            <Icon name="folder-plus" size={14} />
+            <span>Add project…</span>
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="footer-row footer-settings-btn"
+          data-attention={authRequired}
+          onclick={onOpenSettings}
+        >
+          <Icon name={authRequired ? 'key-round' : 'settings'} size={14} />
+          <span>{authRequired ? 'Sign in with token' : 'Settings'}</span>
         </button>
-      {/if}
-      <button
-        type="button"
-        class="footer-row"
-        data-attention={authRequired}
-        onclick={onOpenSettings}
-      >
-        <Icon name={authRequired ? 'key-round' : 'settings'} size={14} />
-        <span>{authRequired ? 'Sign in with token' : 'Settings'}</span>
-      </button>
+      </div>
     </div>
   </div>
 </div>
@@ -1214,8 +1221,8 @@
     align-items: center;
     justify-content: space-between;
     gap: var(--sp-2);
-    min-block-size: var(--h-topbar);
-    padding: var(--sp-2) var(--sp-2) var(--sp-1) var(--sp-3);
+    min-block-size: 2.5rem;
+    padding: var(--sp-1h) var(--sp-2) var(--sp-1) var(--sp-3);
     flex-shrink: 0;
   }
 
@@ -1261,7 +1268,10 @@
     flex-shrink: 0;
   }
 
-  .quick-work-bar {
+  .sidebar-quick-strip {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-1h);
     padding: 0 var(--sp-2) var(--sp-1h);
     flex-shrink: 0;
   }
@@ -1269,11 +1279,11 @@
   .quick-work-btn {
     display: flex;
     align-items: center;
-    gap: var(--sp-2);
-    inline-size: 100%;
+    gap: var(--sp-1h);
+    flex: 1;
     min-inline-size: 0;
-    min-block-size: var(--h-control);
-    padding-inline: var(--sp-3);
+    min-block-size: max(1.85rem, var(--target-size));
+    padding-inline: var(--sp-2h);
     box-sizing: border-box;
     border-radius: var(--r-md);
     border: 1px solid var(--border-faint);
@@ -1281,10 +1291,20 @@
     color: var(--text);
     font-size: var(--text-xs);
     font-weight: 500;
+    white-space: nowrap;
     cursor: pointer;
     transition:
       background-color var(--dur-1) var(--ease-out),
       border-color var(--dur-1) var(--ease-out);
+  }
+
+  .sidebar-quick-strip[data-split='true'] .quick-work-btn {
+    flex: 0 0 auto;
+    padding-inline: var(--sp-2);
+  }
+
+  .sidebar-quick-strip[data-split='true'] .quick-work-sub {
+    display: none;
   }
 
   @media (hover: hover) {
@@ -1308,7 +1328,7 @@
   }
 
   .sidebar-search {
-    padding: var(--sp-0h) var(--sp-2) var(--sp-2);
+    padding: 0 var(--sp-2) var(--sp-1h);
     flex-shrink: 0;
   }
 
@@ -1462,28 +1482,47 @@
     block-size: 1.2rem;
     border-radius: var(--r-xs);
     background: var(--accent-surface);
-    color: var(--text);
+    color: var(--accent-text);
+    border: 1px solid color-mix(in oklab, currentColor 22%, transparent);
     display: grid;
     place-items: center;
-    font-size: 0.62rem;
-    font-weight: 600;
+    font-size: 0.6rem;
+    font-weight: 700;
+    letter-spacing: -0.02em;
     flex-shrink: 0;
   }
 
+  .project-monogram[data-color='blue'] {
+    background: color-mix(in oklab, light-dark(#2563eb, #60a5fa) 16%, transparent);
+    color: light-dark(#1d4ed8, #93c5fd);
+  }
   .project-monogram[data-color='amber'] {
-    background: rgba(245, 158, 11, 0.16);
+    background: color-mix(in oklab, light-dark(#d97706, #fbbf24) 16%, transparent);
+    color: light-dark(#b45309, #fcd34d);
   }
   .project-monogram[data-color='emerald'] {
-    background: rgba(16, 185, 129, 0.16);
+    background: color-mix(in oklab, light-dark(#059669, #34d399) 16%, transparent);
+    color: light-dark(#047857, #6ee7b7);
   }
   .project-monogram[data-color='violet'] {
-    background: rgba(139, 92, 246, 0.16);
+    background: color-mix(in oklab, light-dark(#7c3aed, #a78bfa) 16%, transparent);
+    color: light-dark(#6d28d9, #c4b5fd);
   }
   .project-monogram[data-color='rose'] {
-    background: rgba(244, 63, 94, 0.16);
+    background: color-mix(in oklab, light-dark(#e11d48, #fb7185) 16%, transparent);
+    color: light-dark(#be123c, #fda4af);
   }
   .project-monogram[data-color='cyan'] {
-    background: rgba(6, 182, 212, 0.16);
+    background: color-mix(in oklab, light-dark(#0891b2, #22d3ee) 16%, transparent);
+    color: light-dark(#0e7490, #67e8f9);
+  }
+  .project-monogram[data-color='orange'] {
+    background: color-mix(in oklab, light-dark(#ea580c, #fb923c) 16%, transparent);
+    color: light-dark(#c2410c, #fdba74);
+  }
+  .project-monogram[data-color='indigo'] {
+    background: color-mix(in oklab, light-dark(#4f46e5, #818cf8) 16%, transparent);
+    color: light-dark(#4338ca, #a5b4fc);
   }
 
   .project-title {
@@ -1555,8 +1594,8 @@
     display: flex;
     align-items: center;
     gap: var(--sp-1);
-    padding: 0 var(--sp-2) var(--sp-2);
-    flex-shrink: 0;
+    flex: 1;
+    min-inline-size: 0;
   }
 
   .scope-field {
@@ -1566,9 +1605,11 @@
     display: flex;
     align-items: center;
     gap: var(--sp-1h);
-    min-block-size: var(--h-control-sm);
+    min-block-size: max(1.85rem, var(--target-size));
     padding-inline: var(--sp-2);
+    border: 1px solid var(--border-faint);
     border-radius: var(--r-md);
+    background: var(--surface);
     color: var(--text-muted);
   }
 
@@ -2307,11 +2348,22 @@
 
   .sidebar-footer {
     border-top: 1px solid var(--border-faint);
-    padding: var(--sp-1h) var(--sp-2);
+    padding: var(--sp-1) var(--sp-2);
     display: flex;
     flex-direction: column;
     gap: 2px;
     flex-shrink: 0;
+  }
+
+  .footer-actions {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-1);
+  }
+
+  .footer-actions[data-auth-required='true'] {
+    flex-direction: column;
+    align-items: stretch;
   }
 
   /* On short landscape viewports (phones in landscape, Duo closed landscape) and
@@ -2365,16 +2417,28 @@
     all: unset;
     display: flex;
     align-items: center;
-    gap: var(--sp-2);
-    min-block-size: var(--h-row);
+    gap: var(--sp-1h);
+    flex: 1;
+    min-inline-size: 0;
+    min-block-size: max(1.85rem, var(--target-size));
     padding-inline: var(--sp-2);
     border-radius: var(--r-md);
     font-size: var(--text-xs);
     color: var(--text-muted);
+    white-space: nowrap;
     cursor: pointer;
+    box-sizing: border-box;
     transition:
       background-color var(--dur-1) var(--ease-out),
       color var(--dur-1) var(--ease-out);
+  }
+
+  .footer-settings-btn {
+    flex: 0 0 auto;
+  }
+
+  .footer-actions[data-auth-required='true'] .footer-settings-btn {
+    flex: 1;
   }
 
   @media (hover: hover) {

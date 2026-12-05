@@ -136,4 +136,20 @@ describe('ComposerHost markup and accessibility', () => {
     expect(body).not.toContain('⌘⇧M');
     expect(body).not.toContain('Enter to send');
   });
+
+  it('marks idle empty composer as compact-idle eligible and expands when a draft or run is active', () => {
+    const idle = render(ComposerHost, { props: makeComposerProps() }).body;
+    expect(idle).toContain('data-compact-idle="true"');
+    expect(idle).toContain('aria-label="Composer options (GPT-6 Luna, High, Auto)"');
+
+    const withDraft = render(ComposerHost, {
+      props: { ...makeComposerProps(), draft: 'Hello' },
+    }).body;
+    expect(withDraft).not.toContain('data-compact-idle="true"');
+
+    const running = render(ComposerHost, {
+      props: { ...makeComposerProps(), isRunning: true },
+    }).body;
+    expect(running).not.toContain('data-compact-idle="true"');
+  });
 });

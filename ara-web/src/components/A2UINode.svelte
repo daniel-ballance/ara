@@ -1060,6 +1060,30 @@
     align-items: center;
   }
 
+  .a2ui-row:has(> :global(.a2ui-metric)) {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+    align-items: stretch;
+  }
+
+  /* Keep 4-KPI summary strips balanced (4-up wide -> 2x2 medium -> 1-up ultra-narrow)
+   * so narrow 3-pane iPad / Duo splits never cram 4 columns or orphan a 4th card. */
+  .a2ui-row:has(> :global(.a2ui-metric:nth-child(4):last-child)) {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  @container a2ui-surface (inline-size < 38rem) {
+    .a2ui-row:has(> :global(.a2ui-metric:nth-child(4):last-child)) {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  @container a2ui-surface (inline-size < 18rem) {
+    .a2ui-row:has(> :global(.a2ui-metric:nth-child(4):last-child)) {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
   .a2ui-row > :global(.a2ui-card) {
     flex: 1 1 15rem;
     align-self: stretch;
@@ -1067,6 +1091,7 @@
 
   .a2ui-row > :global(.a2ui-metric) {
     align-self: stretch;
+    min-inline-size: 0;
   }
 
   .a2ui-card :global(.a2ui-metric) {

@@ -72,8 +72,8 @@
     border-radius: var(--r-md);
     border: 1px solid var(--border-faint);
     background: var(--surface-raised);
-    min-inline-size: 7.5rem;
-    flex: 1 1 0;
+    min-inline-size: 0;
+    flex: 1 1 9.5rem;
   }
 
   .a2ui-metric-label {
@@ -103,6 +103,10 @@
     font-size: var(--text-xs);
     font-weight: 500;
     font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    max-inline-size: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
     padding: 0.1rem 0.45rem;
     border-radius: var(--r-full);
     background: var(--wash-hover);

@@ -446,6 +446,39 @@
     }
   }
 
+  /* Foldables in landscape (e.g. iPhone Duo unfolded 951x537) gain a persistent sidebar
+   * whenever Canvas is closed, while keeping full-width Canvas + Chat split when Canvas opens. */
+  @media (min-width: 56rem) and (max-width: 59.999rem) {
+    .app-shell[data-stage-open='false'] {
+      --sidebar-width: 15rem;
+      grid-template-columns: var(--sidebar-track, var(--sidebar-width)) minmax(0, 1fr);
+      transition: grid-template-columns var(--dur-2) var(--ease-out);
+    }
+
+    .app-shell[data-stage-open='false'][data-sidebar-collapsed='true'] {
+      --sidebar-track: 0px;
+    }
+
+    .app-shell[data-stage-open='false'][data-has-rail='true'] {
+      grid-template-columns: 3rem 0px minmax(0, 1fr);
+    }
+
+    .app-shell[data-stage-open='false'] .desktop-sidebar {
+      display: flex;
+      flex-direction: column;
+      min-block-size: 0;
+      min-inline-size: 0;
+      overflow: clip;
+      background: var(--sidebar);
+      border-inline-end: 1px solid var(--border-faint);
+    }
+
+    .app-shell[data-stage-open='false'][data-sidebar-collapsed='true'] .desktop-sidebar {
+      border-inline-end-color: transparent;
+      visibility: hidden;
+    }
+  }
+
   .workspace-body {
     display: flex;
     min-inline-size: 0;
@@ -593,6 +626,41 @@
       padding-block: var(--sp-1) max(var(--sp-2), env(safe-area-inset-bottom, 0px));
       padding-inline: max(var(--sp-2h), env(safe-area-inset-left, 0px))
         max(var(--sp-2h), env(safe-area-inset-right, 0px));
+    }
+  }
+
+  /* Center empty-thread landing hero + composer together on viewports with vertical breathing room. */
+  .workspace-column[data-empty-landing='true'] .timeline-viewport {
+    display: flex;
+    flex-direction: column;
+    padding-block: var(--sp-4) var(--sp-2);
+  }
+
+  .workspace-column[data-empty-landing='true'] .transcript-inner {
+    margin-block: auto 0;
+  }
+
+  @media (min-height: 30rem) {
+    .workspace-column[data-empty-landing='true'] .composer-dock {
+      padding-block-end: clamp(var(--sp-4), 16dvh, 16rem);
+    }
+  }
+
+  @media (min-height: 40rem) {
+    .workspace-column[data-empty-landing='true'] .composer-dock {
+      padding-block-end: clamp(var(--sp-6), 25dvh, 16rem);
+    }
+  }
+
+  @media (max-height: 29.999rem) {
+    .workspace-column[data-empty-landing='true'] .transcript-inner {
+      margin-block: 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .composer-dock {
+      transition: padding-block-end var(--dur-2) var(--ease-out);
     }
   }
 
@@ -780,6 +848,16 @@
     }
 
     .desktop-only {
+      display: inline-flex;
+    }
+  }
+
+  @media (min-width: 56rem) and (max-width: 59.999rem) {
+    .app-shell[data-stage-open='false'] .mobile-only {
+      display: none;
+    }
+
+    .app-shell[data-stage-open='false'] .desktop-only {
       display: inline-flex;
     }
   }

@@ -468,8 +468,10 @@ export function addNotice(
 export function settleInFlightItems(state: ReducerState, now: () => number = Date.now): void {
   const ts = now();
   for (const item of state.items) {
-    if (item.kind === 'assistant' && !item.done) item.done = true;
-    else if (item.kind === 'reasoning' && !item.done) {
+    if (item.kind === 'assistant' && !item.done) {
+      item.done = true;
+      item.completedAtMs ??= ts;
+    } else if (item.kind === 'reasoning' && !item.done) {
       item.done = true;
       item.endedAtMs ??= ts;
     } else if (item.kind === 'tool' && item.status === 'running') {
@@ -578,7 +580,10 @@ export function applyAguiEvent(
       const id = String(ev.messageId ?? state.activeTextId ?? '');
       if (state.activeTextId === id) state.activeTextId = null;
       const item = state.items.find((it) => it.id === id && it.kind === 'assistant');
-      if (item && item.kind === 'assistant') item.done = true;
+      if (item && item.kind === 'assistant') {
+        item.done = true;
+        item.completedAtMs ??= typeof ev.timestamp === 'number' ? ev.timestamp : now();
+      }
       return;
     }
 

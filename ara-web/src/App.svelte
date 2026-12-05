@@ -97,8 +97,53 @@
   const changedFileCount = $derived.by(() => new Set(cumulativeEdits.map((e) => e.path)).size);
   const hasWorkGroups = $derived(timelineRows.some((r) => r.rowKind === 'work'));
   const hasMessages = $derived(store.items.length > 0);
+  const turnMeta = $derived.by(() => {
+    const turnIndexByRowId = new Map<string, number>();
+    const turnAnchorByRowId = new Map<string, string>();
+    const userTurns: Array<{ id: string; anchorId: string; index: number; label: string }> = [];
+    let currentTurnIdx = -1;
+    let lastAssistantRowId: string | null = null;
+    for (const row of timelineRows) {
+      if ((row.rowKind === 'message' && row.item.kind === 'user') || row.rowKind === 'surface-action') {
+        currentTurnIdx += 1;
+        if (row.rowKind === 'message' && row.item.kind === 'user') {
+          const anchorId = `turn-${userTurns.length + 1}`;
+          const snippet =
+            row.item.text.trim().replace(/\s+/g, ' ').slice(0, 64) || `Turn ${userTurns.length + 1}`;
+          turnAnchorByRowId.set(row.id, anchorId);
+          userTurns.push({
+            id: row.id,
+            anchorId,
+            index: userTurns.length,
+            label: snippet,
+          });
+        }
+      } else if (row.rowKind === 'message' && row.item.kind === 'assistant' && row.item.done) {
+        lastAssistantRowId = row.id;
+      }
+      if (currentTurnIdx >= 0) {
+        turnIndexByRowId.set(row.id, currentTurnIdx);
+      }
+    }
+    return { turnIndexByRowId, turnAnchorByRowId, userTurns, lastAssistantRowId };
+  });
+  let activeTurnId = $state<string | null>(null);
+  const stagePinnedOpen = $derived(store.stageOpen && stageHasTiles);
   const activeTitle = $derived(store.activeSessionTitle || (store.activeProject?.is_scratch ? 'New chat' : 'New thread'));
   const isActiveScratch = $derived(Boolean(store.activeProject?.is_scratch));
+  const isEmptyLanding = $derived(
+    timelineRows.length === 0 &&
+      store.connected &&
+      !store.authRequired &&
+      !store.isRunning &&
+      !tabStageActive &&
+      !splitStageActive &&
+      store.pendingInterrupts.length === 0 &&
+      !store.pendingAskUser &&
+      !mobileKeyboardOpen &&
+      !vvPinned &&
+      !hideWhileHydrating,
+  );
   let dismissedRecovery = $state('');
   $effect(() => {
     const scope = store.contextKey;
@@ -399,6 +444,63 @@
     };
   });
 
+  // Keep active turn synchronized for the left-edge minimap (aria-current + Safari/Firefox fallback).
+  $effect(() => {
+    const scroller = timelineEl;
+    const turns = turnMeta.userTurns;
+    if (!scroller || turns.length < 2 || typeof IntersectionObserver === 'undefined') {
+      activeTurnId = turns[turns.length - 1]?.anchorId ?? null;
+      return;
+    }
+    const visible = new Set<string>();
+    const syncActive = () => {
+      for (const t of turns) {
+        if (visible.has(t.anchorId)) {
+          activeTurnId = t.anchorId;
+          return;
+        }
+      }
+      // Fallback when scrolled between anchors: pick the last turn above the viewport midpoint.
+      const mid = scroller.scrollTop + scroller.clientHeight * 0.35;
+      let best = turns[0].anchorId;
+      for (const t of turns) {
+        const el = scroller.querySelector<HTMLElement>(`#${CSS.escape(t.anchorId)}`);
+        if (el && el.offsetTop <= mid) best = t.anchorId;
+      }
+      activeTurnId = best;
+    };
+    const io = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const id = (entry.target as HTMLElement).id;
+          if (!id) continue;
+          if (entry.isIntersecting) visible.add(id);
+          else visible.delete(id);
+        }
+        syncActive();
+      },
+      { root: scroller, rootMargin: '-12% 0px -65% 0px', threshold: 0 },
+    );
+    for (const t of turns) {
+      const el = scroller.querySelector<HTMLElement>(`#${CSS.escape(t.anchorId)}`);
+      if (el) io.observe(el);
+    }
+    syncActive();
+    return () => io.disconnect();
+  });
+
+  function isPersistentSidebarViewport(): boolean {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+    if (window.matchMedia('(min-width: 60rem)').matches) return true;
+    return !stagePinnedOpen && window.matchMedia('(min-width: 56rem)').matches;
+  }
+
+  // Close the slide-over mobile drawer if Canvas closes on Duo landscape (56rem..60rem) and the desktop rail appears.
+  $effect(() => {
+    void stagePinnedOpen;
+    if (isPersistentSidebarViewport()) closeMobileDrawer();
+  });
+
   onMount(() => {
     store.applyThemeAttribute();
     void store.connect().finally(() => { bootstrapping = false; });
@@ -408,10 +510,12 @@
     // dialogs, sheets, drawers, and sibling components can share one source of truth.
     const root = document.documentElement;
     const desktop = window.matchMedia('(min-width: 60rem)');
+    const duoDesktop = window.matchMedia('(min-width: 56rem)');
     const onLayoutChange = () => {
-      if (desktop.matches) closeMobileDrawer();
+      if (isPersistentSidebarViewport()) closeMobileDrawer();
     };
     desktop.addEventListener('change', onLayoutChange);
+    duoDesktop.addEventListener('change', onLayoutChange);
     const vv = window.visualViewport;
     let vvRaf: number | null = null;
     let settleTimers: number[] = [];
@@ -569,6 +673,7 @@
 
     return () => {
       desktop.removeEventListener('change', onLayoutChange);
+      duoDesktop.removeEventListener('change', onLayoutChange);
       if (vvRaf !== null) cancelAnimationFrame(vvRaf);
       clearSettleTimers();
       vv?.removeEventListener('resize', scheduleViewportSync);
@@ -611,8 +716,25 @@
   function jumpToLatest() {
     isFollowingBottom = true;
     if (timelineEl) {
-      timelineEl.scrollTo({ top: timelineEl.scrollHeight, behavior: 'smooth' });
+      const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+      timelineEl.scrollTo({
+        top: timelineEl.scrollHeight,
+        behavior: reduced ? 'auto' : 'smooth',
+      });
     }
+  }
+
+  function jumpToTurn(anchorId: string) {
+    const scroller = timelineEl;
+    if (!scroller) return;
+    const target = scroller.querySelector<HTMLElement>(`#${CSS.escape(anchorId)}`);
+    if (!target) return;
+    isFollowingBottom = false;
+    activeTurnId = anchorId;
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const top = Math.max(0, target.offsetTop - 16);
+    scroller.scrollTo({ top, behavior: reduced ? 'auto' : 'smooth' });
+    target.focus({ preventScroll: true });
   }
 
   function openMobileDrawer() {
@@ -726,7 +848,7 @@
 
     if (mod && key === 'b') {
       event.preventDefault();
-      if (window.matchMedia('(min-width: 60rem)').matches) {
+      if (isPersistentSidebarViewport()) {
         store.toggleSidebar();
       } else {
         openMobileDrawer();
@@ -941,6 +1063,7 @@
   class="app-shell"
   data-sidebar-collapsed={store.sidebarCollapsed}
   data-has-rail={store.sidebarCollapsed && store.projects.length > 1}
+  data-stage-open={stagePinnedOpen ? 'true' : 'false'}
   data-vv-pinned={vvPinned}
   data-keyboard-open={mobileKeyboardOpen}
   style:--shell-height={shellHeight ?? undefined}
@@ -1081,6 +1204,7 @@
     role="region"
     aria-label="Conversation workspace"
     data-workspace-area="conversation"
+    data-empty-landing={isEmptyLanding ? 'true' : undefined}
     data-drag-over={isWorkspaceDragOver}
     ondragenter={handleWorkspaceDragEnter}
     ondragover={handleWorkspaceDragOver}
@@ -1098,6 +1222,7 @@
     <ChatHeader
       title={activeTitle}
       workspaceName={store.workspaceName}
+      workspaceColor={store.activeProject?.color ?? null}
       isScratch={isActiveScratch}
       projectMode={store.projectMode}
       agentName={(isActiveScratch ? store.chatAgent : activeSummary?.agent_name ?? store.activeProject?.agent) ?? undefined}
@@ -1185,10 +1310,13 @@
         {#if timelineRows.length === 0 && store.connected}
           <section class="welcome-stage" aria-label="Getting started">
             <div class="welcome-copy">
+              <span class="welcome-mark" aria-hidden="true">
+                {isActiveScratch ? '✦' : makeMonogram(store.workspaceName)}
+              </span>
               <h2>{store.workspaceName}</h2>
               <p>
-                Connected via AG-UI 1.0 · <span class="welcome-model">{formatPrettyModel(store.modelLabel, store.modelDisplayName)}</span>
-                {#if store.gitBranch}
+                <span class="welcome-model">{formatPrettyModel(store.modelLabel, store.modelDisplayName)}</span>
+                {#if store.gitBranch && store.projectMode !== 'chat'}
                   · <code>{store.gitBranch}</code>
                 {/if}
               </p>
@@ -1212,7 +1340,16 @@
         {/if}
 
         {#each timelineRows as row (row.id)}
-          <div class="timeline-row-anchor" data-row-id={row.id}>
+          {@const turnAnchor = turnMeta.turnAnchorByRowId.get(row.id)}
+          {@const rowTurnIndex = turnMeta.turnIndexByRowId.get(row.id) ?? -1}
+          <!-- svelte-ignore a11y_no_noninteractive_tabindex (programmatic focus target for turn minimap jump) -->
+          <div
+            class="timeline-row-anchor"
+            id={turnAnchor}
+            tabindex={turnAnchor ? -1 : undefined}
+            data-row-id={row.id}
+            data-turn-anchor={turnAnchor ? '' : undefined}
+          >
           {#if row.rowKind === 'message'}
             <MessageRow
               role={row.item.kind}
@@ -1220,7 +1357,16 @@
               attachments={row.item.kind === 'user' ? row.item.attachments : undefined}
               done={row.item.kind === 'assistant' ? row.item.done : true}
               perfRunId={row.item.kind === 'assistant' ? row.item.perfRunId : undefined}
+              timestamp={row.item.kind === 'assistant'
+                ? (row.item.completedAtMs ??
+                  (row.id === turnMeta.lastAssistantRowId
+                    ? (activeSummary?.last_run_completed_at ?? activeSummary?.updated_at ?? null)
+                    : null))
+                : undefined}
               onReusePrompt={row.item.kind === 'user' ? handleReusePrompt : undefined}
+              onFork={row.item.kind === 'assistant' && !store.isRunning && store.connected && rowTurnIndex >= 0
+                ? () => void store.createFork(rowTurnIndex)
+                : undefined}
               onCopied={(msg) => store.announce(msg)}
             />
           {:else if row.rowKind === 'work'}
@@ -1369,6 +1515,27 @@
         {/if}
       </div>
       </main>
+
+      {#if turnMeta.userTurns.length >= 2 && !hideWhileHydrating}
+        <nav class="turn-minimap" aria-label="Conversation turns">
+          {#each turnMeta.userTurns as turn (turn.id)}
+            <a
+              href="#{turn.anchorId}"
+              class="turn-tick"
+              class:target-current={activeTurnId === turn.anchorId}
+              aria-current={activeTurnId === turn.anchorId ? 'true' : undefined}
+              aria-label="Turn {turn.index + 1}: {turn.label}"
+              title="Turn {turn.index + 1}: {turn.label}"
+              onclick={(e) => {
+                e.preventDefault();
+                jumpToTurn(turn.anchorId);
+              }}
+            >
+              <span class="turn-tick-bar" aria-hidden="true"></span>
+            </a>
+          {/each}
+        </nav>
+      {/if}
 
       {#if !isFollowingBottom && timelineRows.length > 0 && !mobileKeyboardOpen && !vvPinned}
         <button
@@ -1839,23 +2006,45 @@
   }
 
   .welcome-stage {
-    padding-block: clamp(1.25rem, 6vh, 3.5rem) var(--sp-4);
+    padding-block: var(--sp-3) var(--sp-2);
     display: flex;
     flex-direction: column;
+    align-items: center;
     gap: var(--sp-4);
   }
 
   @container workspace (inline-size < 34rem) {
     .welcome-stage {
-      padding-block: var(--sp-2) var(--sp-3);
-      gap: var(--sp-3h);
+      padding-block: var(--sp-2) var(--sp-2);
+      gap: var(--sp-3);
     }
   }
 
-  @media (max-block-size: 46rem) {
+  @media (max-height: 46rem) {
     .welcome-stage {
-      padding-block: var(--sp-2) var(--sp-3);
+      padding-block: var(--sp-2) var(--sp-2);
     }
+  }
+
+  .welcome-copy {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+  }
+
+  .welcome-mark {
+    inline-size: 2.25rem;
+    block-size: 2.25rem;
+    margin-block-end: var(--sp-2h);
+    border-radius: var(--r-lg);
+    background: var(--accent-surface);
+    border: 1px solid var(--accent-border);
+    color: var(--accent-text);
+    display: grid;
+    place-items: center;
+    font-size: var(--text-sm);
+    font-weight: 700;
   }
 
   .welcome-copy h2 {
@@ -1865,7 +2054,7 @@
   }
 
   .welcome-copy p {
-    margin: var(--sp-1h) 0 0;
+    margin: var(--sp-1) 0 0;
     font-size: var(--text-sm);
     color: var(--text-muted);
   }
@@ -1882,9 +2071,16 @@
   }
 
   .starter-list {
-    display: flex;
-    flex-direction: column;
+    inline-size: 100%;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: var(--sp-2);
+  }
+
+  @container workspace (inline-size >= 40rem) {
+    .starter-list {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
   }
 
   .starter-row {
@@ -1892,14 +2088,14 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: var(--sp-3);
-    min-block-size: max(2.75rem, var(--target-size));
-    padding: var(--sp-2h) var(--sp-3h);
+    gap: var(--sp-2);
+    min-block-size: max(2.65rem, var(--target-size));
+    padding: var(--sp-2) var(--sp-3);
     border: 1px solid var(--border);
     border-radius: var(--r-lg);
     background: var(--surface);
     color: var(--text);
-    font-size: var(--text-sm);
+    font-size: var(--text-xs);
     line-height: 1.4;
     text-align: start;
     cursor: pointer;
@@ -2042,10 +2238,13 @@
     display: flex;
     align-items: center;
     gap: var(--sp-2);
-    margin: var(--sp-2) auto;
+    margin: var(--sp-1h) auto;
     padding-inline: var(--sp-3);
-    max-inline-size: var(--readable-max);
+    max-inline-size: var(--readable-max, var(--content-max));
     font-size: var(--text-sm);
+  }
+  .workspace-column[data-empty-landing='true'] .chat-agent-picker {
+    justify-content: center;
   }
   .recovery-banner { justify-content: space-between; background: var(--surface-raised); }
   .chat-agent-picker select {
@@ -2062,44 +2261,146 @@
     inset-inline: 0;
     margin-inline: auto;
     inline-size: fit-content;
-    inset-block-end: var(--sp-2);
+    inset-block-end: var(--sp-1h);
     z-index: 6;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: var(--sp-1);
-    min-inline-size: max(2.25rem, var(--target-size));
-    min-block-size: max(2rem, var(--target-size));
-    padding-inline: var(--sp-2h);
+    min-inline-size: 2rem;
+    min-block-size: 1.75rem;
+    block-size: 1.75rem;
+    padding-inline: var(--sp-2);
     border-radius: var(--r-full);
-    border: 1px solid var(--border);
-    background: var(--surface-overlay);
-    color: var(--text);
-    font-size: var(--text-xs);
+    border: 1px solid var(--border-faint);
+    background: color-mix(in oklab, var(--surface-overlay) 82%, transparent);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    color: var(--text-muted);
+    font-size: var(--text-2xs);
     font-weight: 500;
-    box-shadow: var(--shadow-pop);
+    box-shadow: var(--shadow-float);
     cursor: pointer;
     transition:
       background-color var(--dur-1) var(--ease-out),
       border-color var(--dur-1) var(--ease-out),
+      color var(--dur-1) var(--ease-out),
       scale var(--dur-1) var(--ease-out);
   }
 
-  /* When the workspace has an empty right gutter outside --content-max, tuck the jump button
+  @media (pointer: coarse) {
+    .jump-latest-btn::after {
+      content: '';
+      position: absolute;
+      inset-block: -8px;
+      inset-inline: -6px;
+    }
+  }
+
+  /* When the workspace has a right gutter outside --content-max, tuck the jump button
    * into the gutter so it never sits over transcript prose or code Copy buttons. */
-  @container workspace (inline-size >= 55rem) {
+  @container workspace (inline-size >= 48rem) {
     .jump-latest-btn {
       inset-inline-start: auto;
-      inset-inline-end: max(var(--sp-3), calc((100% - var(--content-max)) / 2 - 3rem));
+      inset-inline-end: max(var(--sp-2h), calc((100% - var(--content-max)) / 2 - 2.75rem));
       margin-inline: 0;
-      inline-size: max(2.25rem, var(--target-size));
-      block-size: max(2.25rem, var(--target-size));
+      inline-size: 2rem;
+      block-size: 2rem;
       padding-inline: 0;
     }
 
     .jump-latest-label {
       display: none;
     }
+  }
+
+  /* Left-edge turn minimap scrubber (only shown when the left gutter has room). */
+  .turn-minimap {
+    display: none;
+    scroll-target-group: auto;
+  }
+
+  @container workspace (inline-size >= 53rem) {
+    .turn-minimap {
+      position: absolute;
+      inset-inline-start: max(var(--sp-2h), calc((100% - var(--content-max)) / 2 - 3.25rem));
+      inset-block-start: 50%;
+      translate: 0 -50%;
+      z-index: 5;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 2px;
+      max-block-size: 62%;
+      overflow-y: auto;
+      padding: var(--sp-1) var(--sp-1);
+      scrollbar-width: none;
+    }
+
+    .turn-minimap::-webkit-scrollbar {
+      display: none;
+    }
+  }
+
+  .turn-tick {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-start;
+    inline-size: 1.5rem;
+    min-inline-size: 1.5rem;
+    block-size: 0.75rem;
+    min-block-size: 0.75rem;
+    padding: 0 2px;
+    border-radius: var(--r-xs);
+    text-decoration: none;
+    color: var(--icon-muted);
+    transition: color var(--dur-1) var(--ease-out);
+  }
+
+  .turn-tick-bar {
+    display: block;
+    inline-size: 0.55rem;
+    block-size: 2px;
+    border-radius: var(--r-full);
+    background: currentColor;
+    opacity: 0.45;
+    transition:
+      inline-size var(--dur-1) var(--ease-out),
+      opacity var(--dur-1) var(--ease-out),
+      background-color var(--dur-1) var(--ease-out);
+  }
+
+  .turn-tick:is(:target-current, .target-current) .turn-tick-bar {
+    inline-size: 1.1rem;
+    opacity: 1;
+    background: var(--accent);
+  }
+
+  @media (hover: hover) {
+    .turn-tick:hover .turn-tick-bar {
+      inline-size: 1rem;
+      opacity: 0.9;
+      background: var(--text);
+    }
+
+    .turn-tick:is(:target-current, .target-current):hover .turn-tick-bar {
+      inline-size: 1.15rem;
+      background: var(--accent);
+    }
+  }
+
+  .turn-tick:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 1px;
+  }
+
+  .turn-tick:focus-visible .turn-tick-bar {
+    inline-size: 1.1rem;
+    opacity: 1;
+  }
+
+  .timeline-row-anchor:focus {
+    outline: none;
   }
 
   /* Never show jump-to-latest over a composer autocomplete/menu popover or while keyboard is up. */
@@ -2112,7 +2413,8 @@
   @media (hover: hover) {
     .jump-latest-btn:hover {
       background: var(--surface-raised);
-      border-color: var(--border-strong);
+      border-color: var(--border);
+      color: var(--text);
     }
   }
 
@@ -2227,6 +2529,18 @@
 
   @media (min-width: 60rem) {
     .collapsed-project-rail {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: var(--sp-1h);
+      padding-block: var(--sp-2h);
+      background: var(--sidebar);
+      border-inline-end: 1px solid var(--border-faint);
+    }
+  }
+
+  @media (min-width: 56rem) and (max-width: 59.999rem) {
+    .app-shell[data-stage-open='false'] .collapsed-project-rail {
       display: flex;
       flex-direction: column;
       align-items: center;

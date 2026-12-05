@@ -114,3 +114,20 @@ it('shows Chats, the active agent, and context without an ancestor Git branch', 
   expect(body).not.toContain('ancestor-branch');
   expect(body).toContain('1 changed file, toggle drawer');
 });
+
+it('renders a semantic desktop breadcrumb with workspace monogram and current thread page', () => {
+  const noop = () => {};
+  const { body } = render(ChatHeader, { props: {
+    title: 'Fix auth redirect', workspaceName: 'Ara Core', workspaceColor: 'emerald',
+    gitBranch: 'main', sidebarCollapsed: false, hasMessages: true, hasWorkGroups: false,
+    allWorkExpanded: false, isRunning: false, authRequired: false, connectionState: 'connected',
+    onOpenMobileDrawer: noop, onToggleDesktopSidebar: noop, onOpenPalette: noop,
+    onFork: noop, onToggleAllWork: noop, onOpenSettings: noop,
+  } });
+  expect(body).toContain('aria-label="Breadcrumb"');
+  expect(body).toContain('aria-current="page"');
+  expect(body).toContain('data-color="emerald"');
+  expect(body).toContain('>AC<');
+  expect(body).toContain('>Ara Core<');
+  expect(body).toContain('>Fix auth redirect<');
+});

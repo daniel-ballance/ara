@@ -13,12 +13,45 @@
     attachments?: UserAttachmentPreview[];
     done?: boolean;
     perfRunId?: string;
+    timestamp?: number | string | null;
     onReusePrompt?: (text: string) => void;
+    onFork?: () => void;
     onCopied?: (msg: string) => void;
   }
 
-  let { role, text, attachments = [], done = true, perfRunId, onReusePrompt, onCopied }: Props =
-    $props();
+  let {
+    role,
+    text,
+    attachments = [],
+    done = true,
+    perfRunId,
+    timestamp = null,
+    onReusePrompt,
+    onFork,
+    onCopied,
+  }: Props = $props();
+
+  const formattedTime = $derived.by((): { label: string; iso: string } | null => {
+    if (timestamp === null || timestamp === undefined || timestamp === '') return null;
+    const ms = typeof timestamp === 'number' ? timestamp : Date.parse(timestamp);
+    // Guard against invalid dates or tiny synthetic epoch numbers used in unit tests.
+    if (!Number.isFinite(ms) || ms < 946_684_800_000) return null;
+    const d = new Date(ms);
+    const now = new Date();
+    const sameDay =
+      d.getFullYear() === now.getFullYear() &&
+      d.getMonth() === now.getMonth() &&
+      d.getDate() === now.getDate();
+    const label = sameDay
+      ? d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
+      : d.toLocaleDateString(undefined, {
+          month: 'short',
+          day: 'numeric',
+          hour: 'numeric',
+          minute: '2-digit',
+        });
+    return { label, iso: d.toISOString() };
+  });
 
   let copyState = $state<'idle' | 'copied' | 'failed'>('idle');
   let copyTimer: number | null = null;
@@ -217,8 +250,22 @@
             size={13}
           />
         </button>
+        {#if onFork}
+          <button
+            type="button"
+            class="icon-btn msg-fork-btn"
+            onclick={onFork}
+            aria-label="Fork thread from this response"
+            title="Fork thread here"
+          >
+            <Icon name="git-fork" size={13} />
+          </button>
+        {/if}
         {#if copyState === 'failed'}
           <span class="copy-failed-label" role="status">Copy failed</span>
+        {/if}
+        {#if formattedTime}
+          <time class="msg-timestamp" datetime={formattedTime.iso}>{formattedTime.label}</time>
         {/if}
       </div>
     {/if}
@@ -419,6 +466,16 @@
 
   .msg-actions-assistant {
     justify-content: flex-start;
+    opacity: 0.56;
+  }
+
+  .msg-timestamp {
+    margin-inline-start: var(--sp-1);
+    font-size: var(--text-2xs);
+    color: var(--text-faint);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    user-select: none;
   }
 
   .msg-row:focus-within .msg-actions,
