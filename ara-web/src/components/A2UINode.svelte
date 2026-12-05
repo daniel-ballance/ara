@@ -615,7 +615,9 @@
           <label
             class={displayStyle === 'chips'
               ? `a2ui-choice-chip btn btn-sm ${isSelected ? 'btn-primary' : 'btn-secondary'}`
-              : 'a2ui-checkbox-row'}
+              : 'a2ui-choice-option'}
+            data-selected={isSelected ? 'true' : undefined}
+            data-disabled={disabled ? 'true' : undefined}
             for={optId}
           >
             <input
@@ -990,32 +992,57 @@
   .a2ui-card {
     display: flex;
     flex-direction: column;
-    gap: var(--sp-3);
+    gap: var(--sp-2h);
+    padding: var(--sp-3h) var(--sp-4);
+    border: 1px solid var(--border-faint);
+    border-radius: var(--r-lg);
+    background: var(--surface-raised);
+    min-inline-size: 0;
   }
 
   .a2ui-column {
     display: flex;
     flex-direction: column;
     gap: var(--sp-3);
+    min-inline-size: 0;
   }
 
   @container stage (inline-size < 34rem) {
     .a2ui-column {
-      gap: var(--sp-2);
+      gap: var(--sp-2h);
+    }
+    .a2ui-card {
+      padding: var(--sp-3);
     }
   }
 
   @container workspace (inline-size < 34rem) {
     .a2ui-column {
-      gap: var(--sp-2);
+      gap: var(--sp-2h);
+    }
+    .a2ui-card {
+      padding: var(--sp-3);
     }
   }
 
   .a2ui-row {
     display: flex;
     flex-wrap: wrap;
-    gap: var(--sp-2);
+    gap: var(--sp-2h);
     align-items: center;
+  }
+
+  .a2ui-row > :global(.a2ui-card) {
+    flex: 1 1 15rem;
+    align-self: stretch;
+  }
+
+  .a2ui-row > :global(.a2ui-metric) {
+    align-self: stretch;
+  }
+
+  .a2ui-card :global(.a2ui-metric) {
+    background: var(--surface);
   }
 
   .a2ui-divider {
@@ -1049,6 +1076,7 @@
   .a2ui-text {
     font-size: var(--text-sm);
     color: var(--text);
+    line-height: 1.5;
   }
 
   .a2ui-text :global(> :first-child) {
@@ -1057,6 +1085,25 @@
 
   .a2ui-text :global(> :last-child) {
     margin-block-end: 0;
+  }
+
+  .a2ui-text :global(h2) {
+    font-size: var(--text-md);
+    font-weight: 600;
+    letter-spacing: var(--tracking-tight);
+    margin: 0 0 var(--sp-1);
+    line-height: 1.3;
+  }
+
+  .a2ui-text :global(h3) {
+    font-size: var(--text-sm);
+    font-weight: 600;
+    margin: 0 0 var(--sp-0h);
+    line-height: 1.35;
+  }
+
+  .a2ui-text :global(p) {
+    margin: 0 0 var(--sp-1h);
   }
 
   .a2ui-caption {
@@ -1110,11 +1157,19 @@
     gap: var(--sp-1);
   }
 
-  .a2ui-field-label,
-  .a2ui-legend {
+  .a2ui-field-label {
     font-size: var(--text-xs);
     font-weight: 500;
     color: var(--text-muted);
+  }
+
+  .a2ui-legend {
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--text);
+    line-height: 1.4;
+    padding: 0;
+    margin: 0 0 var(--sp-2);
   }
 
   .a2ui-input {
@@ -1141,19 +1196,61 @@
 
   .a2ui-checkbox-row {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: var(--sp-2);
+  }
+
+  .a2ui-choice-option {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--sp-2h);
+    padding: var(--sp-2h) var(--sp-3);
+    border: 1px solid var(--border-faint);
+    border-radius: var(--r-md);
+    background: var(--surface);
+    cursor: pointer;
+    transition:
+      border-color var(--dur-1) var(--ease-out),
+      background-color var(--dur-1) var(--ease-out);
+  }
+
+  .a2ui-choice-option:hover:not([data-disabled='true']) {
+    border-color: var(--border);
+    background: var(--wash-hover);
+  }
+
+  .a2ui-choice-option[data-selected='true'] {
+    border-color: var(--accent-border);
+    background: var(--accent-surface);
+  }
+
+  .a2ui-choice-option[data-selected='true'] .a2ui-checkbox-label {
+    font-weight: 500;
+  }
+
+  .a2ui-choice-option:focus-within {
+    outline: 2px solid var(--ring);
+    outline-offset: 1px;
+  }
+
+  .a2ui-choice-option[data-disabled='true'] {
+    cursor: default;
+    opacity: 0.7;
   }
 
   .a2ui-checkbox {
     accent-color: var(--accent);
     inline-size: 1rem;
     block-size: 1rem;
+    flex-shrink: 0;
+    margin: 0.15rem 0 0;
   }
 
   .a2ui-checkbox-label {
     font-size: var(--text-sm);
+    line-height: 1.45;
     color: var(--text);
+    min-inline-size: 0;
   }
 
   .a2ui-fieldset {
@@ -1162,7 +1259,7 @@
     padding: 0;
     display: flex;
     flex-direction: column;
-    gap: var(--sp-2);
+    min-inline-size: 0;
   }
 
   .a2ui-choice-list {
@@ -1201,36 +1298,49 @@
   .a2ui-tabs {
     display: flex;
     flex-direction: column;
-    gap: var(--sp-2);
+    gap: var(--sp-3);
   }
 
   .a2ui-tablist {
-    display: flex;
+    display: inline-flex;
     flex-wrap: wrap;
-    gap: var(--sp-1);
-    border-block-end: 1px solid var(--border-faint);
-    padding-block-end: var(--sp-1);
+    align-self: flex-start;
+    gap: 2px;
+    padding: 3px;
+    border: 1px solid var(--border-faint);
+    border-radius: var(--r-md);
+    background: var(--surface-raised);
   }
 
   .a2ui-tab {
     font: inherit;
     font-size: var(--text-xs);
     font-weight: 500;
-    padding: var(--sp-1) var(--sp-2);
-    border: 0;
+    padding: var(--sp-1) var(--sp-2h);
+    border: 1px solid transparent;
     border-radius: var(--r-sm);
     background: transparent;
     color: var(--text-muted);
     cursor: pointer;
+    transition:
+      color var(--dur-1) var(--ease-out),
+      background-color var(--dur-1) var(--ease-out),
+      border-color var(--dur-1) var(--ease-out);
   }
 
-  .a2ui-tab[aria-selected='true'] {
-    background: var(--wash-hover);
+  .a2ui-tab:hover {
     color: var(--text);
   }
 
+  .a2ui-tab[aria-selected='true'] {
+    background: var(--surface);
+    border-color: var(--border-faint);
+    color: var(--text);
+    font-weight: 600;
+  }
+
   .a2ui-tabpanel {
-    padding-block-start: var(--sp-1);
+    min-inline-size: 0;
   }
 
   .a2ui-dialog {

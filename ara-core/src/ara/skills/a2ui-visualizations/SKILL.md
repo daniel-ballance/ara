@@ -47,3 +47,5 @@ Never guess extended component props from memory:
   - For `GeoMap`, use `mode="categorical"` with explicit `categories` for discrete winners/groups, `mode="sequential"` for intensity (population, revenue, density), and `mode="diverging"` for +/- swings around a midpoint.
   - For `GeoMap(scope="us-states")`, use standard 2-letter USPS codes (`"PA"`, `"CA"`, `"DC"`).
 - **Mermaid safety in `Diagram`:** Always quote node labels containing parentheses, brackets, or punctuation (e.g. `A["Worker (async)"]`) and avoid HTML tags inside labels.
+- **Clean visual restraint (no emoji clutter):** Avoid spraying raw Unicode emoji (`🗳️`, `🛂`, `🔴`, `🤷`, `✨`) into headings, quiz options, button labels, or `Metric` labels—rely on clean typography, `tone`, `color`, and A2UI `Icon` components instead.
+- **Interactive quizzes & forms:** Group each question in its own `Card` (or group multi-step sections under `Tabs`), use `ChoicePicker` with concise, scannable option text, put the primary submit `Button` directly after the questions, and don't show a blank result panel before the user submits (reveal or update it after scoring).
