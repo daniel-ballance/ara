@@ -17,18 +17,23 @@ Unless the user explicitly asks to apply upgrades immediately, **do not modify a
 
 ## Workflow
 
-### Step 1: Run the Automated Read-Only Inventory
+### Step 1: Run the Automated Read-Only Inventory, Vulnerability & Shim Scan
 
-Execute the bundled stdlib script to collect all locked versions, latest GA versions, release dates, `requires_dist` / `peerDependencies` / `engines`, `uv lock --upgrade --dry-run` output, and the live `SHIM(` index in one pass:
+Execute the bundled stdlib script to collect all locked versions, latest GA versions, release dates, `requires_dist` / `peerDependencies` / `engines`, `uv lock --upgrade --dry-run` output, **OSV.dev security vulnerability advisories across every locked Python & npm package**, and the live `SHIM(` index in one pass:
 
 ```bash
 python3 .agents/skills/ara-dependency-audit/scripts/inventory_deps.py
+npm --prefix ara-web audit --audit-level=moderate
 ```
 
 Useful flags:
 - `--format json` — structured JSON for feeding into subagent/delegate prompts
 - `--python-only` / `--web-only` — scope to one ecosystem
 - `--no-uv-dry-run` — skip `uv lock --upgrade --dry-run`
+- `--no-vulns` — skip the OSV.dev batch scan (for offline runs)
+- `--fail-on-vulns` — exit `1` if any known vulnerability is detected across `uv.lock` or `ara-web/package-lock.json`
+
+*(This audit serves as **Stage 0: Dependencies, Vulnerabilities & Shims** of `ara-polish-pipeline`—always audit/roll security fixes, safe upgrades, and retireable `SHIM(` entries first before running code tests, formal verification, UI, and performance stages.)*
 
 Also read `.github/workflows/ci.yml` (Node/Python CI versions) and `ara-web/{vite.config.ts,tsconfig.json,svelte.config.js}` when web packages are outdated.
 

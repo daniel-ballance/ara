@@ -288,6 +288,88 @@ def query_npm_package(item: dict[str, Any], locked_version: str | None) -> dict[
     return result
 
 
+def query_osv_vulnerabilities(
+    py_locked: dict[str, str],
+    npm_locked: dict[str, str],
+) -> dict[str, Any]:
+    """Query OSV.dev batch API for known vulnerabilities across all locked Python & npm packages."""
+    queries: list[dict[str, Any]] = []
+    meta: list[tuple[str, str, str]] = []  # (ecosystem, name, version)
+
+    for name, ver in sorted(py_locked.items()):
+        if ver:
+            queries.append({"package": {"name": name, "ecosystem": "PyPI"}, "version": ver})
+            meta.append(("PyPI", name, ver))
+    for name, ver in sorted(npm_locked.items()):
+        if ver:
+            queries.append({"package": {"name": name, "ecosystem": "npm"}, "version": ver})
+            meta.append(("npm", name, ver))
+
+    if not queries:
+        return {"scanned": 0, "vulnerabilities": [], "error": None}
+
+    hits: list[tuple[str, str, str, str]] = []  # (ecosystem, pkg, ver, vuln_id)
+    try:
+        for i in range(0, len(queries), 500):
+            batch_q = queries[i : i + 500]
+            batch_m = meta[i : i + 500]
+            req = urllib.request.Request(
+                "https://api.osv.dev/v1/querybatch",
+                data=json.dumps({"queries": batch_q}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
+            )
+            with urllib.request.urlopen(req, timeout=20.0) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            for m, item in zip(batch_m, body.get("results") or []):
+                for vuln in item.get("vulns") or []:
+                    vid = vuln.get("id")
+                    if vid:
+                        hits.append((m[0], m[1], m[2], vid))
+    except Exception as exc:  # noqa: BLE001
+        return {"scanned": len(queries), "vulnerabilities": [], "error": str(exc)}
+
+    # Enrich unique vulnerability IDs with summary, severity, and fixed version
+    unique_ids = sorted({h[3] for h in hits})
+    details: dict[str, dict[str, Any]] = {}
+
+    def fetch_vuln(vid: str) -> tuple[str, dict[str, Any]]:
+        try:
+            data = fetch_json(f"https://api.osv.dev/v1/vulns/{vid}", timeout=10.0)
+            aliases = data.get("aliases") or []
+            fixed: list[str] = []
+            for aff in data.get("affected") or []:
+                for rng in aff.get("ranges") or []:
+                    for ev in rng.get("events") or []:
+                        if ev.get("fixed"):
+                            fixed.append(str(ev["fixed"]))
+            sev = (data.get("database_specific") or {}).get("severity") or ""
+            return vid, {
+                "summary": (data.get("summary") or "").strip(),
+                "aliases": aliases[:3],
+                "severity": sev,
+                "fixed": sorted(set(fixed))[:3],
+            }
+        except Exception:  # noqa: BLE001
+            return vid, {"summary": "", "aliases": [], "severity": "", "fixed": []}
+
+    if unique_ids:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            for vid, info in pool.map(fetch_vuln, unique_ids):
+                details[vid] = info
+
+    vulns_out = [
+        {
+            "ecosystem": eco,
+            "package": pkg,
+            "version": ver,
+            "id": vid,
+            **details.get(vid, {"summary": "", "aliases": [], "severity": "", "fixed": []}),
+        }
+        for eco, pkg, ver, vid in hits
+    ]
+    return {"scanned": len(queries), "vulnerabilities": vulns_out, "error": None}
+
+
 def run_uv_dry_run(root: Path) -> dict[str, Any]:
     try:
         proc = subprocess.run(
@@ -441,6 +523,27 @@ def render_markdown(report: dict[str, Any]) -> str:
             + "\n"
         )
 
+    sec = report.get("security")
+    if sec is not None:
+        vulns = sec.get("vulnerabilities") or []
+        lines.append(f"## Security Vulnerabilities (OSV.dev — {sec.get('scanned', 0)} locked packages scanned)\n")
+        if sec.get("error"):
+            lines.append(f"**OSV query error:** `{sec['error']}`\n")
+        elif vulns:
+            lines.append("| Ecosystem | Package | Locked | Advisory | Severity | Fixed In | Summary |")
+            lines.append("|---|---|---:|---|---|---|---|")
+            for v in vulns:
+                aliases = f" ({', '.join(v['aliases'])})" if v.get("aliases") else ""
+                fixed = ", ".join(f"`{f}`" for f in (v.get("fixed") or [])) or "—"
+                summary = (v.get("summary") or "").replace("|", "\\|")[:90]
+                lines.append(
+                    f"| {v['ecosystem']} | `{v['package']}` | `{v['version']}` | "
+                    f"`{v['id']}`{aliases} | {v.get('severity') or '—'} | {fixed} | {summary} |"
+                )
+            lines.append("")
+        else:
+            lines.append("No known vulnerabilities found across locked packages.\n")
+
     shims = report.get("shims") or []
     lines.append(f"## Live `SHIM(` Index ({len(shims)} entries)\n")
     if shims:
@@ -463,6 +566,8 @@ def main() -> int:
     parser.add_argument("--python-only", action="store_true")
     parser.add_argument("--web-only", action="store_true")
     parser.add_argument("--no-uv-dry-run", action="store_true")
+    parser.add_argument("--no-vulns", action="store_true", help="Skip OSV.dev vulnerability batch scan.")
+    parser.add_argument("--fail-on-vulns", action="store_true", help="Exit 1 if any vulnerability is found.")
     args = parser.parse_args()
 
     if args.python_only and args.web_only:
@@ -473,11 +578,14 @@ def main() -> int:
 
     include_py = not args.web_only
     include_web = not args.python_only
+    uv_locked: dict[str, str] = {}
+    npm_locked: dict[str, str] = {}
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
         py_futures: list[concurrent.futures.Future[dict[str, Any]]] = []
         web_futures: list[concurrent.futures.Future[dict[str, Any]]] = []
         uv_future: concurrent.futures.Future[dict[str, Any]] | None = None
+        osv_future: concurrent.futures.Future[dict[str, Any]] | None = None
 
         if include_py:
             py_specs = collect_python_specs(root)
@@ -496,6 +604,9 @@ def main() -> int:
                 for item in web_specs
             ]
 
+        if not args.no_vulns:
+            osv_future = pool.submit(query_osv_vulnerabilities, uv_locked, npm_locked)
+
         shims = scan_shims(root)
 
         if include_py:
@@ -507,12 +618,16 @@ def main() -> int:
             report["web"] = {
                 "packages": [f.result() for f in web_futures],
             }
+        if osv_future is not None:
+            report["security"] = osv_future.result()
         report["shims"] = shims
 
     if args.format == "json":
         print(json.dumps(report, indent=2))
     else:
         print(render_markdown(report))
+    if args.fail_on_vulns and (report.get("security") or {}).get("vulnerabilities"):
+        return 1
     return 0
 
 

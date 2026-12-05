@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Automated 4-stage Ara polish gate:
+# Automated 5-stage Ara polish gate:
+#   Stage 0: Deps, Vulns & Shims (inventory_deps.py OSV + GA check, npm audit, SHIM( count)
 #   Stage 1: Code Tests          (pytest, svelte-check, vitest, vite build)
 #   Stage 2: Formal Verification (check-sync.sh, run-tla.sh, Hypothesis + fast-check)
 #   Stage 3: UI Browser Gate     (Playwright WebKit/Chromium health, overflow, chrome budget)
@@ -7,8 +8,9 @@
 #
 # Usage:
 #   ./scripts/polish-gate.sh [--url http://127.0.0.1:8000] [--compare-t3]
-#                            [--strict-sync] [--skip-browser] [--bench-compare FILE.json]
-#                            [--bench-output FILE.json] [--stage 1|2|3|4|all]
+#                            [--fail-on-vulns] [--skip-deps] [--strict-sync] [--skip-browser]
+#                            [--bench-compare FILE.json] [--bench-output FILE.json]
+#                            [--stage 0|1|2|3|4|all]
 set -euo pipefail
 
 ROOT="$(git rev-parse --show-toplevel)"
@@ -16,6 +18,8 @@ cd "$ROOT"
 
 URL="${ARA_PERF_URL:-http://127.0.0.1:8000}"
 COMPARE_T3=0
+FAIL_ON_VULNS=0
+SKIP_DEPS=0
 STRICT_SYNC=0
 SKIP_BROWSER=0
 BENCH_COMPARE=""
@@ -26,13 +30,15 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --url) URL="${2:?missing value for --url}"; shift 2 ;;
     --compare-t3) COMPARE_T3=1; shift ;;
+    --fail-on-vulns) FAIL_ON_VULNS=1; shift ;;
+    --skip-deps) SKIP_DEPS=1; shift ;;
     --strict-sync) STRICT_SYNC=1; shift ;;
     --skip-browser) SKIP_BROWSER=1; shift ;;
     --bench-compare) BENCH_COMPARE="${2:?missing value for --bench-compare}"; shift 2 ;;
     --bench-output) BENCH_OUTPUT="${2:?missing value for --bench-output}"; shift 2 ;;
     --stage) STAGE="${2:?missing value for --stage}"; shift 2 ;;
     -h|--help)
-      sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) echo "Unknown flag: $1" >&2; exit 2 ;;
@@ -43,8 +49,51 @@ run_stage() {
   [ "$STAGE" = "all" ] || [ "$STAGE" = "$1" ]
 }
 
-S1="SKIP"; S2="SKIP"; S3="SKIP"; S4="SKIP"
+S0="SKIP"; S1="SKIP"; S2="SKIP"; S3="SKIP"; S4="SKIP"
 SYNC_NOTE=""
+
+if run_stage 0; then
+  echo "================================================================"
+  echo "STAGE 0: DEPENDENCIES, VULNERABILITIES & SHIMS"
+  echo "================================================================"
+  if [ "$SKIP_DEPS" -eq 1 ]; then
+    echo "Skipped (--skip-deps)."
+    S0="SKIP"
+  else
+    DEP_JSON="$(mktemp)"
+    trap 'rm -f "$DEP_JSON"' EXIT
+    DEP_ARGS=(.agents/skills/ara-dependency-audit/scripts/inventory_deps.py --no-uv-dry-run --format json)
+    DEP_RC=0
+    if [ "$FAIL_ON_VULNS" -eq 1 ]; then
+      python3 "${DEP_ARGS[@]}" --fail-on-vulns > "$DEP_JSON" || DEP_RC=$?
+    else
+      python3 "${DEP_ARGS[@]}" > "$DEP_JSON" || DEP_RC=$?
+    fi
+    SUMMARY="$(python3 - "$DEP_JSON" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+py_out = sum(1 for p in (d.get("python") or {}).get("packages", []) if p.get("outdated"))
+web_out = sum(1 for p in (d.get("web") or {}).get("packages", []) if p.get("outdated"))
+sec = d.get("security") or {}
+vulns = sec.get("vulnerabilities") or []
+shims = d.get("shims") or []
+print(f"outdated(py={py_out}, web={web_out}), osv_vulns={len(vulns)}/{sec.get('scanned', 0)}, shims={len(shims)}")
+for v in vulns:
+    print(f"  VULN [{v['ecosystem']}] {v['package']}=={v['version']}: {v['id']} ({v.get('severity') or '?'}) fixed={v.get('fixed')} — {v.get('summary','')[:80]}")
+PY
+)"
+    echo "$SUMMARY"
+    NPM_VULN_RC=0
+    npm --prefix ara-web audit --audit-level=moderate --omit=dev >/dev/null 2>&1 || NPM_VULN_RC=$?
+    if [ "$DEP_RC" -ne 0 ] || { [ "$FAIL_ON_VULNS" -eq 1 ] && [ "$NPM_VULN_RC" -ne 0 ]; }; then
+      echo "FAILED: Stage 0 detected security vulnerabilities (run ara-dependency-audit to roll fixes)." >&2
+      exit 1
+    fi
+    FIRST_LINE="$(printf '%s\n' "$SUMMARY" | head -n 1)"
+    S0="PASS (${FIRST_LINE})"
+    rm -f "$DEP_JSON"
+  fi
+fi
 
 if run_stage 1; then
   echo "================================================================"
@@ -121,6 +170,7 @@ fi
 echo ""
 echo "================================================================"
 echo "POLISH PIPELINE SCORECARD"
+echo "  0. Deps/Vulns/Shims:    ${S0}"
 echo "  1. Code Tests:          ${S1}"
 echo "  2. Formal Verification: ${S2}"
 echo "  3. UI Browser Gate:     ${S3}"

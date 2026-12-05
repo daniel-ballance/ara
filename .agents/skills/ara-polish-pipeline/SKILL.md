@@ -1,30 +1,53 @@
 ---
 name: ara-polish-pipeline
 description: >-
-  Orchestrate Ara's end-to-end 4-stage polish pipeline in strict order:
-  (1) Code Tests -> (2) Formal Verification -> (3) UI (deterministic browser checks,
-  adversarial QA via ui-qa-web/ui-qa-tui, and comparative UX benchmarking via ui-benchmark-t3)
-  -> (4) Performance (offline benchmarks/run.py, real-browser WebKit/Chromium perf, and
-  live/Phoenix telemetry). Trigger when asked to run a full polish pass, pre-release audit,
-  or end-to-end quality verification across Ara.
+  Orchestrate Ara's end-to-end 5-stage polish pipeline in strict order:
+  (0) Dependencies, Vulnerabilities & Shims (ara-dependency-audit: OSV/npm vuln scan,
+  latest GA check, SHIM( retirement) -> (1) Code Tests -> (2) Formal Verification ->
+  (3) UI (deterministic browser checks, adversarial QA via ui-qa-web/ui-qa-tui, and
+  comparative UX benchmarking via ui-benchmark-t3) -> (4) Performance (offline
+  benchmarks/run.py, real-browser WebKit/Chromium perf, and live/Phoenix telemetry).
+  Trigger when asked to run a full polish pass, pre-release audit, or end-to-end
+  quality verification across Ara.
 ---
 
-# Ara 4-Stage Polish Pipeline
+# Ara 5-Stage Polish Pipeline
 
-Run polish and quality passes in strict order so lower-cost, deterministic layers catch defects
-before heavier live UI and performance runs execute:
+Run polish and quality passes in strict order so dependency/security/shim updates settle before
+code tests, formal verification, UI checks, and performance gates execute:
 
 ```text
-Stage 1: Code Tests  -->  Stage 2: Formal Verification  -->  Stage 3: UI  -->  Stage 4: Performance
+Stage 0: Deps, Vulns & Shims  -->  Stage 1: Code Tests  -->  Stage 2: Formal Verification  -->  Stage 3: UI  -->  Stage 4: Performance
 ```
 
-For the fast, deterministic, zero-LLM gate across all four stages, run:
+For the fast, deterministic, zero-LLM gate across all five stages, run:
 
 ```bash
-./scripts/polish-gate.sh                    # Stages 1 -> 2 -> 3 (browser smoke/perf) -> 4 (offline bench)
+./scripts/polish-gate.sh                    # Stages 0 -> 1 -> 2 -> 3 (browser smoke/perf) -> 4 (offline bench)
 ./scripts/polish-gate.sh --compare-t3       # Also compare Ara Web vs live T3 Code Web in Stage 3/4
-./scripts/polish-gate.sh --strict-sync      # Fail Stage 2 if any formal-verify-* sync commit drifted
+./scripts/polish-gate.sh --fail-on-vulns    # Gate Stage 0 on any OSV/npm security vulnerability
+./scripts/polish-gate.sh --strict-sync      # Gate Stage 2 if any formal-verify-* sync commit drifted
 ```
+
+---
+
+## Stage 0: Dependencies, Vulnerabilities & Shims (`ara-dependency-audit`)
+
+Start every polish cycle by checking for security advisories, outdated GA releases, and upstream
+fixes that let Ara retire or simplify quarantined shims (`SHIM(` tags):
+
+```bash
+python3 .agents/skills/ara-dependency-audit/scripts/inventory_deps.py
+npm --prefix ara-web audit --audit-level=moderate
+rg "SHIM\(" ara-core/src/ ara-tui/src/ ara-mcp/src/
+```
+
+- **Vulnerabilities first:** Any OSV.dev or `npm audit` advisory in locked Python or Web packages
+  is prioritized for immediate roll (using `ara-dependency-audit` Step 5).
+- **Retire / update shims:** Check every `SHIM(<upstream>):` + `Remove when:` tag against newly
+  available GA versions so workarounds are deleted (`git rm`) or tightened as upstream catches up.
+- **Safe staged rollout:** Follow `ara-dependency-audit` to separate ready-to-roll Group 1 updates
+  from upstream-blocked Group 2 packages; re-run Stages 1–4 immediately after rolling deps.
 
 ---
 
