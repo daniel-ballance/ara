@@ -1311,6 +1311,33 @@
     min-inline-size: 0;
   }
 
+  .a2ui-choice-chip {
+    position: relative;
+  }
+
+  .a2ui-choice-chip .a2ui-checkbox-label {
+    color: inherit;
+    font-size: inherit;
+    line-height: 1.3;
+  }
+
+  .a2ui-choice-chip:focus-within {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+
+  .sr-only {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+
   .a2ui-choice-list {
     display: flex;
     flex-direction: column;

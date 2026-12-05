@@ -194,7 +194,10 @@
   {:else if !geojson}
     <div class="a2ui-geo-state" role="status">Loading map…</div>
   {:else}
-    <div class="a2ui-geo-canvas" style="block-size:{safeHeight}px;">
+    <div
+      class="a2ui-geo-canvas"
+      style="aspect-ratio:{scope === 'world' ? '1.85 / 1' : '1.6 / 1'};max-block-size:{safeHeight}px;"
+    >
       <Chart
         geo={{
           projection: scope === 'world' ? geoNaturalEarth1 : geoAlbersUsa,
@@ -314,6 +317,7 @@
 
   .a2ui-geo-canvas {
     inline-size: 100%;
+    min-block-size: 180px;
     padding: var(--sp-2);
     border: 1px solid var(--border-faint);
     border-radius: var(--r-md);

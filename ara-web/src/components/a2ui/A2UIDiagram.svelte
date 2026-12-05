@@ -41,6 +41,9 @@
       securityLevel: 'strict',
       theme: dark ? 'dark' : 'neutral',
       fontFamily: 'var(--font-sans)',
+      themeVariables: {
+        edgeLabelBackground: dark ? '#1f2026' : '#ffffff',
+      },
     });
     const renderId = `ara-mmd-${uid}-${Math.random().toString(36).slice(2, 7)}`;
     mermaid
@@ -48,7 +51,7 @@
       .then(({ svg }) => {
         if (cancelled) return;
         svgHtml = DOMPurify.sanitize(svg, {
-          USE_PROFILES: { svg: true, svgFilters: true },
+          USE_PROFILES: { svg: true, svgFilters: true, html: true },
           ADD_TAGS: ['foreignObject'],
         });
       })
@@ -115,6 +118,23 @@
   .a2ui-diagram-canvas :global(svg) {
     max-inline-size: 100%;
     block-size: auto;
+  }
+
+  .a2ui-diagram-canvas :global(.edgeLabel) {
+    background-color: var(--surface-raised);
+  }
+
+  .a2ui-diagram-canvas :global(.edgeLabel .labelBkg),
+  .a2ui-diagram-canvas :global(.edgeLabel p),
+  .a2ui-diagram-canvas :global(.edgeLabel span) {
+    background-color: var(--surface-raised) !important;
+    padding-inline: 4px;
+    border-radius: 3px;
+  }
+
+  .a2ui-diagram-canvas :global(.edgeLabel rect) {
+    fill: var(--surface-raised) !important;
+    opacity: 1 !important;
   }
 
   .a2ui-diagram-loading {

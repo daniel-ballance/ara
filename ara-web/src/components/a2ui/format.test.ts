@@ -33,5 +33,6 @@ describe('A2UI visualization helpers', () => {
     expect(formatVizValue(null, 'number')).toBe('—');
     expect(formatVizValue(312, 'number')).toBe('312');
     expect(formatVizValue(12500, 'currency')).toContain('12,500');
+    expect(formatVizValue(0, 'currency')).toBe('$0');
   });
 });

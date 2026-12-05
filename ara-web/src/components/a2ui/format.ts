@@ -59,7 +59,7 @@ export function formatVizValue(value: unknown, format?: string): string {
         return value.toLocaleString(undefined, {
           style: 'currency',
           currency: 'USD',
-          maximumFractionDigits: Math.abs(value) >= 100 ? 0 : 2,
+          maximumFractionDigits: value === 0 || Math.abs(value) >= 100 ? 0 : 2,
         });
       case 'compact':
         return value.toLocaleString(undefined, {

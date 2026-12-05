@@ -73,6 +73,55 @@
   const isStacked = $derived(chartType === 'stackedBar');
 
   const formatTick = (v: unknown) => formatVizValue(v, valueFormat);
+
+  /** Compute safe chart padding from formatted tick widths so axis labels never clip outside the SVG. */
+  const chartPadding = $derived.by(() => {
+    if (isHorizontal) {
+      let maxCatChars = 6;
+      for (const row of safeData) {
+        const len = String(row[xKey] ?? '').length;
+        if (len > maxCatChars) maxCatChars = len;
+      }
+      return {
+        top: 12,
+        right: 24,
+        bottom: 28,
+        left: Math.max(72, Math.min(148, Math.ceil(maxCatChars * 6.8) + 18)),
+      };
+    }
+
+    let minVal = 0;
+    let maxVal = 0;
+    for (const row of safeData) {
+      let rowSum = 0;
+      for (const s of resolvedSeries) {
+        const raw = Number(row[s.key]);
+        if (!Number.isFinite(raw)) continue;
+        if (isStacked) {
+          rowSum += raw;
+        } else {
+          if (raw < minVal) minVal = raw;
+          if (raw > maxVal) maxVal = raw;
+        }
+      }
+      if (isStacked) {
+        if (rowSum < minVal) minVal = rowSum;
+        if (rowSum > maxVal) maxVal = rowSum;
+      }
+    }
+    const samples = [minVal, maxVal, (minVal + maxVal) / 2, maxVal * 1.1];
+    let maxYChars = 3;
+    for (const sample of samples) {
+      const len = formatTick(Math.round(sample * 10) / 10).length;
+      if (len > maxYChars) maxYChars = len;
+    }
+    return {
+      top: 14,
+      right: 20,
+      bottom: 28,
+      left: Math.max(46, Math.min(96, Math.ceil(maxYChars * 7.2) + 16)),
+    };
+  });
 </script>
 
 <div class="a2ui-viz-card" {style} aria-label={ariaLabel ?? (title || `${chartType} chart`)}>
@@ -107,6 +156,7 @@
           data={safeData}
           x={xKey}
           series={resolvedSeries}
+          padding={chartPadding}
           grid={showGrid}
           legend={false}
           props={{
@@ -118,6 +168,7 @@
           data={safeData}
           x={xKey}
           series={resolvedSeries}
+          padding={chartPadding}
           grid={showGrid}
           legend={false}
           props={{
@@ -130,6 +181,7 @@
           x={xKey}
           y={resolvedSeries[0]?.key ?? 'y'}
           series={resolvedSeries}
+          padding={chartPadding}
           grid={showGrid}
           legend={false}
           props={{
@@ -144,6 +196,7 @@
           orientation={isHorizontal ? 'horizontal' : 'vertical'}
           series={resolvedSeries}
           seriesLayout={isStacked ? 'stack' : resolvedSeries.length > 1 ? 'group' : 'auto'}
+          padding={chartPadding}
           grid={showGrid}
           legend={false}
           bandPadding={0.3}
