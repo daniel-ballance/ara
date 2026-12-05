@@ -1216,7 +1216,14 @@
   @media (width > 34rem) {
     .settings-dialog {
       inline-size: min(92vw, 38rem);
+      block-size: min(80dvh, 40rem);
       max-block-size: min(85dvh, 46rem);
+    }
+  }
+
+  @media (max-width: 34rem) {
+    .settings-dialog {
+      block-size: min(78dvh, calc(var(--vv-height, var(--shell-height, 100dvh)) - 1rem));
     }
   }
 
@@ -1328,15 +1335,16 @@
     min-block-size: 0;
     overflow-y: auto;
     overscroll-behavior-y: contain;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    align-content: start;
+    display: block;
   }
 
-  /* Keep padding/margins off the panel element itself so hidden="until-found" renders no empty strip. */
+  /* Keep padding/margins off the panel element itself so hidden="until-found" renders 0px height. */
   .settings-panel {
-    grid-area: 1 / 1;
     min-inline-size: 0;
+  }
+
+  .settings-panel[hidden] {
+    pointer-events: none;
   }
 
   .panel-inner {
