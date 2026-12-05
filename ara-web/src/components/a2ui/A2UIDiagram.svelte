@@ -41,6 +41,8 @@
       securityLevel: 'strict',
       theme: dark ? 'dark' : 'neutral',
       fontFamily: 'var(--font-sans)',
+      htmlLabels: false,
+      flowchart: { htmlLabels: false },
       themeVariables: {
         edgeLabelBackground: dark ? '#1f2026' : '#ffffff',
       },
@@ -51,7 +53,7 @@
       .then(({ svg }) => {
         if (cancelled) return;
         svgHtml = DOMPurify.sanitize(svg, {
-          USE_PROFILES: { svg: true, svgFilters: true, html: true },
+          USE_PROFILES: { svg: true, svgFilters: true },
           ADD_TAGS: ['foreignObject'],
         });
       })
