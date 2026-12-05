@@ -625,6 +625,10 @@ _CANVAS_TOOL_VERBS = {
     "arrange_canvas": "Arrange",
     "remove_surface": "Remove",
     "read_canvas": "Read",
+    "apply_canvas_template": "Open template",
+    "save_canvas_template": "Save template",
+    "describe_canvas_template": "Describe template",
+    "search_canvas_templates": "Search templates",
 }
 
 
@@ -632,7 +636,12 @@ def _tool_arg_preview(item: ToolCallItem) -> str:
     parsed = item.parsed_args if item.args_complete else None
     if parsed is not None:
         if verb := _CANVAS_TOOL_VERBS.get(item.name):
-            target = parsed.get("surface_id") or ("Canvas" if item.name.endswith("_canvas") else "surface")
+            target = (
+                parsed.get("name")
+                or parsed.get("query")
+                or parsed.get("surface_id")
+                or ("Canvas" if item.name.endswith("_canvas") else "surface")
+            )
             return _truncate(f"{verb} {target}", 56)
         if item.name == "a2ui_create_surface" and isinstance(parsed.get("surface_id"), str):
             comps = parsed.get("components")

@@ -18,6 +18,7 @@
   } from '../lib/sheet';
   import { attachBackdropLightDismiss, formatRelativeTime } from '../lib/timeline';
   import type {
+    CanvasTemplateSummary,
     CommandSpec,
     CustomThemeMeta,
     ModelChoice,
@@ -61,6 +62,8 @@
     permissionMode: PermissionMode;
     commands: CommandSpec[];
     customThemes?: CustomThemeMeta[];
+    canvasTemplates?: CanvasTemplateSummary[];
+    hasSaveableCanvasTiles?: boolean;
     sidebarCollapsed: boolean;
     filesDrawerOpen: boolean;
     allWorkExpanded: boolean;
@@ -91,6 +94,8 @@
     onSetPreset: (preset: PresetChoice) => void;
     onOpenSettings: () => void;
     onOpenModelDialog: () => void;
+    onApplyCanvasTemplate?: (name: string) => void;
+    onOpenSaveCanvasTemplate?: () => void;
   }
 
   let {
@@ -108,6 +113,8 @@
     permissionMode,
     commands,
     customThemes = [],
+    canvasTemplates = [],
+    hasSaveableCanvasTiles = false,
     sidebarCollapsed,
     filesDrawerOpen,
     allWorkExpanded,
@@ -137,6 +144,8 @@
     onSetPreset,
     onOpenSettings,
     onOpenModelDialog,
+    onApplyCanvasTemplate,
+    onOpenSaveCanvasTemplate,
   }: Props = $props();
 
   interface PaletteEntry {
@@ -448,6 +457,31 @@
         icon: 'command',
         run: () => onRunCommand(c.name),
       });
+    }
+
+    if (hasSaveableCanvasTiles && onOpenSaveCanvasTemplate) {
+      entries.push({
+        id: 'canvas-save-template',
+        group: 'Canvas Templates',
+        label: 'Save current Canvas as template…',
+        subtitle: 'Export live Canvas tiles to .ara/canvases/ or ~/.ara/canvases/',
+        icon: 'download',
+        run: () => onOpenSaveCanvasTemplate(),
+      });
+    }
+
+    if (onApplyCanvasTemplate) {
+      for (const tpl of canvasTemplates) {
+        if (!tpl.readyOutOfBox) continue;
+        entries.push({
+          id: `canvas-tpl-${tpl.name}`,
+          group: 'Canvas Templates',
+          label: `Open Canvas: ${tpl.title}`,
+          subtitle: tpl.description || `${tpl.tileCount} tile${tpl.tileCount === 1 ? '' : 's'} · ${tpl.source}`,
+          icon: 'app-window',
+          run: () => onApplyCanvasTemplate(tpl.name),
+        });
+      }
     }
 
     const presets: Array<{ id: PresetChoice; label: string; subtitle?: string }> = [

@@ -423,12 +423,46 @@ export interface CanvasCommitValue {
     | 'remove'
     | 'restore'
     | 'stale'
-    | 'interaction';
+    | 'interaction'
+    | 'apply_template';
   actor: 'model' | 'extension' | 'user' | 'system';
   revealHint: RevealHint;
   surface?: SurfaceRecord | null;
   surfaces?: SurfaceRecord[] | null;
   layout: CanvasLayout;
+}
+
+export interface CanvasTemplateSummary {
+  name: string;
+  title: string;
+  description: string;
+  tags: string[];
+  source: 'workspace' | 'user' | 'package';
+  packageName?: string | null;
+  defaultMode: 'replace' | 'append';
+  tileCount: number;
+  tileIds: string[];
+  hasInputs: boolean;
+  hasHandlers: boolean;
+  readyOutOfBox: boolean;
+  sourcePath?: string | null;
+}
+
+export interface CanvasTemplateLoadError {
+  source: string;
+  error: string;
+}
+
+export interface SaveCanvasTemplateInput {
+  name: string;
+  title?: string | null;
+  description?: string;
+  tags?: string[];
+  scope?: 'workspace' | 'user';
+  tileIds?: string[] | null;
+  includeData?: boolean;
+  defaultMode?: 'replace' | 'append';
+  overwrite?: boolean;
 }
 
 export type NoticeCategory = 'system' | 'subagent' | 'compaction';

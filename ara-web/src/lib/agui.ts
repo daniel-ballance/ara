@@ -2,6 +2,8 @@ import type {
   AGUIEvent,
   AgentChoice, AddProjectInput, ContextFileEntry, ContextSnapshot,
   CanvasCommitValue,
+  CanvasTemplateLoadError,
+  CanvasTemplateSummary,
   ClientPerfBatch,
   CommandSpec,
   DirectoryListing,
@@ -15,6 +17,7 @@ import type {
   ProjectInfo,
   QueuedPrompt,
   ReasoningEffort,
+  SaveCanvasTemplateInput,
   SessionSummary,
   StatusChip,
   ThreadSnapshotResponse,
@@ -1211,6 +1214,118 @@ export async function dismissThreadSurface(
     ok: boolean;
     undoToken: string | null;
     commit: CanvasCommitValue | null;
+  };
+}
+
+export async function fetchCanvasTemplates(
+  opts: AGUIRequestOptions,
+  params?: { query?: string; tag?: string },
+): Promise<{ templates: CanvasTemplateSummary[]; errors: CanvasTemplateLoadError[] }> {
+  const qs = new URLSearchParams();
+  if (params?.query) qs.set('query', params.query);
+  if (params?.tag) qs.set('tag', params.tag);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const resp = await fetch(buildUrl(opts.baseUrl ?? '', `/canvases/templates${suffix}`), {
+    method: 'GET',
+    headers: buildHeaders(opts.token, { Accept: 'application/json' }),
+  });
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
+  return (await resp.json()) as {
+    templates: CanvasTemplateSummary[];
+    errors: CanvasTemplateLoadError[];
+  };
+}
+
+export async function applyThreadCanvasTemplate(
+  opts: AGUIRequestOptions,
+  threadId: string,
+  body: {
+    name: string;
+    data?: Record<string, unknown> | null;
+    mode?: 'replace' | 'append' | null;
+    tileIds?: string[] | null;
+  },
+): Promise<{ ok: boolean; templateName: string; tileCount: number; commit: CanvasCommitValue }> {
+  const resp = await fetch(
+    buildUrl(opts.baseUrl ?? '', `/threads/${encodeURIComponent(threadId)}/surfaces/apply-template`),
+    {
+      method: 'POST',
+      headers: buildHeaders(opts.token, {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      }),
+      body: JSON.stringify(body),
+    },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
+  return (await resp.json()) as {
+    ok: boolean;
+    templateName: string;
+    tileCount: number;
+    commit: CanvasCommitValue;
+  };
+}
+
+export async function saveThreadCanvasTemplate(
+  opts: AGUIRequestOptions,
+  threadId: string,
+  body: SaveCanvasTemplateInput,
+): Promise<{
+  ok: boolean;
+  name: string;
+  scope: 'workspace' | 'user';
+  path: string;
+  tileCount: number;
+  skippedExtensionTiles: string[];
+}> {
+  const resp = await fetch(
+    buildUrl(opts.baseUrl ?? '', `/threads/${encodeURIComponent(threadId)}/surfaces/save-template`),
+    {
+      method: 'POST',
+      headers: buildHeaders(opts.token, {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      }),
+      body: JSON.stringify(body),
+    },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
+  return (await resp.json()) as {
+    ok: boolean;
+    name: string;
+    scope: 'workspace' | 'user';
+    path: string;
+    tileCount: number;
+    skippedExtensionTiles: string[];
+  };
+}
+
+export async function deleteCanvasTemplate(
+  opts: AGUIRequestOptions,
+  name: string,
+  scope: 'workspace' | 'user' = 'workspace',
+): Promise<{ ok: boolean; deleted: boolean; name: string; scope: string; path: string }> {
+  const resp = await fetch(
+    buildUrl(
+      opts.baseUrl ?? '',
+      `/canvases/templates/${encodeURIComponent(name)}?scope=${encodeURIComponent(scope)}`,
+    ),
+    {
+      method: 'DELETE',
+      headers: buildHeaders(opts.token, { Accept: 'application/json' }),
+    },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
+  return (await resp.json()) as {
+    ok: boolean;
+    deleted: boolean;
+    name: string;
+    scope: string;
+    path: string;
   };
 }
 

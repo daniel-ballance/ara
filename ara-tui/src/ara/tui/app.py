@@ -2149,7 +2149,7 @@ class AraTuiApp(App[None]):
             await self._apply_actions(self.state.add_notice(f"Thinking blocks: {label}"))
             return
 
-        if cmd == "/canvas":
+        if cmd == "/canvas" and not arg:
             await self.action_toggle_canvas()
             return
 

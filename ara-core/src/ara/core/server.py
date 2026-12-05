@@ -214,6 +214,31 @@ class SurfaceRestoreRequest(BaseModel):
     model_config = {"populate_by_name": True}
 
 
+class ApplyCanvasTemplateRequest(BaseModel):
+    name: str
+    data: dict[str, Any] | None = None
+    mode: Literal["replace", "append"] | None = None
+    tile_ids: list[str] | None = Field(default=None, alias="tileIds")
+
+    model_config = {"populate_by_name": True}
+
+
+class SaveCanvasTemplateRequest(BaseModel):
+    name: str
+    title: str | None = None
+    description: str = ""
+    tags: list[str] = Field(default_factory=list)
+    scope: Literal["workspace", "user"] = "workspace"
+    tile_ids: list[str] | None = Field(default=None, alias="tileIds")
+    include_data: bool = Field(default=True, alias="includeData")
+    default_mode: Literal["replace", "append"] = Field(default="replace", alias="defaultMode")
+    prompt_hint: str | None = Field(default=None, alias="promptHint")
+    inputs_schema: dict[str, Any] | None = Field(default=None, alias="inputsSchema")
+    overwrite: bool = False
+
+    model_config = {"populate_by_name": True}
+
+
 class SurfaceActionRequest(BaseModel):
     instance_id: str | None = Field(default=None, alias="instanceId")
     surface_id: str | None = Field(default=None, alias="surfaceId")
@@ -2004,6 +2029,125 @@ def create_agui_app(
             }
         )
 
+    async def list_canvas_templates_endpoint(request: Request) -> JSONResponse:
+        query = request.query_params.get("query") or ""
+        tag = request.query_params.get("tag") or None
+        summaries, errors = runtime.list_canvas_templates(query=query, tag=tag)
+        return JSONResponse(
+            {
+                "templates": [s.model_dump(mode="json", by_alias=True) for s in summaries],
+                "errors": [e.model_dump(mode="json") for e in errors],
+            }
+        )
+
+    async def get_canvas_template_endpoint(request: Request) -> JSONResponse:
+        from ara.core.canvas import CanvasError
+
+        name = request.path_params["name"]
+        try:
+            loaded = runtime.get_canvas_template(name)
+        except CanvasError as exc:
+            status = 404 if exc.code == "not_found" else 400
+            return JSONResponse(exc.to_dict(), status_code=status)
+        return JSONResponse({"template": loaded.to_detail_dict()})
+
+    async def delete_canvas_template_endpoint(request: Request) -> JSONResponse:
+        from ara.core.canvas import CanvasError
+
+        name = request.path_params["name"]
+        raw_scope = (request.query_params.get("scope") or "workspace").strip().lower()
+        if raw_scope not in ("workspace", "user"):
+            return JSONResponse({"detail": "scope must be 'workspace' or 'user'."}, status_code=400)
+        scope: Literal["workspace", "user"] = raw_scope  # type: ignore[assignment]
+        try:
+            deleted_path = runtime.delete_canvas_template(name=name, scope=scope)
+        except CanvasError as exc:
+            status = 404 if exc.code == "not_found" else 400
+            return JSONResponse(exc.to_dict(), status_code=status)
+        return JSONResponse({"ok": True, "deleted": True, "name": name, "scope": scope, "path": str(deleted_path)})
+
+    async def apply_thread_canvas_template_endpoint(request: Request) -> JSONResponse:
+        from ara.core.canvas import CanvasError
+
+        ct_err = _require_json_content_type(request)
+        if ct_err is not None:
+            return ct_err
+        thread_id, err = _validate_thread_id_param(request)
+        if err is not None:
+            return err
+        assert thread_id is not None
+        raw = await request.body()
+        try:
+            req = ApplyCanvasTemplateRequest.model_validate_json(raw)
+        except ValidationError as exc:
+            return JSONResponse({"detail": exc.errors()}, status_code=422)
+        try:
+            commit, created, loaded = await runtime.apply_canvas_template(
+                thread_id,
+                name=req.name,
+                actor="user",
+                data=req.data,
+                mode=req.mode,
+                tile_ids=req.tile_ids,
+                reveal_hint="user",
+            )
+        except CanvasError as exc:
+            if exc.code == "not_found":
+                status = 404
+            elif exc.code in ("invalid_inputs", "invalid_template_name", "invalid_tile_selection"):
+                status = 400
+            else:
+                status = 409
+            return JSONResponse(exc.to_dict(), status_code=status)
+        return JSONResponse(
+            {
+                "ok": True,
+                "templateName": loaded.spec.name,
+                "tileCount": len(created),
+                "commit": commit.to_wire_value(),
+            }
+        )
+
+    async def save_thread_canvas_template_endpoint(request: Request) -> JSONResponse:
+        from ara.core.canvas import CanvasError
+
+        ct_err = _require_json_content_type(request)
+        if ct_err is not None:
+            return ct_err
+        thread_id, err = _validate_thread_id_param(request)
+        if err is not None:
+            return err
+        assert thread_id is not None
+        raw = await request.body()
+        try:
+            req = SaveCanvasTemplateRequest.model_validate_json(raw)
+        except ValidationError as exc:
+            return JSONResponse({"detail": exc.errors()}, status_code=422)
+        try:
+            saved = runtime.save_canvas_template(
+                thread_id,
+                name=req.name,
+                title=req.title,
+                description=req.description,
+                tags=req.tags,
+                scope=req.scope,
+                tile_ids=req.tile_ids,
+                include_data=req.include_data,
+                default_mode=req.default_mode,
+                prompt_hint=req.prompt_hint,
+                inputs_schema=req.inputs_schema,
+                overwrite=req.overwrite,
+            )
+        except CanvasError as exc:
+            if exc.code == "not_found":
+                status = 404
+            elif exc.code == "already_exists":
+                status = 409
+            else:
+                status = 400
+            return JSONResponse(exc.to_dict(), status_code=status)
+        return JSONResponse(saved, status_code=201)
+
     async def thread_surface_action_endpoint(request: Request) -> JSONResponse:
         from a2ui.core.schema.v1_0 import A2uiRendererAction
 
@@ -2151,9 +2295,14 @@ def create_agui_app(
         Route("/threads/events", all_thread_events_endpoint, methods=["GET"]),
         Route("/threads/{thread_id}/events", single_thread_events_endpoint, methods=["GET"]),
         Route("/threads/{thread_id}/snapshot", thread_snapshot_endpoint, methods=["GET"]),
+        Route("/canvases/templates", list_canvas_templates_endpoint, methods=["GET"]),
+        Route("/canvases/templates/{name}", get_canvas_template_endpoint, methods=["GET"]),
+        Route("/canvases/templates/{name}", delete_canvas_template_endpoint, methods=["DELETE"]),
         Route("/threads/{thread_id}/surfaces", get_thread_surfaces_endpoint, methods=["GET"]),
         Route("/threads/{thread_id}/surfaces/arrange", arrange_thread_surfaces_endpoint, methods=["POST"]),
         Route("/threads/{thread_id}/surfaces/reset-layout", reset_thread_surfaces_layout_endpoint, methods=["POST"]),
+        Route("/threads/{thread_id}/surfaces/apply-template", apply_thread_canvas_template_endpoint, methods=["POST"]),
+        Route("/threads/{thread_id}/surfaces/save-template", save_thread_canvas_template_endpoint, methods=["POST"]),
         Route("/threads/{thread_id}/surfaces/{instance_id}/promote", promote_thread_surface_endpoint, methods=["POST"]),
         Route("/threads/{thread_id}/surfaces/{instance_id}/restore", restore_thread_surface_endpoint, methods=["POST"]),
         Route("/threads/{thread_id}/surfaces/{instance_id}", dismiss_thread_surface_endpoint, methods=["DELETE"]),

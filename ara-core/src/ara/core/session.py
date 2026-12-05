@@ -717,6 +717,31 @@ class _RuntimeHost:
             binding=binding,
         )
 
+    async def apply_canvas_template(
+        self,
+        name: str,
+        *,
+        data: Mapping[str, Any] | None = None,
+        mode: Literal["replace", "append"] | None = None,
+        tile_ids: Sequence[str] | None = None,
+        reveal_hint: RevealHint = "auto",
+        thread_id: str | None = None,
+    ) -> list[str]:
+        target_tid = self._resolve_surface_thread_id(thread_id)
+        seq = self._runtime._next_surface_issue_seq()
+        binding = self._extension_binding()
+        records = await self._runtime._commit_extension_apply_template(
+            thread_id=target_tid,
+            template_name=name,
+            data=data,
+            mode=mode,
+            tile_ids=tile_ids,
+            scope_prefix=f"g{self._generation_id}_n{seq}_",
+            reveal_hint=reveal_hint,
+            binding=binding,
+        )
+        return [rec.surface_id for rec in records]
+
     async def delete_surface(
         self,
         local_id: str,
@@ -1828,6 +1853,95 @@ class AraRuntime:
             await host.notify(f"Enabled extension {target!r}.", level="info")
             await _render_plugins_card(host)
 
+        @ext.command(
+            "/canvas",
+            "List, open, or save reusable Canvas templates (`/canvas templates`, `/canvas open <name>`, `/canvas save <name>`)",
+        )
+        async def _cmd_canvas(host: Host[Any], arg: str) -> None:
+            import shlex
+
+            try:
+                parts = shlex.split(arg.strip())
+            except ValueError as exc:
+                await host.notify(f"Invalid `/canvas` arguments: {exc}", level="warning")
+                return
+
+            tid = host.thread_id or self._thread_id
+            if not parts or parts[0].lower() in ("list", "templates", "ls"):
+                templates, errors = self.list_canvas_templates()
+                if not templates and not errors:
+                    await host.notify(
+                        "No Canvas templates found in `.ara/canvases/`, `~/.ara/canvases/`, or installed packages. "
+                        "Use `/canvas save <name>` to save the current Canvas.",
+                        level="info",
+                    )
+                    return
+                lines = [
+                    f"- `{t.name}` — {t.title} ({t.tile_count} tile{'s' if t.tile_count != 1 else ''}, {t.source}"
+                    + (", ready out-of-box" if t.ready_out_of_box else ", requires inputs")
+                    + ")"
+                    for t in templates
+                ]
+                msg = "Canvas templates:\n" + "\n".join(lines)
+                if errors:
+                    msg += f"\n({len(errors)} invalid template file(s); run `ara pkg check` for details.)"
+                await host.notify(msg, level="info")
+                return
+
+            sub = parts[0].lower()
+            if sub in ("open", "apply", "load") and len(parts) >= 2:
+                tpl_name = parts[1]
+                mode_arg: Literal["replace", "append"] | None = None
+                if "--append" in parts[2:]:
+                    mode_arg = "append"
+                elif "--replace" in parts[2:]:
+                    mode_arg = "replace"
+                try:
+                    _commit, created, loaded = await self.apply_canvas_template(
+                        tid,
+                        name=tpl_name,
+                        actor="user",
+                        mode=mode_arg,
+                        reveal_hint="user",
+                    )
+                except CanvasError as exc:
+                    await host.notify(exc.message, level="warning")
+                    return
+                await host.notify(
+                    f"Opened Canvas template `{loaded.spec.name}` ({len(created)} tile{'s' if len(created) != 1 else ''}).",
+                    level="info",
+                )
+                return
+
+            if sub == "save" and len(parts) >= 2:
+                tpl_name = parts[1]
+                flags = set(parts[2:])
+                scope: Literal["workspace", "user"] = "user" if "--user" in flags else "workspace"
+                include_data = "--no-data" not in flags
+                overwrite = "--overwrite" in flags or "-f" in flags
+                try:
+                    saved = self.save_canvas_template(
+                        tid,
+                        name=tpl_name,
+                        scope=scope,
+                        include_data=include_data,
+                        overwrite=overwrite,
+                    )
+                except CanvasError as exc:
+                    await host.notify(exc.message, level="warning")
+                    return
+                await host.notify(
+                    f"Saved Canvas template `{saved['name']}` ({saved['tileCount']} tile(s)) to {saved['path']}.",
+                    level="info",
+                )
+                return
+
+            await host.notify(
+                "Usage: `/canvas templates` | `/canvas open <name> [--append|--replace]` | "
+                "`/canvas save <name> [--user] [--no-data] [--overwrite]`",
+                level="info",
+            )
+
         return ext
 
     def _build_extension_help_capability(self) -> Any:
@@ -2360,6 +2474,221 @@ class AraRuntime:
                 await self._commit_surface_state(thread_id, next_state, commit, via_active_stream=False)
             return commit, rec
 
+    # ── Canvas Templates (Discovery, Apply, Export/Save) ─────────────────────
+
+    def _template_workspace_dir(self) -> Path:
+        return self.workspace_dir
+
+    def list_canvas_templates(
+        self,
+        *,
+        query: str = "",
+        tag: str | None = None,
+    ) -> tuple[list[Any], list[Any]]:
+        from ara.core.canvas_templates import discover_canvas_templates, search_canvas_templates
+
+        templates, errors = discover_canvas_templates(self._template_workspace_dir())
+        summaries = search_canvas_templates(templates, query=query, tag=tag)
+        return summaries, errors
+
+    def get_canvas_template(self, name: str) -> Any:
+        from ara.core.canvas_templates import (
+            CanvasTemplateError,
+            discover_canvas_templates,
+            normalize_template_name,
+        )
+
+        norm = normalize_template_name(name)
+        templates, _errors = discover_canvas_templates(self._template_workspace_dir())
+        loaded = templates.get(norm)
+        if loaded is None:
+            raise CanvasTemplateError(
+                "not_found",
+                f"Canvas template {norm!r} not found.",
+                hint="Call `search_canvas_templates()` or `/canvas templates` to list available templates.",
+            )
+        return loaded
+
+    async def apply_canvas_template(
+        self,
+        thread_id: str,
+        *,
+        name: str,
+        actor: Literal["model", "user"] = "user",
+        data: Mapping[str, Any] | None = None,
+        mode: Literal["replace", "append"] | None = None,
+        tile_ids: Sequence[str] | None = None,
+        on_conflict: Literal["replace", "suffix", "error"] = "suffix",
+        reveal_hint: RevealHint = "auto",
+        via_active_stream: bool = True,
+        publish_live: bool = True,
+    ) -> tuple[CanvasCommit, list[SurfaceRecord], Any]:
+        from ara.core.canvas_templates import resolve_template_tiles_and_data
+
+        loaded = self.get_canvas_template(name)
+        resolved_pairs = resolve_template_tiles_and_data(
+            loaded.spec,
+            data=data,
+            tile_ids=tile_ids,
+        )
+        effective_mode = mode or loaded.spec.default_mode
+        tile_inputs = [
+            {
+                "surface_id": tile.id,
+                "title": tile.title,
+                "size": tile.size,
+                "catalog_id": tile.catalog_id,
+                "components": tile.components,
+                "data_model": merged_data,
+                "handler_code": tile.handler_code,
+                "send_data_model": tile.send_data_model,
+            }
+            for tile, merged_data in resolved_pairs
+        ]
+        async with self._surface_lock(thread_id):
+            state = self.get_surface_state(thread_id)
+            next_state, commit, created = state.apply_template(
+                tiles=tile_inputs,
+                owner_kind="model",
+                actor=actor,
+                mode=effective_mode,
+                on_conflict=on_conflict,
+                reveal_hint=reveal_hint,
+            )
+            await self._commit_surface_state(
+                thread_id,
+                next_state,
+                commit,
+                via_active_stream=via_active_stream,
+                publish_live=publish_live,
+            )
+            return commit, created, loaded
+
+    async def _commit_extension_apply_template(
+        self,
+        *,
+        thread_id: str,
+        template_name: str,
+        data: Mapping[str, Any] | None = None,
+        mode: Literal["replace", "append"] | None = None,
+        tile_ids: Sequence[str] | None = None,
+        scope_prefix: str | None = None,
+        reveal_hint: RevealHint = "auto",
+        binding: ExtensionBinding,
+    ) -> list[SurfaceRecord]:
+        from ara.core.canvas_templates import resolve_template_tiles_and_data
+
+        if not self._is_active_extension_uid(binding.ext_instance_uid):
+            raise CanvasError(
+                "retired_extension",
+                f"Retired extension instance {binding.extension_name!r} cannot apply canvas templates.",
+            )
+        loaded = self.get_canvas_template(template_name)
+        resolved_pairs = resolve_template_tiles_and_data(
+            loaded.spec,
+            data=data,
+            tile_ids=tile_ids,
+        )
+        effective_mode = mode or loaded.spec.default_mode
+        tile_inputs = [
+            {
+                "surface_id": f"{binding.extension_name}:{tile.id}",
+                "title": tile.title,
+                "size": tile.size,
+                "catalog_id": tile.catalog_id,
+                "components": tile.components,
+                "data_model": merged_data,
+                "handler_code": tile.handler_code,
+                "send_data_model": tile.send_data_model,
+            }
+            for tile, merged_data in resolved_pairs
+        ]
+        async with self._surface_lock(thread_id):
+            if not self._is_active_extension_uid(binding.ext_instance_uid):
+                raise CanvasError(
+                    "retired_extension",
+                    f"Retired extension instance {binding.extension_name!r} cannot apply canvas templates.",
+                )
+            state = self.get_surface_state(thread_id)
+            live_binding = binding.model_copy(
+                update={"generation_id": self.plugins.current.generation_id}
+            )
+            next_state, commit, created = state.apply_template(
+                tiles=tile_inputs,
+                owner_kind="extension",
+                actor="extension",
+                mode=effective_mode,
+                on_conflict="replace",
+                extension_binding=live_binding,
+                scope_prefix=scope_prefix,
+                reveal_hint=reveal_hint,
+            )
+            await self._commit_surface_state(thread_id, next_state, commit)
+            return created
+
+    def save_canvas_template(
+        self,
+        thread_id: str,
+        *,
+        name: str,
+        title: str | None = None,
+        description: str = "",
+        tags: Sequence[str] = (),
+        scope: Literal["workspace", "user"] = "workspace",
+        tile_ids: Sequence[str] | None = None,
+        include_data: bool = True,
+        default_mode: Literal["replace", "append"] = "replace",
+        prompt_hint: str | None = None,
+        inputs_schema: dict[str, Any] | None = None,
+        overwrite: bool = False,
+    ) -> dict[str, Any]:
+        from ara.core.canvas_templates import (
+            export_canvas_state_to_template,
+            save_canvas_template_file,
+        )
+
+        state = self.get_surface_state(thread_id, create_cache=False)
+        exported = export_canvas_state_to_template(
+            state,
+            name=name,
+            title=title,
+            description=description,
+            tags=tags,
+            default_mode=default_mode,
+            prompt_hint=prompt_hint,
+            tile_ids=tile_ids,
+            include_data=include_data,
+            inputs_schema=inputs_schema,
+        )
+        saved_path = save_canvas_template_file(
+            exported.spec,
+            scope=scope,
+            workspace_dir=self._template_workspace_dir(),
+            overwrite=overwrite,
+        )
+        return {
+            "ok": True,
+            "name": exported.spec.name,
+            "scope": scope,
+            "path": str(saved_path),
+            "tileCount": len(exported.spec.tiles),
+            "skippedExtensionTiles": exported.skipped_extension_tiles,
+        }
+
+    def delete_canvas_template(
+        self,
+        *,
+        name: str,
+        scope: Literal["workspace", "user"] = "workspace",
+    ) -> Path:
+        from ara.core.canvas_templates import delete_canvas_template_file
+
+        return delete_canvas_template_file(
+            name,
+            scope=scope,
+            workspace_dir=self._template_workspace_dir(),
+        )
+
     def _build_canvas_capability(self, thread_id: str) -> CanvasCapability:
         async def _on_render(
             *,
@@ -2700,8 +3029,153 @@ class AraRuntime:
                 valid_update=True,
             )
 
+        async def _on_search_templates(
+            *,
+            query: str = "",
+            tag: str | None = None,
+        ) -> Any:
+            from ara.core.a2ui import CanvasTemplateSearchResult
+
+            summaries, errors = self.list_canvas_templates(query=query, tag=tag)
+            return CanvasTemplateSearchResult(
+                ok=True,
+                templates=[s.model_dump(mode="json", by_alias=True) for s in summaries],
+                errors=[e.model_dump(mode="json") for e in errors],
+            )
+
+        async def _on_describe_template(*, name: str) -> Any:
+            from ara.core.a2ui import CanvasTemplateDescribeResult
+
+            try:
+                loaded = self.get_canvas_template(name)
+            except CanvasError as exc:
+                return CanvasTemplateDescribeResult(
+                    ok=False,
+                    code=exc.code,
+                    message=exc.message,
+                )
+            return CanvasTemplateDescribeResult(
+                ok=True,
+                template=loaded.to_detail_dict(),
+            )
+
+        async def _on_apply_template(
+            *,
+            name: str,
+            data: dict[str, Any] | None = None,
+            mode: Literal["replace", "append"] | None = None,
+            tile_ids: list[str] | None = None,
+        ) -> tuple[Any, CanvasCommit | None]:
+            from ara.core.a2ui import CanvasTemplateApplyResult
+
+            try:
+                commit, created, loaded = await self.apply_canvas_template(
+                    thread_id,
+                    name=name,
+                    actor="model",
+                    data=data,
+                    mode=mode,
+                    tile_ids=tile_ids,
+                    via_active_stream=False,
+                    publish_live=False,
+                )
+            except CanvasError as exc:
+                return (
+                    CanvasTemplateApplyResult(
+                        ok=False,
+                        code=exc.code,
+                        message=exc.message,
+                        hint=exc.hint,
+                        template_name=name,
+                    ),
+                    None,
+                )
+            return (
+                CanvasTemplateApplyResult(
+                    ok=True,
+                    template_name=loaded.spec.name,
+                    mode=mode or loaded.spec.default_mode,
+                    layout_rev=commit.layout.layout_rev,
+                    tiles=[
+                        {
+                            "instance_id": r.instance_id,
+                            "surface_id": r.surface_id,
+                            "title": r.payload.title,
+                            "size": r.size,
+                            "content_rev": r.content_rev,
+                        }
+                        for r in created
+                    ],
+                ),
+                commit,
+            )
+
+        async def _on_save_template(
+            *,
+            name: str,
+            title: str | None = None,
+            description: str = "",
+            tags: list[str] | None = None,
+            scope: Literal["workspace", "user"] = "workspace",
+            tile_ids: list[str] | None = None,
+            include_data: bool = True,
+            default_mode: Literal["replace", "append"] = "replace",
+            prompt_hint: str | None = None,
+            inputs_schema: dict[str, Any] | None = None,
+            overwrite: bool = False,
+        ) -> Any:
+            from ara.core.a2ui import CanvasTemplateSaveResult
+
+            try:
+                saved = self.save_canvas_template(
+                    thread_id,
+                    name=name,
+                    title=title,
+                    description=description,
+                    tags=tags or (),
+                    scope=scope,
+                    tile_ids=tile_ids,
+                    include_data=include_data,
+                    default_mode=default_mode,
+                    prompt_hint=prompt_hint,
+                    inputs_schema=inputs_schema,
+                    overwrite=overwrite,
+                )
+            except CanvasError as exc:
+                return CanvasTemplateSaveResult(
+                    ok=False,
+                    code=exc.code,
+                    message=exc.message,
+                    hint=exc.hint,
+                    name=name,
+                    scope=scope,
+                )
+            return CanvasTemplateSaveResult(
+                ok=True,
+                name=saved["name"],
+                scope=saved["scope"],
+                path=saved["path"],
+                tile_count=saved["tileCount"],
+                skipped_extension_tiles=list(saved["skippedExtensionTiles"]),
+            )
+
         def _get_manifest() -> str:
-            return self.get_surface_state(thread_id).format_agent_manifest()
+            parts: list[str] = []
+            surface_manifest = self.get_surface_state(thread_id).format_agent_manifest()
+            if surface_manifest:
+                parts.append(surface_manifest)
+            try:
+                tpls, _errs = self.list_canvas_templates()
+            except Exception:
+                tpls = []
+            if tpls:
+                preview = ", ".join(t.name for t in tpls[:12])
+                extra = f" (+{len(tpls) - 12} more)" if len(tpls) > 12 else ""
+                parts.append(
+                    f"Canvas templates available ({len(tpls)}): {preview}{extra}. "
+                    "Use `describe_canvas_template` / `apply_canvas_template`."
+                )
+            return "\n".join(parts)
 
         def _get_turn_index() -> int:
             return len(list_user_turns(self._get_canonical_history(thread_id) or ()))
@@ -2715,6 +3189,11 @@ class AraRuntime:
             on_remove=_on_remove,
             on_read=_on_read,
             on_test_action=_on_test_action,
+            on_search_templates=_on_search_templates,
+            on_describe_template=_on_describe_template,
+            on_apply_template=_on_apply_template,
+            on_save_template=_on_save_template,
+            allow_save_templates=self._allow_extensions,
             get_manifest=_get_manifest,
             get_turn_index=_get_turn_index,
         )

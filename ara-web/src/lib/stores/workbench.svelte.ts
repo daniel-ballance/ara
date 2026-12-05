@@ -3,6 +3,7 @@ import {
   UnauthorizedError,
   ThreadRunRequestError,
   addProject,
+  applyThreadCanvasTemplate,
   approveWorkspaceTrust,
   arrangeThreadSurfaces,
   browseDirectories,
@@ -11,6 +12,7 @@ import {
   connectMcpServer,
   createSession,
   createThreadWorktree,
+  deleteCanvasTemplate,
   deleteProject,
   deleteSession,
   deleteThreadQueueItem,
@@ -18,6 +20,7 @@ import {
   dispatchA2UIAction,
   enqueueThreadPrompt,
   exportThreadBlob,
+  fetchCanvasTemplates,
   fetchExtensions,
   fetchHealth,
   fetchAgents, fetchContext, patchContextInstructions, wakeProject,
@@ -40,6 +43,7 @@ import {
   setPermissionMode,
   setPluginEnabled,
   setReasoningEffort,
+  saveThreadCanvasTemplate,
   startThreadRun,
   streamAguiRun,
   streamCommand,
@@ -72,6 +76,7 @@ import type {
   AskUserPrompt,
   CanvasCommitValue,
   CanvasLayout,
+  CanvasTemplateSummary,
   CommandSpec,
   CustomThemeMeta,
   DirectoryListing,
@@ -87,6 +92,7 @@ import type {
   ProjectInfo,
   QueuedPrompt,
   ReasoningEffort,
+  SaveCanvasTemplateInput,
   SessionSummary,
   StatusChip,
   SurfaceRecord,
@@ -519,6 +525,9 @@ export class WorkbenchStore {
   stageHighlightedId = $state<string | null>(null);
   stageMobileTab = $state<'chat' | 'canvas'>('chat');
   stageSplitRatio = $state<number>(readStoredStageSplitRatio());
+  projectCanvasTemplates = $state<Record<string, CanvasTemplateSummary[]>>({});
+  canvasTemplatesLoading = $state(false);
+  saveCanvasTemplateDialogOpen = $state(false);
   undoDismiss = $state<{
     projectId: string;
     threadId: string;
@@ -686,6 +695,16 @@ export class WorkbenchStore {
 
   get canvasUnreadCount(): number {
     return this.activeThread.canvasUnreadCount;
+  }
+
+  get canvasTemplates(): CanvasTemplateSummary[] {
+    return this.projectCanvasTemplates[this.activeProjectId] ?? [];
+  }
+
+  get hasSaveableCanvasTiles(): boolean {
+    return this.canvasTiles.some(
+      (t) => t.ownerKind === 'model' && t.payload.kind === 'a2ui',
+    );
   }
 
   get isRunning(): boolean {
@@ -3951,6 +3970,7 @@ export class WorkbenchStore {
     if (focusInstanceId) {
       this.highlightCanvasTile(focusInstanceId);
     }
+    void this.refreshCanvasTemplates(this.activeProjectId);
   }
 
   closeStage() {
@@ -4075,6 +4095,97 @@ export class WorkbenchStore {
       }
       this.showToast('Canvas arrangement handed back to agent.', 'info');
     } catch (err) {
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  async refreshCanvasTemplates(projectId = this.activeProjectId) {
+    this.canvasTemplatesLoading = true;
+    try {
+      const data = await fetchCanvasTemplates(this.reqOptsFor(projectId));
+      this.projectCanvasTemplates = {
+        ...this.projectCanvasTemplates,
+        [projectId]: data.templates,
+      };
+    } catch (err) {
+      if (err instanceof UnauthorizedError) this.authRequired = true;
+    } finally {
+      this.canvasTemplatesLoading = false;
+    }
+  }
+
+  async applyCanvasTemplate(
+    name: string,
+    opts?: {
+      data?: Record<string, unknown> | null;
+      mode?: 'replace' | 'append' | null;
+      tileIds?: string[] | null;
+    },
+  ) {
+    const thread = this.activeThread;
+    try {
+      const res = await applyThreadCanvasTemplate(this.reqOpts, thread.id, {
+        name,
+        data: opts?.data,
+        mode: opts?.mode,
+        tileIds: opts?.tileIds,
+      });
+      if (res.commit) {
+        thread.applyEvent(
+          { type: 'CUSTOM', name: 'ara.canvas.commit', value: res.commit },
+          {
+            isActive: true,
+            onCanvasCommit: (c, st) => this.handleCanvasCommit(thread.projectId, thread.id, c, st),
+          },
+        );
+      }
+      this.openStage();
+      this.showToast(
+        `Opened Canvas template “${res.templateName}” (${res.tileCount} tile${res.tileCount === 1 ? '' : 's'}).`,
+        'info',
+      );
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        return;
+      }
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  async saveCanvasTemplate(input: SaveCanvasTemplateInput): Promise<boolean> {
+    const thread = this.activeThread;
+    try {
+      const res = await saveThreadCanvasTemplate(this.reqOpts, thread.id, input);
+      await this.refreshCanvasTemplates(thread.projectId);
+      const skipped =
+        res.skippedExtensionTiles.length > 0
+          ? ` (skipped ${res.skippedExtensionTiles.length} plugin tile${res.skippedExtensionTiles.length === 1 ? '' : 's'})`
+          : '';
+      this.showToast(
+        `Saved template “${res.name}” (${res.tileCount} tile${res.tileCount === 1 ? '' : 's'}) to ${res.scope}${skipped}.`,
+        'info',
+      );
+      return true;
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        return false;
+      }
+      throw err;
+    }
+  }
+
+  async deleteSavedCanvasTemplate(name: string, scope: 'workspace' | 'user') {
+    try {
+      await deleteCanvasTemplate(this.reqOpts, name, scope);
+      await this.refreshCanvasTemplates(this.activeProjectId);
+      this.showToast(`Deleted Canvas template “${name}”.`, 'info');
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        return;
+      }
       this.showToast(err instanceof Error ? err.message : String(err), 'error');
     }
   }

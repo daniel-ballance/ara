@@ -139,6 +139,17 @@ class Host(Protocol[ConfigT]):
         thread_id: str | None = None,
     ) -> None: ...
 
+    async def apply_canvas_template(
+        self,
+        name: str,
+        *,
+        data: Mapping[str, Any] | None = None,
+        mode: Literal["replace", "append"] | None = None,
+        tile_ids: Sequence[str] | None = None,
+        reveal_hint: Literal["none", "auto", "user"] = "auto",
+        thread_id: str | None = None,
+    ) -> list[str]: ...
+
     async def delete_surface(
         self,
         local_id: str,

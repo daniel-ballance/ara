@@ -683,6 +683,7 @@ for entry in payload["sys_path"]:
         sys.path.append(entry)
 
 from ara.core.plugins import PluginRegistry, _load_extension_from_file, _extract_static_tool_names, LoadedExtension
+from ara.core.canvas_templates import discover_canvas_templates, load_canvas_template_file
 from ara.packages import BUILTIN_AGENTS_DIR, list_installed_packages
 from ara.themes import discover_themes, load_theme_file
 
@@ -702,6 +703,7 @@ except Exception:
 errors = []
 loaded = []
 themes = []
+canvas_templates = []
 untrusted_workspace = False
 untrusted_items = []
 
@@ -711,6 +713,12 @@ if target is not None:
             try:
                 theme = load_theme_file(target, source="workspace")
                 themes.append(theme.name)
+            except BaseException as exc:
+                errors.append({"source": str(target), "error": f"{type(exc).__name__}: {exc}"})
+        elif target.suffix.lower() in (".yaml", ".yml", ".json"):
+            try:
+                tpl = load_canvas_template_file(target, source="workspace")
+                canvas_templates.append(tpl.spec.name)
             except BaseException as exc:
                 errors.append({"source": str(target), "error": f"{type(exc).__name__}: {exc}"})
         else:
@@ -749,6 +757,16 @@ if target is not None:
         themes = sorted(t_map.keys())
         for src, msg in t_errs:
             errors.append({"source": src, "error": msg})
+        c_dirs = []
+        if target.name == "canvases":
+            c_dirs.append(target)
+        elif (target / "canvases").is_dir():
+            c_dirs.append(target / "canvases")
+        if c_dirs:
+            c_map, c_errs = discover_canvas_templates(None, extra_dirs=c_dirs, include_packages=False)
+            canvas_templates = sorted(c_map.keys())
+            for c_err in c_errs:
+                errors.append(c_err.model_dump(mode="json"))
     else:
         errors.append({"source": str(target), "error": "Target path does not exist"})
 else:
@@ -762,12 +780,17 @@ else:
     themes = sorted(t_map.keys())
     for src, msg in t_errs:
         errors.append({"source": src, "error": msg})
+    c_map, c_errs = discover_canvas_templates(ws)
+    canvas_templates = sorted(c_map.keys())
+    for c_err in c_errs:
+        errors.append(c_err.model_dump(mode="json"))
 
 pkgs = [p.to_dict() for p in list_installed_packages(ws)]
 out = {
     "ok": len(errors) == 0,
     "loaded": loaded,
     "themes": themes,
+    "canvas_templates": canvas_templates,
     "errors": errors,
     "untrusted_workspace": untrusted_workspace,
     "untrusted_items": untrusted_items,

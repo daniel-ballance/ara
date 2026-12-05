@@ -1,7 +1,7 @@
 <script lang="ts">
   import { surfaceRecordToA2UIState, type A2UIActionMessage } from '../lib/a2ui';
   import type { CustomA2UIRenderer } from '../lib/customizations.svelte';
-  import type { CanvasLayout, SurfaceRecord, TileSize } from '../lib/types';
+  import type { CanvasLayout, CanvasTemplateSummary, SurfaceRecord, TileSize } from '../lib/types';
   import A2UISurface from './A2UISurface.svelte';
   import Icon from './Icon.svelte';
 
@@ -11,6 +11,8 @@
     focusedId: string | null;
     highlightedId: string | null;
     mode: 'split' | 'tabs';
+    templates?: CanvasTemplateSummary[];
+    hasSaveableTiles?: boolean;
     getCustomRenderer?: (kind: string) => CustomA2UIRenderer | undefined;
     customVersion?: number;
     onClose: () => void;
@@ -21,6 +23,9 @@
     onDismissTile: (instanceId: string) => void;
     onAction: (instanceId: string, msg: A2UIActionMessage) => void;
     onDataChange: (instanceId: string, nextDataModel: Record<string, unknown>) => void;
+    onApplyTemplate?: (name: string) => void;
+    onOpenSaveTemplate?: () => void;
+    onRefreshTemplates?: () => void;
     onCopied?: (msg: string) => void;
   }
 
@@ -30,6 +35,8 @@
     focusedId,
     highlightedId,
     mode,
+    templates = [],
+    hasSaveableTiles = false,
     getCustomRenderer,
     customVersion = 0,
     onClose,
@@ -40,20 +47,35 @@
     onDismissTile,
     onAction,
     onDataChange,
+    onApplyTemplate,
+    onOpenSaveTemplate,
+    onRefreshTemplates,
     onCopied,
   }: Props = $props();
 
   let draggingId = $state<string | null>(null);
   let dragOverId = $state<string | null>(null);
+  let templatePopoverEl: HTMLDivElement | undefined = $state();
+  const templatePopoverId = $derived(`canvas-templates-popover-${mode}`);
 
   const SIZE_CYCLE: TileSize[] = ['compact', 'normal', 'wide'];
 
   const focusedTile = $derived(
     focusedId ? (tiles.find((t) => t.instanceId === focusedId) ?? null) : null,
   );
+  const readyTemplates = $derived(templates.filter((t) => t.readyOutOfBox));
   const showStageHeader = $derived(
-    mode === 'split' || focusedTile !== null || layout.userArranged,
+    mode === 'split' ||
+      focusedTile !== null ||
+      layout.userArranged ||
+      hasSaveableTiles ||
+      templates.length > 0,
   );
+
+  function pickTemplate(name: string) {
+    templatePopoverEl?.hidePopover?.();
+    onApplyTemplate?.(name);
+  }
 
   function nextSize(cur: TileSize): TileSize {
     const idx = SIZE_CYCLE.indexOf(cur);
@@ -140,6 +162,66 @@
     </div>
 
     <div class="stage-header-right">
+      {#if templates.length > 0 && onApplyTemplate}
+        <button
+          type="button"
+          class="stage-chip-btn"
+          popovertarget={templatePopoverId}
+          onclick={() => onRefreshTemplates?.()}
+          title="Open a saved Canvas template"
+        >
+          <Icon name="app-window" size={12} />
+          <span>Templates</span>
+        </button>
+        <div
+          bind:this={templatePopoverEl}
+          id={templatePopoverId}
+          popover="auto"
+          class="template-popover"
+        >
+          <div class="template-popover-head">
+            <span>Canvas Templates</span>
+            <span class="template-popover-count">{templates.length}</span>
+          </div>
+          <div class="template-popover-list">
+            {#each templates as tpl (tpl.name)}
+              <button
+                type="button"
+                class="template-popover-item"
+                disabled={!tpl.readyOutOfBox}
+                onclick={() => pickTemplate(tpl.name)}
+                title={tpl.readyOutOfBox
+                  ? `Open ${tpl.title}`
+                  : `Requires dynamic inputs — ask Ara to apply template "${tpl.name}"`}
+              >
+                <span class="template-item-row">
+                  <span class="template-item-title">{tpl.title}</span>
+                  <span class="template-item-meta">
+                    {tpl.tileCount} {tpl.tileCount === 1 ? 'tile' : 'tiles'} · {tpl.source}
+                  </span>
+                </span>
+                {#if tpl.description}
+                  <span class="template-item-desc">{tpl.description}</span>
+                {/if}
+                {#if !tpl.readyOutOfBox}
+                  <span class="template-item-hint">Ask Ara to populate inputs</span>
+                {/if}
+              </button>
+            {/each}
+          </div>
+        </div>
+      {/if}
+      {#if hasSaveableTiles && onOpenSaveTemplate}
+        <button
+          type="button"
+          class="stage-chip-btn"
+          onclick={onOpenSaveTemplate}
+          title="Save current Canvas as a reusable template"
+        >
+          <Icon name="download" size={12} />
+          <span>Save</span>
+        </button>
+      {/if}
       {#if focusedTile}
         <button
           type="button"
@@ -172,6 +254,20 @@
         <Icon name="layout-dashboard" size={24} />
         <p>No live tiles on Canvas yet.</p>
         <span class="stage-empty-sub">Pin any inline card or ask Ara to build a live view here.</span>
+        {#if readyTemplates.length > 0 && onApplyTemplate}
+          <div class="empty-templates">
+            {#each readyTemplates.slice(0, 6) as tpl (tpl.name)}
+              <button
+                type="button"
+                class="stage-chip-btn empty-tpl-btn"
+                onclick={() => onApplyTemplate?.(tpl.name)}
+              >
+                <Icon name="app-window" size={12} />
+                <span>{tpl.title}</span>
+              </button>
+            {/each}
+          </div>
+        {/if}
       </div>
     {:else if focusedTile}
       <article
@@ -631,6 +727,122 @@
     font-family: var(--font-mono);
     font-size: var(--text-xs);
     color: var(--text-muted);
+  }
+
+  .empty-templates {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: var(--sp-2);
+    margin-top: var(--sp-3);
+    max-inline-size: 28rem;
+  }
+
+  .empty-tpl-btn {
+    padding-inline: var(--sp-2h);
+  }
+
+  .template-popover {
+    padding: 0;
+    inline-size: min(20rem, calc(100vw - 1.5rem));
+    max-block-size: min(24rem, 70dvh);
+    border: 1px solid var(--border);
+    border-radius: var(--r-lg);
+    background: var(--surface-overlay);
+    color: var(--text);
+    box-shadow: var(--shadow-modal);
+    overflow: hidden;
+  }
+
+  .template-popover:popover-open {
+    display: flex;
+    flex-direction: column;
+  }
+
+  @supports (position-area: block-end) {
+    .template-popover {
+      inset: auto;
+      margin: 4px 0 0 0;
+      position-area: block-end span-inline-start;
+      position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+    }
+  }
+
+  .template-popover-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: var(--sp-2) var(--sp-3);
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+
+  .template-popover-count {
+    font-family: var(--font-mono);
+  }
+
+  .template-popover-list {
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+    padding: var(--sp-1);
+    gap: 2px;
+  }
+
+  .template-popover-item {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    padding: var(--sp-2) var(--sp-2h);
+    border: 0;
+    border-radius: var(--r-md);
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .template-popover-item:hover:not(:disabled),
+  .template-popover-item:focus-visible:not(:disabled) {
+    background: var(--surface-hover, color-mix(in srgb, var(--text) 7%, transparent));
+  }
+
+  .template-popover-item:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+
+  .template-item-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: var(--sp-2);
+    inline-size: 100%;
+  }
+
+  .template-item-title {
+    font-size: var(--text-sm);
+    font-weight: 500;
+  }
+
+  .template-item-meta {
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .template-item-desc {
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+  }
+
+  .template-item-hint {
+    font-size: var(--text-xs);
+    color: var(--accent);
   }
 
   @container stage (inline-size < 34rem) {

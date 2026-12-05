@@ -237,4 +237,102 @@ describe('AG-UI transcript reducer', () => {
     );
     expect(slice.canvasDraftBaselines['sf_1']).toBeUndefined();
   });
+
+  it('applies atomic multi-surface apply_template commits', () => {
+    const slice = createEmptyCanvasSlice();
+    applyCanvasCommit(slice, {
+      version: 1,
+      threadId: 't1',
+      canvasRev: 1,
+      op: 'render',
+      actor: 'model',
+      revealHint: 'auto',
+      layout: { order: ['sf_old'], layoutRev: 1, userArranged: false },
+      surface: {
+        instanceId: 'sf_old',
+        surfaceId: 'old',
+        ownerKind: 'model',
+        placement: 'canvas',
+        contentRev: 1,
+        size: 'normal',
+        stale: false,
+        createdAt: '2026-12-05T00:00:00Z',
+        updatedAt: '2026-12-05T00:00:00Z',
+        payload: {
+          kind: 'a2ui',
+          components: [{ id: 'root', component: 'Column', children: [] }],
+          dataModel: {},
+        },
+      },
+    });
+
+    const res = applyCanvasCommit(slice, {
+      version: 1,
+      threadId: 't1',
+      canvasRev: 2,
+      op: 'apply_template',
+      actor: 'user',
+      revealHint: 'user',
+      layout: { order: ['sf_t1', 'sf_t2'], layoutRev: 2, userArranged: false },
+      surfaces: [
+        {
+          instanceId: 'sf_old',
+          surfaceId: 'old',
+          ownerKind: 'model',
+          placement: 'removed',
+          contentRev: 1,
+          size: 'normal',
+          stale: false,
+          createdAt: '2026-12-05T00:00:00Z',
+          updatedAt: '2026-12-05T00:00:01Z',
+          payload: {
+            kind: 'a2ui',
+            components: [{ id: 'root', component: 'Column', children: [] }],
+            dataModel: {},
+          },
+        },
+        {
+          instanceId: 'sf_t1',
+          surfaceId: 'overview',
+          ownerKind: 'model',
+          placement: 'canvas',
+          contentRev: 1,
+          size: 'wide',
+          stale: false,
+          createdAt: '2026-12-05T00:00:01Z',
+          updatedAt: '2026-12-05T00:00:01Z',
+          payload: {
+            kind: 'a2ui',
+            title: 'Overview',
+            components: [{ id: 'root', component: 'Column', children: [] }],
+            dataModel: { ok: true },
+          },
+        },
+        {
+          instanceId: 'sf_t2',
+          surfaceId: 'metrics',
+          ownerKind: 'model',
+          placement: 'canvas',
+          contentRev: 1,
+          size: 'compact',
+          stale: false,
+          createdAt: '2026-12-05T00:00:01Z',
+          updatedAt: '2026-12-05T00:00:01Z',
+          payload: {
+            kind: 'a2ui',
+            title: 'Metrics',
+            components: [{ id: 'root', component: 'Column', children: [] }],
+            dataModel: { count: 7 },
+          },
+        },
+      ],
+    });
+
+    expect(res).toBe('applied');
+    expect(slice.canvasRev).toBe(2);
+    expect(slice.canvasLayout.order).toEqual(['sf_t1', 'sf_t2']);
+    expect(slice.surfacesById['sf_old'].placement).toBe('removed');
+    expect(slice.surfacesById['sf_t1'].size).toBe('wide');
+    expect(slice.surfacesById['sf_t2'].size).toBe('compact');
+  });
 });

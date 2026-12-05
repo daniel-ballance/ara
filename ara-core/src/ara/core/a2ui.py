@@ -1181,7 +1181,9 @@ def _build_canvas_instructions() -> str:
     return (
         "You have Dynamic Canvas & A2UI v1.0 tools (`render_surface`, `update_surface`, "
         "`promote_surface`, `arrange_canvas`, `remove_surface`, `read_canvas`, "
-        "`search_ui_components`, `describe_ui_components`). Prefer A2UI surfaces over walls of text "
+        "`search_ui_components`, `describe_ui_components`, "
+        "`search_canvas_templates`, `describe_canvas_template`, `apply_canvas_template`, "
+        "`save_canvas_template`). Prefer A2UI surfaces over walls of text "
         "whenever charts, maps, diagrams, tables, KPIs, or interactive controls make the answer "
         "clearer—don't wait for the user to ask for specific components or ask permission just to "
         "choose a layout.\n"
@@ -1197,6 +1199,11 @@ def _build_canvas_instructions() -> str:
         "Canvas tiles with `update_surface` instead of spawning duplicates, and pick tile `size` to "
         "match density (`compact` for KPIs/status, `normal` default, `wide` for charts, maps, tables, "
         "or side-by-side panels). Moving from Canvas back to chat is not allowed.\n"
+        "- **Canvas templates:** When a saved Canvas template fits the user's request (listed in the "
+        "manifest or found via `search_canvas_templates`), call `describe_canvas_template(name)` and "
+        "`apply_canvas_template(name, data=...)` instead of rebuilding layout from scratch; soup-to-nuts "
+        "templates (`readyOutOfBox=true`) can be shown with zero `data`. When the user asks to save a "
+        "Canvas for reuse, call `save_canvas_template`.\n"
         "- In `update_surface`, pass `components` to upsert components by `id`, `remove_component_ids` "
         "to delete non-root components, `data_model` to replace the dataModel, or `data_model_path` "
         "+ `data_model_value` (`null` deletes the path).\n"
@@ -1289,6 +1296,50 @@ class SurfaceActionTestResult(BaseModel):
     error: str | None = None
 
 
+class CanvasTemplateSearchResult(BaseModel):
+    """Typed return schema for `search_canvas_templates`."""
+
+    ok: bool = True
+    templates: list[dict[str, Any]] = Field(default_factory=list)
+    errors: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class CanvasTemplateDescribeResult(BaseModel):
+    """Typed return schema for `describe_canvas_template`."""
+
+    ok: bool
+    code: str | None = None
+    message: str | None = None
+    template: dict[str, Any] | None = None
+
+
+class CanvasTemplateApplyResult(BaseModel):
+    """Typed return schema for `apply_canvas_template`."""
+
+    ok: bool
+    code: str | None = None
+    message: str | None = None
+    hint: str | None = None
+    template_name: str | None = None
+    mode: str | None = None
+    layout_rev: int | None = None
+    tiles: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class CanvasTemplateSaveResult(BaseModel):
+    """Typed return schema for `save_canvas_template`."""
+
+    ok: bool
+    code: str | None = None
+    message: str | None = None
+    hint: str | None = None
+    name: str | None = None
+    scope: str | None = None
+    path: str | None = None
+    tile_count: int | None = None
+    skipped_extension_tiles: list[str] = Field(default_factory=list)
+
+
 @dataclass(kw_only=True)
 class CanvasCapability(AbstractCapability[Any]):
     """Per-run Pydantic AI capability exposing Dynamic Canvas tools + dynamic manifest.
@@ -1307,6 +1358,11 @@ class CanvasCapability(AbstractCapability[Any]):
     get_manifest: Callable[[], str]
     get_turn_index: Callable[[], int]
     on_test_action: Callable[..., Awaitable[SurfaceActionTestResult]] | None = None
+    on_search_templates: Callable[..., Awaitable[CanvasTemplateSearchResult]] | None = None
+    on_describe_template: Callable[..., Awaitable[CanvasTemplateDescribeResult]] | None = None
+    on_apply_template: Callable[..., Awaitable[tuple[CanvasTemplateApplyResult, CanvasCommit | None]]] | None = None
+    on_save_template: Callable[..., Awaitable[CanvasTemplateSaveResult]] | None = None
+    allow_save_templates: bool = True
     id: str = "ara_canvas"
     include_instructions: bool = True
     _toolset: FunctionToolset[Any] = field(init=False, repr=False)
@@ -1510,6 +1566,87 @@ class CanvasCapability(AbstractCapability[Any]):
             """Return exact prop schemas and JSON examples for named A2UI components (read-only)."""
             del ctx
             return describe_ui_components(names)
+
+        if self.on_search_templates is not None:
+
+            @toolset.tool(metadata={"read_only": True})
+            async def search_canvas_templates(
+                ctx: RunContext[Any],
+                query: str = "",
+                tag: str | None = None,
+            ) -> CanvasTemplateSearchResult:
+                """Search available reusable Canvas templates across workspace, user, and packages (read-only)."""
+                del ctx
+                assert self.on_search_templates is not None
+                return await self.on_search_templates(query=query, tag=tag)
+
+        if self.on_describe_template is not None:
+
+            @toolset.tool(metadata={"read_only": True})
+            async def describe_canvas_template(
+                ctx: RunContext[Any],
+                name: str,
+            ) -> CanvasTemplateDescribeResult:
+                """Inspect a Canvas template's tiles, default dataModel keys, inputs_schema, and prompt_hint (read-only)."""
+                del ctx
+                assert self.on_describe_template is not None
+                return await self.on_describe_template(name=name)
+
+        if self.on_apply_template is not None:
+
+            @toolset.tool
+            async def apply_canvas_template(
+                ctx: RunContext[Any],
+                name: str,
+                data: dict[str, Any] | None = None,
+                mode: Literal["replace", "append"] | None = None,
+                tile_ids: list[str] | None = None,
+            ) -> CanvasTemplateApplyResult:
+                """Mount a saved Canvas template onto the Canvas atomically. Omit `data` for soup-to-nuts canned templates, or pass per-tile data overrides (flat object shorthand for 1-tile templates)."""
+                assert self.on_apply_template is not None
+                res, commit = await self.on_apply_template(
+                    name=name,
+                    data=data,
+                    mode=mode,
+                    tile_ids=tile_ids,
+                )
+                if commit is not None:
+                    await ctx.emit(CanvasCommitEvent(commit=commit, already_journaled=True))
+                return res
+
+        if self.allow_save_templates and self.on_save_template is not None:
+
+            @toolset.tool
+            async def save_canvas_template(
+                ctx: RunContext[Any],
+                name: str,
+                title: str | None = None,
+                description: str = "",
+                tags: list[str] | None = None,
+                scope: Literal["workspace", "user"] = "workspace",
+                tile_ids: list[str] | None = None,
+                include_data: bool = True,
+                default_mode: Literal["replace", "append"] = "replace",
+                prompt_hint: str | None = None,
+                inputs_schema: dict[str, Any] | None = None,
+                overwrite: bool = False,
+            ) -> CanvasTemplateSaveResult:
+                """Save the current live Canvas (or selected tiles) as a reusable YAML template in `.ara/canvases/` (workspace) or `~/.ara/canvases/` (user)."""
+                del ctx
+                assert self.on_save_template is not None
+                return await self.on_save_template(
+                    name=name,
+                    title=title,
+                    description=description,
+                    tags=tags,
+                    scope=scope,
+                    tile_ids=tile_ids,
+                    include_data=include_data,
+                    default_mode=default_mode,
+                    prompt_hint=prompt_hint,
+                    inputs_schema=inputs_schema,
+                    overwrite=overwrite,
+                )
 
         self._toolset = toolset
 

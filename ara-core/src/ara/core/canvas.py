@@ -55,6 +55,7 @@ CommitOp = Literal[
     "restore",
     "stale",
     "interaction",
+    "apply_template",
 ]
 CommitActor = Literal["model", "extension", "user", "system"]
 
@@ -882,6 +883,213 @@ class ThreadSurfaceState(BaseModel):
             layout=nxt.layout.model_copy(deep=True),
         )
         return nxt, commit, rec, False
+
+    def apply_template(
+        self,
+        *,
+        tiles: Sequence[Mapping[str, Any]],
+        owner_kind: OwnerKind,
+        actor: CommitActor,
+        mode: Literal["replace", "append"] = "replace",
+        on_conflict: Literal["replace", "suffix", "error"] = "suffix",
+        extension_binding: ExtensionBinding | None = None,
+        scope_prefix: str | None = None,
+        reveal_hint: RevealHint = "auto",
+        now: datetime | None = None,
+    ) -> tuple[ThreadSurfaceState, CanvasCommit, list[SurfaceRecord]]:
+        """Atomically mount one or more validated Canvas tiles from a template.
+
+        All tile payloads, IDs, and tile-limit budgets are validated before any
+        mutation occurs. In `replace` mode, existing Canvas tiles belonging to
+        the same owner (`model` or the same extension) are soft-retired while
+        preserving inline cards and other owners' Canvas tiles.
+        """
+        if not tiles:
+            raise CanvasError("empty_template", "Canvas template contains no tiles to apply.")
+
+        ts = now or datetime.now(UTC)
+        prepared: list[tuple[str, TileSize, A2UIPayload, ExtensionBinding | None]] = []
+        seen_in_batch: set[str] = set()
+        pattern = r"[A-Za-z0-9_.-]{1,64}"
+        if owner_kind == "extension":
+            pattern += r":[A-Za-z0-9_.-]{1,96}"
+
+        for raw in tiles:
+            cleaned_id = str(raw.get("surface_id") or raw.get("id") or "").strip()
+            if owner_kind == "model" and ":" in cleaned_id:
+                raise CanvasError("reserved_namespace", "Model surface IDs cannot use extension namespaces.")
+            if not re.fullmatch(pattern, cleaned_id):
+                raise CanvasError("invalid_surface_id", f"Invalid surface ID {cleaned_id!r}. Use a short ASCII slug.")
+            if extension_binding is not None and extension_binding.extension_name != cleaned_id.split(":", 1)[0]:
+                raise CanvasError("not_owner", f"Surface {cleaned_id!r} is outside the extension's namespace.")
+            if cleaned_id in seen_in_batch:
+                raise CanvasError("duplicate_surface_id", f"Duplicate surface ID {cleaned_id!r} in template.")
+            seen_in_batch.add(cleaned_id)
+
+            raw_size = str(raw.get("size") or "normal")
+            if raw_size not in ("compact", "normal", "wide"):
+                raise CanvasError("invalid_size", f"Invalid tile size {raw_size!r}.")
+            tile_size: TileSize = raw_size  # type: ignore[assignment]
+
+            payload, button_actions = _build_validated_a2ui_payload(
+                cleaned_id,
+                root=raw.get("root"),
+                components=raw.get("components"),
+                data_model=raw.get("data_model"),
+                send_data_model=bool(raw.get("send_data_model", False)),
+                catalog_id=str(raw.get("catalog_id") or BASIC_CATALOG_ID),
+                title=raw.get("title"),
+                scope_prefix=scope_prefix,
+                handler_code=raw.get("handler_code"),
+            )
+            _check_payload_size(payload)
+            resolved_binding = (
+                extension_binding.model_copy(
+                    update={
+                        "button_actions": dict(button_actions),
+                        "component_scope_prefix": scope_prefix or "",
+                    }
+                )
+                if extension_binding is not None
+                else None
+            )
+            prepared.append((cleaned_id, tile_size, payload, resolved_binding))
+
+        nxt = self.model_copy(deep=True)
+        changed_surfaces: list[SurfaceRecord] = []
+
+        if mode == "replace":
+            retire_ids: list[str] = []
+            for iid in list(nxt.layout.order):
+                existing = nxt.surfaces.get(iid)
+                if existing is None or existing.placement != "canvas":
+                    continue
+                if owner_kind == "model" and existing.owner_kind == "model":
+                    retire_ids.append(iid)
+                elif (
+                    owner_kind == "extension"
+                    and existing.owner_kind == "extension"
+                    and extension_binding is not None
+                    and existing.surface_id.split(":", 1)[0] == extension_binding.extension_name
+                ):
+                    retire_ids.append(iid)
+            for iid in retire_ids:
+                rec = nxt.surfaces[iid]
+                rec.placement = "removed"
+                rec.removed_at = ts
+                rec.updated_at = ts
+                if nxt.active_by_name.get(rec.surface_id) == iid:
+                    nxt.active_by_name.pop(rec.surface_id, None)
+                nxt.layout.order = [x for x in nxt.layout.order if x != iid]
+                changed_surfaces.append(rec.model_copy(deep=True))
+
+        reserved_names = set(nxt.active_by_name.keys())
+
+        def _pick_suffixed_id(base_id: str) -> str:
+            if ":" in base_id:
+                prefix, local = base_id.split(":", 1)
+                max_local = 96
+                idx = 2
+                while True:
+                    suffix = f"-{idx}"
+                    cand = f"{prefix}:{local[: max_local - len(suffix)]}{suffix}"
+                    if cand not in reserved_names:
+                        return cand
+                    idx += 1
+            max_len = 64
+            idx = 2
+            while True:
+                suffix = f"-{idx}"
+                cand = f"{base_id[: max_len - len(suffix)]}{suffix}"
+                if cand not in reserved_names:
+                    return cand
+                idx += 1
+
+        # Resolve surface_id collisions and compute final planned ids before checking tile budget.
+        planned: list[tuple[str, TileSize, A2UIPayload, ExtensionBinding | None]] = []
+        for cleaned_id, tile_size, payload, resolved_binding in prepared:
+            final_id = cleaned_id
+            existing_iid = nxt.active_by_name.get(cleaned_id)
+            if existing_iid is not None:
+                existing = nxt.surfaces[existing_iid]
+                if on_conflict == "error":
+                    raise CanvasError(
+                        "already_exists",
+                        f"Surface {cleaned_id!r} already exists ({existing.placement}, rev={existing.content_rev}).",
+                        details={"instance_id": existing.instance_id, "placement": existing.placement},
+                    )
+                can_replace_existing = (
+                    on_conflict == "replace"
+                    and existing.placement == "canvas"
+                    and existing.owner_kind == owner_kind
+                    and (
+                        owner_kind == "model"
+                        or (
+                            extension_binding is not None
+                            and existing.surface_id.split(":", 1)[0] == extension_binding.extension_name
+                        )
+                    )
+                )
+                if can_replace_existing:
+                    existing.placement = "removed"
+                    existing.removed_at = ts
+                    existing.updated_at = ts
+                    nxt.active_by_name.pop(existing.surface_id, None)
+                    reserved_names.discard(existing.surface_id)
+                    nxt.layout.order = [x for x in nxt.layout.order if x != existing_iid]
+                    changed_surfaces.append(existing.model_copy(deep=True))
+                else:
+                    final_id = _pick_suffixed_id(cleaned_id)
+            elif cleaned_id in reserved_names:
+                final_id = _pick_suffixed_id(cleaned_id)
+            reserved_names.add(final_id)
+            planned.append((final_id, tile_size, payload, resolved_binding))
+
+        if len(nxt.layout.order) + len(planned) > MAX_CANVAS_TILES:
+            raise CanvasError(
+                "tile_limit_reached",
+                f"Applying {len(planned)} template tile(s) would exceed the {MAX_CANVAS_TILES}-tile Canvas limit "
+                f"({len(nxt.layout.order)} currently active).",
+                hint="Use `mode=\"replace\"` or remove unused Canvas tiles first.",
+                details={"active_tile_count": len(nxt.layout.order), "max_tiles": MAX_CANVAS_TILES},
+            )
+
+        created_records: list[SurfaceRecord] = []
+        for final_id, tile_size, payload, resolved_binding in planned:
+            iid = _new_instance_id()
+            rec = SurfaceRecord(
+                instance_id=iid,
+                surface_id=final_id,
+                owner_kind=owner_kind,
+                placement="canvas",
+                content_rev=1,
+                size=tile_size,
+                payload=payload,
+                extension_binding=resolved_binding.model_copy(deep=True) if resolved_binding is not None else None,
+                stale=False,
+                created_at=ts,
+                updated_at=ts,
+            )
+            nxt.surfaces[iid] = rec
+            nxt.active_by_name[final_id] = iid
+            nxt._archive_payload(iid, 1, payload)
+            nxt.layout.order.append(iid)
+            rec_copy = rec.model_copy(deep=True)
+            changed_surfaces.append(rec_copy)
+            created_records.append(rec_copy)
+
+        nxt.layout.layout_rev += 1
+        nxt.canvas_rev += 1
+        commit = CanvasCommit(
+            thread_id=nxt.thread_id,
+            canvas_rev=nxt.canvas_rev,
+            op="apply_template",
+            actor=actor,
+            reveal_hint=reveal_hint,
+            surfaces=changed_surfaces,
+            layout=nxt.layout.model_copy(deep=True),
+        )
+        return nxt, commit, created_records
 
     def update_surface(
         self,

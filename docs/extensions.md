@@ -9,6 +9,7 @@ Ara uses a clean, UI-framework-free extension architecture built directly on the
 | **Core Extensions** | `.ara/plugins/*.py`, `~/.ara/plugins/*.py`, `ara.plugins` entry points | `ara-core` (UI-free) | Required (`ara trust` / `/trust`) |
 | **MCP Servers** | `.mcp.json`, `~/.config/ara/mcp.json` | `ara-core` (`AraMCPPlugin`) | Required (`ara trust` or MCP trust) |
 | **Prompt Templates** | `.ara/prompts/*.md`, `~/.ara/prompts/*.md`, package `prompts/` | `ara-core` | Ungated (explicit `/name`) |
+| **Canvas Templates** | `.ara/canvases/*.{yaml,yml,json}`, `~/.ara/canvases/`, package `canvases/` | `ara-core` (`ara-web` & `ara-tui`) | Ungated (validated A2UI + Monty sandbox) |
 | **Agent Specs** | `.ara/agents/*.yaml`, `~/.ara/agents/*.yaml`, package `agents/` | `ara-core` | Required (built-ins `ara`, `py`, `review` never shadowable) |
 | **Skills** | `.ara/skills/`, `~/.ara/skills/`, package `skills/` | `ara-core` (`Skills.combine`) | Package skills skipped on hard read-only specs |
 | **Unified Themes** | `.ara/themes/*.toml`, `~/.ara/themes/*.toml`, package `themes/` | `ara-tui` & `ara-web` | Ungated (strict slug & hex regex; built-ins reserved) |
@@ -89,7 +90,7 @@ def status_chips(host: Host[ChecksConfig]) -> list[StatusChip]:
 - `host.config` — validated Pydantic model loaded from `[plugins.<name>]` in `~/.config/ara/config.toml` (layered with trusted `<project>/.ara.toml`).
 - `host.state` — value yielded by `@ext.lifespan`.
 - `host.surface(local_id, *, root, components, data_model, send_data_model, title, target="inline"|"canvas", size="compact"|"normal"|"wide", replace, reveal_hint="none"|"auto"|"user", thread_id)` — builds, validates against official Google A2UI v1.0 Basic Catalog (`a2ui-core`), and emits a spoof-proof `<plugin>:<local_id>` surface (`:` is rejected in `local_id` and in model surface tools). Pass `target="canvas"` for live updatable dashboards/status panels (inline cards are content-immutable once rendered).
-- `host.update_components(local_id, ...)`, `host.update_data_model(local_id, path=..., value=...)`, `host.delete_surface(local_id)` (alias `host.remove_surface(local_id)`), `host.notify(text, level=...)`, `host.refresh_status()`, `host.ask_user(request)`, `host.send_prompt(text)`, `host.request_reload()`.
+- `host.update_components(local_id, ...)`, `host.update_data_model(local_id, path=..., value=...)`, `host.delete_surface(local_id)` (alias `host.remove_surface(local_id)`), `host.apply_canvas_template(name, *, data=..., mode=..., tile_ids=..., reveal_hint=..., thread_id=...)`, `host.notify(text, level=...)`, `host.refresh_status()`, `host.ask_user(request)`, `host.send_prompt(text)`, `host.request_reload()`.
 
 ### Refcounted Hot Reload & Direct Actions
 - Active turns, commands, and actions hold a refcount lease on their `PluginGeneration`. Calling `/reload` or `host.request_reload()` starts only new/changed lifespans, atomically swaps the current generation for future turns, and tears down retired lifespans once in-flight work drains. Unchanged extensions (including live MCP connections) are reused warmly.
@@ -180,6 +181,60 @@ error = "#e45649"
 - **Single-mode:** Defining only `[dark]`, only `[light]`, or legacy flat top-level color fields with `dark = true|false` is also supported.
 - **Allowed palette keys:** `background`, `surface`, `panel`, `foreground`, `primary`, `secondary`, `accent`, `accent_ink`, `success`, `warning`, `error`, `code_bg`.
 - Every slug (`^[a-z0-9][a-z0-9-]{0,47}$`) and hex color (`#RGB`, `#RRGGBB`, `#RRGGBBAA`) is strictly validated before compiling to Textual `Theme` and Web `@layer presets` CSS.
+
+---
+
+## Canvas Templates (`.ara/canvases/*.yaml`)
+
+Canvas Templates are reusable, declarative multi-tile A2UI v1.0 boards spanning the full spectrum from **soup-to-nuts canned pages** (layout + components + pre-filled data + optional Monty-sandboxed `handler_code`) to **data-parameterized boards** hydrated by the agent or by a trusted Core Extension (`host.apply_canvas_template(...)`), as well as **saved dynamic Canvases** exported right from a live session.
+
+- **Locations & precedence:** workspace `.ara/canvases/*.{yaml,yml,json}` > user `~/.ara/canvases/` > installed `ara.resources` packages' `canvases/`.
+- **Zero trust required:** Declarative templates contain no host-executable Python; optional `handler_code` executes strictly inside Ara's Monty sandbox, and every tile is validated against the A2UI v1.0 / Ara Extended catalog.
+- **How to open or save:**
+  - **Web UI:** Click **Templates** or **Save** in the Canvas header, or open ready-out-of-box templates from the Command Palette (`Cmd/Ctrl+K`).
+  - **Slash commands (Web & TUI):** `/canvas templates`, `/canvas open <name> [--append|--replace]`, `/canvas save <name> [--user] [--no-data] [--overwrite]`.
+  - **Agent tools:** `search_canvas_templates`, `describe_canvas_template`, `apply_canvas_template`, and `save_canvas_template` (omitted on read-only agents).
+  - **Core Extensions:** `await host.apply_canvas_template("deploy-status", data={"status": "green"})` mounts the template's tiles under `<plugin>:<tile_id>` bound to the extension's `@ext.action(...)` handlers.
+  - **Validation:** `ara pkg check` validates discovered `.ara/canvases/*.yaml` files alongside extensions and themes.
+
+```yaml
+version: 1
+name: roi-calc
+title: ROI Calculator
+description: Interactive soup-to-nuts sizing calculator.
+tags: [finance, calculator]
+default_mode: replace
+tiles:
+  - id: summary
+    title: Summary
+    size: wide
+    components:
+      - id: root
+        component: Column
+        children: [headline, bump_btn]
+      - id: headline
+        component: Text
+        text: { "@path": "/headline" }
+      - id: bump_label
+        component: Text
+        text: "Increment"
+      - id: bump_btn
+        component: Button
+        child: bump_label
+        action:
+          event: { name: bump }
+    data_model:
+      headline: "Ready out of the box"
+      count: 1
+    handler_code: |
+      def handle_action(action, state, context):
+          if action == "bump":
+              nxt = dict(state)
+              nxt["count"] = int(nxt.get("count", 0)) + 1
+              nxt["headline"] = f"Count: {nxt['count']}"
+              return {"data_model": nxt}
+          return None
+```
 
 ---
 

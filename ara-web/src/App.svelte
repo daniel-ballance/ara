@@ -12,6 +12,7 @@
   import { recordRender, renderStart } from './lib/client-perf';
   import MessageRow from './components/MessageRow.svelte';
   import ModelDialog from './components/ModelDialog.svelte';
+  import SaveCanvasTemplateDialog from './components/SaveCanvasTemplateDialog.svelte';
   import SettingsDialog from './components/SettingsDialog.svelte';
   import SidebarRail from './components/SidebarRail.svelte';
   import ThreadStatusLine from './components/ThreadStatusLine.svelte';
@@ -759,6 +760,9 @@
     if (store.models.length === 0 && store.connected) {
       void store.loadModels();
     }
+    if (store.connected) {
+      void store.refreshCanvasTemplates();
+    }
   }
 
   function toggleAllWork() {
@@ -1179,6 +1183,8 @@
         focusedId={store.stageFocusedId}
         highlightedId={store.stageHighlightedId}
         mode="split"
+        templates={store.canvasTemplates}
+        hasSaveableTiles={store.hasSaveableCanvasTiles}
         getCustomRenderer={(kind) => store.customizations.getRenderer(kind)}
         customVersion={store.customizations.componentVersion}
         onClose={() => withScrollAnchorPreserved(() => store.closeStage())}
@@ -1189,6 +1195,12 @@
         onDismissTile={(id) => void store.dismissSurface(id)}
         onAction={(iid, msg) => void store.triggerSurfaceAction(iid, msg)}
         onDataChange={(iid, nextModel) => store.updateManagedSurfaceDataModel(iid, nextModel)}
+        onApplyTemplate={(name) => void store.applyCanvasTemplate(name)}
+        onOpenSaveTemplate={() => {
+          void store.refreshCanvasTemplates();
+          store.saveCanvasTemplateDialogOpen = true;
+        }}
+        onRefreshTemplates={() => void store.refreshCanvasTemplates()}
         onCopied={(msg) => store.announce(msg)}
       />
     </div>
@@ -1559,6 +1571,8 @@
           focusedId={store.stageFocusedId}
           highlightedId={store.stageHighlightedId}
           mode="tabs"
+          templates={store.canvasTemplates}
+          hasSaveableTiles={store.hasSaveableCanvasTiles}
           getCustomRenderer={(kind) => store.customizations.getRenderer(kind)}
           customVersion={store.customizations.componentVersion}
           onClose={() => store.setStageMobileTab('chat')}
@@ -1569,6 +1583,12 @@
           onDismissTile={(id) => void store.dismissSurface(id)}
           onAction={(iid, msg) => void store.triggerSurfaceAction(iid, msg)}
           onDataChange={(iid, nextModel) => store.updateManagedSurfaceDataModel(iid, nextModel)}
+          onApplyTemplate={(name) => void store.applyCanvasTemplate(name)}
+          onOpenSaveTemplate={() => {
+            void store.refreshCanvasTemplates();
+            store.saveCanvasTemplateDialogOpen = true;
+          }}
+          onRefreshTemplates={() => void store.refreshCanvasTemplates()}
           onCopied={(msg) => store.announce(msg)}
         />
       </div>
@@ -1743,6 +1763,8 @@
   permissionMode={store.permissionMode}
   commands={store.commands}
   customThemes={store.customThemes}
+  canvasTemplates={store.canvasTemplates}
+  hasSaveableCanvasTiles={store.hasSaveableCanvasTiles}
   sidebarCollapsed={store.sidebarCollapsed}
   filesDrawerOpen={store.filesDrawerOpen}
   {allWorkExpanded}
@@ -1789,6 +1811,21 @@
     settingsDialogOpen = true;
   }}
   onOpenModelDialog={openModelPicker}
+  onApplyCanvasTemplate={(name) => void store.applyCanvasTemplate(name)}
+  onOpenSaveCanvasTemplate={() => {
+    void store.refreshCanvasTemplates();
+    store.saveCanvasTemplateDialogOpen = true;
+  }}
+/>
+
+<SaveCanvasTemplateDialog
+  open={store.saveCanvasTemplateDialogOpen}
+  tileCount={store.canvasTiles.filter((t) => t.ownerKind === 'model' && t.payload.kind === 'a2ui').length}
+  existingTemplates={store.canvasTemplates}
+  onClose={() => {
+    store.saveCanvasTemplateDialogOpen = false;
+  }}
+  onSave={(input) => store.saveCanvasTemplate(input)}
 />
 
 <AddProjectDialog

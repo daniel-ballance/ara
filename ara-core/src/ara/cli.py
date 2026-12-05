@@ -1279,8 +1279,11 @@ def pkg_check(
         typer.echo(json.dumps(report, indent=2))
     else:
         loaded = report.get("loaded") or []
+        canvas_templates = report.get("canvas_templates") or []
         errors = report.get("errors") or []
         console.print(f"Loaded extensions: {', '.join(loaded) or 'none'}")
+        if canvas_templates:
+            console.print(f"Canvas templates: {', '.join(canvas_templates)}")
         if report.get("untrusted_workspace") and report.get("untrusted_items"):
             console.print(
                 f"[yellow]Untrusted project items:[/yellow] {', '.join(report['untrusted_items'])}"
