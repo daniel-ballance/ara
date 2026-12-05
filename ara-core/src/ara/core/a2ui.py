@@ -852,40 +852,59 @@ def extract_surface_summary(operations: Sequence[Mapping[str, Any]]) -> str | No
     return None
 
 
+_A2UI_DESIGN_AND_CATALOG_RULES = (
+    "Layout & interactivity guidance:\n"
+    "- The host already frames every surface in a titled card, so NEVER make `root` a `Card` "
+    "(no frame inside a frame) and never nest a `Card` inside another `Card`. Start `root` with a "
+    "`Column` (or `Row`/`Tabs`), use `Card` only for distinct sub-panels side by side inside a "
+    "`Row` or `Column`/`List`, and use `Divider` or spacing between sections. Don't repeat the "
+    "surface `title` as an identical top heading inside `root`.\n"
+    "- Lead with the key takeaway or primary controls/results before supporting detail, and keep "
+    "surrounding chat prose brief instead of repeating what the surface already shows.\n"
+    "- Make interactivity real: initialize `data_model`, bind each input (`TextField`, `CheckBox`, "
+    "`ChoicePicker`, `Slider`, `DateTimeInput`) to its own `@path`, keep editable values out of "
+    "static titles, and ensure every `Button` label honestly matches its action (never promise "
+    "saving or mutating if the button only sends a message back to you).\n"
+    "A2UI v1.0 Basic Catalog rules:\n"
+    "- `surface_id` must NOT contain `:` (reserved for read-only core extension tiles).\n"
+    "- `components` is a FLAT adjacency list of objects, each with unique string `id` and "
+    "`component` (PascalCase Basic Catalog name). One component MUST have `id: \"root\"`.\n"
+    "- Parent containers reference children by string ID (`child: \"id\"`, `children: [\"id1\", ...]`, "
+    "or dynamic template `children: {\"componentId\": \"tpl\", \"path\": \"/items\"}`).\n"
+    "- Dynamic data bindings use `{\"@path\": \"/pointer\"}` (or relative path inside templates); "
+    "functions use `{\"@call\": \"formatString\", \"args\": {\"value\": \"...\"}}`; "
+    "validation checks use `@checks: [{\"condition\": ..., \"message\": \"...\"}]`.\n"
+    "- Buttons require `child` (ID of a `Text`/`Row` label) and `action: {\"event\": {\"name\": \"...\", "
+    "\"context\": {...}, \"userMessage\": \"...\"}}` (or `{\"functionCall\": {\"@call\": \"openUrl\", ...}}`).\n"
+    "- Available Basic Catalog v1.0 components: "
+    "`Text`(text, variant?: 'body'|'caption'), `Image`(url, description?, fit?, variant?), "
+    "`Icon`(name), `Video`(url, posterUrl?), `AudioPlayer`(url, description?), "
+    "`Row`(children, justify?, align?), `Column`(children, justify?, align?), "
+    "`List`(children, direction?, align?), "
+    "`Card`(child — for distinct sub-panels inside a Row/Column, never as `root` or nested), "
+    "`Tabs`(tabs: [{title, child}]), `Modal`(trigger, content), `Divider`(axis?), "
+    "`Button`(child, action, variant?: 'default'|'primary'|'borderless', @checks?), "
+    "`TextField`(label, value, placeholder?, variant?: 'shortText'|'longText'|'number'|'obscured', @checks?), "
+    "`CheckBox`(label, value, @checks?), `ChoicePicker`(options: [{label, value}], value, label?, variant?: "
+    "'mutuallyExclusive'|'multipleSelection', displayStyle?: 'checkbox'|'chips', filterable?, @checks?), "
+    "`Slider`(value, max, min?, steps?, label?, @checks?), `DateTimeInput`(value, label?, enableDate?, enableTime?, @checks?).\n"
+    "- Standard functions (`@call`): `required`, `regex`, `length`, `numeric`, `email`, "
+    "`formatString`, `formatNumber`, `formatCurrency`, `formatDate`, `pluralize`, `openUrl`, "
+    "`and`, `or`, `not`. `Text.text` supports Markdown (headings, tables, lists, bold, code)."
+)
+
+
 def _build_a2ui_instructions() -> str:
     """Generate concise, spec-accurate A2UI v1.0 Basic Catalog model instructions."""
     return (
         "You have official Google A2UI v1.0 tools (`a2ui_create_surface`, "
         "`a2ui_update_components`, `a2ui_update_data_model`, `a2ui_delete_surface`) "
         f"using the Basic Catalog (`{BASIC_CATALOG_ID}`). "
-        "Use them when a structured interactive surface is clearer than prose (status cards, "
-        "forms, checklists, tabs, or next-step action buttons).\n"
-        "A2UI v1.0 rules:\n"
-        "- `surface_id` must NOT contain `:` (reserved for core extensions).\n"
-        "- `components` is a FLAT adjacency list of objects, each with unique string `id` and "
-        "`component` (PascalCase Basic Catalog name). One component MUST have `id: \"root\"`.\n"
-        "- Parent containers reference children by string ID (`child: \"id\"`, `children: [\"id1\", ...]`, "
-        "or dynamic template `children: {\"componentId\": \"tpl\", \"path\": \"/items\"}`).\n"
-        "- Dynamic data bindings use `{\"@path\": \"/pointer\"}` (or relative path inside templates); "
-        "functions use `{\"@call\": \"formatString\", \"args\": {\"value\": \"...\"}}`; "
-        "validation checks use `@checks: [{\"condition\": ..., \"message\": \"...\"}]`.\n"
-        "- Buttons require `child` (ID of a `Text`/`Row` label) and `action: {\"event\": {\"name\": \"...\", "
-        "\"context\": {...}, \"userMessage\": \"...\"}}` (or `{\"functionCall\": {\"@call\": \"openUrl\", ...}}`).\n"
+        "Choose a surface proactively whenever structured UI makes the answer clearer or more "
+        "useful than prose (status summaries, comparisons, forms, checklists, tabs, or next-step "
+        "controls) without waiting for the user to name components.\n"
         "- `a2ui_update_data_model` requires explicit `value` (`null` deletes `path`).\n"
-        "- Available Basic Catalog v1.0 components: "
-        "`Text`(text, variant?: 'body'|'caption'), `Image`(url, description?, fit?, variant?), "
-        "`Icon`(name), `Video`(url, posterUrl?), `AudioPlayer`(url, description?), "
-        "`Row`(children, justify?, align?), `Column`(children, justify?, align?), "
-        "`List`(children, direction?, align?), `Card`(child), "
-        "`Tabs`(tabs: [{title, child}]), `Modal`(trigger, content), `Divider`(axis?), "
-        "`Button`(child, action, variant?: 'default'|'primary'|'borderless', @checks?), "
-        "`TextField`(label, value, placeholder?, variant?: 'shortText'|'longText'|'number'|'obscured', @checks?), "
-        "`CheckBox`(label, value, @checks?), `ChoicePicker`(options: [{label, value}], value, label?, variant?: "
-        "'mutuallyExclusive'|'multipleSelection', displayStyle?: 'checkbox'|'chips', filterable?, @checks?), "
-        "`Slider`(value, max, min?, steps?, label?, @checks?), `DateTimeInput`(value, label?, enableDate?, enableTime?, @checks?).\n"
-        "- Standard functions (`@call`): `required`, `regex`, `length`, `numeric`, `email`, "
-        "`formatString`, `formatNumber`, `formatCurrency`, `formatDate`, `pluralize`, `openUrl`, "
-        "`and`, `or`, `not`. `Text.text` supports Markdown (headings, tables, lists, bold, code)."
+        f"{_A2UI_DESIGN_AND_CATALOG_RULES}"
     )
 
 
@@ -1058,7 +1077,7 @@ class A2UICapability(AbstractCapability[Any]):
             components: list[dict[str, Any]],
             data_model: dict[str, Any] | None = None,
         ) -> ToolReturn:
-            """Create (or replace) a live A2UI v1.0 surface using Basic Catalog components."""
+            """Create (or replace) a live A2UI v1.0 surface using Basic Catalog components. Start `root` with a `Column` (not `Card`; the host already frames the surface)."""
             _validate_model_surface_id(surface_id)
             try:
                 event = await emit_create_surface(
@@ -1144,41 +1163,23 @@ def _build_canvas_instructions() -> str:
     return (
         "You have Dynamic Canvas & Official Google A2UI v1.0 tools (`render_surface`, `update_surface`, "
         "`promote_surface`, `arrange_canvas`, `remove_surface`, `read_canvas`) using the Basic Catalog "
-        f"(`{BASIC_CATALOG_ID}`) to show interactive UI in two places:\n"
-        "- `target=\"inline\"`: throwaway cards anchored in the chat log. Once rendered, "
-        "inline cards are **frozen** (cannot be updated in place; you may only promote them "
-        "to Canvas or remove them).\n"
-        "- `target=\"canvas\"`: live workspace tiles beside chat that stay visible as chat "
-        "scrolls, can be updated in place via `update_surface`, and arranged via `arrange_canvas` "
-        "(sizes: `compact`, `normal`, `wide`). Moving from Canvas back to chat is not allowed.\n"
-        "A2UI v1.0 Basic Catalog rules:\n"
-        "- `surface_id` must NOT contain `:` (reserved for read-only core extension tiles).\n"
-        "- `components` is a FLAT adjacency list of objects, each with unique string `id` and "
-        "`component` (PascalCase Basic Catalog name). One component MUST have `id: \"root\"`.\n"
-        "- Parent containers reference children by string ID (`child: \"id\"`, `children: [\"id1\", ...]`, "
-        "or dynamic template `children: {\"componentId\": \"tpl\", \"path\": \"/items\"}`).\n"
-        "- Dynamic data bindings use `{\"@path\": \"/pointer\"}` (or relative path inside templates); "
-        "functions use `{\"@call\": \"formatString\", \"args\": {\"value\": \"...\"}}`; "
-        "validation checks use `@checks: [{\"condition\": ..., \"message\": \"...\"}]`.\n"
-        "- Buttons require `child` (ID of a `Text`/`Row` label) and `action: {\"event\": {\"name\": \"...\", "
-        "\"context\": {...}, \"userMessage\": \"...\"}}` (or `{\"functionCall\": {\"@call\": \"openUrl\", ...}}`).\n"
-        "- In `update_surface`, pass `components` to upsert components by `id`, `remove_component_ids` to delete "
-        "non-root components, `data_model` to replace the dataModel, or `data_model_path` + `data_model_value` "
-        "(`null` deletes the path).\n"
-        "- Available Basic Catalog v1.0 components: "
-        "`Text`(text, variant?: 'body'|'caption'), `Image`(url, description?, fit?, variant?), "
-        "`Icon`(name), `Video`(url, posterUrl?), `AudioPlayer`(url, description?), "
-        "`Row`(children, justify?, align?), `Column`(children, justify?, align?), "
-        "`List`(children, direction?, align?), `Card`(child), "
-        "`Tabs`(tabs: [{title, child}]), `Modal`(trigger, content), `Divider`(axis?), "
-        "`Button`(child, action, variant?: 'default'|'primary'|'borderless', @checks?), "
-        "`TextField`(label, value, placeholder?, variant?: 'shortText'|'longText'|'number'|'obscured', @checks?), "
-        "`CheckBox`(label, value, @checks?), `ChoicePicker`(options: [{label, value}], value, label?, variant?: "
-        "'mutuallyExclusive'|'multipleSelection', displayStyle?: 'checkbox'|'chips', filterable?, @checks?), "
-        "`Slider`(value, max, min?, steps?, label?, @checks?), `DateTimeInput`(value, label?, enableDate?, enableTime?, @checks?).\n"
-        "- Standard functions (`@call`): `required`, `regex`, `length`, `numeric`, `email`, "
-        "`formatString`, `formatNumber`, `formatCurrency`, `formatDate`, `pluralize`, `openUrl`, "
-        "`and`, `or`, `not`. `Text.text` supports Markdown (headings, tables, lists, bold, code)."
+        f"(`{BASIC_CATALOG_ID}`). Choose an A2UI surface proactively whenever structured or interactive "
+        "UI makes the answer clearer or more useful than prose—don't wait for the user to ask for "
+        "specific components or ask permission just to pick a layout.\n"
+        "Where to render (inline vs. Canvas):\n"
+        "- `target=\"inline\"`: quick, single-glance views or one-shot confirmations/actions anchored "
+        "in chat. Frozen once rendered (cannot be updated in place; may only be promoted to Canvas "
+        "or removed).\n"
+        "- `target=\"canvas\"`: multi-view, dense, or living workspaces beside chat—tabbed views, "
+        "large tables/comparisons, multi-step checklists, interactive forms/calculators, or anything "
+        "you will revise across turns or want visible while chat scrolls. Revise existing Canvas "
+        "tiles with `update_surface` instead of spawning duplicates, and pick tile `size` to match "
+        "density (`compact` for KPIs/status, `normal` default, `wide` for tables or side-by-side "
+        "panels). Moving from Canvas back to chat is not allowed.\n"
+        "- In `update_surface`, pass `components` to upsert components by `id`, `remove_component_ids` "
+        "to delete non-root components, `data_model` to replace the dataModel, or `data_model_path` "
+        "+ `data_model_value` (`null` deletes the path).\n"
+        f"{_A2UI_DESIGN_AND_CATALOG_RULES}"
     )
 
 
@@ -1329,7 +1330,7 @@ class CanvasCapability(AbstractCapability[Any]):
             after_id: str | None = None,
             op_id: str | None = None,
         ) -> SurfaceToolResult:
-            """Create a new A2UI v1.0 Basic Catalog surface inline in chat (`inline`, frozen) or on Canvas (`canvas`, live)."""
+            """Create a new A2UI v1.0 Basic Catalog surface inline (`inline`: quick single-glance, frozen) or on Canvas (`canvas`: dense/multi-view/live). Start `root` with a `Column` (not `Card`; the host already frames the surface)."""
             anchor = self._current_anchor(ctx) if target == "inline" else None
             res, commit = await self.on_render(
                 surface_id=surface_id,

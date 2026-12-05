@@ -12,6 +12,7 @@ import {
   safeHref,
   setJsonPointer,
 } from './a2ui';
+import { A2UI_ICON_MAP, ICONS, resolveA2UIIconName } from './icons';
 
 describe('A2UI v1.0 processor & Basic Catalog evaluator', () => {
   it('applies createSurface, updateComponents, updateDataModel, and deleteSurface', () => {
@@ -248,4 +249,26 @@ it('rejects exponential DAG fan-out quickly and tolerates cycles', () => {
     { id: 'a', component: 'Card', child: 'root' },
   ]);
   expect(isSurfaceWithinBudget(cyclic)).toBe(true);
+});
+
+it('maps every official A2UI v1.0 Basic Catalog icon name to a valid SVG icon', () => {
+  const catalogIcons = [
+    'accountCircle', 'add', 'arrowBack', 'arrowForward', 'attachFile', 'calendarToday',
+    'call', 'camera', 'check', 'close', 'delete', 'download', 'edit', 'error', 'event',
+    'fastForward', 'favorite', 'favoriteOff', 'folder', 'help', 'home', 'info',
+    'locationOn', 'lock', 'lockOpen', 'mail', 'menu', 'moreHoriz', 'moreVert',
+    'notifications', 'notificationsOff', 'pause', 'payment', 'person', 'phone', 'photo',
+    'play', 'print', 'refresh', 'rewind', 'search', 'send', 'settings', 'share',
+    'shoppingCart', 'skipNext', 'skipPrevious', 'star', 'starHalf', 'starOff', 'stop',
+    'upload', 'visibility', 'visibilityOff', 'volumeDown', 'volumeMute', 'volumeOff',
+    'volumeUp', 'warning',
+  ];
+  expect(Object.keys(A2UI_ICON_MAP).sort()).toEqual([...catalogIcons].sort());
+  for (const name of catalogIcons) {
+    const resolved = resolveA2UIIconName(name);
+    expect(ICONS[resolved]).toMatch(/^<(?:path|circle|rect|line|polyline)\b/);
+  }
+  expect(resolveA2UIIconName('unknownIcon')).toBe('diamond');
+  expect(resolveA2UIIconName('constructor')).toBe('diamond');
+  expect(resolveA2UIIconName('toString')).toBe('diamond');
 });

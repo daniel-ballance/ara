@@ -1,5 +1,6 @@
 <script lang="ts">
   import Self from './A2UINode.svelte';
+  import Icon from './Icon.svelte';
   import type {
     A2UIAccessibility,
     A2UIActionMessage,
@@ -18,6 +19,7 @@
     setJsonPointer,
   } from '../lib/a2ui';
   import type { CustomA2UIRenderer, CustomRendererCleanup } from '../lib/customizations.svelte';
+  import { resolveA2UIIconName } from '../lib/icons';
   import { safeMarkdown } from '../lib/markdown';
 
   interface Props {
@@ -92,68 +94,6 @@
   let pickerFilter = $state('');
   let touched = $state(false);
   let dialogEl = $state<HTMLDialogElement | null>(null);
-
-  const ICON_GLYPHS: Record<string, string> = {
-    accountCircle: '◉',
-    add: '+',
-    arrowBack: '←',
-    arrowForward: '→',
-    attachFile: '📎',
-    calendarToday: '📅',
-    call: '☎',
-    camera: '📷',
-    check: '✓',
-    close: '✕',
-    delete: '⌫',
-    download: '↓',
-    edit: '✎',
-    error: '✗',
-    event: '◈',
-    fastForward: '⏩',
-    favorite: '♥',
-    favoriteOff: '♡',
-    folder: '📁',
-    help: '?',
-    home: '⌂',
-    info: 'ℹ',
-    locationOn: '📍',
-    lock: '🔒',
-    lockOpen: '🔓',
-    mail: '✉',
-    menu: '☰',
-    moreHoriz: '…',
-    moreVert: '⋮',
-    notifications: '🔔',
-    notificationsOff: '🔕',
-    pause: '⏸',
-    payment: '💳',
-    person: '●',
-    phone: '☎',
-    photo: '🖼',
-    play: '▶',
-    print: '🖨',
-    refresh: '↻',
-    rewind: '⏪',
-    search: '⌕',
-    send: '➤',
-    settings: '⚙',
-    share: '↗',
-    shoppingCart: '🛒',
-    skipNext: '⏭',
-    skipPrevious: '⏮',
-    star: '★',
-    starHalf: '⯪',
-    starOff: '☆',
-    stop: '■',
-    upload: '↑',
-    visibility: '👁',
-    visibilityOff: '⊘',
-    volumeDown: '🔉',
-    volumeMute: '🔇',
-    volumeOff: '🔇',
-    volumeUp: '🔊',
-    warning: '⚠',
-  };
 
   const IMAGE_FITS: Record<string, string> = {
     contain: 'contain',
@@ -456,15 +396,24 @@
 
   {:else if kind === 'Icon'}
     {@const iconVal = resolveDynamicValue(comp.name, surface.dataModel, basePath, itemIndex)}
-    <span class="a2ui-icon" aria-label={a11yLabel ?? (typeof iconVal === 'string' ? iconVal : 'icon')}>
+    {@const customSvgPath =
+      iconVal && typeof iconVal === 'object' && 'svgPath' in iconVal
+        ? resolveDynamicString((iconVal as { svgPath: unknown }).svgPath, surface.dataModel, basePath, itemIndex).trim()
+        : ''}
+    <span
+      class="a2ui-icon"
+      role="img"
+      style={weightStyle}
+      aria-label={a11yLabel ?? (typeof iconVal === 'string' ? iconVal : 'icon')}
+    >
       {#if typeof iconVal === 'string'}
-        {ICON_GLYPHS[iconVal] ?? '◈'}
-      {:else if iconVal && typeof iconVal === 'object' && 'svgPath' in iconVal && typeof (iconVal as { svgPath: unknown }).svgPath === 'string'}
-        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-          <path d={(iconVal as { svgPath: string }).svgPath} fill="currentColor" />
+        <Icon name={resolveA2UIIconName(iconVal)} size={16} />
+      {:else if customSvgPath}
+        <svg class="ara-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+          <path d={customSvgPath} fill="currentColor" />
         </svg>
       {:else}
-        ◈
+        <Icon name="diamond" size={16} />
       {/if}
     </span>
 
@@ -1027,7 +976,8 @@
     gap: var(--sp-1);
   }
 
-  .a2ui-btn :global(.a2ui-text) {
+  .a2ui-btn :global(.a2ui-text),
+  .a2ui-btn :global(.a2ui-icon) {
     color: inherit;
     font-size: inherit;
   }

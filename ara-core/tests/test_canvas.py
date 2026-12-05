@@ -1219,3 +1219,28 @@ async def test_background_event_stream_filters_canvas_commits_by_thread(tmp_path
         assert b"other-thread" not in b"".join(chunks)
     finally:
         await runtime.aclose()
+
+
+def test_a2ui_and_canvas_instructions_include_card_and_placement_guidance(tmp_path: Path) -> None:
+    from ara.core.a2ui import A2UICapability, _A2UI_INSTRUCTIONS, _CANVAS_INSTRUCTIONS
+
+    for text in (_A2UI_INSTRUCTIONS, _CANVAS_INSTRUCTIONS):
+        assert "NEVER make `root` a `Card`" in text
+        assert "Start `root` with a `Column`" in text
+        assert "never as `root` or nested" in text
+        assert "initialize `data_model`" in text
+
+    assert "quick, single-glance views" in _CANVAS_INSTRUCTIONS
+    assert "multi-view, dense, or living workspaces" in _CANVAS_INSTRUCTIONS
+    assert "Revise existing Canvas tiles with `update_surface`" in _CANVAS_INSTRUCTIONS
+
+    a2ui_cap = A2UICapability()
+    a2ui_create = a2ui_cap.get_toolset().tools["a2ui_create_surface"]
+    assert "not `Card`" in (a2ui_create.description or "")
+
+    runtime = AraRuntime(Agent(), workspace_dir=tmp_path)
+    canvas_cap = runtime._build_canvas_capability(runtime.thread_id)
+    render_tool = canvas_cap.get_toolset().tools["render_surface"]
+    assert "not `Card`" in (render_tool.description or "")
+    assert "quick single-glance" in (render_tool.description or "")
+    asyncio.run(runtime.aclose())
