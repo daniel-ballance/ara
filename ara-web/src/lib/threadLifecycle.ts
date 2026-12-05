@@ -341,3 +341,62 @@ export function inboxOrder(
       : projectIds.flatMap((pid) => (model.active[pid] ?? []).map((r) => r.key))),
   ];
 }
+
+export interface DrawerActivity {
+  /** Other threads paused on tool approval or an AskUser prompt. */
+  attention: number;
+  /** Other visible threads with an unseen completion, failure, or expired snooze. */
+  unread: number;
+  /** Other threads actively running a turn. */
+  running: number;
+}
+
+export interface DrawerActivityInput {
+  /** `${activeProjectId}:${activeThreadId}` — excluded so the drawer reflects only other threads. */
+  activeKey: string;
+  /** Visible project ids in the sidebar; when empty, falls back to keys in `projectSessions` / `threadStatusMap`. */
+  projectIds: readonly string[];
+  projectSessions: Record<string, SessionSummary[]>;
+  threadStatusMap: Record<string, ThreadStatus>;
+  nowMs: number;
+}
+
+/**
+ * Summarize thread activity inside the drawer, excluding the thread currently on screen.
+ * Mirrors `resolveRowStatus` so the top-left drawer badge only flags other threads that
+ * need input, have an unseen update (`done` / `failed` / `woke`), or are still working.
+ */
+export function summarizeDrawerActivity(input: DrawerActivityInput): DrawerActivity {
+  const counts: DrawerActivity = { attention: 0, unread: 0, running: 0 };
+  const seen = new Set<string>([input.activeKey]);
+  const scopedProjects = input.projectIds.length > 0 ? new Set(input.projectIds) : null;
+  const projectList = input.projectIds.length > 0 ? input.projectIds : Object.keys(input.projectSessions);
+
+  for (const projectId of projectList) {
+    for (const session of input.projectSessions[projectId] ?? []) {
+      const key = `${projectId}:${session.session_id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (session.archived) continue;
+      const live = input.threadStatusMap[key] ?? 'idle';
+      const status = resolveRowStatus(session, live, input.nowMs);
+      if (!status) continue;
+      if (status.kind === 'approval' || status.kind === 'input') counts.attention += 1;
+      else if (status.kind === 'working') counts.running += 1;
+      else counts.unread += 1;
+    }
+  }
+
+  for (const [key, live] of Object.entries(input.threadStatusMap)) {
+    if (seen.has(key)) continue;
+    const sep = key.indexOf(':');
+    const projectId = sep === -1 ? '' : key.slice(0, sep);
+    if (scopedProjects && !scopedProjects.has(projectId)) continue;
+    seen.add(key);
+    if (live === 'needs_approval' || live === 'needs_answer') counts.attention += 1;
+    else if (live === 'running') counts.running += 1;
+    else if (live === 'error') counts.unread += 1;
+  }
+
+  return counts;
+}

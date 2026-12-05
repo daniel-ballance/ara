@@ -10,6 +10,7 @@ import {
   resolveRowStatus,
   snoozeOptions,
   snoozeRemaining,
+  summarizeDrawerActivity,
   threadSection,
   toLocalInputValue,
   wokeAt,
@@ -234,5 +235,64 @@ describe('sidebar model', () => {
     expect(nextThreadKey(order, 'c')).toBe('p');
     expect(nextThreadKey(['only'], 'only')).toBeNull();
     expect(nextThreadKey(order, 'gone')).toBe('p');
+  });
+});
+
+describe('summarizeDrawerActivity', () => {
+  it('excludes the active thread so a lone running or waiting thread shows no drawer badge', () => {
+    const sessions = { a: [thread({ session_id: 'a1' })] };
+    expect(
+      summarizeDrawerActivity({
+        activeKey: 'a:a1',
+        projectIds: ['a'],
+        projectSessions: sessions,
+        threadStatusMap: { 'a:a1': 'running' },
+        nowMs: NOW,
+      }),
+    ).toEqual({ attention: 0, unread: 0, running: 0 });
+
+    expect(
+      summarizeDrawerActivity({
+        activeKey: 'a:a1',
+        projectIds: ['a'],
+        projectSessions: sessions,
+        threadStatusMap: { 'a:a1': 'needs_approval' },
+        nowMs: NOW,
+      }),
+    ).toEqual({ attention: 0, unread: 0, running: 0 });
+  });
+
+  it('counts other threads needing input, unread (done/failed/woke), and running across projects', () => {
+    const sessions = {
+      a: [
+        thread({ session_id: 'active', last_run_status: 'completed', last_run_completed_at: ago(MIN) }),
+        thread({ session_id: 'done', last_run_status: 'completed', last_run_completed_at: ago(5 * MIN) }),
+        thread({ session_id: 'failed', last_run_status: 'failed', last_run_completed_at: ago(3 * MIN) }),
+        thread({ session_id: 'seen', last_run_status: 'completed', last_run_completed_at: ago(10 * MIN), last_visited_at: ago(MIN) }),
+        thread({ session_id: 'archived', archived: true, last_run_status: 'completed', last_run_completed_at: ago(MIN) }),
+      ],
+      b: [
+        thread({ session_id: 'woke', snoozed_until: ago(2 * MIN), last_visited_at: ago(HOUR) }),
+        thread({ session_id: 'snoozed', snoozed_until: new Date(NOW + HOUR).toISOString() }),
+        thread({ session_id: 'approval' }),
+        thread({ session_id: 'working' }),
+      ],
+    };
+    const counts = summarizeDrawerActivity({
+      activeKey: 'a:active',
+      projectIds: ['a', 'b'],
+      projectSessions: sessions,
+      threadStatusMap: {
+        'a:active': 'running',
+        'b:approval': 'needs_approval',
+        'b:working': 'running',
+        'b:unlisted-live': 'needs_answer',
+        'removed:stale': 'running',
+      },
+      nowMs: NOW,
+    });
+    // approval + unlisted-live = 2 attention; done + failed + woke = 3 unread; working = 1 running.
+    // active, seen, archived, snoozed, and removed project threads are excluded.
+    expect(counts).toEqual({ attention: 2, unread: 3, running: 1 });
   });
 });

@@ -66,3 +66,33 @@ it('omits keyboard shortcut hints from visible text and accessible names on touc
     Object.defineProperty(globalThis, 'window', { configurable: true, value: origWindow });
   }
 });
+
+it('shows drawer badges in priority order (attention > unread > running) and omits them when zero', () => {
+  const noop = () => {};
+  const base = {
+    title: 'Thread', workspaceName: 'Workspace', gitBranch: null, sidebarCollapsed: true,
+    changedFileCount: 0, hasMessages: true, hasWorkGroups: false,
+    allWorkExpanded: false, isRunning: true, authRequired: false, connectionState: 'running' as const,
+    onOpenMobileDrawer: noop, onToggleDesktopSidebar: noop, onOpenPalette: noop,
+    onFork: noop, onToggleFilesDrawer: noop, onToggleAllWork: noop, onOpenSettings: noop,
+  };
+
+  // Active thread is running (isRunning: true), but no OTHER threads in the drawer -> no badge.
+  const empty = render(ChatHeader, { props: { ...base, attentionCount: 0, unreadCount: 0, runningCount: 0 } }).body;
+  expect(empty).not.toContain('btn-badge');
+  expect(empty).toContain('aria-label="Open projects and threads"');
+  expect(empty).toContain('aria-label="WO, Expand sidebar"');
+
+  // Unread beats running when no thread awaits input.
+  const unread = render(ChatHeader, { props: { ...base, attentionCount: 0, unreadCount: 2, runningCount: 3 } }).body;
+  expect(unread).toMatch(/<span class="btn-badge unread[^"]*">2<\/span>/);
+  expect(unread).not.toContain('btn-badge running');
+  expect(unread).toContain('aria-label="Open projects and threads, 2 unread"');
+  expect(unread).toContain('aria-label="WO 2 unread, Expand sidebar"');
+
+  // Running shows when only background runs exist.
+  const running = render(ChatHeader, { props: { ...base, attentionCount: 0, unreadCount: 0, runningCount: 1 } }).body;
+  expect(running).toMatch(/<span class="btn-badge running[^"]*">1<\/span>/);
+  expect(running).toContain('aria-label="Open projects and threads, 1 running"');
+  expect(running).toContain('aria-label="WO 1 running, Expand sidebar"');
+});

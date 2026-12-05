@@ -1089,8 +1089,9 @@
       gitBranch={store.gitBranch}
       worktreePath={store.activeWorktreePath}
       sidebarCollapsed={store.sidebarCollapsed}
-      attentionCount={store.totalAttentionCount}
-      runningCount={store.totalRunningCount}
+      attentionCount={store.drawerActivity.attention}
+      unreadCount={store.drawerActivity.unread}
+      runningCount={store.drawerActivity.running}
       {changedFileCount}
       filesDrawerOpen={store.filesDrawerOpen}
       canvasTileCount={store.canvasTiles.length}

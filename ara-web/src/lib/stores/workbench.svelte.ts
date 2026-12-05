@@ -47,12 +47,14 @@ import { formatEffortLabel, formatPermissionMode, formatPrettyModel } from '../f
 import {
   DEFAULT_AUTO_SETTLE_DAYS,
   DEFAULT_SIDEBAR_LAYOUT,
+  type DrawerActivity,
   type SidebarLayout,
   buildSidebarModel,
   hasUnseenCompletion,
   inboxOrder,
   nextLifecycleDeadline,
   nextThreadKey,
+  summarizeDrawerActivity,
   wokeAt,
 } from '../threadLifecycle';
 import type {
@@ -828,6 +830,17 @@ export class WorkbenchStore {
 
   get totalRunningCount(): number {
     return this.runningThreads.length;
+  }
+
+  /** State of the projects/threads drawer excluding the thread currently on screen. */
+  get drawerActivity(): DrawerActivity {
+    return summarizeDrawerActivity({
+      activeKey: threadKey(this.activeProjectId, this.activeThreadId),
+      projectIds: this.sidebarProjectIds,
+      projectSessions: this.projectSessions,
+      threadStatusMap: this.threadStatusMap,
+      nowMs: this.lifecycleNow,
+    });
   }
 
   getThreadStatus(projectId: string, threadId: string): ThreadStatus {

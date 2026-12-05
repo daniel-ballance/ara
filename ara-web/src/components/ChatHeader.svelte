@@ -11,6 +11,7 @@
     worktreePath?: string | null;
     sidebarCollapsed: boolean;
     attentionCount?: number;
+    unreadCount?: number;
     runningCount?: number;
     changedFileCount?: number;
     filesDrawerOpen?: boolean;
@@ -45,6 +46,7 @@
     worktreePath = null,
     sidebarCollapsed,
     attentionCount = 0,
+    unreadCount = 0,
     runningCount = 0,
     changedFileCount = 0,
     filesDrawerOpen = false,
@@ -79,8 +81,16 @@
     }),
   );
 
-  const activityLabel = $derived(attentionCount > 0 ? `, ${attentionCount} awaiting input`
-    : runningCount > 0 ? `, ${runningCount} running` : '');
+  const activityText = $derived(
+    attentionCount > 0
+      ? `${attentionCount} awaiting input`
+      : unreadCount > 0
+        ? `${unreadCount} unread`
+        : runningCount > 0
+          ? `${runningCount} running`
+          : '',
+  );
+  const activityLabel = $derived(activityText ? `, ${activityText}` : '');
   const monogram = $derived(isScratch ? '✦' : makeMonogram(workspaceName));
   const changedFilesWord = $derived(changedFileCount === 1 ? 'file' : 'files');
   const canvasAccessibleName = $derived(
@@ -104,11 +114,13 @@
       class="icon-btn mobile-only badge-anchor"
       onclick={onOpenMobileDrawer}
       aria-label={`Open projects and threads${activityLabel}`}
-      title="Projects & threads"
+      title={activityText ? `Projects & threads (${activityText})` : 'Projects & threads'}
     >
       <Icon name="panel-left" size={17} />
       {#if attentionCount > 0}
         <span class="btn-badge attention">{attentionCount}</span>
+      {:else if unreadCount > 0}
+        <span class="btn-badge unread">{unreadCount}</span>
       {:else if runningCount > 0}
         <span class="btn-badge running">{runningCount}</span>
       {/if}
@@ -119,13 +131,23 @@
         type="button"
         class="expand-sidebar-btn desktop-only badge-anchor"
         onclick={onToggleDesktopSidebar}
-        aria-label={`${monogram}${attentionCount > 0 ? ` ${attentionCount} awaiting input` : ''}, Expand sidebar`}
-        title={touchOnly ? 'Expand sidebar' : 'Expand sidebar (⌘B)'}
+        aria-label={`${monogram}${activityText ? ` ${activityText}` : ''}, Expand sidebar`}
+        title={touchOnly
+          ? activityText
+            ? `Expand sidebar (${activityText})`
+            : 'Expand sidebar'
+          : activityText
+            ? `Expand sidebar (${activityText}, ⌘B)`
+            : 'Expand sidebar (⌘B)'}
       >
         <span class="mini-monogram" aria-hidden="true">{monogram}</span>
         <Icon name="panel-left" size={14} />
         {#if attentionCount > 0}
           <span class="btn-badge attention">{attentionCount}</span>
+        {:else if unreadCount > 0}
+          <span class="btn-badge unread">{unreadCount}</span>
+        {:else if runningCount > 0}
+          <span class="btn-badge running">{runningCount}</span>
         {/if}
       </button>
     {/if}
@@ -334,6 +356,11 @@
   .btn-badge.attention {
     background: var(--warning-surface);
     color: var(--warn-text);
+  }
+
+  .btn-badge.unread {
+    background: var(--ok);
+    color: var(--canvas);
   }
 
   .btn-badge.running {

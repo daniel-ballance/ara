@@ -1112,3 +1112,52 @@ it('pauses and resumes toast auto-dismiss timer cleanly', () => {
     vi.useRealTimers();
   }
 });
+
+it('excludes the active thread from drawerActivity while keeping totalRunningCount global', () => {
+  createFakeBrowserEnv();
+  const store = new WorkbenchStore();
+  store.activeProjectId = 'default';
+  store.activeThreadId = 't1';
+  store.projectSessions = {
+    default: [
+      {
+        session_id: 't1',
+        workspace_dir: '/tmp',
+        agent_name: 'ara',
+        model: 'gpt-5',
+        title: 'Active',
+        message_count: 2,
+        created_at: '2026-12-05T10:00:00Z',
+        updated_at: '2026-12-05T10:00:00Z',
+      },
+      {
+        session_id: 't2',
+        workspace_dir: '/tmp',
+        agent_name: 'ara',
+        model: 'gpt-5',
+        title: 'Other',
+        message_count: 2,
+        created_at: '2026-12-05T10:00:00Z',
+        updated_at: '2026-12-05T10:00:00Z',
+        last_run_status: 'completed',
+        last_run_completed_at: '2026-12-05T10:05:00Z',
+      },
+    ],
+  };
+  store.threadStatusMap = { 'default:t1': 'running' };
+
+  // Global running count still sees t1 (used by auto-reload guard & document title).
+  expect(store.totalRunningCount).toBe(1);
+  // Drawer reflects only what is NOT on screen: t1 is excluded, t2 is unread.
+  expect(store.drawerActivity).toEqual({ attention: 0, unread: 1, running: 0 });
+
+  // Switching to t2 hides t2 from drawer counts and surfaces t1 as running in the drawer.
+  store.activeThreadId = 't2';
+  expect(store.drawerActivity).toEqual({ attention: 0, unread: 0, running: 1 });
+
+  // If t1 stops running and has already been seen, the drawer has nothing to flag.
+  store.threadStatusMap = { 'default:t1': 'idle' };
+  expect(store.drawerActivity).toEqual({ attention: 0, unread: 0, running: 0 });
+
+  store.disconnect();
+});
