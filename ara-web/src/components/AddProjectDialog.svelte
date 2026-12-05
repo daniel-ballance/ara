@@ -380,16 +380,18 @@
   }
 
   .browser-box {
+    flex: 0 0 auto;
     border: 1px solid var(--border);
     border-radius: var(--r-md);
     background: var(--canvas);
     display: flex;
     flex-direction: column;
-    max-block-size: 14rem;
-    overflow: hidden;
+    max-block-size: clamp(10rem, 42dvh, 14rem);
+    overflow: clip;
   }
 
   .browser-bar {
+    flex-shrink: 0;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -400,12 +402,18 @@
   }
 
   .browser-cwd {
+    flex: 1;
+    min-inline-size: 0;
     font-family: var(--font-mono);
     font-size: var(--text-2xs);
     color: var(--text-muted);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .browser-bar .ghost-btn {
+    flex-shrink: 0;
   }
 
   .browser-empty {
@@ -416,11 +424,14 @@
   }
 
   .dir-list {
+    flex: 1 1 auto;
+    min-block-size: 0;
     list-style: none;
     margin: 0;
     padding: var(--sp-1);
     overflow-y: auto;
     overscroll-behavior-y: contain;
+    scrollbar-gutter: stable;
     display: flex;
     flex-direction: column;
     gap: 1px;
@@ -466,6 +477,7 @@
   }
 
   .git-tag {
+    flex-shrink: 0;
     font-family: var(--font-mono);
     font-size: 0.65rem;
     color: var(--accent-text);
@@ -580,7 +592,7 @@
 
   :global(:root[data-keyboard-open='true']) .browser-box,
   :global(:root[data-vv-pinned='true']) .browser-box {
-    max-block-size: 7.5rem;
+    max-block-size: 8.5rem;
   }
 
   :global(:root[data-keyboard-open='true']) .dlg-foot,
