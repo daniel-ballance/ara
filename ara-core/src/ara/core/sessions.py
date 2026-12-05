@@ -57,6 +57,21 @@ _LIFECYCLE_FIELDS = (
 )
 
 
+_UNSET = object()
+_ACTIVE_STEP_FIELDS = ("active_step_run_id", "active_step_runtime_id", "active_step_started_at")
+
+
+def _serialize_session_write(method):
+    from functools import wraps
+
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        with self._session_write_lock:
+            return method(self, *args, **kwargs)
+
+    return locked
+
+
 class SessionSummary(BaseModel):
     """Metadata header for one persisted Ara session."""
 
@@ -82,6 +97,11 @@ class SessionSummary(BaseModel):
     parent_session_id: str | None = None
     parent_turn_index: int | None = None
     project_id: str | None = None
+    thread_workspace_dir: str | None = None
+    active_step_run_id: str | None = None
+    active_step_runtime_id: str | None = None
+    active_step_started_at: datetime | None = None
+    recovery_notice: str | None = None
     worktree_path: str | None = None
     branch: str | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
@@ -115,6 +135,7 @@ class SessionStore:
 
     def __init__(self, sessions_dir: Path | None = None) -> None:
         self._explicit_dir = sessions_dir
+        self._session_write_lock = RLock()
         self._surface_write_lock = RLock()
         self._written_canvas_revs: dict[str, int] = {}
         self._deleted_surface_sessions: set[str] = set()
@@ -199,6 +220,7 @@ class SessionStore:
             target.unlink(missing_ok=True)
             return existed
 
+    @_serialize_session_write
     def save(
         self,
         *,
@@ -217,8 +239,13 @@ class SessionStore:
         worktree_path: str | None = None,
         branch: str | None = None,
         record_metrics: bool = True,
+        create_only: bool = False,
         model_surfaces: Sequence[dict[str, Any]] | None = None,
         lifecycle: Mapping[str, Any] | None = None,
+        thread_workspace_dir: str | None = None,
+        active_step: tuple[str, str, datetime] | None = None,
+        clear_active_step: bool = False,
+        recovery_notice: Any = _UNSET,
     ) -> SessionSummary:
         """Atomically persist `messages` and return the updated `SessionSummary`.
 
@@ -234,6 +261,8 @@ class SessionStore:
             target = self._path_for(session_id)
 
             existing = self._read_meta(target)
+            if create_only and existing is not None:
+                return existing
             now = datetime.now(UTC)
             created_at = existing.created_at if existing is not None else now
             # Preserve original workspace when resuming a session from another directory.
@@ -247,6 +276,10 @@ class SessionStore:
                 else (existing.title if existing and existing.title else derived_title)
             )
 
+            step_values = active_step or (
+                tuple(getattr(existing, field) for field in _ACTIVE_STEP_FIELDS)
+                if existing and not clear_active_step else (None, None, None)
+            )
             summary = SessionSummary(
                 session_id=session_id,
                 workspace_dir=resolved_workspace,
@@ -274,6 +307,11 @@ class SessionStore:
                     if project_id is not None
                     else (existing.project_id if existing else None)
                 ),
+                thread_workspace_dir=thread_workspace_dir or (existing.thread_workspace_dir if existing else None),
+                recovery_notice=(
+                    existing.recovery_notice if existing else None
+                ) if recovery_notice is _UNSET else recovery_notice,
+                **dict(zip(_ACTIVE_STEP_FIELDS, step_values, strict=True)),
                 worktree_path=(
                     worktree_path
                     if worktree_path is not None
@@ -319,7 +357,15 @@ class SessionStore:
                         fh.flush()
                         size = os.fstat(fh.fileno()).st_size
                 with self._surface_write_lock:
-                    os.replace(tmp_path, target)
+                    if create_only:
+                        try:
+                            os.link(tmp_path, target)
+                        except FileExistsError:
+                            return self.load_meta(session_id, exact=True)
+                        finally:
+                            tmp_path.unlink(missing_ok=True)
+                    else:
+                        os.replace(tmp_path, target)
                     self._deleted_surface_sessions.discard(session_id)
             except Exception:
                 try:
@@ -333,6 +379,29 @@ class SessionStore:
                 if (turn := current_turn()) is not None:
                     turn.add_session_save(duration, size, len(messages))
             return summary
+
+    @_serialize_session_write
+    def commit_recovery(
+        self,
+        session_id: str,
+        *,
+        expected_active_step_run_id: str,
+        messages: Sequence[ModelMessage],
+        run_outcome: RunOutcome,
+        recovery_notice: str | None,
+    ) -> SessionSummary | None:
+        try:
+            meta = self.load_meta(session_id, exact=True)
+        except FileNotFoundError:
+            return None
+        if meta.active_step_run_id != expected_active_step_run_id:
+            return None
+        return self.save(
+            session_id=session_id, workspace_dir=Path(meta.workspace_dir),
+            agent_name=meta.agent_name, model=meta.model, reasoning_effort=meta.reasoning_effort,
+            messages=messages, clear_active_step=True, recovery_notice=recovery_notice,
+            lifecycle={"last_run_status": run_outcome, "last_run_completed_at": datetime.now(UTC)},
+        )
 
     def load_model_surfaces(self, session_id: str) -> list[dict[str, Any]] | None:
         """Read the optional surface checkpoint without deserializing model history."""
@@ -404,6 +473,7 @@ class SessionStore:
                     turn.add_session_load(duration, size, len(messages))
             return meta, messages
 
+    @_serialize_session_write
     def update_meta(
         self,
         session_id: str,
@@ -555,6 +625,7 @@ class SessionStore:
         found = self.list(workspace_dir=workspace_dir, limit=1)
         return found[0] if found else None
 
+    @_serialize_session_write
     def delete(self, session_id: str, *, exact: bool = False) -> bool:
         """Delete a session (and any `.surfaces.json` sidecar) by exact ID or unambiguous prefix."""
         try:

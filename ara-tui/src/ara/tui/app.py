@@ -2879,18 +2879,28 @@ def launch_tui(
         if resolved_url:
             transport: AGUITransport = HttpAGUITransport(resolved_url, token=resolved_token)
         else:
-            from ara.main import load_agent
+            from ara.main import load_bound_agent
+            from ara.core.projects import ProjectRegistry
+            from ara.state_paths import migrate_legacy_dbs, resolve_project_state_layout
             from ara.packages import resolve_agent_spec
 
             spec_path = resolve_agent_spec(resolved_agent, workspace_dir=workspace_dir)
             selected_model = model_override or settings.model
-            agent = load_agent(spec_path, model=selected_model)
+            layout = resolve_project_state_layout(workspace_dir)
+            project_mode = ProjectRegistry().mode_for_workspace(workspace_dir)
+            migrate_legacy_dbs(workspace_dir, layout)
+            agent = load_bound_agent(
+                spec_path, workspace_dir=workspace_dir, state_dir=layout.state_dir,
+                mode=project_mode, model=selected_model,
+            )
             transport = InProcessAGUITransport(
                 agent,
                 model=selected_model,
                 workspace_dir=workspace_dir,
                 permission_mode=resolved_mode,
                 enable_persistence=True,
+                project_mode=project_mode, state_dir=layout.state_dir,
+                default_agent_spec_path=spec_path,
             )
 
         app = AraTuiApp(

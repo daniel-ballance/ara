@@ -47,6 +47,7 @@ export class ThreadStore implements ReducerState, CanvasSliceState {
   status = $state<ThreadStatus>('idle');
   runStartedAtMs = $state<number | null>(null);
   activeRunId = $state<string | null>(null);
+  private runtimeId: string | null = null;
   title = $state<string | null>(null);
   pinned = $state(false);
   archived = $state(false);
@@ -162,6 +163,7 @@ export class ThreadStore implements ReducerState, CanvasSliceState {
   /** Forget the journal cursor, e.g. after the server restarts and numbers events from 1 again. */
   resetSequence(): void {
     this.lastAppliedSeq = 0;
+    if (this.hydrationEvents) this.hydrationEvents.length = 0;
   }
 
   applySurfacesProjection(proj: ThreadSurfacesProjection | null | undefined): void {
@@ -304,6 +306,8 @@ export class ThreadStore implements ReducerState, CanvasSliceState {
   }
 
   private hydrateFromSnapshot(snap: ThreadSnapshotResponse): void {
+    if (snap.runtimeId && this.runtimeId && this.runtimeId !== snap.runtimeId) this.resetSequence();
+    this.runtimeId = snap.runtimeId ?? this.runtimeId;
     this.lastAppliedSeq = 0;
     this.items = [];
     this.wireMessages = [];

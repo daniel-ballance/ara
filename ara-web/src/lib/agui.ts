@@ -1,5 +1,6 @@
 import type {
   AGUIEvent,
+  AgentChoice, AddProjectInput, ContextFileEntry, ContextSnapshot,
   CanvasCommitValue,
   ClientPerfBatch,
   CommandSpec,
@@ -115,11 +116,12 @@ export async function fetchSessions(
 
 export async function createSession(
   opts: AGUIRequestOptions,
-  params?: { sessionId?: string; title?: string },
+  params?: { sessionId?: string; title?: string; agent?: string },
 ): Promise<SessionSummary | null> {
   const body: Record<string, unknown> = {};
   if (params?.sessionId) body.sessionId = params.sessionId;
   if (params?.title) body.title = params.title;
+  if (params?.agent) body.agent = params.agent;
   const resp = await fetch(buildUrl(opts.baseUrl ?? '', '/sessions'), {
     method: 'POST',
     headers: buildHeaders(opts.token, {
@@ -292,6 +294,7 @@ export async function startThreadRun(
     traceparent?: string;
     messageId?: string;
     model?: string;
+    agent?: string;
     reasoningEffort?: ReasoningEffort | null;
     permissionMode?: PermissionMode;
     queueMode?: 'steer' | 'followUp';
@@ -318,6 +321,7 @@ export async function startThreadRun(
 }> {
   const body: Record<string, unknown> = {};
   if (payload.runId) body.runId = payload.runId;
+  if (payload.agent) body.agent = payload.agent;
   if (payload.prompt !== undefined) body.prompt = payload.prompt;
   if (payload.content && payload.content.length > 0) body.content = payload.content;
   if (payload.messageId) body.messageId = payload.messageId;
@@ -557,7 +561,7 @@ export async function fetchProjects(
 
 export async function addProject(
   opts: AGUIRequestOptions,
-  payload: { path: string; name?: string; agent?: string },
+  payload: AddProjectInput,
 ): Promise<{ project: ProjectInfo; projects: ProjectInfo[] }> {
   const resp = await fetch(buildUrl('', '/projects'), {
     method: 'POST',
@@ -678,11 +682,12 @@ export async function setPermissionMode(
 
 export async function fetchWorkspaceFiles(
   opts: AGUIRequestOptions,
-  params?: { query?: string; limit?: number },
+  params?: { query?: string; limit?: number; threadId?: string },
 ): Promise<string[]> {
   const qs = new URLSearchParams();
   if (params?.query?.trim()) qs.set('q', params.query.trim());
   if (params?.limit) qs.set('limit', String(params.limit));
+  if (params?.threadId) qs.set('threadId', params.threadId);
   const suffix = qs.toString() ? `/files?${qs.toString()}` : '/files';
   const resp = await fetch(buildUrl(opts.baseUrl ?? '', suffix), {
     headers: buildHeaders(opts.token, { Accept: 'application/json' }),
@@ -931,12 +936,15 @@ export async function* streamMultiplexedThreadEvents(
   afterSeq: number,
   signal?: AbortSignal,
   callbacks?: {
+    runtimeId?: string | null;
     onOpen?: () => void;
     onActivity?: () => void;
   },
 ): AsyncGenerator<AGUIEvent> {
+  const query = new URLSearchParams({ after: String(Math.max(0, afterSeq)) });
+  if (callbacks?.runtimeId) query.set('runtimeId', callbacks.runtimeId);
   const resp = await fetch(
-    buildUrl(opts.baseUrl ?? '', `/threads/events?after=${Math.max(0, afterSeq)}`),
+    buildUrl(opts.baseUrl ?? '', `/threads/events?${query}`),
     {
       headers: buildHeaders(opts.token, {
         Accept: 'text/event-stream',
@@ -1285,4 +1293,128 @@ export async function triggerThreadSurfaceAction(
     message?: string | null;
     dataModel?: Record<string, unknown> | null;
   };
+}
+
+export async function fetchAgents(opts: AGUIRequestOptions, path?: string): Promise<AgentChoice[]> {
+  const suffix = path ? `/agents?path=${encodeURIComponent(path)}` : '/agents';
+  return (await (await contextRequest(opts, suffix)).json()).agents;
+}
+
+export async function wakeProject(opts: AGUIRequestOptions, projectId: string): Promise<void> {
+  await contextRequest({ ...opts, baseUrl: '' }, `/projects/${encodeURIComponent(projectId)}/wake`, {
+    method: 'POST',
+  });
+}
+
+function contextPath(suffix: string, threadId?: string, params = new URLSearchParams()): string {
+  if (threadId) params.set('threadId', threadId);
+  return `/context${suffix}${params.size ? `?${params}` : ''}`;
+}
+
+async function contextRequest(
+  opts: AGUIRequestOptions,
+  path: string,
+  init: RequestInit = {},
+  headers?: Record<string, string>,
+  acceptConflict = false,
+): Promise<Response> {
+  const response = await fetch(buildUrl(opts.baseUrl ?? '', path), {
+    ...init,
+    headers: buildHeaders(opts.token, headers),
+  });
+  if (response.status === 401 || response.status === 403) throw new UnauthorizedError();
+  if (!response.ok && !(acceptConflict && response.status === 409)) {
+    throw new HttpStatusError(response.status, await readErrorDetail(response));
+  }
+  return response;
+}
+
+export async function fetchContext(opts: AGUIRequestOptions, threadId?: string): Promise<ContextSnapshot> {
+  return (await contextRequest(opts, contextPath('', threadId))).json();
+}
+
+export class InstructionsConflict extends Error {
+  constructor(readonly currentRevision: string, readonly content: string) {
+    super('Agent instructions changed.');
+  }
+}
+
+export async function patchContextInstructions(
+  opts: AGUIRequestOptions, content: string, expectedRevision?: string, threadId?: string,
+): Promise<{ content: string; revision: string }> {
+  const response = await contextRequest(opts, contextPath('/instructions', threadId), {
+    method: 'PATCH',
+    body: JSON.stringify({ content, expectedRevision }),
+  }, { 'Content-Type': 'application/json' }, true);
+  const result = await response.json();
+  if (response.status === 409) throw new InstructionsConflict(result.currentRevision, result.content);
+  return result;
+}
+
+export async function uploadContextFile(
+  opts: AGUIRequestOptions, file: File, threadId?: string, onConflict: 'rename' | 'replace' | 'error' = 'rename',
+): Promise<ContextFileEntry> {
+  const path = contextPath('/uploads', threadId, new URLSearchParams({ filename: file.name, onConflict }));
+  return (await contextRequest(opts, path, { method: 'POST', body: file })).json();
+}
+
+export async function deleteContextUpload(opts: AGUIRequestOptions, name: string, threadId?: string): Promise<void> {
+  await contextRequest(opts, contextPath(`/uploads/${encodeURIComponent(name)}`, threadId), { method: 'DELETE' });
+}
+
+function contextFilePath(kind: 'uploads' | 'artifacts', name: string, threadId?: string): string {
+  return contextPath(`/${kind}/${name.split('/').map(encodeURIComponent).join('/')}`, threadId);
+}
+
+export async function fetchContextFileBlob(
+  opts: AGUIRequestOptions, kind: 'uploads' | 'artifacts', name: string, threadId?: string,
+): Promise<Blob> {
+  return (await contextRequest(opts, contextFilePath(kind, name, threadId))).blob();
+}
+
+export async function fetchContextFileText(
+  opts: AGUIRequestOptions, kind: 'uploads' | 'artifacts', name: string, threadId?: string,
+): Promise<string> {
+  const response = await contextRequest(opts, contextFilePath(kind, name, threadId));
+  const reader = response.body?.getReader();
+  if (!reader) return '';
+  const decoder = new TextDecoder();
+  let available = 512 * 1024;
+  let text = '';
+  try {
+    while (available > 0) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value.byteLength <= available) {
+        text += decoder.decode(value, { stream: true });
+        available -= value.byteLength;
+      } else {
+        // Trim any incomplete trailing UTF-8 multibyte sequence at the truncation cut.
+        let end = available;
+        let cont = 0;
+        while (end > 0 && (value[end - 1] & 0xc0) === 0x80) {
+          end -= 1;
+          cont += 1;
+        }
+        if (end > 0) {
+          const lead = value[end - 1];
+          const expected =
+            (lead & 0x80) === 0 ? 1
+            : (lead & 0xe0) === 0xc0 ? 2
+            : (lead & 0xf0) === 0xe0 ? 3
+            : (lead & 0xf8) === 0xf0 ? 4
+            : 1;
+          if (cont + 1 < expected) {
+            end -= 1;
+          }
+        }
+        text += decoder.decode(value.subarray(0, end), { stream: false });
+        return text;
+      }
+    }
+    return text + decoder.decode();
+  } finally {
+    await reader.cancel();
+    reader.releaseLock();
+  }
 }

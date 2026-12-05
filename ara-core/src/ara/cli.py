@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import typer
 from rich.console import Console
@@ -386,6 +386,9 @@ def serve_core(
             help="Enable multi-project Hub mode and Scratch workspace proxying.",
         ),
     ] = True,
+    project_mode: Annotated[Literal["code", "chat"] | None, typer.Option(hidden=True)] = None,
+    project_id: Annotated[str | None, typer.Option(hidden=True)] = None,
+    chats_worker: Annotated[bool, typer.Option(hidden=True)] = False,
 ) -> None:
     """Serve the Ara Web UI (`/`) and AG-UI 1.0 HTTP SSE API (`/ag-ui`), with multi-project Hub support."""
     from ara.core.server import _resolve_web_dir, serve_agui
@@ -419,6 +422,7 @@ def serve_core(
             cors_origins=cors_origin,
             serve_web=web,
             enable_hub=hub,
+            project_mode=project_mode, project_id=project_id, chats_worker=chats_worker,
         )
     except (FileNotFoundError, ValueError) as exc:
         console.print(f"[bold red]{escape(str(exc))}[/bold red]")

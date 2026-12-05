@@ -1,9 +1,9 @@
-export const title = "Project worker startup, stop, and shutdown";
+export const title = "Project worker startup, idle drain, stop, and shutdown";
 
 const running = new Set(["alive", "termSent", "killSent"]);
 const startingPhases = new Set(["spawn", "probe", "sleep", "stderr"]);
 
-export function state({ caller, proc, registered, stop, restarted, close }) {
+export function state({ caller, proc, registered, stop, restarted, close, leases = [], childBusy, reapPhase, passiveSub }) {
   const live = Object.keys(proc).filter((worker) => running.has(proc[worker]));
   const ready = live.includes(String(registered));
   const signalled = live.find((worker) => proc[worker] !== "alive");
@@ -25,37 +25,14 @@ export function state({ caller, proc, registered, stop, restarted, close }) {
   if (close === "lock") context.push("shutdown waiting for project lock");
   else if (close === "done") context.push("hub closed");
   else if (close !== "idle") context.push("hub closing");
+  if (leases.length) context.push(`${leases.length} active lease(s)`);
+  if (childBusy) context.push("child busy");
+  if (reapPhase === "admission") context.push("waiting for child drain decision");
+  if (reapPhase === "reap") context.push("waiting for idle worker to exit");
+  if (passiveSub === "waiting") context.push("passive subscriber waiting for wake");
   if (live.some((worker) => caller[worker] === "cancelled")) context.push("cancelled startup left a child");
   return context.join(" · ");
 }
-
-// Reference map (not exported: /statechart only allows state, step, group, colors, title).
-// Line ranges in ara-core/src/ara/core/hub.py:
-const sourceLines = {
-  StartEnsure: [[212, 217], [219, 254], [327, 337]],
-  AcquireEnsure: [[227, 254], [327, 337]],
-  CancelLockWait: [[227, 227]],
-  CompleteCreate: [[329, 337], [339, 344]],
-  ObserveExit: [[105, 108], [358, 358], [400, 420]],
-  CancelShieldedCreate: [[337, 347], [618, 619]],
-  ResumeFailedCreate: [[337, 347], [261, 270]],
-  PollHealth: [[337, 337], [348, 377]],
-  HealthMiss: [[372, 377]],
-  HealthReady: [[372, 374], [254, 270]],
-  CancelPolling: [[362, 362], [372, 382]],
-  FailPolling: [[358, 369], [377, 382]],
-  StartStop: [[387, 395]],
-  StartClose: [[615, 621]],
-  DispatchClose: [[623, 626]],
-  StartCloseSweep: [[625, 625], [387, 395]],
-  AcquireStop: [[388, 395]],
-  StartReaper: [[339, 344], [393, 405]],
-  EscalateReap: [[405, 411]],
-  FinishReap: [[405, 405], [414, 420]],
-  InterruptCleanup: [[78, 89]],
-  JoinReaper: [[87, 89], [269, 282], [388, 395]],
-  FinishClose: [[621, 626]],
-};
 
 const steps = {
   StartEnsure: "request a worker",
@@ -81,6 +58,17 @@ const steps = {
   InterruptCleanup: "defer another cancellation while cleanup finishes",
   JoinReaper: "resume after reaping and release the project lock",
   FinishClose: "finish closing the HTTP client and return from shutdown",
+  AdmitLease: "acquire a lease for an active request",
+  ReleaseLease: "release the lease after the response ends",
+  ChangeChildBusy: "start or finish detached child work",
+  StartReap: "check an idle worker or queue for its project lock",
+  AcquireReap: "recheck idle drain eligibility under the lock",
+  DrainAccept: "accept drain in the idle child and begin reaping",
+  DrainRefuse: "return from a busy or unavailable child's drain attempt",
+  FinishIdleReap: "observe the idle worker's exit and release the lock",
+  CancelDrainOnClose: "cancel the pending idle admission before shutdown",
+  StartPassiveSub: "subscribe to the sleeping worker's journal",
+  WakePassiveSub: "notify the passive subscriber and close its stream",
   TerminalStutter: "shutdown remains complete",
 };
 

@@ -232,7 +232,7 @@
       entries.push({
         id: 'act-quick-work',
         group: 'Actions',
-        label: 'Quick work (Scratch)',
+        label: 'New chat',
         subtitle: 'One-off thread not tied to a repo',
         icon: 'sparkles',
         run: () => onQuickWork(),
@@ -378,7 +378,7 @@
           id: `proj-${proj.id}`,
           group: 'Projects',
           label: `New thread in ${proj.name}`,
-          subtitle: proj.is_scratch ? 'Scratch (py)' : proj.git_branch || proj.path,
+          subtitle: proj.is_scratch ? 'Chats' : proj.git_branch || proj.path,
           icon: proj.is_scratch ? 'sparkles' : 'folder',
           run: () => onNewThreadInProject(proj.id),
         });
@@ -533,10 +533,10 @@
       matches.push({
         id: 'act-ask-scratch-query',
         group: 'Quick Work',
-        label: `Ask in Scratch: “${raw}”`,
+        label: `Ask in a new chat: “${raw}”`,
         subtitle: touchOnly
-          ? 'Starts a fresh Scratch thread immediately'
-          : 'Starts a fresh Scratch thread · ⌘↵ in palette',
+          ? 'Starts a new chat immediately'
+          : 'Starts a new chat · ⌘↵ in palette',
         icon: 'sparkles',
         run: () => onQuickWork(raw),
       });

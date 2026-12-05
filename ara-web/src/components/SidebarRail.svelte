@@ -490,11 +490,11 @@
           type="button"
           class="quick-work-btn"
           onclick={onQuickWork}
-          title="Start a quick one-off thread in Scratch (not tied to a repo)"
+          title="Start a new chat"
         >
           <Icon name="sparkles" size={14} />
-          <span>Quick work</span>
-          <span class="quick-work-sub">Scratch</span>
+          <span>New chat</span>
+          <span class="quick-work-sub">Chats</span>
         </button>
       </div>
     {/if}
@@ -1057,10 +1057,10 @@
             >
               <Icon name={collapsed ? 'chevron-right' : 'chevron-down'} size={12} />
               <span class="project-monogram" data-slot="project-monogram" data-color={proj.color} aria-hidden="true">
-                {isScratch ? '✦' : makeMonogram(proj.name)}
+                {#if isScratch}✦{:else if proj.mode === 'chat'}<Icon name="message-circle-question" size={13} />{:else}<Icon name="folder" size={13} />{/if}
               </span>
               <span class="project-title">{proj.name}</span>
-              {#if !isScratch && proj.git_branch}
+              {#if !isScratch && proj.mode !== 'chat' && proj.git_branch}
                 <span class="project-branch" title={proj.git_branch}>{proj.git_branch}</span>
               {/if}
               {#if badge.attention > 0}

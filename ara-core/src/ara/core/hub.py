@@ -12,6 +12,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
+import signal
 import secrets
 import socket
 import sys
@@ -75,6 +77,26 @@ def _allocate_loopback_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def is_passive_worker_route(method: str, path: str) -> bool:
+    return method in ("GET", "HEAD") and (
+        path in {"/health", "/debug/perf", "/customizations", "/events", "/threads/events"}
+        or re.fullmatch(r"/threads/[^/]+/events", path) is not None
+    )
+
+
+def _signal_process(proc: asyncio.subprocess.Process, sig: signal.Signals) -> None:
+    if os.name == "posix" and isinstance(proc, asyncio.subprocess.Process):
+        try:
+            os.killpg(proc.pid, sig)
+            return
+        except ProcessLookupError:
+            pass
+    if sig == signal.SIGTERM:
+        proc.terminate()
+    else:
+        proc.kill()
+
+
 async def _finish_cleanup(task: asyncio.Task[None]) -> None:
     """Defer caller cancellation until the separately owned cleanup completes."""
     cancelled: asyncio.CancelledError | None = None
@@ -100,6 +122,11 @@ class ChildWorker:
     asgi_app: Any | None = None
     started_at: float = field(default_factory=time.time)
     last_used_at: float = field(default_factory=time.time)
+    runtime_id: str | None = None
+    started_mono: float = field(default_factory=time.monotonic)
+    last_active_mono: float = field(default_factory=time.monotonic)
+    active_leases: int = 0
+    draining: bool = False
 
     @property
     def is_alive(self) -> bool:
@@ -122,11 +149,14 @@ class ProjectHub:
         primary_model: str | None = None,
         primary_permission_mode: str = "auto",
         registry: ProjectRegistry | None = None,
+        primary_project: Project | None = None,
+        worker_idle_timeout_seconds: int = 1800,
+        worker_idle_check_interval_seconds: float = 60.0,
         child_factory: ChildFactory | None = None,
         telemetry_settings: TelemetrySettings | None = None,
     ) -> None:
         self.registry = registry or ProjectRegistry()
-        self.primary_project = self.registry.ensure_workspace(
+        self.primary_project = primary_project or self.registry.ensure_workspace(
             primary_workspace,
             agent=primary_agent,
         )
@@ -141,6 +171,10 @@ class ProjectHub:
         self._closed = False
         self._close_task: asyncio.Task[None] | None = None
         self._http = create_async_http_client(timeout=None)
+        self._idle_timeout = worker_idle_timeout_seconds
+        self._idle_interval = worker_idle_check_interval_seconds
+        self._reaper_task: asyncio.Task[None] | None = None
+        self._wake_events: dict[str, asyncio.Event] = {}
 
     @property
     def primary_id(self) -> str:
@@ -216,7 +250,7 @@ class ProjectHub:
             self._spawn_locks[project_id] = lock
         return lock
 
-    async def ensure_worker(self, project_id: str) -> ChildWorker:
+    async def ensure_worker(self, project_id: str, *, lease: bool = False) -> ChildWorker:
         """Return a live `ChildWorker` for `project_id`, spawning it lazily if needed."""
         if self._closed:
             raise RuntimeError("ProjectHub is closed.")
@@ -227,10 +261,22 @@ class ProjectHub:
         async with self._lock_for(project_id):
             if self._closed:
                 raise RuntimeError("ProjectHub is closed.")
+            proj = self.registry.get(project_id, primary_id=self.primary_id)
+            if proj is None:
+                raise FileNotFoundError(f"Unknown project: {project_id}")
             existing = self._workers.get(project_id)
             if existing is not None and existing.is_alive:
                 existing.last_used_at = time.time()
+                existing.last_active_mono = time.monotonic()
+                if lease:
+                    existing.active_leases += 1
                 return existing
+
+            if existing is not None:
+                self._workers.pop(project_id, None)
+                await self._terminate_worker(existing)
+                if self._closed:
+                    raise RuntimeError("ProjectHub is closed.")
 
             stats: dict[str, int | float | str] = {
                 "worker_kind": "in_process" if self._child_factory is not None else "subprocess",
@@ -256,6 +302,11 @@ class ProjectHub:
                         await self._terminate_worker(worker)
                         raise RuntimeError("ProjectHub is closed.")
                     self._workers[project_id] = worker
+                    worker.last_active_mono = time.monotonic()
+                    if lease:
+                        worker.active_leases += 1
+                    if wake := self._wake_events.pop(project_id, None):
+                        wake.set()
                     record_span_ok(span)
                     return worker
                 except asyncio.CancelledError:
@@ -306,7 +357,11 @@ class ProjectHub:
             self._primary_permission_mode,
             "--no-web",
             "--no-hub",
+            "--project-mode", proj.mode,
+            "--project-id", proj.id,
         ]
+        if proj.is_scratch:
+            cmd.append("--chats-worker")
         if self._primary_model:
             cmd.extend(["--model", self._primary_model])
 
@@ -332,6 +387,7 @@ class ProjectHub:
             env=env,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
+            start_new_session=(os.name == "posix"),
         ))
         try:
             proc = await asyncio.shield(spawn)
@@ -371,6 +427,7 @@ class ProjectHub:
                 try:
                     resp = await self._http.get(f"{base_url}/health", headers=headers, timeout=1.5)
                     if resp.status_code == 200:
+                        worker.runtime_id = resp.json().get("runtimeId")
                         return worker
                 except Exception:
                     pass
@@ -399,14 +456,14 @@ class ProjectHub:
         try:
             if proc.returncode is None:
                 try:
-                    proc.terminate()
+                    _signal_process(proc, signal.SIGTERM)
                 except ProcessLookupError:
                     pass
             await asyncio.wait_for(proc.wait(), timeout=3.0)
         except TimeoutError:
             try:
                 if proc.returncode is None:
-                    proc.kill()
+                    _signal_process(proc, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             # A pending wait may also be waiting for stderr to disconnect.
@@ -418,6 +475,119 @@ class ProjectHub:
                 except TimeoutError:
                     if proc.returncode is not None:
                         return
+
+    @staticmethod
+    def release_worker_lease(worker: ChildWorker) -> None:
+        worker.active_leases -= 1
+        worker.last_active_mono = time.monotonic()
+
+    def start(self) -> None:
+        if self._idle_timeout and self._reaper_task is None:
+            self._reaper_task = asyncio.create_task(self._reaper_loop())
+
+    async def _reaper_loop(self) -> None:
+        while True:
+            await asyncio.sleep(self._idle_interval)
+            for project_id in tuple(self._workers):
+                try:
+                    await self.drain_worker(project_id, idle_only=True)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.warning("Idle worker reap failed for project %s", project_id, exc_info=True)
+
+    async def drain_worker(self, project_id: str, *, idle_only: bool = False) -> bool:
+        """Stop a quiescent worker while holding the project's admission lock."""
+        if project_id == self.primary_id or self._closed or (idle_only and not self._idle_timeout):
+            return False
+        async with self._lock_for(project_id):
+            worker = self._workers.get(project_id)
+            if worker is None:
+                return True
+            if not worker.is_alive:
+                self._workers.pop(project_id, None)
+                await self._terminate_worker(worker)
+                return True
+            if self._closed or worker.active_leases or (
+                idle_only and time.monotonic() - worker.last_active_mono < self._idle_timeout
+            ):
+                return False
+            worker.draining = True
+            try:
+                headers = {"Authorization": f"Bearer {worker.token}"} if worker.token else {}
+                async with asyncio.timeout(2):
+                    if worker.asgi_app is None:
+                        reply = await self._http.post(
+                            f"{worker.base_url}/_internal/drain", headers=headers, timeout=2,
+                        )
+                    else:
+                        from httpx2 import ASGITransport
+
+                        async with create_async_http_client(transport=ASGITransport(app=worker.asgi_app)) as client:
+                            reply = await client.post(f"{worker.base_url}/_internal/drain", headers=headers)
+                accepted = reply.status_code == 200
+            except Exception:
+                accepted = False
+            finally:
+                worker.draining = False
+            if accepted or not worker.is_alive:
+                self._workers.pop(project_id, None)
+                await self._terminate_worker(worker)
+                return True
+            worker.last_active_mono = time.monotonic()
+            return False
+
+    async def _sleeping_response(self, request: Request, project: Project, path: str):
+        from starlette.responses import StreamingResponse
+
+        if path == "/health":
+            return JSONResponse({
+                "status": "sleeping", "workerStatus": "stopped", "runtimeId": None,
+                "projectMode": project.mode, "isScratch": project.is_scratch,
+                "workspaceDir": project.path, "workspaceName": project.name,
+                "agentName": project.agent, "gitBranch": project.git_branch,
+                "lastSeq": 0, "activeThreads": [], "threadStatuses": {},
+            })
+        if path == "/customizations":
+            return JSONResponse({"revision": "sleeping", "styles": [], "scripts": [], "themes": [], "untrusted": []})
+        if path == "/sessions":
+            from ara.core.sessions import SessionStore
+
+            try:
+                limit = max(1, min(int(request.query_params.get("limit", "50")), 200))
+            except ValueError:
+                limit = 50
+            sessions = await asyncio.to_thread(
+                SessionStore().list, workspace_dir=Path(project.path), limit=limit,
+                query=request.query_params.get("query"),
+                include_archived=request.query_params.get("include_archived", "true").lower() not in {"0", "false", "no"},
+            )
+            return JSONResponse({"sessions": [item.model_dump(mode="json") for item in sessions]})
+        wake = self._wake_events.setdefault(project.id, asyncio.Event())
+
+        async def events():
+            from pydantic_core import to_json
+
+            yield ": sleeping\n\n"
+            while not self._closed:
+                try:
+                    await asyncio.wait_for(wake.wait(), timeout=15)
+                except TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
+                worker = self._workers.get(project.id)
+                if worker is not None and worker.is_alive:
+                    payload = to_json({
+                        "type": "CUSTOM", "name": "ara.journal.gap",
+                        "value": {"lastSeq": 0, "restarted": True, "runtimeId": worker.runtime_id},
+                    })
+                    yield b"data: " + payload + b"\n\n"
+                break
+
+        return StreamingResponse(
+            events(), media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     async def proxy_request(
         self,
@@ -443,7 +613,13 @@ class ProjectHub:
             outcome = "ok"
             with span_context as span:
                 try:
-                    body = await request.body()
+                    data = bytearray()
+                    async for chunk in request.stream():
+                        if len(data) + len(chunk) > 32 * 1024 * 1024:
+                            await JSONResponse({"detail": "Proxy payload exceeds 32 MiB."}, status_code=413)(scope, receive, send)
+                            return
+                        data.extend(chunk)
+                    body = bytes(data)
                     status: int | None = None
                     relay_error: Exception | None = None
                     response_completed = False
@@ -516,42 +692,48 @@ class ProjectHub:
         project_id: str, subpath: str, body: bytes, stats: dict[str, Any] | None,
         propagate_trace: bool,
     ) -> int:
-        if subpath == "/debug/perf":
-            if self.registry.get(project_id, primary_id=self.primary_id) is None:
-                await JSONResponse({"detail": "Unknown project"}, status_code=404)(scope, receive, send)
-                return 404
-            if request.method not in ("GET", "HEAD"):
-                await JSONResponse(
-                    {"detail": "Method Not Allowed"}, status_code=405, headers={"Allow": "GET, HEAD"},
-                )(scope, receive, send)
-                return 405
-            worker = self._workers.get(project_id)
-            if worker is None or not worker.is_alive:
-                try:
-                    perf_query = PerfQuery.model_validate(dict(request.query_params)).for_runtime()
-                except ValidationError:
-                    await JSONResponse(
-                        {"detail": "Invalid performance query"}, status_code=422,
-                    )(scope, receive, send)
-                    return 422
-                report = PerfReport(
-                    source="runtime", generated_at=datetime.now(UTC), query=perf_query,
-                    summary=summarize((), (), query=perf_query, viewer_url=None),
-                    workers=[WorkerPerf(project_id=project_id, status="stopped")],
-                )
-                await JSONResponse(
-                    report.model_dump(mode="json"), headers={"Cache-Control": "no-store"},
-                )(scope, receive, send)
-                return 200
-        else:
+        project = self.registry.get(project_id, primary_id=self.primary_id)
+        segments = subpath.split("/")
+        if (
+            project is None or "_internal" in segments or "." in segments or ".." in segments
+            or any(char in subpath for char in ("?", "#", "%", "\\"))
+        ):
+            await JSONResponse({"detail": "Unknown route or project."}, status_code=404)(scope, receive, send)
+            return 404
+        read_request = request.method in ("GET", "HEAD")
+        passive = is_passive_worker_route(request.method, subpath)
+        worker = self._workers.get(project_id)
+        sleeping = worker is None or not worker.is_alive or worker.draining
+        if not read_request and subpath == "/debug/perf":
+            await JSONResponse({"detail": "Method Not Allowed"}, status_code=405)(scope, receive, send)
+            return 405
+        if sleeping and subpath == "/debug/perf":
             try:
-                worker = await self.ensure_worker(project_id)
+                perf_query = PerfQuery.model_validate(dict(request.query_params)).for_runtime()
+            except ValidationError:
+                await JSONResponse({"detail": "Invalid performance query"}, status_code=422)(scope, receive, send)
+                return 422
+            report = PerfReport(
+                source="runtime", generated_at=datetime.now(UTC), query=perf_query,
+                summary=summarize((), (), query=perf_query, viewer_url=None),
+                workers=[WorkerPerf(project_id=project_id, status="stopped")],
+            )
+            await JSONResponse(report.model_dump(mode="json"), headers={"Cache-Control": "no-store"})(scope, receive, send)
+            return 200
+        if sleeping and (passive or (read_request and subpath == "/sessions")):
+            response = await self._sleeping_response(request, project, subpath)
+            await response({**scope, "asgi": {"version": "3.0", "spec_version": "2.4"}}, receive, send)
+            return response.status_code
+        if not passive:
+            try:
+                worker = await self.ensure_worker(project_id, lease=True)
             except FileNotFoundError as exc:
                 await JSONResponse({"detail": str(exc)}, status_code=404)(scope, receive, send)
                 return 404
             except Exception as exc:
                 await JSONResponse({"detail": str(exc)}, status_code=502)(scope, receive, send)
                 return 502
+        assert worker is not None
 
         query = request.url.query
         target_url = f"{worker.base_url}{subpath}" + (f"?{query}" if query else "")
@@ -609,8 +791,12 @@ class ProjectHub:
             await send({"type": "http.response.body", "body": b"", "more_body": False})
             return upstream.status_code
         finally:
-            with anyio.CancelScope(shield=True):
-                await stack.aclose()
+            try:
+                with anyio.CancelScope(shield=True):
+                    await stack.aclose()
+            finally:
+                if not passive:
+                    self.release_worker_lease(worker)
 
     async def aclose(self) -> None:
         if self._close_task is None:
@@ -621,6 +807,12 @@ class ProjectHub:
         await _finish_cleanup(self._close_task)
 
     async def _close_workers(self) -> None:
+        if self._reaper_task is not None:
+            self._reaper_task.cancel()
+            await asyncio.gather(self._reaper_task, return_exceptions=True)
+        for wake in self._wake_events.values():
+            wake.set()
+        self._wake_events.clear()
         project_ids = self._spawn_locks.keys() | self._workers.keys()
         await asyncio.gather(*(self.stop_worker(project_id) for project_id in project_ids))
         await self._http.aclose()

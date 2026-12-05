@@ -7,6 +7,11 @@
     title: string;
     workspaceName: string;
     isScratch?: boolean;
+    projectMode?: 'code' | 'chat';
+    agentName?: string;
+    contextCount?: number;
+    contextOpen?: boolean;
+    onToggleContext?: () => void;
     gitBranch: string | null;
     worktreePath?: string | null;
     sidebarCollapsed: boolean;
@@ -42,6 +47,11 @@
     title,
     workspaceName,
     isScratch = false,
+    projectMode = 'code',
+    agentName,
+    contextCount = 0,
+    contextOpen = false,
+    onToggleContext,
     gitBranch,
     worktreePath = null,
     sidebarCollapsed,
@@ -157,14 +167,14 @@
       <div class="title-stack">
         <h1 class="thread-title">{title}</h1>
         {#if isScratch}
-          <span class="mobile-subtitle">Scratch</span>
+          <span class="mobile-subtitle">Chats</span>
         {:else if workspaceName}
-          <span class="mobile-subtitle">{gitBranch ? `${workspaceName} · ${gitBranch}` : workspaceName}</span>
+          <span class="mobile-subtitle">{projectMode === 'code' && gitBranch ? `${workspaceName} · ${gitBranch}` : workspaceName}</span>
         {/if}
       </div>
       {#if isScratch}
-        <span class="scratch-chip desktop-only">Scratch</span>
-      {:else if gitBranch}
+        <span class="scratch-chip desktop-only">Chats</span>
+      {:else if projectMode === 'code' && gitBranch}
         <button
           type="button"
           class="branch-chip desktop-only"
@@ -241,6 +251,16 @@
       {/if}
     {/if}
 
+    {#if projectMode === 'chat' && agentName}
+      <span class="scratch-chip" title="Active agent">{agentName}</span>
+    {/if}
+    {#if projectMode === 'chat' && onToggleContext}
+      <button type="button" class="files-trigger" aria-label="Toggle project context" aria-expanded={contextOpen}
+        data-active={contextOpen} onclick={onToggleContext} title="Project context">
+        <Icon name="file-text" size={16} />
+        {#if contextCount}<span class="files-count">{contextCount}</span>{/if}
+      </button>
+    {/if}
     {#if onToggleFilesDrawer && (changedFileCount > 0 || filesDrawerOpen)}
       <button
         type="button"

@@ -12,22 +12,26 @@ Launch with Ara's CLI:
 import logging
 import time
 from pathlib import Path
+from typing import Literal
 
 from pydantic_ai import Agent
 from pydantic_ai.models import Model
 
-from ara._shims.main._spec import AGENTS_DIR, _build_agent_from_spec, load_agent_spec
+from ara._shims.main._spec import (
+    AGENTS_DIR, WorkspaceSpecBinding, _build_agent_from_spec, bind_agent_spec, load_agent_spec,
+)
 from ara.perf import measure_operation
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["AGENTS_DIR", "load_agent"]
+__all__ = ["AGENTS_DIR", "load_agent", "load_bound_agent"]
 
 
 def load_agent(
     path: Path,
     *,
     model: str | Model | None = None,
+    binding: WorkspaceSpecBinding | None = None,
 ) -> Agent[None, str]:
     """Load an Agent from a YAML spec, dynamically resolving Harness capabilities."""
     with measure_operation("agent.load", logger, root_level=logging.INFO) as timing:
@@ -39,7 +43,20 @@ def load_agent(
                 timing["parse_ms"] = (time.monotonic() - started) * 1000
         started = time.monotonic() if timing is not None else 0.0
         try:
-            return _build_agent_from_spec(spec, model=model)
+            if binding is not None:
+                spec = bind_agent_spec(spec, binding=binding)
+            return _build_agent_from_spec(spec, model=model, binding=binding)
         finally:
             if timing is not None:
                 timing["build_ms"] = (time.monotonic() - started) * 1000
+
+
+def load_bound_agent(
+    path: Path,
+    *,
+    workspace_dir: Path,
+    state_dir: Path,
+    mode: Literal["code", "chat"],
+    model: str | Model | None = None,
+) -> Agent[None, str]:
+    return load_agent(path, model=model, binding=WorkspaceSpecBinding(mode, workspace_dir, state_dir))

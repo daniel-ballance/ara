@@ -103,7 +103,7 @@ async def controlled_hub(tmp_path, monkeypatch):
     async def health(*args, **kwargs):
         health_started.set()
         await health_release.wait()
-        return SimpleNamespace(status_code=200)
+        return SimpleNamespace(status_code=200, json=lambda: {"runtimeId": "test-runtime"})
 
     def start(coro):
         task = asyncio.create_task(coro)
@@ -223,7 +223,7 @@ async def test_close_reaps_worker_if_health_returns_during_shutdown(controlled_h
             await env.health_release.wait()
         except asyncio.CancelledError:
             pass
-        return SimpleNamespace(status_code=200)
+        return SimpleNamespace(status_code=200, json=lambda: {"runtimeId": "test-runtime"})
 
     monkeypatch.setattr(env.hub._http, "get", health)
     async with asyncio.timeout(5):
@@ -474,7 +474,7 @@ loop_lag_interval_ms = 1234
     async def health(*args, **kwargs):
         health_started.set()
         await health_release.wait()
-        return SimpleNamespace(status_code=200)
+        return SimpleNamespace(status_code=200, json=lambda: {"runtimeId": "test-runtime"})
 
     monkeypatch.setattr("ara.core.hub.asyncio.create_subprocess_exec", spawn)
     monkeypatch.setattr(hub._http, "get", health)
@@ -632,8 +632,10 @@ async def test_proxy_closes_upstream_iterator_and_one_off_client(tmp_path, monke
     async def upstream(scope, receive, send):
         pytest.fail("the fake transport should own the upstream request")
 
-    async def worker(proj_id):
-        return ChildWorker(proj_id, "http://worker.local", asgi_app=upstream)
+    project = registry.scratch_project()
+
+    async def worker(proj_id, *, lease=False):
+        return ChildWorker(proj_id, "http://worker.local", asgi_app=upstream, active_leases=int(lease))
 
     class Response:
         headers = httpx.Headers({"content-type": "text/event-stream"})
@@ -688,7 +690,7 @@ async def test_proxy_closes_upstream_iterator_and_one_off_client(tmp_path, monke
         enabled=False, perf_local=True, log_file=log_file, log_level="DEBUG",
     ))
     try:
-        relay = await hub.proxy_request(request, project_id="project", subpath="ag-ui")
+        relay = await hub.proxy_request(request, project_id=project.id, subpath="ag-ui")
         async with asyncio.timeout(5):
             if failure == "upstream_error":
                 with pytest.raises(RuntimeError, match="upstream failed"):
@@ -812,3 +814,61 @@ async def test_perf_hub_probes_live_workers_without_waking_stopped_projects(tmp_
         await primary.aclose()
         await child.aclose()
         shutdown_telemetry()
+
+
+@pytest.mark.anyio
+async def test_project_creation_modes_validation_and_git_rollback(tmp_path, monkeypatch):
+    config = tmp_path / "config"
+    monkeypatch.setenv("ARA_CONFIG_DIR", str(config))
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    runtime = _make_runtime(workspace, "primary")
+    hub = ProjectHub(primary_workspace=workspace)
+    app = create_agui_app(runtime, hub=hub, serve_web=False)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://ara.local") as client:
+        assert (await client.post("/projects", json={"path": str(config / "test"), "create_dir": True})).status_code == 400
+        assert (await client.post("/projects", json={"path": str(workspace), "git_init": True})).status_code == 400
+        assert (await client.post("/projects", json={"path": str(workspace), "mode": "chat"})).status_code == 409
+        assert (await client.post("/projects", json={"mode": "chat", "name": "No Git", "git_init": True})).status_code == 400
+        assert (await client.post("/projects", json={"mode": "chat", "name": "Unknown", "agent": "missing"})).status_code == 400
+        chat_response = await client.post("/projects", json={"mode": "chat", "name": "Research"})
+        assert chat_response.status_code == 201
+        chat = chat_response.json()["project"]
+        assert chat["mode"] == "chat" and chat["is_managed_dir"] and chat["git_branch"] is None
+        assert Path(chat["path"]).parent == config / "projects"
+        assert Path(chat["path"]).stat().st_mode & 0o777 == 0o700
+        assert (await client.patch(f"/projects/{chat['id']}", json={"mode": "code"})).status_code == 422
+        chat_runtime = AraRuntime(Agent(FunctionModel(lambda *_: None)), workspace_dir=Path(chat["path"]), project_mode="chat")
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=create_agui_app(chat_runtime, serve_web=False)),
+            base_url="http://worker.local",
+        ) as worker:
+            assert (await worker.post("/threads/thread/worktree")).status_code == 400
+        await chat_runtime.aclose()
+
+        code = tmp_path / "code"
+        assert (await client.post("/projects", json={"path": str(code)})).status_code == 400
+        assert (await client.post("/projects", json={
+            "path": str(code), "create_dir": True, "git_init": True,
+        })).status_code == 201
+        assert (code / ".git").is_dir()
+
+        class FailedGit:
+            returncode = 1
+
+            async def communicate(self):
+                return b"", b"git rejected initialization"
+
+        async def fail_git(*args, **kwargs):
+            return FailedGit()
+
+        git_failed = tmp_path / "created-parent" / "child"
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fail_git)
+        failure = await client.post("/projects", json={
+            "path": str(git_failed), "create_dir": True, "git_init": True,
+        })
+        assert failure.status_code == 400
+        assert "git rejected initialization" in failure.json()["detail"]
+        assert not git_failed.parent.exists()
+    await hub.aclose()
+    await runtime.aclose()

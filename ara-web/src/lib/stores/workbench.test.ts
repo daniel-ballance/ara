@@ -1161,3 +1161,52 @@ it('excludes the active thread from drawerActivity while keeping totalRunningCou
 
   store.disconnect();
 });
+
+it('loads sleeping project folders without waking or requesting workspace files', async () => {
+  workbench.hubEnabled = true;
+  workbench.projects = [{
+    id: 'scratch', name: 'Chats', path: '/scratch', mode: 'chat', agent: 'py',
+    is_primary: false, is_scratch: true, color: 'amber', baseUrl: '/p/scratch', workerStatus: 'stopped',
+  }];
+  fetchMock.mockImplementation(async (input) => {
+    const path = String(input);
+    paths.push(path);
+    if (path.endsWith('/health')) return Response.json({
+      status: 'sleeping', workerStatus: 'stopped', runtimeId: null, projectMode: 'chat',
+    });
+    if (path.includes('/sessions')) return Response.json({ sessions: [] });
+    throw new Error(`Unexpected fetch ${path}`);
+  });
+  expect(await workbench.connectProject('scratch')).toBe(true);
+  expect(paths).toEqual(['/p/scratch/health', '/p/scratch/sessions?limit=80']);
+  await workbench.pollBackgroundProjectStatuses();
+  expect(paths).toHaveLength(2);
+});
+
+it('saves initial Chat instructions against the newly created project before waking it', async () => {
+  workbench.hubEnabled = true;
+  const project = {
+    id: 'chat-project', path: '/managed/project', name: 'Meeting',
+    mode: 'chat', agent: 'review', is_primary: false, is_scratch: false, color: 'amber',
+    baseUrl: '/p/chat-project', workerStatus: 'stopped',
+  };
+  fetchMock.mockImplementation(async (input, init) => {
+    const path = String(input);
+    paths.push(path);
+    if (path === '/projects') {
+      expect(JSON.parse(String(init?.body))).toEqual({ mode: 'chat', name: 'Meeting', agent: 'review' });
+      return Response.json({ project, projects: [project] }, { status: 201 });
+    }
+    if (path.endsWith('/context/instructions')) {
+      expect(init?.method).toBe('PATCH');
+      expect(JSON.parse(String(init?.body))).toEqual({ content: 'Use meeting notes' });
+      return Response.json({ content: 'Use meeting notes', revision: 'rev1' });
+    }
+    if (path.endsWith('/wake')) return Response.json({ workerStatus: 'running' });
+    if (path.endsWith('/health')) return Response.json({ workerStatus: 'running', runtimeId: 'new', projectMode: 'chat' });
+    return Response.json({ sessions: [], files: [], styles: [], scripts: [], themes: [] });
+  });
+  await workbench.addProjectWorkspace({ mode: 'chat', name: 'Meeting', agent: 'review' }, 'Use meeting notes');
+  expect(paths.indexOf('/projects')).toBeLessThan(paths.indexOf('/p/chat-project/context/instructions'));
+  expect(paths.indexOf('/p/chat-project/context/instructions')).toBeLessThan(paths.indexOf('/projects/chat-project/wake'));
+});

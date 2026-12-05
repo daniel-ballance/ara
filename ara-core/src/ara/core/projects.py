@@ -9,15 +9,17 @@ from __future__ import annotations
 
 import hashlib
 import os
-import re
 import time
+from functools import wraps
 from pathlib import Path
-from typing import Any
+from threading import RLock
+from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
 from ara.settings import user_config_dir
+from ara.state_paths import _slugify as _slugify, project_id_for_path as project_id_for_path
 
 SCRATCH_PROJECT_ID = "scratch"
 
@@ -31,18 +33,6 @@ _PROJECT_COLORS: tuple[str, ...] = (
     "orange",
     "indigo",
 )
-
-
-def _slugify(name: str) -> str:
-    cleaned = re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")
-    return cleaned[:24] or "project"
-
-
-def project_id_for_path(path: Path) -> str:
-    """Derive a stable, URL-safe project ID from a canonical workspace path."""
-    resolved = path.resolve()
-    digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:6]
-    return f"{_slugify(resolved.name)}-{digest}"
 
 
 def _color_for_id(project_id: str) -> str:
@@ -68,6 +58,8 @@ class Project(BaseModel):
     name: str
     path: str
     agent: str = "ara"
+    mode: Literal["code", "chat"] = "code"
+    is_managed_dir: bool = False
     is_scratch: bool = False
     is_primary: bool = False
     color: str = "blue"
@@ -81,6 +73,19 @@ class _RegistryFile(BaseModel):
     projects: list[Project] = Field(default_factory=list)
 
 
+class ProjectModeConflict(ValueError):
+    pass
+
+
+def _serialized(method):
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return locked
+
+
 class ProjectRegistry:
     """Atomic `0600` JSON store for registered Ara projects + built-in Scratch."""
 
@@ -90,6 +95,7 @@ class ProjectRegistry:
         *,
         scratch_dir: Path | None = None,
     ) -> None:
+        self._lock = RLock()
         self._path = (
             registry_path.expanduser().resolve()
             if registry_path is not None
@@ -113,7 +119,8 @@ class ProjectRegistry:
     def scratch_project(self) -> Project:
         return Project(
             id=SCRATCH_PROJECT_ID,
-            name="Scratch",
+            name="Chats",
+            mode="chat",
             path=str(self.scratch_dir),
             agent="py",
             is_scratch=True,
@@ -156,7 +163,7 @@ class ProjectRegistry:
 
         p = Path(proj.path)
         branch: str | None = None
-        if not proj.is_scratch and p.is_dir():
+        if proj.mode == "code" and not proj.is_scratch and p.is_dir():
             _name, branch = _resolve_git_metadata(p)
         return proj.model_copy(
             update={
@@ -165,6 +172,7 @@ class ProjectRegistry:
             }
         )
 
+    @_serialized
     def ensure_workspace(
         self,
         workspace_dir: Path,
@@ -210,6 +218,10 @@ class ProjectRegistry:
         hydrated.sort(key=lambda p: (not p.is_primary, -p.last_opened_at, p.name.lower()))
         return [self.scratch_project(), *hydrated]
 
+    def mode_for_workspace(self, workspace: Path) -> Literal["code", "chat"]:
+        project_id = project_id_for_path(workspace)
+        return next((p.mode for p in self._read_all() if p.id == project_id), "code")
+
     def get(self, project_id: str, *, primary_id: str | None = None) -> Project | None:
         if project_id == SCRATCH_PROJECT_ID:
             return self.scratch_project()
@@ -218,12 +230,15 @@ class ProjectRegistry:
                 return self._hydrate_git(proj, primary_id=primary_id)
         return None
 
+    @_serialized
     def add(
         self,
         raw_path: str,
         *,
         name: str | None = None,
         agent: str = "ara",
+        mode: Literal["code", "chat"] = "code",
+        is_managed_dir: bool = False,
     ) -> Project:
         resolved = Path(raw_path).expanduser().resolve()
         if not resolved.is_dir():
@@ -231,6 +246,8 @@ class ProjectRegistry:
         projects = self._read_all()
         for idx, existing in enumerate(projects):
             if Path(existing.path).resolve() == resolved:
+                if existing.mode != mode:
+                    raise ProjectModeConflict(f"Workspace is already registered as a {existing.mode} project.")
                 updates: dict[str, Any] = {"last_opened_at": time.time()}
                 if name and name.strip():
                     updates["name"] = name.strip()
@@ -243,13 +260,15 @@ class ProjectRegistry:
 
         from ara.core.server import _resolve_git_metadata
 
-        ws_name, branch = _resolve_git_metadata(resolved)
+        ws_name, branch = _resolve_git_metadata(resolved) if mode == "code" else (resolved.name, None)
         pid = project_id_for_path(resolved)
         proj = Project(
             id=pid,
             name=(name.strip() if name and name.strip() else ws_name),
             path=str(resolved),
             agent=agent.strip() if agent and agent.strip() else "ara",
+            mode=mode,
+            is_managed_dir=is_managed_dir,
             is_scratch=False,
             is_primary=False,
             color=_color_for_id(pid),
@@ -259,6 +278,7 @@ class ProjectRegistry:
         self._write_all(projects)
         return proj
 
+    @_serialized
     def update(
         self,
         project_id: str,
@@ -285,6 +305,7 @@ class ProjectRegistry:
                 return self._hydrate_git(updated)
         raise FileNotFoundError(f"Project not found: {project_id}")
 
+    @_serialized
     def remove(self, project_id: str, *, primary_id: str | None = None) -> bool:
         if project_id == SCRATCH_PROJECT_ID:
             raise ValueError("Cannot remove built-in Scratch workspace.")
@@ -342,3 +363,94 @@ def browse_directories(raw_path: str | None = None, *, limit: int = 200) -> dict
         "isGit": (target / ".git").exists(),
         "entries": entries,
     }
+
+
+async def create_project(
+    registry: ProjectRegistry,
+    *,
+    path: str | None,
+    name: str | None,
+    mode: Literal["code", "chat"],
+    agent: str,
+    create_dir: bool,
+    git_init: bool,
+) -> Project:
+    """Create and register a project, undoing directory creation on failure."""
+    import asyncio
+    import shutil
+
+    from ara.packages import discover_agent_specs
+
+    raw_path = (path or "").strip()
+    managed = mode == "chat" and not raw_path
+    config = user_config_dir().resolve()
+    if managed:
+        if not name or not name.strip():
+            raise ValueError("A name is required for managed chat projects.")
+        if git_init:
+            raise ValueError("git_init is only supported for new code projects.")
+        resolved = config / "projects" / f"{_slugify(name)}-{uuid4().hex[:8]}"
+    else:
+        if not raw_path:
+            raise ValueError("Path is required for code projects.")
+        resolved = Path(raw_path).expanduser().resolve()
+        if resolved.is_relative_to(config):
+            raise ValueError("Cannot register a project inside Ara's config directory.")
+
+    existing = resolved.is_dir()
+    if agent not in discover_agent_specs(resolved if existing else None):
+        raise ValueError(f"Unknown or untrusted agent: {agent}")
+    if resolved.exists() and not existing:
+        raise ValueError("Path is not a directory.")
+    if existing and git_init:
+        raise ValueError("git_init is only allowed when creating a new directory.")
+    if not existing and not (managed or create_dir):
+        raise ValueError("Directory does not exist. Set create_dir=true to create it.")
+    if git_init and mode != "code":
+        raise ValueError("git_init is only supported for code projects.")
+
+    created: list[Path] = []
+    try:
+        if managed:
+            resolved.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if resolved.parent.resolve() != resolved.parent:
+                raise ValueError("Managed project directory must be inside Ara's config directory.")
+            resolved.mkdir(mode=0o700)
+            created.append(resolved)
+        elif not existing:
+            missing = [resolved]
+            while not missing[-1].parent.exists():
+                missing.append(missing[-1].parent)
+            for directory in reversed(missing):
+                try:
+                    directory.mkdir()
+                    created.append(directory)
+                except FileExistsError:
+                    if directory == resolved or not directory.is_dir():
+                        raise
+        if git_init:
+            git_overrides = {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_INDEX_FILE"}
+            proc = await asyncio.create_subprocess_exec(
+                "git", "init", cwd=resolved,
+                env={key: value for key, value in os.environ.items() if key not in git_overrides},
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                _, stderr = await asyncio.wait_for(proc.communicate(), timeout=10)
+            except BaseException:
+                if proc.returncode is None:
+                    proc.kill()
+                await proc.communicate()
+                raise
+            if proc.returncode:
+                raise ValueError(f"git init failed: {stderr.decode(errors='replace').strip()}")
+        return registry.add(str(resolved), name=name, agent=agent, mode=mode, is_managed_dir=managed)
+    except BaseException:
+        if resolved in created and git_init:
+            shutil.rmtree(resolved / ".git", ignore_errors=True)
+        for directory in reversed(created):
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
+        raise

@@ -207,6 +207,8 @@ class ServerSettings(_AraBaseSettings):
         populate_by_name=True,
     )
 
+    worker_idle_timeout_seconds: int = Field(default=1800, ge=0)
+    worker_idle_check_interval_seconds: float = Field(default=60.0, gt=0)
     host: str = "127.0.0.1"
     port: int = 8000
     token: SecretStr | None = None

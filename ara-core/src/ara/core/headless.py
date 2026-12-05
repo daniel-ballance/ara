@@ -218,7 +218,9 @@ async def run_headless(
     stderr: TextIO | None = None,
 ) -> int:
     """Load an Ara agent into `AraRuntime`, optionally resume, and stream one headless run."""
-    from ara.main import load_agent
+    from ara.main import load_bound_agent
+    from ara.core.projects import ProjectRegistry
+    from ara.state_paths import migrate_legacy_dbs, resolve_project_state_layout
     from ara.packages import resolve_agent_spec
     from ara.settings import get_settings, load_dotenv_into_environ
 
@@ -240,7 +242,13 @@ async def run_headless(
     runtime: AraRuntime | None = None
     try:
         selected_model = model_override or settings.model
-        agent: Any = load_agent(spec_path, model=selected_model)
+        layout = resolve_project_state_layout(ws_root)
+        project_mode = ProjectRegistry().mode_for_workspace(ws_root)
+        migrate_legacy_dbs(ws_root, layout)
+        agent = load_bound_agent(
+            spec_path, workspace_dir=ws_root, state_dir=layout.state_dir,
+            mode=project_mode, model=selected_model,
+        )
         runtime = AraRuntime(
             agent,
             model=selected_model,
@@ -248,6 +256,8 @@ async def run_headless(
             permission_mode=cast(PermissionMode, raw_mode),
             session_store=session_store,
             enable_persistence=True,
+            project_mode=project_mode, state_dir=layout.state_dir,
+            default_agent_spec_path=spec_path,
             enable_ask_user=False,
         )
         if resume_session:

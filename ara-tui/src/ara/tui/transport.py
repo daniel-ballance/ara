@@ -10,7 +10,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import Literal, TYPE_CHECKING, Any, Protocol
 from urllib.parse import quote, urlencode, urljoin, urlsplit
 from uuid import uuid4
 
@@ -152,6 +152,9 @@ class InProcessAGUITransport:
         enable_ask_user: bool = True,
         enable_a2ui: bool = True,
         thread_id: str | None = None,
+        project_mode: Literal["code", "chat"] = "code",
+        state_dir: Path | None = None,
+        default_agent_spec_path: Path | None = None,
     ) -> None:
         if runtime is not None:
             self.runtime = runtime
@@ -168,7 +171,8 @@ class InProcessAGUITransport:
                 enable_permissions=enable_permissions,
                 enable_ask_user=enable_ask_user,
                 enable_a2ui=enable_a2ui,
-                thread_id=thread_id,
+                thread_id=thread_id, project_mode=project_mode, state_dir=state_dir,
+                default_agent_spec_path=default_agent_spec_path,
             )
         else:
             raise ValueError("Pass either `agent` or `runtime` to InProcessAGUITransport.")

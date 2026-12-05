@@ -25,7 +25,7 @@ uv run pytest -q ara-core/tests/test_sessions_properties.py ara-core/tests/test_
 - **Model & view:** [HubWorkers.tla](tla/hub_workers/HubWorkers.tla), [HubWorkers.cfg](tla/hub_workers/HubWorkers.cfg), [view.mjs](tla/hub_workers/view.mjs)
 - **Covered code & tests:** [hub.py](../ara-core/src/ara/core/hub.py), [test_hub_projects.py](../ara-core/tests/test_hub_projects.py)
 
-The reconciled check passes all four safety invariants and TLC deadlock checking in **0.84 s** (**61,431** generated states, **21,938** distinct states, depth **23**).
+The idle-drain model passes eight safety invariants and TLC deadlock checking with **334,538** generated states, **101,274** distinct states, and depth **25**. The four added invariants cover preserving active leases, refusing child-busy drain, guarding admission during drain, and passive subscriptions leaving a sleeping worker asleep. Each rejected its broken transition in an isolated mutation check. Live idle-drain and SSE boundary tests exercise those transitions against the Hub and worker routes. [test_hub_idle_spindown.py](../ara-core/tests/test_hub_idle_spindown.py)
 
 | Check | Baseline (`998ac071`) | Reconciled | Baseline live-replay finding |
 | --- | --- | --- | --- |

@@ -7,23 +7,48 @@
     watchMedia,
   } from '../lib/sheet';
   import { attachBackdropLightDismiss } from '../lib/timeline';
-  import type { DirectoryListing } from '../lib/types';
+  import type { AddProjectInput, AgentChoice, DirectoryListing, ProjectMode } from '../lib/types';
   import Icon from './Icon.svelte';
 
   interface Props {
     open: boolean;
     onClose: () => void;
     onBrowse: (path?: string | null) => Promise<DirectoryListing>;
-    onAdd: (path: string, name?: string, agent?: string) => Promise<unknown>;
+    onAdd: (input: AddProjectInput, instructions?: string) => Promise<unknown>;
+    onFetchAgents: (path?: string) => Promise<AgentChoice[]>;
   }
 
-  let { open, onClose, onBrowse, onAdd }: Props = $props();
+  let { open, onClose, onBrowse, onAdd, onFetchAgents }: Props = $props();
 
   let dialogEl: HTMLDialogElement | undefined = $state();
   let pathInputEl: HTMLInputElement | undefined = $state();
   let pathInput = $state('');
   let nameInput = $state('');
   let agentChoice = $state('ara');
+  let agents = $state<AgentChoice[]>([]);
+  let mode = $state<ProjectMode>('code');
+  let customPath = $state(false);
+  let createDir = $state(false);
+  let gitInit = $state(false);
+  let instructions = $state('');
+  const needsPath = $derived(mode === 'code' || customPath);
+  const canSubmit = $derived((needsPath ? !!pathInput.trim() : !!nameInput.trim()) && !!agentChoice);
+  let agentRequest = 0;
+
+  async function loadAgents(path?: string) {
+    const request = ++agentRequest;
+    try {
+      const choices = await onFetchAgents(path);
+      if (request !== agentRequest) return;
+      agents = choices;
+      if (!choices.some((agent) => agent.name === agentChoice)) {
+        agentChoice = choices[0]?.name ?? '';
+      }
+    } catch (err) {
+      if (request === agentRequest) errorText = err instanceof Error ? err.message : String(err);
+    }
+  }
+
   let listing = $state<DirectoryListing | null>(null);
   let loading = $state(false);
   let submitting = $state(false);
@@ -49,6 +74,7 @@
       const data = await onBrowse(target);
       listing = data;
       pathInput = data.path;
+      void loadAgents(data.path);
     } catch (err) {
       errorText = err instanceof Error ? err.message : String(err);
     } finally {
@@ -65,7 +91,8 @@
         if (!isCoarsePointer()) {
           queueMicrotask(() => pathInputEl?.focus());
         }
-        void loadDir(pathInput || null);
+        void loadAgents();
+        if (needsPath) void loadDir(pathInput || null);
       }
     } else if (dialogEl.open) {
       dialogEl.close();
@@ -82,14 +109,20 @@
 
   async function handleSubmit(event: SubmitEvent) {
     event.preventDefault();
-    const cleaned = pathInput.trim();
-    if (!cleaned || submitting) return;
+    if (!canSubmit || submitting) return;
     submitting = true;
     errorText = null;
     try {
-      const res = await onAdd(cleaned, nameInput.trim() || undefined, agentChoice);
+      const res = await onAdd({
+        path: needsPath ? pathInput.trim() : undefined,
+        name: nameInput.trim() || undefined,
+        mode, agent: agentChoice,
+        create_dir: needsPath && createDir,
+        git_init: mode === 'code' && createDir && gitInit && pathInput.trim() !== listing?.path,
+      }, mode === 'chat' && instructions.trim() ? instructions : undefined);
       if (res) {
         nameInput = '';
+        instructions = '';
         dialogEl?.close();
       }
     } catch (err) {
@@ -131,6 +164,31 @@
   <form class="dlg-form" onsubmit={handleSubmit}>
     <div class="dlg-scroll">
       <div class="field-row">
+        <label class="field-label" for="proj-mode">Project type</label>
+        <select id="proj-mode" class="select-input" bind:value={mode} onchange={(event) => {
+          const next = event.currentTarget.value;
+          gitInit = false;
+          void loadAgents(next === 'code' || customPath ? pathInput : undefined);
+        }}>
+          <option value="code">Code</option>
+          <option value="chat">Chat</option>
+        </select>
+      </div>
+      {#if mode === 'chat'}
+        <div class="field-row">
+          <label class="field-label" for="proj-location">Location</label>
+          <select id="proj-location" class="select-input" bind:value={customPath} onchange={(event) => {
+            const nextIsCustom = event.currentTarget.selectedIndex === 1;
+            if (nextIsCustom && !listing) void loadDir();
+            else void loadAgents(nextIsCustom ? pathInput : undefined);
+          }}>
+            <option value={false}>Managed folder</option>
+            <option value={true}>Custom path</option>
+          </select>
+        </div>
+      {/if}
+      {#if needsPath}
+      <div class="field-row">
         <label class="field-label" for="proj-path-input">Folder path</label>
         <div class="path-bar">
           <input
@@ -139,6 +197,7 @@
             type="text"
             class="text-input mono"
             bind:value={pathInput}
+            onchange={() => void loadAgents(pathInput)}
             placeholder="/path/to/repo"
             required
           />
@@ -191,24 +250,31 @@
         {/if}
       </div>
 
+      <label class="check-field"><input type="checkbox" bind:checked={createDir} /> Create folder if missing</label>
+      {#if mode === 'code' && createDir && pathInput.trim() !== listing?.path}
+        <label class="check-field"><input type="checkbox" bind:checked={gitInit} /> Initialize Git in the new folder</label>
+      {/if}
+      {/if}
+
       <div class="meta-grid">
         <div class="field-row">
-          <label class="field-label" for="proj-name-input">Display name (optional)</label>
+          <label class="field-label" for="proj-name-input">{needsPath ? "Display name (optional)" : "Display name"}</label>
           <input
             id="proj-name-input"
             type="text"
             class="text-input"
             bind:value={nameInput}
-            placeholder="Auto from folder"
+            placeholder={needsPath ? "Auto from folder" : undefined}
+            required={!needsPath}
           />
         </div>
         <div class="field-row">
           <label class="field-label" for="proj-agent-select">Default agent</label>
           <div class="select-wrap">
             <select id="proj-agent-select" class="select-input" bind:value={agentChoice}>
-              <option value="ara">ara (full coding agent)</option>
-              <option value="py">py (minimal Pi-style)</option>
-              <option value="review">review (hard read-only)</option>
+              {#each agents as agent (agent.name)}
+                <option value={agent.name}>{agent.name}{agent.readOnly ? ' (read-only)' : ''}</option>
+              {/each}
             </select>
             <span class="select-chevron" aria-hidden="true">
               <Icon name="chevron-down" size={14} />
@@ -217,6 +283,12 @@
         </div>
       </div>
 
+      {#if mode === 'chat'}
+        <div class="field-row">
+          <label class="field-label" for="project-instructions">Agent Instructions (optional)</label>
+          <textarea id="project-instructions" class="text-input" rows="4" bind:value={instructions}></textarea>
+        </div>
+      {/if}
       {#if errorText}
         <p class="dlg-error" role="alert">{errorText}</p>
       {/if}
@@ -224,7 +296,7 @@
 
     <footer class="dlg-foot">
       <button type="button" class="ghost-btn" onclick={() => dialogEl?.close()}>Cancel</button>
-      <button type="submit" class="primary-btn" disabled={submitting || !pathInput.trim()}>
+      <button type="submit" class="primary-btn" disabled={submitting || !canSubmit || agents.length === 0}>
         {submitting ? 'Adding…' : 'Add project'}
       </button>
     </footer>
@@ -232,6 +304,19 @@
 </dialog>
 
 <style>
+  textarea.text-input {
+    block-size: auto;
+    padding-block: var(--sp-2);
+    resize: vertical;
+  }
+  .check-field {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    min-block-size: var(--target-size);
+    font-size: var(--text-sm);
+  }
+
   @media (width > 34rem) {
     .add-project-dialog {
       margin: auto;

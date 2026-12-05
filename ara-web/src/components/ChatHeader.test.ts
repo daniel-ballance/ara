@@ -96,3 +96,21 @@ it('shows drawer badges in priority order (attention > unread > running) and omi
   expect(running).toContain('aria-label="Open projects and threads, 1 running"');
   expect(running).toContain('aria-label="WO 1 running, Expand sidebar"');
 });
+
+it('shows Chats, the active agent, and context without an ancestor Git branch', () => {
+  const noop = () => {};
+  const { body } = render(ChatHeader, { props: {
+    title: 'Conversation', workspaceName: 'Chats', gitBranch: 'ancestor-branch',
+    projectMode: 'chat', isScratch: true, agentName: 'review', contextCount: 2, contextOpen: true,
+    sidebarCollapsed: false, changedFileCount: 1, hasMessages: true, hasWorkGroups: false,
+    allWorkExpanded: false, isRunning: false, authRequired: false, connectionState: 'connected',
+    onOpenMobileDrawer: noop, onToggleDesktopSidebar: noop, onOpenPalette: noop,
+    onFork: noop, onToggleFilesDrawer: noop, onToggleContext: noop, onToggleAllWork: noop,
+    onOpenSettings: noop,
+  } });
+  expect(body).toContain('>Chats<');
+  expect(body).toContain('>review<');
+  expect(body).toContain('aria-label="Toggle project context" aria-expanded="true"');
+  expect(body).not.toContain('ancestor-branch');
+  expect(body).toContain('1 changed file, toggle drawer');
+});

@@ -23,7 +23,9 @@ from pydantic_ai.workspaces import ReadOnlyWorkspace
 from pydantic_core import to_jsonable_python
 
 from ara._shims.main._models import resolve_model_spec
-from ara._shims.main._spec import AGENTS_DIR, _build_agent_from_spec, load_agent_spec
+from ara._shims.main._spec import (
+    _ACTIVE_SPEC_BINDING_VAR, _build_agent_from_spec, bind_agent_spec, load_agent_spec,
+)
 
 _EMPTY_CAPABILITY: CombinedCapability[Any] = CombinedCapability([])
 
@@ -40,6 +42,7 @@ class _LazyWorkflowAgent:
         model_spec: Any = None,
         model_settings: dict[str, Any] | None = None,
     ) -> None:
+        self._binding = _ACTIVE_SPEC_BINDING_VAR.get()
         self._spec = spec
         self._model_spec = model_spec
         self._model_settings = model_settings
@@ -58,7 +61,7 @@ class _LazyWorkflowAgent:
                 if self._model_spec is not None
                 else None
             )
-            self._agent = _build_agent_from_spec(self._spec, model=resolved_model)
+            self._agent = _build_agent_from_spec(self._spec, model=resolved_model, binding=self._binding)
         return self._agent
 
     @property
@@ -95,8 +98,11 @@ def _build_workflow_agent(entry: dict[str, Any]) -> tuple[Any, bool]:
     if spec_ref is not None:
         from ara.packages import resolve_agent_spec
 
-        spec_path = resolve_agent_spec(spec_ref, workspace_dir=Path.cwd())
+        binding = _ACTIVE_SPEC_BINDING_VAR.get()
+        spec_path = resolve_agent_spec(spec_ref, workspace_dir=binding.workspace_dir if binding else Path.cwd())
         spec = load_agent_spec(spec_path)
+        if binding is not None:
+            spec = bind_agent_spec(spec, binding=binding)
         lazy_agent = _LazyWorkflowAgent(spec, model_spec=model_spec, model_settings=model_settings)
         return WorkflowAgent(cast(Any, lazy_agent), name=name, description=description), read_only
 

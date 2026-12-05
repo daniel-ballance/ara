@@ -7,10 +7,11 @@ so `_shims/main/` modules never need circular back-imports into `ara.main`.
 from __future__ import annotations
 
 from contextvars import ContextVar
+from dataclasses import dataclass
 import logging
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic_ai import Agent
 from pydantic_ai.agent.spec import AgentSpec
@@ -25,6 +26,22 @@ from ara.providers import is_ara_model, resolve_model
 
 AGENTS_DIR = Path(__file__).parents[2] / "agents"
 _SPEC_READ_ONLY_VAR: ContextVar[bool] = ContextVar("_ara_spec_read_only", default=False)
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceSpecBinding:
+    mode: Literal["code", "chat"]
+    workspace_dir: Path
+    state_dir: Path
+    step_max_snapshots_per_run: int = 16
+
+    @property
+    def upload_dirs(self) -> tuple[Path, Path]:
+        return self.workspace_dir.resolve() / "uploads", self.state_dir.resolve() / "uploads"
+
+
+_ACTIVE_SPEC_BINDING_VAR: ContextVar[WorkspaceSpecBinding | None] = ContextVar(
+    "_ara_workspace_spec_binding", default=None
+)
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +102,7 @@ def _build_agent_from_spec(
     spec: AgentSpec,
     *,
     model: str | Model | None = None,
+    binding: WorkspaceSpecBinding | None = None,
 ) -> Agent[None, str]:
     """Construct an `Agent` from a validated `AgentSpec`, resolving Harness & Ara shims."""
     custom: list[type[AbstractCapability[Any]]] = []
@@ -112,6 +130,7 @@ def _build_agent_from_spec(
         else requested_model
     )
 
+    binding_token = _ACTIVE_SPEC_BINDING_VAR.set(binding)
     ro_tok = _SPEC_READ_ONLY_VAR.set(_spec_is_hard_read_only(spec))
     try:
         return Agent.from_spec(
@@ -122,3 +141,67 @@ def _build_agent_from_spec(
         )
     finally:
         _SPEC_READ_ONLY_VAR.reset(ro_tok)
+        _ACTIVE_SPEC_BINDING_VAR.reset(binding_token)
+
+
+def bind_agent_spec(spec: AgentSpec, *, binding: WorkspaceSpecBinding) -> AgentSpec:
+    """Bind declared capabilities to the effective workspace without mutating the spec."""
+    databases = {
+        "Memory": "memory.db",
+        "Planning": "plan.db",
+        "StepPersistence": "steps.db",
+        "ConversationSearch": "steps.db",
+    }
+    capabilities = []
+    for cap in spec.capabilities:
+        args = dict(cap.arguments) if isinstance(cap.arguments, dict) else {}
+        if cap.name in databases:
+            database = args.get("database")
+            backend = args.get("backend")
+            relative_database = database is None or not Path(database).expanduser().is_absolute()
+            bind_sqlite = backend in (None, "sqlite") and relative_database
+            if bind_sqlite:
+                args["backend"] = "sqlite"
+                args["database"] = str(binding.state_dir / databases[cap.name])
+                if cap.name == "StepPersistence":
+                    args["capture_frontier"] = True
+                    args["max_snapshots_per_run"] = (
+                        args.get("max_snapshots_per_run") or binding.step_max_snapshots_per_run
+                    )
+        if binding.mode == "chat" and cap.name == "FileSystem" and not args.get("read_only"):
+            from pydantic_ai_harness.file_system import FileSystem
+
+            # Preserve Harness's own error if both aliases are specified; otherwise carry defaults.
+            if "protected_patterns" in args and "read_only_patterns" not in args:
+                defaults = args.pop("protected_patterns")
+            else:
+                defaults = FileSystem().read_only_patterns
+            patterns = list(args.get("read_only_patterns", defaults))
+            root_setting = args.get("root_dir")
+            if root_setting is None:
+                patterns.extend(("uploads", "uploads/**"))
+            else:
+                root = (binding.workspace_dir / root_setting).resolve()
+                for upload_dir in binding.upload_dirs:
+                    if upload_dir.is_relative_to(root):
+                        relative = upload_dir.relative_to(root).as_posix()
+                        patterns.extend((relative, f"{relative}/**"))
+            args["read_only_patterns"] = list(dict.fromkeys(patterns))
+        if binding.mode == "chat" and cap.name == "RepoContext":
+            args["walk_up"] = None
+            args.pop("home_dir", None)
+        if cap.name == "DynamicWorkflow" and "agents" in args:
+            entries = []
+            for entry in args["agents"]:
+                inline = entry.get("capabilities")
+                if inline is not None:
+                    nested = bind_agent_spec(
+                        AgentSpec.from_dict({"capabilities": inline}), binding=binding
+                    )
+                    entry = {**entry, "capabilities": [
+                        {c.name: c.arguments} if c.arguments else c.name for c in nested.capabilities
+                    ]}
+                entries.append(entry)
+            args["agents"] = entries
+        capabilities.append(cap.model_copy(update={"arguments": args}) if args else cap)
+    return spec.model_copy(update={"capabilities": capabilities})

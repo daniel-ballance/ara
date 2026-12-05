@@ -826,6 +826,12 @@ class _MCPState:
             _MCPCapability(state=self) if self.connections else None
         )
 
+    def has_pending_work(self) -> bool:
+        """Return True while background MCP `fire_and_wake` jobs or state tasks are active."""
+        return bool(self._bg_tasks) or any(
+            conn.pending_count > 0 for conn in self.connections.values()
+        )
+
     def spawn_task(self, coro: Any) -> None:
         try:
             task = asyncio.create_task(coro, context=contextvars.Context())

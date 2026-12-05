@@ -129,6 +129,8 @@ export interface ExtensionsSnapshot {
 }
 
 export interface ProjectInfo {
+  mode?: ProjectMode;
+  is_managed_dir?: boolean;
   id: string;
   name: string;
   path: string;
@@ -144,6 +146,10 @@ export interface ProjectInfo {
 }
 
 export interface HealthResponse {
+  projectMode?: ProjectMode;
+  runtimeId?: string | null;
+  workerStatus?: ProjectInfo["workerStatus"];
+  isScratch?: boolean;
   turnTraceContext?: boolean;
   clientPerfVersion?: number;
   status: string;
@@ -183,6 +189,8 @@ export interface ModelChoice {
 }
 
 export interface SessionSummary {
+  thread_workspace_dir?: string | null;
+  recovery_notice?: string | null;
   session_id: string;
   title: string;
   workspace_dir?: string;
@@ -248,6 +256,7 @@ export interface QueuedPrompt {
 }
 
 export interface ThreadSnapshotResponse {
+  runtimeId?: string | null;
   threadId: string;
   status: ThreadStatus;
   activeRunId?: string | null;
@@ -530,4 +539,39 @@ export interface ClientPerfSample {
 export interface ClientPerfBatch {
   schema_version: 1;
   samples: ClientPerfSample[];
+}
+
+export type ProjectMode = 'code' | 'chat';
+
+export interface AddProjectInput {
+  path?: string;
+  name?: string;
+  mode?: ProjectMode;
+  agent?: string;
+  create_dir?: boolean;
+  git_init?: boolean;
+}
+
+export interface AgentChoice {
+  name: string;
+  description: string;
+  source: string;
+  readOnly: boolean;
+}
+
+export interface ContextFileEntry {
+  name: string;
+  sizeBytes: number;
+  modifiedAt: string;
+  mimeType: string;
+  previewKind: 'markdown' | 'text' | 'code' | 'image' | 'download';
+}
+
+export interface ContextSnapshot {
+  mode: 'chat';
+  scope: 'project' | 'chat' | 'legacy_scratch';
+  instructions: string;
+  instructionsRevision: string;
+  uploads: ContextFileEntry[];
+  artifacts: ContextFileEntry[];
 }

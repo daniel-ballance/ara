@@ -20,7 +20,7 @@ import time
 from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import ExitStack, aclosing, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -144,6 +144,8 @@ from ara.trust import is_workspace_trusted, trust_workspace
 from ara.core.sessions import (
     RunOutcome,
     SessionStore,
+    _validate_session_id,
+    sanitize_resumed_messages,
     SessionSummary,
     TurnNode,
     derive_title_from_text,
@@ -152,6 +154,7 @@ from ara.core.sessions import (
     messages_to_agui_snapshot,
     slice_messages_through_turn,
 )
+from ara.state_paths import StateLayout, resolve_project_state_layout
 from ara.perf import Outcome, RuntimePerf, TurnTiming, should_measure_op
 from ara.telemetry import (
     client_perf_enabled,
@@ -833,6 +836,18 @@ def _collect_agent_tool_names(agent: Agent[Any, Any]) -> set[str]:
     return names
 
 
+@dataclass(frozen=True, slots=True)
+class AgentProfile:
+    name: str
+    spec_path: Path | None
+    agent: Agent[Any, Any]
+    is_read_only: bool
+    allow_extensions: bool
+    base_tool_names: frozenset[str]
+    default_model_label: str | None
+    default_reasoning_effort: str | None
+
+
 class AraRuntime:
     """UI-framework-free `ara-core` runtime speaking AG-UI 1.0."""
 
@@ -854,9 +869,25 @@ class AraRuntime:
         ask_user_timeout: float = 300.0,
         enable_a2ui: bool = True,
         thread_id: str | None = None,
+        project_mode: Literal["code", "chat"] = "code",
+        state_dir: Path | None = None,
+        is_chats_worker: bool = False,
+        default_agent_spec_path: Path | None = None,
+        default_agent_name: str | None = None,
+
     ) -> None:
         self._agent = agent
         self.workspace_dir = (workspace_dir or Path.cwd()).resolve()
+        self.project_mode = "chat" if is_chats_worker else project_mode
+        self.is_chats_worker = is_chats_worker
+        self.state_layout = (
+            StateLayout(state_dir) if state_dir is not None
+            else resolve_project_state_layout(self.workspace_dir, chats_worker=is_chats_worker)
+        )
+        self._step_durability = state_dir is not None or is_chats_worker
+        self._profile_model = model
+        self._draining = False
+        self._profile_cache: OrderedDict[tuple[str, str, int], AgentProfile] = OrderedDict()
         self._permission_mode: PermissionMode = permission_mode
         self._enable_workspace = enable_workspace
         self._enable_permissions = enable_permissions
@@ -880,6 +911,10 @@ class AraRuntime:
             allow_extensions if allow_extensions is not None else (not self._is_read_only_agent)
         )
         self._base_agent_tool_names = _collect_agent_tool_names(agent)
+        self._default_profile = self._make_profile(
+            default_agent_name or agent.name or "ara", default_agent_spec_path, agent,
+            allow_extensions=self._allow_extensions,
+        )
         self._core_extension = self._build_core_extension()
         self._explicit_mcp_servers: list[MCPServerConfig] | None = (
             list(mcp_servers) if mcp_servers is not None else None
@@ -1301,13 +1336,281 @@ class AraRuntime:
         task.add_done_callback(self._bg_tasks.discard)
         return task
 
+    @staticmethod
+    def _make_profile(name, spec_path, agent, *, allow_extensions=None) -> AgentProfile:
+        readonly = _is_hard_read_only_agent(agent)
+        model = agent.model
+        label = f"{model.system}:{model.model_name}" if isinstance(model, Model) else model
+        settings = agent.model_settings or {}
+        effort = normalize_reasoning_effort(settings.get("thinking"))
+        return AgentProfile(
+            name, spec_path, agent, readonly,
+            not readonly if allow_extensions is None else allow_extensions,
+            frozenset(_collect_agent_tool_names(agent)), label, effort,
+        )
+
+    def owned_session(self, thread_id: str, *, exact: bool = True) -> SessionSummary | None:
+        _validate_session_id(thread_id)
+        store = self._session_store or SessionStore()
+        try:
+            meta = store.load_meta(thread_id, exact=exact)
+        except FileNotFoundError:
+            return None
+        if meta.workspace_dir != str(self.workspace_dir):
+            raise FileNotFoundError("Session not found.")
+        return meta
+
+    def context_location(self, thread_id: str | None, *, create: bool = False):
+        from ara.core.context_store import resolve_context_location
+
+        return resolve_context_location(
+            self.workspace_dir, store=self._session_store or SessionStore(),
+            mode=self.project_mode, scratch=self.is_chats_worker, thread_id=thread_id,
+            create=create, layout=self.state_layout,
+        )
+
     def workspace_for(self, thread_id: str | None) -> Path:
-        """Return the active thread's git worktree path when present, else project root."""
+        """Return the effective workspace for a thread."""
         if thread_id is not None:
-            wt = self._thread_worktrees.get(thread_id)
-            if wt is not None and wt[0].is_dir():
-                return wt[0]
+            if self.is_chats_worker:
+                return self.context_location(thread_id).workspace
+            if self.project_mode == "code":
+                wt = self._thread_worktrees.get(thread_id)
+                if wt is None and self._session_store is not None:
+                    meta = self.owned_session(thread_id)
+                    if meta and meta.worktree_path and meta.branch:
+                        wt = (Path(meta.worktree_path), meta.branch)
+                        self._thread_worktrees[thread_id] = wt
+                if wt is not None and wt[0].is_dir():
+                    return wt[0]
         return self.workspace_dir
+
+    def _state_for(self, thread_id: str) -> StateLayout:
+        if self.is_chats_worker:
+            return self.context_location(thread_id).layout
+        return self.state_layout
+
+    def _resolve_thread_profile(self, thread_id: str, *, requested_agent: str | None = None) -> AgentProfile:
+        from ara.packages import discover_agent_specs
+
+        meta = self.owned_session(thread_id) if self.is_chats_worker or requested_agent else None
+        if meta is None and self._step_durability and self._session_store is not None:
+            try:
+                meta = self._session_store.load_meta(thread_id, exact=True)
+            except FileNotFoundError:
+                pass
+        default = self._default_profile
+        effective = (
+            meta.agent_name if meta and (meta.message_count or not requested_agent)
+            else requested_agent or default.name
+        )
+        workspace = self.workspace_for(thread_id)
+        layout = self._state_for(thread_id)
+        if requested_agent is not None:
+            if not isinstance(requested_agent, str) or not requested_agent:
+                raise ValueError("Agent must be a name.")
+            choices = discover_agent_specs(None if self.is_chats_worker else self.workspace_dir)
+            if requested_agent not in choices:
+                raise ValueError(f"Unknown or untrusted agent: {requested_agent}")
+        else:
+            choices = None
+        if effective == default.name and layout == self.state_layout and not requested_agent:
+            return default
+        choices = choices or discover_agent_specs(None if self.is_chats_worker else self.workspace_dir)
+        choice = choices.get(effective)
+        if choice is None:
+            if requested_agent is not None:
+                raise ValueError(f"Unknown or untrusted agent: {effective}")
+            # Existing session references a removed or untrusted spec; degrade to the default profile.
+            logger.warning("Persisted session %s references unavailable agent %r; falling back to %r", thread_id, effective, default.name)
+            return default
+        if (
+            effective == default.name
+            and workspace == self.workspace_dir
+            and layout == self.state_layout
+            and choice.path == default.spec_path
+        ):
+            return default
+        key = (effective, str(workspace), str(layout.state_dir), choice.path.stat().st_mtime_ns)
+        if key in self._profile_cache:
+            self._profile_cache.move_to_end(key)
+            return self._profile_cache[key]
+        from ara.main import load_bound_agent
+
+        agent = load_bound_agent(
+            choice.path, workspace_dir=workspace, state_dir=layout.state_dir,
+            mode=self.project_mode, model=self._profile_model,
+        )
+        profile = self._make_profile(effective, choice.path, agent)
+        self._profile_cache[key] = profile
+        if len(self._profile_cache) > 32:
+            self._profile_cache.popitem(last=False)
+        return profile
+
+    def _session_run_lock_path(self, thread_id: str) -> Path | None:
+        if self._session_store is None:
+            return None
+        try:
+            safe_id = _validate_session_id(thread_id)
+        except ValueError:
+            return None
+        return self._session_store.sessions_dir / f".{safe_id}.run.lock"
+
+    def _try_acquire_session_run_lock(self, thread_id: str) -> int | None:
+        """Acquire a non-blocking cross-process advisory lock for an active turn on `thread_id`."""
+        path = self._session_run_lock_path(thread_id)
+        if path is None:
+            return -1
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        if os.name == "posix":
+            import fcntl
+
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                return None
+        return fd
+
+    @staticmethod
+    def _release_session_run_lock(fd: int | None) -> None:
+        if fd is None or fd < 0:
+            return
+        try:
+            if os.name == "posix":
+                import fcntl
+
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    async def ensure_thread_reconciled(self, thread_id: str) -> None:
+        meta = self.owned_session(thread_id, exact=False)
+        if (
+            self._session_store is None or meta is None or not meta.active_step_run_id
+            or self._is_thread_running(meta.session_id) or meta.session_id in self._detached_run_tasks
+        ):
+            return
+        async with self._lock_for_thread(meta.session_id):
+            await self._reconcile_thread_locked(meta.session_id)
+
+    def _new_step_store(self, thread_id: str):
+        from pydantic_ai_harness.step_persistence import SqliteStepStore
+
+        layout = self._state_for(thread_id)
+        layout.ensure()
+        return SqliteStepStore(database=layout.steps_db, max_snapshots_per_run=16)
+
+    async def _reconcile_thread_locked(self, thread_id: str, *, live_failure: bool = False) -> None:
+        from pydantic_ai.messages import (
+            SYNTHESIZED_TOOL_RETURN_METADATA_KEY, ModelRequest, ToolReturnPart,
+        )
+        from pydantic_ai_harness.step_persistence.recovery import inspect_recovery
+
+        store = self._session_store
+        if store is None:
+            return
+        try:
+            meta = store.load_meta(thread_id, exact=True)
+        except FileNotFoundError:
+            return
+        if (run_id := meta.active_step_run_id) is None:
+            return
+        if not live_failure and meta.active_step_runtime_id == self._runtime_id and (
+            self._is_thread_running(thread_id) or thread_id in self._detached_run_tasks
+        ):
+            return
+        probe_fd: int | None = None
+        if not live_failure:
+            # Verify across processes (e.g. `ara tui` or `ara run` sharing this session store)
+            # that no live owner holds the turn lock before treating `active_step_run_id` as orphaned.
+            probe_fd = await asyncio.to_thread(self._try_acquire_session_run_lock, thread_id)
+            if probe_fd is None:
+                return
+        try:
+            try:
+                meta = store.load_meta(thread_id, exact=True)
+            except FileNotFoundError:
+                return
+            if (run_id := meta.active_step_run_id) is None:
+                return
+            _, raw = await asyncio.to_thread(store.load, thread_id, sanitize=False)
+            try:
+                info = await inspect_recovery(store=self._new_step_store(thread_id), run_id=run_id)
+            except LookupError:
+                # A worker may stop before Harness has registered the run.
+                info = None
+            unresolved = {effect.tool_call_id for effect in info.unresolved} if info else set()
+            messages = sanitize_resumed_messages(info.latest.messages if info and info.latest else raw)
+            if unresolved:
+                warning = (
+                    "Interrupted: worker stopped while this tool call was in flight (side effects unknown). "
+                    "Do not re-run automatically without verifying workspace state or asking the user."
+                )
+                messages = [
+                    replace(message, parts=[
+                        replace(part, content=warning)
+                        if isinstance(part, ToolReturnPart) and part.tool_call_id in unresolved
+                        and (part.metadata or {}).get(SYNTHESIZED_TOOL_RETURN_METADATA_KEY) else part
+                        for part in message.parts
+                    ]) if isinstance(message, ModelRequest) else message
+                    for message in messages
+                ]
+            notice = (
+                "The previous run was interrupted. In-flight tools may have changed workspace state."
+                if unresolved else "The previous run was interrupted. Its saved progress was recovered."
+            )
+            if live_failure and not unresolved:
+                notice = None
+            summary = await asyncio.to_thread(
+                store.commit_recovery, thread_id, expected_active_step_run_id=run_id,
+                messages=messages, run_outcome="failed", recovery_notice=notice,
+            )
+            if summary is not None:
+                self._thread_histories[thread_id] = messages
+                if thread_id == self._thread_id:
+                    self.message_history = messages
+                self._broadcast_session_updated(summary)
+        finally:
+            self._release_session_run_lock(probe_fd)
+
+    def _extensions_have_pending_work(self) -> bool:
+        gen = self.plugins.current
+        if gen.refcount > 0:
+            return True
+        for loaded in gen.extensions:
+            state = loaded.lifespan.value if loaded.lifespan is not None else None
+            checker = getattr(state, "has_pending_work", None)
+            if callable(checker):
+                try:
+                    if checker():
+                        return True
+                except Exception:
+                    continue
+        return False
+
+    def quiescence_reasons(self) -> list[str]:
+        activity = {
+            "turns": self._active_queues or self._producer_tasks or self._detached_run_tasks,
+            "thread locks": any(lock.locked() for lock in self._thread_locks.values()),
+            "prompts": any(self._thread_queues.values()),
+            "approvals": self._thread_pending_interrupts,
+            "questions": self._pending_ask_futures,
+            "lifecycles": self._inflight_lifecycle_tasks,
+            "extensions": self._extensions_have_pending_work(),
+            "background tasks": self._bg_tasks,
+        }
+        return [name for name, busy in activity.items() if busy]
+
+    def is_quiescent(self) -> bool:
+        return not self.quiescence_reasons()
 
     def _next_surface_issue_seq(self) -> int:
         self._surface_issue_seq += 1
@@ -2796,6 +3099,8 @@ class AraRuntime:
         reasoning_effort: str | None = None,
         use_default_effort: bool = True,
         run_outcome: RunOutcome | None = None,
+        agent_name: str | None = None,
+        clear_active_step: bool = False,
     ) -> SessionSummary | None:
         """Persist current conversation history when persistence is enabled.
 
@@ -2812,7 +3117,8 @@ class AraRuntime:
         summary = self._session_store.save(
             session_id=tid,
             workspace_dir=self.workspace_dir,
-            agent_name=self._agent.name or "ara",
+            agent_name=agent_name or self._default_profile.name,
+            clear_active_step=clear_active_step,
             model=model or self._model_label,
             reasoning_effort=(
                 self._reasoning_effort
@@ -2884,19 +3190,29 @@ class AraRuntime:
         session_id: str | None = None,
         *,
         title: str | None = None,
+        agent: str | None = None,
     ) -> SessionSummary:
         """Create and persist an empty session immediately (idempotent if already persisted)."""
         tid = (session_id or str(uuid4())).strip()
         store = self._session_store or SessionStore()
-        try:
-            return store.load_meta(tid, exact=True)
-        except FileNotFoundError:
-            pass
+        existing = self.owned_session(tid)
+        if existing is not None and (existing.message_count or agent is None):
+            if agent is not None:
+                self._resolve_thread_profile(tid, requested_agent=agent)
+            return existing
+        profile = self._resolve_thread_profile(tid, requested_agent=agent)
+        chat_dir = None
+        if self.is_chats_worker and existing is None:
+            from ara.core.context_store import allocate_chat
+
+            chat_dir = str(allocate_chat(tid).workspace)
         wt = self._thread_worktrees.get(tid)
         summary = store.save(
             session_id=tid,
             workspace_dir=self.workspace_dir,
-            agent_name=self._agent.name or "ara",
+            agent_name=profile.name,
+            project_id="scratch" if self.is_chats_worker else None,
+            thread_workspace_dir=chat_dir,
             model=self._model_label,
             reasoning_effort=self._reasoning_effort,
             messages=self._thread_histories.get(tid, ()),
@@ -2904,10 +3220,19 @@ class AraRuntime:
             worktree_path=str(wt[0]) if wt else None,
             branch=wt[1] if wt else None,
             record_metrics=False,
+            create_only=existing is None,
         )
-        self._thread_histories.setdefault(tid, [])
+        if summary.workspace_dir != str(self.workspace_dir):
+            raise FileNotFoundError("Session not found.")
+        if summary.message_count == 0:
+            self._thread_histories.setdefault(tid, [])
         self._broadcast_session_updated(summary)
         return summary
+
+    async def create_session_async(self, session_id: str | None, *, title: str | None, agent: str | None):
+        tid = _validate_session_id((session_id or str(uuid4())).strip())
+        async with self._lock_for_thread(tid):
+            return self.create_session(tid, title=title, agent=agent)
 
     def _ensure_session_persisted_for_prompt(
         self,
@@ -2919,6 +3244,8 @@ class AraRuntime:
         use_default_effort: bool,
         existing_messages: Sequence[ModelMessage],
         pending_messages: Sequence[ModelMessage] | None = None,
+        agent_name: str | None = None,
+        active_step: tuple[str, str, datetime] | None = None,
     ) -> SessionSummary | None:
         """Persist a thread (including the submitted user prompt) at turn start so mid-turn errors or crashes never lose it."""
         if self._session_store is None:
@@ -2932,7 +3259,9 @@ class AraRuntime:
             return self._session_store.save(
                 session_id=thread_id,
                 workspace_dir=self.workspace_dir,
-                agent_name=self._agent.name or "ara",
+                agent_name=agent_name or self._default_profile.name,
+                active_step=active_step,
+                recovery_notice=None,
                 model=model,
                 reasoning_effort=(
                     self._reasoning_effort
@@ -2945,11 +3274,13 @@ class AraRuntime:
                 branch=wt[1] if wt else None,
                 record_metrics=False,
             )
-        if pending_messages is not None or (not existing.title and derived):
+        if active_step is not None or pending_messages is not None or (not existing.title and derived):
             return self._session_store.save(
                 session_id=thread_id,
                 workspace_dir=self.workspace_dir,
-                agent_name=self._agent.name or "ara",
+                agent_name=agent_name or self._default_profile.name,
+                active_step=active_step,
+                recovery_notice=None,
                 model=model,
                 reasoning_effort=(
                     self._reasoning_effort
@@ -3066,6 +3397,9 @@ class AraRuntime:
                 return False
             if self._is_thread_running(cleaned):
                 raise ValueError("Cannot delete a session while a turn is actively running.")
+        return self._delete_idle_session(cleaned, store)
+
+    def _delete_idle_session(self, cleaned: str, store: SessionStore) -> bool:
         deleted = store.delete(cleaned, exact=True)
         self._thread_histories.pop(cleaned, None)
         self._thread_surfaces.pop(cleaned, None)
@@ -3085,6 +3419,31 @@ class AraRuntime:
         if deleted and cleaned == self._thread_id:
             self.reset()
         return deleted
+
+    async def delete_session_async(self, session_id: str) -> bool:
+        meta = self.owned_session(session_id)
+        if meta is None:
+            return False
+        lock = self._lock_for_thread(session_id)
+        if lock.locked() or self._is_thread_running(session_id) or session_id in self._detached_run_tasks:
+            raise ValueError("Cannot delete a session while a turn is actively running.")
+        async with lock:
+            location = self.context_location(session_id) if self.is_chats_worker and meta.thread_workspace_dir else None
+            if location is not None:
+                from ara.core.context_store import _remove_readonly
+
+                await anyio.to_thread.run_sync(_remove_readonly, location.workspace)
+                await anyio.to_thread.run_sync(_remove_readonly, location.layout.state_dir)
+                for key in tuple(self._profile_cache):
+                    if key[2] == str(location.layout.state_dir):
+                        del self._profile_cache[key]
+            lock_path = self._session_run_lock_path(session_id)
+            if lock_path is not None:
+                try:
+                    lock_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return self._delete_idle_session(session_id, self._session_store or SessionStore())
 
     def list_turns(self, thread_id: str | None = None) -> list[TurnNode]:
         """List user prompt turns for `/tree` navigation and turn-level forking."""
@@ -3108,6 +3467,7 @@ class AraRuntime:
 
         store = self._session_store or SessionStore()
         existing_title = ""
+        meta = None
         parent_id: str | None = None
         if source_session_id is not None:
             # Explicit source IDs MUST load strictly; never fall back to shared runtime history.
@@ -3153,10 +3513,25 @@ class AraRuntime:
                 if existing_title.endswith("(fork)")
                 else f"{existing_title} (fork)"
             )
+        chat_dir = None
+        if self.is_chats_worker:
+            from ara.core.context_store import _remove_readonly, allocate_chat, copy_chat_context
+
+            target = allocate_chat(new_id)
+            try:
+                if meta is not None and meta.thread_workspace_dir:
+                    copy_chat_context(self.context_location(meta.session_id), target)
+            except BaseException:
+                _remove_readonly(target.workspace)
+                _remove_readonly(target.layout.state_dir)
+                raise
+            chat_dir = str(target.workspace)
         summary = store.save(
             session_id=new_id,
             workspace_dir=self.workspace_dir,
-            agent_name=self._agent.name or "ara",
+            agent_name=meta.agent_name if meta else self._default_profile.name,
+            project_id="scratch" if self.is_chats_worker else None,
+            thread_workspace_dir=chat_dir,
             model=self._model_label,
             reasoning_effort=self._reasoning_effort,
             messages=messages,
@@ -3217,7 +3592,7 @@ class AraRuntime:
                 pass
         return summary, self._snapshot_with_surfaces(summary.session_id, messages)
 
-    def _find_compaction_strategy(self) -> Any:
+    def _find_compaction_strategy(self, *, agent: Agent[Any, Any] | None = None) -> Any:
         """Find the agent's configured compaction strategy, or fall back to `SummarizingCompaction`."""
         from pydantic_ai_harness.compaction import (
             CompactOnRequest,
@@ -3225,7 +3600,7 @@ class AraRuntime:
             SummarizingCompaction,
         )
 
-        root_cap = getattr(self._agent, "_root_capability", None)
+        root_cap = getattr(agent or self._agent, "_root_capability", None)
         caps = getattr(root_cap, "capabilities", None) or ()
         for cap in caps:
             if isinstance(cap, CompactOnRequest):
@@ -3245,11 +3620,18 @@ class AraRuntime:
         focus: str | None = None,
     ) -> tuple[CompactResult, MessagesSnapshotEvent]:
         """Manually compact an idle thread's conversation history (`/compact [focus]`)."""
-        from pydantic_ai_harness.compaction import compact_now, estimate_context_tokens
-
         tid = thread_id or self._thread_id
-        if self._is_thread_running(tid):
+        lock = self._lock_for_thread(tid)
+        if lock.locked() or tid in self._detached_run_tasks:
             raise RuntimeError("Cannot compact a thread while a turn is actively running.")
+        async with lock:
+            await self._reconcile_thread_locked(tid)
+            return await self._compact_thread_locked(tid, focus=focus)
+
+    async def _compact_thread_locked(
+        self, tid: str, *, focus: str | None,
+    ) -> tuple[CompactResult, MessagesSnapshotEvent]:
+        from pydantic_ai_harness.compaction import compact_now, estimate_context_tokens
 
         msgs = self._get_canonical_history(tid)
         if msgs is None and tid == self._thread_id:
@@ -3259,11 +3641,12 @@ class AraRuntime:
 
         before_count = len(msgs)
         before_tokens = estimate_context_tokens(msgs)
-        strategy = self._find_compaction_strategy()
+        profile = self._resolve_thread_profile(tid)
+        strategy = self._find_compaction_strategy(agent=profile.agent)
         effective_model: Model | str = (
             self._model_override
             if self._model_override is not None
-            else (self._agent.model if self._agent.model is not None else self._model_label)
+            else (profile.agent.model if profile.agent.model is not None else self._model_label)
         )
         compacted = await compact_now(
             strategy,
@@ -3286,7 +3669,7 @@ class AraRuntime:
                 if cur_s.surfaces or cur_s.turn_checkpoints or cur_s.canvas_rev > 0:
                     rebased = cur_s.clear_turn_checkpoints(rebase_turn_index=rebase_idx)
                     await self._commit_surface_state(tid, rebased)
-        await asyncio.to_thread(self.save_session, messages=compacted, thread_id=tid)
+        await asyncio.to_thread(self.save_session, messages=compacted, thread_id=tid, agent_name=profile.name)
         result = CompactResult(
             thread_id=tid,
             before_messages=before_count,
@@ -3351,6 +3734,8 @@ class AraRuntime:
         branch: str | None = None,
     ) -> WorktreeInfo:
         """Create an isolated git worktree for `thread_id` under `~/.config/ara/worktrees/`."""
+        if self.project_mode != "code":
+            raise ValueError("Git worktrees are only supported in code projects.")
         if self._is_thread_running(thread_id):
             raise RuntimeError("Cannot switch worktree while a turn is actively running.")
         existing = self._thread_worktrees.get(thread_id)
@@ -3449,6 +3834,7 @@ class AraRuntime:
         wt = self._thread_worktrees.get(thread_id)
         return {
             "threadId": thread_id,
+            "runtimeId": self._runtime_id,
             "status": self.thread_status(thread_id),
             "activeRunId": self._thread_active_runs.get(thread_id),
             "lastSeq": self._next_seq,
@@ -3495,11 +3881,14 @@ class AraRuntime:
         a2ui_action: dict[str, Any] | None = None,
         run_input: RunAgentInput | None = None,
         model: str | None = None,
+        agent: str | None = None,
         reasoning_effort: str | None = None,
         permission_mode: PermissionMode | None = None,
         queue_mode: Literal["steer", "followUp"] | None = None,
     ) -> dict[str, Any]:
         """Launch a server-owned detached run for `thread_id` (survives client disconnect)."""
+        if self._draining:
+            raise RuntimeError("Worker is draining.")
         if run_id is not None:
             response = self._detached_run_responses.get(thread_id)
             if response is not None and response["runId"] == run_id:
@@ -3533,6 +3922,8 @@ class AraRuntime:
 
         run_id = run_input.run_id if run_input is not None else (run_id or str(uuid4()))
         ara_props: dict[str, Any] = {}
+        if agent:
+            ara_props["agent"] = agent
         if model:
             ara_props["model"] = model
         if reasoning_effort is not None:
@@ -4296,7 +4687,7 @@ class AraRuntime:
 
         return result
 
-    def list_workspace_files(self, *, query: str | None = None, limit: int = 200) -> list[str]:
+    def list_workspace_files(self, *, query: str | None = None, limit: int = 200, thread_id: str | None = None) -> list[str]:
         """List workspace-relative file paths for `@file` autocomplete (strictly inside `workspace_dir`)."""
         ignored = {
             ".git",
@@ -4311,13 +4702,13 @@ class AraRuntime:
         needle = (query or "").strip().lower()
         capped = max(1, min(limit, 500))
         results: list[str] = []
-        root = self.workspace_dir
+        root = self.workspace_for(thread_id)
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = sorted(
                 d for d in dirnames if d not in ignored and not d.startswith(".")
             )
             for fname in sorted(filenames):
-                if fname.startswith("."):
+                if fname.startswith(".") or Path(dirpath, fname).is_symlink():
                     continue
                 rel = Path(dirpath, fname).relative_to(root).as_posix()
                 if needle and needle not in rel.lower():
@@ -4333,6 +4724,7 @@ class AraRuntime:
         thread_id: str | None = None,
         permission_mode: PermissionMode | None = None,
         generation: PluginGeneration | None = None,
+        allow_extensions: bool | None = None,
     ) -> list[Any]:
         capabilities: list[Any] = []
         effective_mode: PermissionMode = permission_mode or self._permission_mode
@@ -4387,7 +4779,11 @@ class AraRuntime:
             capabilities.append(self._build_canvas_capability(thread_id or self._thread_id))
         if thread_id is not None:
             capabilities.append(self._build_steering_hook(thread_id))
-        if self._allow_extensions and effective_mode != "read-only":
+        if self.project_mode == "chat":
+            from ara.core.context_store import WorkspaceContextCapability
+
+            capabilities.append(WorkspaceContextCapability(self._state_for(thread_id or self._thread_id)))
+        if (self._allow_extensions if allow_extensions is None else allow_extensions) and effective_mode != "read-only":
             active_gen = generation or self.plugins.current
             capabilities.extend(active_gen.capabilities())
             if self._enable_ask_user and self._extension_help_cap is not None:
@@ -4471,7 +4867,7 @@ class AraRuntime:
             thread_ctx_token = set_thread_id_context(thread_id)
             contexts.callback(reset_thread_id_context, thread_ctx_token)
             started_at = time.monotonic()
-            agent_name = self._agent.name or "ara"
+            agent_name = self._default_profile.name
             run_model_label = self._model_label
             span = contexts.enter_context(start_active_span(
                 "ara.core.turn",
@@ -4503,7 +4899,27 @@ class AraRuntime:
             # The outcome the turn's own save already recorded, so the common path writes once.
             stamped_outcome: RunOutcome | None = None
             pending_turn_messages: list[ModelMessage] | None = None
+            step_run_id = None
+            run_lock_fd: int | None = None
+            history_arg = None
             try:
+                if self._draining:
+                    raise RuntimeError("Worker is draining.")
+                await self._reconcile_thread_locked(thread_id)
+                props = run_input.forwarded_props if run_input is not None else forwarded_props
+                ara_props = props.get("ara", {}) if isinstance(props, dict) else {}
+                ara_props = ara_props if isinstance(ara_props, dict) else {}
+                requested_agent = ara_props.get("agent")
+                profile = self._resolve_thread_profile(thread_id, requested_agent=requested_agent)
+                agent_name = profile.name
+                if span is not None:
+                    span.set_attribute("ara.agent", agent_name)
+                if timing is not None:
+                    timing.agent = agent_name
+                if self.is_chats_worker and self.owned_session(thread_id) is None:
+                    self.create_session(thread_id, agent=agent_name)
+                    profile = self._resolve_thread_profile(thread_id, requested_agent=agent_name)
+                    agent_name = profile.name
                 await self.start()
                 active_gen = self.plugins.current
                 active_gen.acquire()
@@ -4533,24 +4949,20 @@ class AraRuntime:
                         timing.deferred_approval_wait_ms = max(0.0, started_at - ended_at) * 1000
                 self._thread_pending_interrupts.pop(thread_id, None)
 
-                # Parse optional per-run overrides (`forwardedProps.ara`).
-                ara_props: dict[str, Any] = {}
-                if run_input is not None and isinstance(run_input.forwarded_props, dict):
-                    maybe_ara = run_input.forwarded_props.get("ara")
-                    if isinstance(maybe_ara, dict):
-                        ara_props = maybe_ara
-
                 raw_model_override = ara_props.get("model")
                 run_model, run_model_label = self._resolve_run_model(
                     str(raw_model_override).strip()
                     if isinstance(raw_model_override, str) and raw_model_override.strip()
                     else None
                 )
+                if not raw_model_override and run_model is None and profile.default_model_label:
+                    run_model_label = profile.default_model_label
                 has_effort_override = "reasoningEffort" in ara_props
                 if has_effort_override:
                     run_effort = normalize_reasoning_effort(ara_props.get("reasoningEffort"))
                 else:
-                    run_effort = self._reasoning_effort
+                    run_effort = (self._reasoning_effort if profile is self._default_profile
+                                  else profile.default_reasoning_effort)
                 raw_perm = ara_props.get("permissionMode")
                 run_permission_mode: PermissionMode = (
                     cast(PermissionMode, raw_perm)
@@ -4672,7 +5084,7 @@ class AraRuntime:
                 if timing is not None and history_arg is not None:
                     timing.set_session_messages_count(len(history_arg))
                 adapter = AraAGUIAdapter(
-                    agent=self._agent,
+                    agent=profile.agent,
                     run_input=effective_input,
                     include_usage=True,
                     ag_ui_version="1.0",
@@ -4682,11 +5094,24 @@ class AraRuntime:
                     thread_id=thread_id,
                     permission_mode=run_permission_mode,
                     generation=active_gen,
+                    allow_extensions=profile.allow_extensions and self._allow_extensions,
                 )
-                wt_entry = self._thread_worktrees.get(thread_id)
-                run_workspace_dir = (
-                    wt_entry[0] if (wt_entry is not None and wt_entry[0].is_dir()) else self.workspace_dir
-                )
+                run_workspace_dir = self.workspace_for(thread_id)
+                if self.project_mode == "chat":
+                    from ara.core.context_store import sync_uploads_mirror
+
+                    await asyncio.to_thread(
+                        sync_uploads_mirror, self._state_for(thread_id).canonical_uploads_dir,
+                        run_workspace_dir / "uploads",
+                    )
+                if self._step_durability and self._session_store is not None:
+                    from pydantic_ai_harness.step_persistence import StepPersistence
+
+                    run_lock_fd = await asyncio.to_thread(self._try_acquire_session_run_lock, thread_id)
+                    step_run_id = f"step-{uuid4().hex}"
+                    capabilities.append(StepPersistence(
+                        store=self._new_step_store(thread_id), run_id=step_run_id, capture_frontier=True,
+                    ))
                 workspace = LocalWorkspaceBackend(run_workspace_dir) if self._enable_workspace else None
 
                 async def _on_complete(result: Any) -> None:
@@ -4704,7 +5129,6 @@ class AraRuntime:
 
                 async def _save_history(msgs: list[ModelMessage], run_outcome: RunOutcome | None) -> None:
                     nonlocal saved_during_run, stamped_outcome
-                    saved_during_run = True
                     if timing is not None:
                         timing.set_session_messages_count(len(msgs))
                     self._thread_histories[thread_id] = msgs
@@ -4727,8 +5151,11 @@ class AraRuntime:
                             reasoning_effort=run_effort,
                             use_default_effort=not has_effort_override,
                             run_outcome=run_outcome,
+                            agent_name=agent_name,
+                            clear_active_step=True,
                         )
                         stamped_outcome = run_outcome
+                    saved_during_run = True
 
                 input_content: UserMessageContent | None = prompt
                 input_msg_id: str | None = None
@@ -4770,26 +5197,27 @@ class AraRuntime:
                     # writing the submitted prompt to disk so mid-turn errors or restarts never lose it.
                     committed_before_turn = list(history_arg or ())
                     self._thread_histories.setdefault(thread_id, list(committed_before_turn))
-                    if input_prompt_text.strip():
-                        from pydantic_ai.messages import ModelRequest, UserPromptPart
+                    from pydantic_ai.messages import ModelRequest, UserPromptPart
 
+                    accepted_content = (
+                        agui_content_to_user_content(input_content)
+                        if isinstance(input_content, list) else input_content
+                    )
+                    if accepted_content:
                         pending_turn_messages = [
                             *committed_before_turn,
-                            ModelRequest(parts=[UserPromptPart(content=input_prompt_text)]),
+                            ModelRequest(parts=[UserPromptPart(content=accepted_content)]),
                         ]
-                    if self._session_store is not None:
-                        started_summary = await asyncio.to_thread(
-                            self._ensure_session_persisted_for_prompt,
-                            thread_id,
-                            input_prompt_text,
-                            model=run_model_label,
-                            reasoning_effort=run_effort,
-                            use_default_effort=not has_effort_override,
-                            existing_messages=committed_before_turn,
-                            pending_messages=pending_turn_messages,
-                        )
-                        if started_summary is not None:
-                            self._broadcast_session_updated(started_summary)
+                if self._session_store is not None and (step_run_id or pending_turn_messages is not None):
+                    started_summary = await asyncio.to_thread(
+                        self._ensure_session_persisted_for_prompt, thread_id, input_prompt_text,
+                        model=run_model_label, reasoning_effort=run_effort, use_default_effort=False,
+                        existing_messages=list(history_arg or ()), pending_messages=pending_turn_messages,
+                        agent_name=agent_name,
+                        active_step=(step_run_id, self._runtime_id, datetime.now(UTC)) if step_run_id else None,
+                    )
+                    if started_summary is not None:
+                        self._broadcast_session_updated(started_summary)
 
                 record_span_input(span, input_prompt_text)
                 log_event(
@@ -4803,7 +5231,7 @@ class AraRuntime:
                     conversation_id=thread_id,
                     model=run_model,
                     model_settings=self._build_run_model_settings(
-                        run_effort, use_default=not has_effort_override
+                        run_effort, use_default=False
                     ),
                     cancellation_token=token,
                     capabilities=capabilities or None,
@@ -4937,7 +5365,21 @@ class AraRuntime:
                     "error" if error else "cancelled" if cancelled
                     else "interrupt" if interrupted else "ok"
                 )
-                if outcome == "error" and not saved_during_run and pending_turn_messages is not None:
+                if step_run_id is not None and not saved_during_run:
+                    try:
+                        with anyio.CancelScope(shield=True):
+                            if cancelled:
+                                self.save_session(
+                                    messages=pending_turn_messages or list(history_arg or ()),
+                                    thread_id=thread_id, model=run_model_label, agent_name=agent_name,
+                                    run_outcome="cancelled", clear_active_step=True,
+                                )
+                            elif error:
+                                await self._reconcile_thread_locked(thread_id, live_failure=True)
+                    except Exception:
+                        logger.exception("Could not finalize step history for %s", thread_id)
+                self._release_session_run_lock(run_lock_fd)
+                if not (step_run_id is not None and not saved_during_run) and outcome == "error" and not saved_during_run and pending_turn_messages is not None:
                     self._thread_histories[thread_id] = list(pending_turn_messages)
                     if run_input is None and self._thread_id == thread_id:
                         self.message_history = list(pending_turn_messages)
@@ -5045,6 +5487,7 @@ class AraRuntime:
             self._model_override,
             getattr(self._agent, "model", None),
             *self._model_cache.values(),
+            *(profile.agent.model for profile in self._profile_cache.values()),
         ]
         seen_ids: set[int] = set()
         for candidate in candidates:

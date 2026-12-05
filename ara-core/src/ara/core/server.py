@@ -96,6 +96,7 @@ class AskUserAnswerRequest(BaseModel):
 
 
 class CreateSessionRequest(BaseModel):
+    agent: str | None = None
     session_id: str | None = Field(default=None, alias="sessionId")
     title: str | None = None
 
@@ -120,6 +121,7 @@ class SessionMetaPatchRequest(BaseModel):
 
 
 class StartThreadRunRequest(BaseModel):
+    agent: str | None = None
     run_id: str | None = Field(default=None, alias="runId")
     prompt: str | None = None
     content: list[InputContent] | None = None
@@ -162,12 +164,16 @@ class CreateWorktreeRequest(BaseModel):
 
 
 class AddProjectRequest(BaseModel):
-    path: str
+    path: str | None = None
     name: str | None = None
+    mode: Literal["code", "chat"] = "code"
     agent: str = "ara"
+    create_dir: bool = False
+    git_init: bool = False
 
 
 class PatchProjectRequest(BaseModel):
+    model_config = {"extra": "forbid"}
     name: str | None = None
     agent: str | None = None
     color: str | None = None
@@ -666,6 +672,26 @@ def _describe_extensions_snapshot(runtime: AraRuntime) -> dict[str, Any]:
     }
 
 
+def _agent_choices(workspace: Path | None) -> JSONResponse:
+    import yaml
+    from pydantic_ai.exceptions import UserError
+
+    from ara._shims.main._spec import _spec_is_hard_read_only, load_agent_spec
+    from ara.packages import discover_agent_specs
+
+    choices = []
+    for entry in discover_agent_specs(workspace).values():
+        try:
+            spec = load_agent_spec(entry.path)
+        except (ValueError, OSError, yaml.YAMLError, UserError):
+            continue
+        choices.append({
+            "name": entry.name, "description": spec.description or "",
+            "source": entry.source, "readOnly": _spec_is_hard_read_only(spec),
+        })
+    return JSONResponse({"agents": choices})
+
+
 def create_agui_app(
     runtime: AraRuntime,
     *,
@@ -675,9 +701,13 @@ def create_agui_app(
     web_dir: Path | None = None,
     serve_web: bool = True,
     hub: Any | None = None,
+    child_worker: bool = False,
 ) -> Any:
     """Create a Starlette ASGI app serving `runtime` with optional Bearer auth, CORS, Hub, and OTel."""
     from ara.core.assets import WebAssetIndex
+    from ara.core.context_store import context_response, resolve_context_location
+    from ara.core.sessions import SessionStore
+    from ara.packages import discover_agent_specs
 
     shutdown_event = asyncio.Event()
     asset_index = WebAssetIndex(
@@ -692,10 +722,17 @@ def create_agui_app(
     runtime.add_reload_listener(_refresh_assets)
 
     async def health(_request: Request) -> JSONResponse:
-        workspace_name, git_branch = _resolve_git_metadata(runtime.workspace_dir)
+        workspace_name, git_branch = (
+            _resolve_git_metadata(runtime.workspace_dir) if runtime.project_mode == "code"
+            else ("Chats" if runtime.is_chats_worker else runtime.workspace_dir.name, None)
+        )
         untrusted_ws, untrusted_items = runtime.untrusted_workspace_items()
         payload: dict[str, Any] = {
             "status": "ok",
+            "runtimeId": runtime._runtime_id,
+            "projectMode": runtime.project_mode,
+            "isScratch": runtime.is_chats_worker,
+            "workerStatus": "in-process" if hub else "running",
             "threadId": runtime.thread_id,
             "model": runtime.model_label,
             "modelDisplayName": runtime.model_display_name,
@@ -727,6 +764,40 @@ def create_agui_app(
             payload["primaryProjectId"] = hub.primary_id
             payload["projects"] = hub.list_projects()
         return JSONResponse(payload)
+
+    async def agents_endpoint(request: Request) -> JSONResponse:
+        path = request.query_params.get("path")
+        workspace = None if runtime.is_chats_worker else runtime.workspace_dir
+        if path and hub is not None:
+            candidate = Path(path).expanduser().resolve()
+            workspace = candidate if candidate.is_dir() else None
+        return await asyncio.to_thread(_agent_choices, workspace)
+
+    async def context_endpoint(request: Request) -> Response:
+        return await context_response(
+            request, request.path_params.get("context_path", ""), runtime.context_location,
+        )
+
+    active_requests = 0
+
+    async def drain_endpoint(_request: Request) -> JSONResponse:
+        reasons = runtime.quiescence_reasons()
+        if active_requests:
+            reasons.append("HTTP requests")
+        if reasons:
+            return JSONResponse({"drained": False, "reasons": reasons}, status_code=409)
+        runtime._draining = True
+        shutdown_event.set()
+        return JSONResponse({"drained": True, "runtimeId": runtime._runtime_id})
+
+    async def reconcile(thread_id: str) -> JSONResponse | None:
+        try:
+            await runtime.ensure_thread_reconciled(thread_id)
+        except FileNotFoundError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=404)
+        except ValueError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
+        return None
 
     async def client_perf(request: Request) -> Response:
         if not client_perf_enabled():
@@ -816,21 +887,27 @@ def create_agui_app(
         raw = await request.body()
         session_id: str | None = None
         title: str | None = None
+        agent: str | None = None
         if raw.strip():
             try:
                 req = CreateSessionRequest.model_validate_json(raw)
                 session_id = req.session_id
                 title = req.title
+                agent = req.agent
             except ValidationError as exc:
                 return JSONResponse({"detail": exc.errors()}, status_code=422)
         try:
-            summary = runtime.create_session(session_id=session_id, title=title)
+            summary = await runtime.create_session_async(session_id, title=title, agent=agent)
+        except FileNotFoundError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=404)
         except ValueError as exc:
             return JSONResponse({"detail": str(exc)}, status_code=400)
         return JSONResponse({"summary": summary.model_dump(mode="json")}, status_code=201)
 
     async def get_session_endpoint(request: Request) -> JSONResponse:
         session_id = request.path_params["session_id"]
+        if error := await reconcile(session_id):
+            return error
         try:
             summary, snapshot = runtime.get_session(session_id)
         except FileNotFoundError as exc:
@@ -863,6 +940,7 @@ def create_agui_app(
         except ValidationError as exc:
             return JSONResponse({"detail": exc.errors()}, status_code=422)
         try:
+            runtime.owned_session(session_id)
             summary = runtime.update_session(
                 session_id,
                 title=req.title,
@@ -895,6 +973,8 @@ def create_agui_app(
             except ValidationError as exc:
                 return JSONResponse({"detail": exc.errors()}, status_code=422)
         try:
+            if error := await reconcile(source_session_id or runtime.thread_id):
+                return error
             # Stateless HTTP forks NEVER mutate server-wide `_thread_id` / `message_history`.
             summary, snapshot = runtime.fork_session(
                 source_session_id=source_session_id,
@@ -924,7 +1004,9 @@ def create_agui_app(
     async def delete_session_endpoint(request: Request) -> JSONResponse:
         session_id = request.path_params["session_id"]
         try:
-            deleted = runtime.delete_session(session_id, exact=True)
+            deleted = await runtime.delete_session_async(session_id)
+        except FileNotFoundError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=404)
         except ValueError as exc:
             return JSONResponse({"detail": str(exc)}, status_code=409)
         if not deleted:
@@ -933,6 +1015,8 @@ def create_agui_app(
 
     async def resume_session_endpoint(request: Request) -> JSONResponse:
         session_id = request.path_params["session_id"]
+        if error := await reconcile(session_id):
+            return error
         try:
             summary, snapshot = runtime.resume_session(session_id)
         except FileNotFoundError as exc:
@@ -1106,7 +1190,15 @@ def create_agui_app(
             limit = int(raw_limit) if raw_limit else 200
         except ValueError:
             limit = 200
-        files = runtime.list_workspace_files(query=query, limit=limit)
+        thread_id = request.query_params.get("threadId")
+        try:
+            if thread_id is not None:
+                runtime.owned_session(thread_id)
+            files = runtime.list_workspace_files(query=query, limit=limit, thread_id=thread_id)
+        except FileNotFoundError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=404)
+        except ValueError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
         return JSONResponse({"files": files})
 
     async def agui_run(request: Request) -> Response:
@@ -1115,6 +1207,19 @@ def create_agui_app(
             run_input = RunAgentInput.model_validate_json(raw)
         except ValidationError as exc:
             return JSONResponse({"detail": exc.errors()}, status_code=422)
+
+        try:
+            runtime.owned_session(run_input.thread_id)
+            ara_props = run_input.forwarded_props.get("ara") if isinstance(run_input.forwarded_props, dict) else None
+            if isinstance(ara_props, dict) and "agent" in ara_props:
+                agent = ara_props["agent"]
+                if not isinstance(agent, str):
+                    raise ValueError("Agent must be a name.")
+                runtime._resolve_thread_profile(run_input.thread_id, requested_agent=agent)
+        except FileNotFoundError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=404)
+        except ValueError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
 
         accept = request.headers.get("accept", "text/event-stream")
         encoder = EventEncoder(accept=accept)
@@ -1501,9 +1606,12 @@ def create_agui_app(
             try:
                 yield ": connected\n\n"
                 # A cursor ahead of this process's journal means the server restarted.
-                restarted = after_seq > runtime.last_seq
-                missed, has_gap = runtime.journal_since(after_seq=after_seq, thread_id=thread_id)
-                if has_gap:
+                requested_runtime = request.query_params.get("runtimeId")
+                restarted = after_seq > runtime.last_seq or bool(
+                    requested_runtime and requested_runtime != runtime._runtime_id
+                )
+                missed, has_gap = runtime.journal_since(after_seq=0 if restarted else after_seq, thread_id=thread_id)
+                if has_gap or restarted:
                     gap_payload = to_json(
                         {
                             "type": "CUSTOM",
@@ -1513,6 +1621,7 @@ def create_agui_app(
                                 "lastSeq": runtime.last_seq,
                                 "threadId": thread_id,
                                 "restarted": restarted,
+                                "runtimeId": runtime._runtime_id,
                             },
                         }
                     ).decode("utf-8")
@@ -1570,6 +1679,8 @@ def create_agui_app(
 
     async def thread_snapshot_endpoint(request: Request) -> JSONResponse:
         thread_id = request.path_params["thread_id"]
+        if error := await reconcile(thread_id):
+            return error
         return JSONResponse(runtime.get_thread_snapshot(thread_id))
 
     async def start_thread_run_endpoint(request: Request) -> JSONResponse:
@@ -1584,6 +1695,8 @@ def create_agui_app(
                 {"detail": "Either `prompt`, `content`, `resume`, or `a2uiAction` is required."}, status_code=400
             )
         try:
+            if req.agent is not None:
+                runtime._resolve_thread_profile(thread_id, requested_agent=req.agent)
             info = runtime.start_thread_run(
                 thread_id,
                 prompt=req.prompt,
@@ -1596,7 +1709,10 @@ def create_agui_app(
                 reasoning_effort=req.reasoning_effort,
                 permission_mode=req.permission_mode,
                 queue_mode=req.queue_mode,
+                agent=req.agent,
             )
+        except FileNotFoundError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=404)
         except RuntimeError as exc:
             return JSONResponse({"detail": str(exc)}, status_code=409)
         except ValueError as exc:
@@ -1664,11 +1780,15 @@ def create_agui_app(
 
     async def list_thread_turns_endpoint(request: Request) -> JSONResponse:
         thread_id = request.path_params["thread_id"]
+        if error := await reconcile(thread_id):
+            return error
         turns = runtime.list_turns(thread_id)
         return JSONResponse({"threadId": thread_id, "turns": [t.model_dump(mode="json") for t in turns]})
 
     async def compact_thread_endpoint(request: Request) -> JSONResponse:
         thread_id = request.path_params["thread_id"]
+        if error := await reconcile(thread_id):
+            return error
         raw = await request.body()
         focus: str | None = None
         if raw.strip():
@@ -1692,6 +1812,8 @@ def create_agui_app(
 
     async def export_thread_endpoint(request: Request) -> Response:
         thread_id = request.path_params["thread_id"]
+        if error := await reconcile(thread_id):
+            return error
         raw_fmt = (request.query_params.get("format") or "html").strip().lower()
         if raw_fmt not in ("html", "jsonl"):
             return JSONResponse({"detail": f"Unsupported export format: {raw_fmt}"}, status_code=400)
@@ -1708,6 +1830,8 @@ def create_agui_app(
         )
 
     async def create_thread_worktree_endpoint(request: Request) -> JSONResponse:
+        if runtime.project_mode != "code" or runtime.is_chats_worker:
+            return JSONResponse({"detail": "Git worktrees are only supported in code projects."}, status_code=400)
         thread_id = request.path_params["thread_id"]
         raw = await request.body()
         branch: str | None = None
@@ -1726,6 +1850,8 @@ def create_agui_app(
     @asynccontextmanager
     async def _lifespan(_app: Starlette) -> AsyncIterator[None]:
         await runtime.start()
+        if hub is not None:
+            hub.start()
         try:
             yield
         finally:
@@ -1993,6 +2119,9 @@ def create_agui_app(
 
     routes: list[Any] = [
         Route("/health", health, methods=["GET"]),
+        Route("/agents", agents_endpoint, methods=["GET"]),
+        Route("/context", context_endpoint, methods=["GET"]),
+        Route("/context/{context_path:path}", context_endpoint, methods=["GET", "POST", "PATCH", "DELETE"]),
         Route("/customizations", customizations_endpoint, methods=["GET"]),
         Route("/ext/{asset_id}", ext_asset_endpoint, methods=["GET"]),
         Route("/telemetry/client", client_perf, methods=["POST"]),
@@ -2046,8 +2175,11 @@ def create_agui_app(
         Route("/files", list_files_endpoint, methods=["GET"]),
     ]
 
+    if child_worker and auth_token and hub is None:
+        routes.append(Route("/_internal/drain", drain_endpoint, methods=["POST"]))
+
     if hub is not None:
-        from ara.core.projects import browse_directories
+        from ara.core.projects import ProjectModeConflict, browse_directories, create_project
 
         async def list_projects_endpoint(_request: Request) -> JSONResponse:
             return JSONResponse(
@@ -2064,8 +2196,10 @@ def create_agui_app(
             except ValidationError as exc:
                 return JSONResponse({"detail": exc.errors()}, status_code=422)
             try:
-                proj = hub.registry.add(req.path, name=req.name, agent=req.agent)
-            except ValueError as exc:
+                proj = await create_project(hub.registry, **req.model_dump())
+            except ProjectModeConflict as exc:
+                return JSONResponse({"detail": str(exc)}, status_code=409)
+            except (ValueError, OSError, TimeoutError) as exc:
                 return JSONResponse({"detail": str(exc)}, status_code=400)
             return JSONResponse(
                 {
@@ -2086,6 +2220,11 @@ def create_agui_app(
                 req = PatchProjectRequest.model_validate_json(raw)
             except ValidationError as exc:
                 return JSONResponse({"detail": exc.errors()}, status_code=422)
+            previous = hub.registry.get(project_id)
+            if previous is None:
+                return JSONResponse({"detail": "Project not found."}, status_code=404)
+            if req.agent is not None and req.agent not in discover_agent_specs(Path(previous.path)):
+                return JSONResponse({"detail": f"Unknown or untrusted agent: {req.agent}"}, status_code=400)
             try:
                 proj = hub.registry.update(
                     project_id, name=req.name, agent=req.agent, color=req.color
@@ -2094,9 +2233,14 @@ def create_agui_app(
                 return JSONResponse({"detail": str(exc)}, status_code=404)
             except ValueError as exc:
                 return JSONResponse({"detail": str(exc)}, status_code=400)
-            return JSONResponse(
-                {"project": proj.model_dump(mode="json"), "projects": hub.list_projects()}
+            pending = (
+                previous.agent != proj.agent and project_id != hub.primary_id
+                and not await hub.drain_worker(project_id)
             )
+            return JSONResponse({
+                "project": proj.model_dump(mode="json"), "projects": hub.list_projects(),
+                **({"workerRestartPending": True} if pending else {}),
+            })
 
         async def delete_project_endpoint(request: Request) -> JSONResponse:
             project_id = request.path_params["project_id"]
@@ -2111,17 +2255,23 @@ def create_agui_app(
                 {"deleted": True, "projectId": project_id, "projects": hub.list_projects()}
             )
 
-        async def wake_project_endpoint(request: Request) -> JSONResponse:
+        async def wake_project_endpoint(request: Request) -> ASGIApp:
             project_id = request.path_params["project_id"]
             if project_id == hub.primary_id:
                 return JSONResponse({"projectId": project_id, "workerStatus": "in-process"})
             try:
-                await hub.ensure_worker(project_id)
+                worker = await hub.ensure_worker(project_id, lease=True)
             except FileNotFoundError as exc:
                 return JSONResponse({"detail": str(exc)}, status_code=404)
             except Exception as exc:
                 return JSONResponse({"detail": str(exc)}, status_code=502)
-            return JSONResponse({"projectId": project_id, "workerStatus": "running"})
+            async def respond(scope, receive, send):
+                try:
+                    await JSONResponse({"projectId": project_id, "workerStatus": "running"})(scope, receive, send)
+                finally:
+                    hub.release_worker_lease(worker)
+
+            return respond
 
         async def browse_dirs_endpoint(request: Request) -> JSONResponse:
             raw_path = request.query_params.get("path") or None
@@ -2136,6 +2286,20 @@ def create_agui_app(
         async def hub_proxy_endpoint(request: Request) -> ASGIApp:
             project_id = request.path_params["project_id"]
             subpath = request.path_params.get("subpath") or ""
+            if subpath == "agents" or subpath == "context" or subpath.startswith("context/"):
+                project = hub.registry.get(project_id)
+                if project is None:
+                    return JSONResponse({"detail": "Project not found."}, status_code=404)
+                workspace = Path(project.path)
+                if subpath == "agents":
+                    return await asyncio.to_thread(_agent_choices, None if project.is_scratch else workspace)
+                return await context_response(
+                    request, subpath.removeprefix("context").lstrip("/"),
+                    lambda thread_id, create: resolve_context_location(
+                        workspace, store=SessionStore(), mode=project.mode, scratch=project.is_scratch,
+                        thread_id=thread_id, create=create,
+                    ),
+                )
             return await hub.proxy_request(request, project_id=project_id, subpath=subpath)
 
         routes.extend(
@@ -2216,7 +2380,22 @@ def create_agui_app(
         lifespan=_lifespan,
         routes=routes,
     )
-    app: Any = starlette_app
+    async def owned_threads(scope, receive, send):
+        if scope["type"] == "http":
+            path = scope["path"]
+            if path.startswith("/threads/") and path != "/threads/events":
+                thread_id = path[len("/threads/"):].split("/", 1)[0]
+                try:
+                    runtime.owned_session(thread_id)
+                except FileNotFoundError as exc:
+                    await JSONResponse({"detail": str(exc)}, status_code=404)(scope, receive, send)
+                    return
+                except ValueError as exc:
+                    await JSONResponse({"detail": str(exc)}, status_code=400)(scope, receive, send)
+                    return
+        await starlette_app(scope, receive, send)
+
+    app: Any = owned_threads
     if hub is not None:
         primary_prefix = f"/p/{hub.primary_id}"
 
@@ -2235,6 +2414,31 @@ def create_agui_app(
                 await self._inner(scope, receive, send)
 
         app = _PrimaryProjectPrefixStripper(app)
+    if child_worker:
+        inner = app
+
+        async def admission(scope, receive, send):
+            nonlocal active_requests
+            from ara.core.hub import is_passive_worker_route
+
+            path = scope.get("path", "")
+            method = scope.get("method", "")
+            active = (
+                scope["type"] == "http" and not path.startswith("/_internal/")
+                and not is_passive_worker_route(method, path)
+            )
+            if active and runtime._draining:
+                await JSONResponse({"detail": "Worker is draining."}, status_code=503)(scope, receive, send)
+                return
+            if active:
+                active_requests += 1
+            try:
+                await inner(scope, receive, send)
+            finally:
+                if active:
+                    active_requests -= 1
+
+        app = admission
     resolved_origins = [o.strip() for o in (cors_origins or ()) if o.strip()]
     if auth_token:
         app = _BearerAuthMiddleware(
@@ -2267,6 +2471,9 @@ def serve_agui(
     cors_origins: Sequence[str] | None = None,
     serve_web: bool = True,
     enable_hub: bool = True,
+    project_mode: Literal["code", "chat"] | None = None,
+    project_id: str | None = None,
+    chats_worker: bool = False,
 ) -> None:
     """Load an Ara agent into `AraRuntime` and serve it via Uvicorn on `http://host:port/ag-ui`."""
     import os
@@ -2275,7 +2482,9 @@ def serve_agui(
     from pydantic_ai_harness.permissions import PermissionMode
 
     from ara.core.hub import ProjectHub
-    from ara.main import load_agent
+    from ara.main import load_bound_agent
+    from ara.core.projects import ProjectRegistry
+    from ara.state_paths import resolve_project_state_layout, migrate_legacy_dbs
     from ara.packages import resolve_agent_spec
     from ara.settings import get_settings, load_dotenv_into_environ
 
@@ -2307,18 +2516,31 @@ def serve_agui(
         sys.stderr.flush()
 
     workspace_root = Path.cwd().resolve()
-    spec_path = resolve_agent_spec(resolved_agent, workspace_dir=workspace_root)
+    registry = ProjectRegistry()
+    primary = registry.ensure_workspace(workspace_root, agent=resolved_agent) if enable_hub else None
+    effective_mode = (
+        primary.mode if primary else "chat" if chats_worker
+        else project_mode or registry.mode_for_workspace(workspace_root)
+    )
+    layout = resolve_project_state_layout(workspace_root, chats_worker=chats_worker)
+    spec_path = resolve_agent_spec(resolved_agent, workspace_dir=None if chats_worker else workspace_root)
+    migrate_legacy_dbs(workspace_root, layout)
 
     configure_telemetry(service_name="ara-core", settings=settings.telemetry)
     try:
         selected_model = model_override or settings.model
-        agent = load_agent(spec_path, model=selected_model)
+        agent = load_bound_agent(
+            spec_path, workspace_dir=workspace_root, state_dir=layout.state_dir,
+            mode=effective_mode, model=selected_model,
+        )
         runtime = AraRuntime(
             agent,
             model=selected_model,
             workspace_dir=workspace_root,
             permission_mode=cast(PermissionMode, raw_mode),
             enable_persistence=True,
+            project_mode=effective_mode, state_dir=layout.state_dir, is_chats_worker=chats_worker,
+            default_agent_spec_path=spec_path, default_agent_name=spec_path.stem,
         )
         hub = (
             ProjectHub(
@@ -2326,7 +2548,9 @@ def serve_agui(
                 primary_agent=resolved_agent,
                 primary_model=selected_model,
                 primary_permission_mode=raw_mode,
-                telemetry_settings=settings.telemetry,
+                telemetry_settings=settings.telemetry, registry=registry, primary_project=primary,
+                worker_idle_timeout_seconds=settings.server.worker_idle_timeout_seconds,
+                worker_idle_check_interval_seconds=settings.server.worker_idle_check_interval_seconds,
             )
             if enable_hub
             else None
@@ -2338,10 +2562,23 @@ def serve_agui(
             web_dir=settings.server.web_dir,
             serve_web=serve_web,
             hub=hub,
+            child_worker=project_id is not None and not enable_hub,
         )
 
         class _GracefulSSEServer(uvicorn.Server):
             """Signal open `/events` SSE streams to close immediately on SIGINT/SIGTERM."""
+
+            async def serve(self, sockets=None):
+                async def shutdown_on_drain():
+                    await app.shutdown_event.wait()
+                    self.should_exit = True
+
+                watcher = asyncio.create_task(shutdown_on_drain())
+                try:
+                    await super().serve(sockets)
+                finally:
+                    watcher.cancel()
+                    await asyncio.gather(watcher, return_exceptions=True)
 
             def handle_exit(self, sig: int, frame: Any) -> None:
                 app.shutdown_event.set()

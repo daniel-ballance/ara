@@ -133,3 +133,19 @@ describe('SidebarRail structure and accessibility', () => {
     expect(body).toMatch(/1m 0\ds/);
   });
 });
+
+it('brands the quick action as New chat and suppresses branch metadata for Chat projects', () => {
+  const props = makeSidebarProps('desktop');
+  const code = props.projects[0];
+  const { body } = render(SidebarRail, { props: {
+    ...props,
+    projects: [
+      code,
+      { ...code, id: 'meeting', name: 'Meeting', is_primary: false, mode: 'chat', git_branch: 'ancestor-branch' },
+    ],
+  } });
+  expect(body).toContain('>New chat<');
+  expect(body).toContain('>Chats<');
+  expect(body).toContain('>Meeting<');
+  expect(body).not.toContain('ancestor-branch');
+});

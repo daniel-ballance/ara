@@ -7,6 +7,7 @@
   import CommandPalette from './components/CommandPalette.svelte';
   import ComposerHost from './components/ComposerHost.svelte';
   import FilesDrawer from './components/FilesDrawer.svelte';
+  import ProjectContextDrawer from './components/ProjectContextDrawer.svelte';
   import Icon from './components/Icon.svelte';
   import { recordRender, renderStart } from './lib/client-perf';
   import MessageRow from './components/MessageRow.svelte';
@@ -96,8 +97,19 @@
   const changedFileCount = $derived.by(() => new Set(cumulativeEdits.map((e) => e.path)).size);
   const hasWorkGroups = $derived(timelineRows.some((r) => r.rowKind === 'work'));
   const hasMessages = $derived(store.items.length > 0);
-  const activeTitle = $derived(store.activeSessionTitle || 'New thread');
+  const activeTitle = $derived(store.activeSessionTitle || (store.activeProject?.is_scratch ? 'New chat' : 'New thread'));
   const isActiveScratch = $derived(Boolean(store.activeProject?.is_scratch));
+  let dismissedRecovery = $state('');
+  $effect(() => {
+    const scope = store.contextKey;
+    const open = store.contextDrawerOpen;
+    if (scope && store.projectMode === 'chat') {
+      void store.refreshContext(!open);
+    }
+  });
+  $effect(() => {
+    if (isActiveScratch) void store.loadChatAgentChoices();
+  });
 
   const connectionState = $derived(
     store.isRunning
@@ -943,8 +955,8 @@
           void store.startQuickWork();
           composerRef?.focusInput();
         }}
-        title="Quick work (Scratch)"
-        aria-label="Quick work in Scratch"
+        title="New chat"
+        aria-label="New chat"
       >
         <Icon name="sparkles" size={14} />
       </button>
@@ -1087,6 +1099,14 @@
       title={activeTitle}
       workspaceName={store.workspaceName}
       isScratch={isActiveScratch}
+      projectMode={store.projectMode}
+      agentName={(isActiveScratch ? store.chatAgent : activeSummary?.agent_name ?? store.activeProject?.agent) ?? undefined}
+      contextOpen={store.contextDrawerOpen}
+      contextCount={(store.contextSnapshot?.uploads.length ?? 0) + (store.contextSnapshot?.artifacts.length ?? 0)}
+      onToggleContext={() => {
+        store.filesDrawerOpen = false;
+        store.contextDrawerOpen = !store.contextDrawerOpen;
+      }}
       gitBranch={store.gitBranch}
       worktreePath={store.activeWorktreePath}
       sidebarCollapsed={store.sidebarCollapsed}
@@ -1111,7 +1131,7 @@
       onOpenPalette={openPalette}
       onFork={() => void store.createFork()}
       onToggleFilesDrawer={() => {
-        store.filesDrawerOpen = !store.filesDrawerOpen;
+        store.toggleFilesDrawer();
       }}
       onToggleStage={() => withScrollAnchorPreserved(() => store.toggleStage())}
       onSelectStageTab={(tab) => store.setStageMobileTab(tab)}
@@ -1388,6 +1408,25 @@
     {/if}
 
     <footer class="composer-dock" class:hydrating={hideWhileHydrating}>
+      {#if activeSummary?.recovery_notice && dismissedRecovery !== `${store.threadId}:${activeSummary.updated_at}`}
+        <div class="recovery-banner" role="status">
+          <span>{activeSummary.recovery_notice}</span>
+          <button type="button" class="icon-btn" aria-label="Dismiss recovery notice"
+            onclick={() => { dismissedRecovery = `${store.threadId}:${activeSummary?.updated_at}`; }}>
+            <Icon name="x" size={14} />
+          </button>
+        </div>
+      {/if}
+      {#if isActiveScratch && !hasMessages && !store.isRunning && !(activeSummary?.message_count)}
+        <label class="chat-agent-picker">
+          Agent
+          <select value={store.chatAgent} onchange={(event) => store.selectChatAgent(event.currentTarget.value)}>
+            {#each store.chatAgentChoices as agent (agent.name)}
+              <option value={agent.name}>{agent.name}</option>
+            {/each}
+          </select>
+        </label>
+      {/if}
       <ThreadStatusLine
         summary={activeSummary}
         live={activeLive}
@@ -1435,6 +1474,19 @@
     </footer>
   </div>
 
+  {#if store.contextDrawerOpen && store.projectMode === 'chat'}
+    {#key store.contextKey}
+      <ProjectContextDrawer
+        opts={store.contextRequestOptions}
+        threadId={store.contextThreadId}
+        snapshot={store.contextSnapshot}
+        loading={store.contextLoading}
+        loadError={store.contextError}
+        onRefresh={() => store.refreshContext()}
+        onClose={() => { store.contextDrawerOpen = false; }}
+      />
+    {/key}
+  {/if}
   <FilesDrawer
     open={store.filesDrawerOpen}
     overlay={splitStageActive}
@@ -1555,7 +1607,7 @@
   onExportThread={(fmt) => void store.exportActiveThread(fmt)}
   onIsolateWorktree={() => void store.isolateActiveThreadWorktree()}
   onToggleFilesDrawer={() => {
-    store.filesDrawerOpen = !store.filesDrawerOpen;
+    store.toggleFilesDrawer();
   }}
   onSelectSession={(pid, id) => void store.openSession(id, pid)}
   onSelectModel={(ref) => void store.selectModel(ref)}
@@ -1578,7 +1630,8 @@
     addProjectDialogOpen = false;
   }}
   onBrowse={(path) => store.browseFsDirs(path)}
-  onAdd={(path, name, agent) => store.addProjectWorkspace(path, name, agent)}
+  onAdd={(input, instructions) => store.addProjectWorkspace(input, instructions)}
+  onFetchAgents={(path) => store.loadAgentChoices(path)}
 />
 
 <ModelDialog
@@ -1985,6 +2038,24 @@
   .hydrating { visibility: hidden; }
 
   .composer-dock { position: relative; }
+  .recovery-banner, .chat-agent-picker {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    margin: var(--sp-2) auto;
+    padding-inline: var(--sp-3);
+    max-inline-size: var(--readable-max);
+    font-size: var(--text-sm);
+  }
+  .recovery-banner { justify-content: space-between; background: var(--surface-raised); }
+  .chat-agent-picker select {
+    color: var(--text);
+    background: var(--surface-raised);
+    border: 1px solid var(--border);
+    border-radius: var(--r-full);
+    padding-inline: var(--sp-2);
+    min-block-size: var(--target-size);
+  }
 
   .jump-latest-btn {
     position: absolute;

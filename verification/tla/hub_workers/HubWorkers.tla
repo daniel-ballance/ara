@@ -1,7 +1,7 @@
 ----------------------------- MODULE HubWorkers -----------------------------
 EXTENDS FiniteSets, Naturals, Sequences
 
-\* ara-core/src/ara/core/hub.py at 3c0c75f8d1d098d41c5dd9282ec9f08e418f6316.
+\* ara-core/src/ara/core/hub.py and server.py admission and worker shutdown.
 \* One registered non-primary subprocess project, two one-shot ensure calls,
 \* one external stop, one close. The ensure caller ID names its own process.
 \* Actions follow inline code to the next suspension or return. Unchanged
@@ -11,19 +11,22 @@ Callers == {1, 2}
 None == 0
 Stopper == 3
 Closer == 4
+Reaper == 5
 Finished == {"done", "cancelled"}
 Live == {"alive", "termSent", "killSent"}
 Polling == {"probe", "sleep", "stderr"}
 Cleanup == {"cancelReap", "errorReap"}
 
 VARIABLES caller, owner, queue, proc, registered, reaping, interrupts,
-          stop, stopTarget, restarted, close, closeTarget
+          stop, stopTarget, restarted, close, closeTarget,
+          leases, childBusy, draining, reapPhase, reapTarget, passiveSub
 
 startup == <<caller, proc, registered, reaping, interrupts>>
 lock == <<owner, queue>>
 stopping == <<stop, stopTarget, restarted>>
 closing == <<close, closeTarget>>
-vars == <<startup, lock, stopping, closing>>
+idleProtocol == <<leases, childBusy, draining, reapPhase, reapTarget, passiveSub>>
+vars == <<startup, lock, stopping, closing, idleProtocol>>
 
 Init ==
     /\ caller = [c \in Callers |-> "idle"]
@@ -38,6 +41,12 @@ Init ==
     /\ restarted = FALSE
     /\ close = "idle"
     /\ closeTarget = None
+    /\ leases = {}
+    /\ childBusy = FALSE
+    /\ draining = FALSE
+    /\ reapPhase = "idle"
+    /\ reapTarget = None
+    /\ passiveSub = "idle"
 
 \* _lock_for 212–217; Python asyncio.Lock admits waiters FIFO, including
 \* during handoff when the lock is unlocked but the queue is nonempty.
@@ -217,7 +226,7 @@ StartClose ==
 \* _close_workers 623–626: snapshot known project IDs. For this one-project
 \* model, no ensure or stop admitted yet means the gather is empty.
 DispatchClose ==
-    /\ close = "dispatch"
+    /\ close = "dispatch" /\ reapPhase = "idle"
     /\ close' = IF stop = "idle" /\ (\A c \in Callers: caller[c] = "idle")
                 THEN "http" ELSE "sweep"
     /\ UNCHANGED <<startup, lock, stopping, closeTarget>>
@@ -311,13 +320,126 @@ Terminal ==
 
 TerminalStutter == Terminal /\ UNCHANGED vars
 
-Next ==
+LifecycleNext ==
     \/ StartEnsure \/ AcquireEnsure \/ CancelLockWait
     \/ CompleteCreate \/ ObserveExit \/ CancelShieldedCreate \/ ResumeFailedCreate
     \/ PollHealth \/ HealthMiss \/ HealthReady \/ CancelPolling \/ FailPolling
     \/ StartStop \/ StartClose \/ DispatchClose \/ StartCloseSweep \/ AcquireStop
     \/ StartReaper \/ EscalateReap \/ FinishReap \/ InterruptCleanup \/ JoinReaper
-    \/ FinishClose \/ TerminalStutter
+    \/ FinishClose
+
+\* An additional active request against a published worker. Admission shares
+\* the same project lock and can consume a lease only on the live identity.
+AdmitLease ==
+    /\ CanEnter /\ RegisteredLive /\ close = "idle" /\ ~draining
+    /\ registered \notin leases
+    /\ leases' = leases \cup {registered}
+    /\ UNCHANGED <<startup, lock, stopping, closing, childBusy,
+                   draining, reapPhase, reapTarget, passiveSub>>
+
+ReleaseLease ==
+    \E c \in leases:
+        /\ leases' = leases \ {c}
+        /\ UNCHANGED <<startup, lock, stopping, closing, childBusy,
+                       draining, reapPhase, reapTarget, passiveSub>>
+
+\* Detached work can outlive the initiating HTTP response. The child drain
+\* route tests its own busy state under the same event-loop slice as draining.
+ChangeChildBusy ==
+    /\ RegisteredLive /\ reapPhase # "reap"
+    /\ childBusy' = ~childBusy
+    /\ UNCHANGED <<startup, lock, stopping, closing, leases,
+                   draining, reapPhase, reapTarget, passiveSub>>
+
+EnterReap ==
+    IF RegisteredLive /\ registered \notin leases /\ close = "idle"
+    THEN /\ owner' = Reaper
+         /\ draining' = TRUE
+         /\ reapTarget' = registered
+         /\ reapPhase' = "admission"
+    ELSE /\ owner' = None /\ reapPhase' = "idle"
+         /\ UNCHANGED <<draining, reapTarget>>
+
+\* A timer tick projects elapsed monotonic time. StartReap may enqueue
+\* behind other project operations, so admission rechecks lease eligibility.
+StartReap ==
+    /\ close = "idle" /\ reapPhase = "idle" /\ RegisteredLive
+    /\ IF CanEnter
+       THEN /\ EnterReap /\ UNCHANGED queue
+            /\ registered \notin leases
+       ELSE /\ reapPhase' = "lock"
+            /\ queue' = Append(queue, Reaper)
+            /\ UNCHANGED <<owner, draining, reapTarget>>
+    /\ UNCHANGED <<startup, stopping, closing, leases, childBusy, passiveSub>>
+
+AcquireReap ==
+    /\ reapPhase = "lock" /\ AtHead(Reaper) /\ close = "idle"
+    /\ EnterReap
+    /\ queue' = Tail(queue)
+    /\ UNCHANGED <<startup, stopping, closing, leases, childBusy, passiveSub>>
+
+DrainAccept ==
+    /\ reapPhase = "admission" /\ ~childBusy
+    /\ registered' = None
+    /\ reaping' = [reaping EXCEPT ![reapTarget] = "scheduled"]
+    /\ reapPhase' = "reap"
+    /\ UNCHANGED <<caller, proc, interrupts, lock, stopping, closing,
+                   leases, childBusy, draining, reapTarget, passiveSub>>
+
+DrainRefuse ==
+    /\ reapPhase = "admission"
+    /\ childBusy \lor ~RegisteredLive
+    /\ owner' = None
+    /\ draining' = FALSE
+    /\ reapPhase' = "idle"
+    /\ reapTarget' = None
+    /\ UNCHANGED <<startup, queue, stopping, closing, leases, childBusy, passiveSub>>
+
+FinishIdleReap ==
+    /\ reapPhase = "reap" /\ reaping[reapTarget] = "done"
+    /\ owner' = None
+    /\ draining' = FALSE
+    /\ reapPhase' = "idle"
+    /\ reapTarget' = None
+    /\ UNCHANGED <<startup, queue, stopping, closing, leases, childBusy, passiveSub>>
+
+CancelDrainOnClose ==
+    /\ close = "dispatch"
+    /\ reapPhase \in {"lock", "admission"}
+    /\ owner' = IF owner = Reaper THEN None ELSE owner
+    /\ queue' = SelectSeq(queue, LAMBDA t: t # Reaper)
+    /\ draining' = FALSE
+    /\ reapPhase' = "idle"
+    /\ reapTarget' = None
+    /\ UNCHANGED <<startup, stopping, closing, leases, childBusy, passiveSub>>
+
+StartPassiveSub ==
+    /\ close = "idle" /\ ~RegisteredLive /\ passiveSub = "idle"
+    /\ passiveSub' = "waiting"
+    /\ UNCHANGED <<startup, lock, stopping, closing, leases, childBusy,
+                   draining, reapPhase, reapTarget>>
+
+WakePassiveSub ==
+    /\ passiveSub = "waiting" /\ (RegisteredLive \/ close # "idle")
+    /\ passiveSub' = "done"
+    /\ UNCHANGED <<startup, lock, stopping, closing, leases, childBusy,
+                   draining, reapPhase, reapTarget>>
+
+Next ==
+    \/ /\ LifecycleNext
+       /\ childBusy' = IF registered' # registered THEN FALSE ELSE childBusy
+       /\ UNCHANGED <<leases, draining, reapPhase, reapTarget, passiveSub>>
+    \/ AdmitLease \/ ReleaseLease \/ ChangeChildBusy
+    \/ StartReap \/ AcquireReap \/ DrainAccept \/ DrainRefuse
+    \/ FinishIdleReap \/ CancelDrainOnClose
+    \/ StartPassiveSub \/ WakePassiveSub \/ TerminalStutter
+
+NoIdleReapWhileLeased == reapPhase = "reap" => reapTarget \notin leases
+NoIdleReapWhileChildBusy == reapPhase = "reap" => ~childBusy
+NoLeaseOnDrainedWorker == draining => reapTarget \notin leases
+PassiveNeverSpawns ==
+    passiveSub = "waiting" /\ (\A c \in Callers: caller[c] = "idle")
+        => (\A c \in Callers: proc[c] = "absent")
 
 LiveProcesses == {c \in Callers : proc[c] \in Live}
 

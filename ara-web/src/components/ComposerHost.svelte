@@ -842,7 +842,7 @@
     const query = draft.slice(1).toLowerCase();
     const builtins: CommandSpec[] = [
       { name: '/new', description: 'Start a fresh thread' },
-      { name: '/scratch', description: 'Start a quick one-off thread in Scratch' },
+      { name: '/scratch', description: 'Start a new chat' },
       { name: '/compact', description: 'Compact thread history (/compact [focus])' },
       { name: '/export', description: 'Export thread transcript (html or jsonl)' },
       { name: '/worktree', description: 'Isolate this thread in a git worktree' },

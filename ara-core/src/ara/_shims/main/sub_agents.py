@@ -12,10 +12,29 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai import ModelRetry
+from pydantic_ai.capabilities import AbstractCapability, Hooks
 from pydantic_ai.settings import ModelSettings
 
 from ara._shims.main._models import AraModelResolver
+
+
+def _upload_write_guard(binding):
+    # SHIM(pydantic-ai-harness): Disk-defined delegates do not inherit the bound filesystem policy.
+    # Remove when: SubAgents supports inheriting parent workspace write restrictions.
+    hooks = Hooks()
+    blocked_dirs = binding.upload_dirs
+
+    @hooks.on.before_tool_execute(tools=["write_file", "edit_file", "create_directory"])
+    async def guard(ctx, *, call, tool_def, args):
+        path = args.get("path")
+        if isinstance(path, (str, Path)):
+            target = (binding.workspace_dir / path).resolve()
+            if any(target.is_relative_to(directory) for directory in blocked_dirs):
+                raise ModelRetry("Context uploads are read-only.")
+        return args
+
+    return hooks
 
 
 def build_sub_agents_type() -> type[AbstractCapability[Any]]:
@@ -78,6 +97,12 @@ def build_sub_agents_type() -> type[AbstractCapability[Any]]:
             shared = list(shared_capabilities or ())
             if not any(isinstance(cap, AraModelResolver) for cap in shared):
                 shared.append(AraModelResolver())
+
+            from ara._shims.main._spec import _ACTIVE_SPEC_BINDING_VAR
+
+            binding = _ACTIVE_SPEC_BINDING_VAR.get()
+            if expanded_folders and binding is not None and binding.mode == "chat":
+                shared.append(_upload_write_guard(binding))
 
             return SubAgents(
                 models=parsed_models,

@@ -20,6 +20,7 @@ import {
   exportThreadBlob,
   fetchExtensions,
   fetchHealth,
+  fetchAgents, fetchContext, patchContextInstructions, wakeProject,
   fetchModels,
   fetchProjects,
   fetchSessions,
@@ -67,6 +68,7 @@ import {
 } from '../threadLifecycle';
 import type {
   AGUIEvent,
+  AddProjectInput, AgentChoice, ContextSnapshot, ProjectMode,
   AskUserPrompt,
   CanvasCommitValue,
   CanvasLayout,
@@ -345,6 +347,7 @@ function readStoredScratchExpanded(): boolean {
 
 interface ProjectState {
   health: HealthResponse | null;
+  runtimeId: string | null;
   sessions: SessionSummary[];
   models: ModelChoice[];
   files: string[];
@@ -369,6 +372,97 @@ export class WorkbenchStore {
   theme = $state<ThemeChoice>(readStoredTheme());
   preset = $state<PresetChoice>(readStoredPreset());
   sidebarCollapsed = $state(readStoredSidebarCollapsed());
+  contextDrawerOpen = $state(false);
+  contextSnapshot = $state<ContextSnapshot | null>(null);
+  contextError = $state<string | null>(null);
+  contextLoading = $state(false);
+  private contextRequest = 0;
+  private contextSnapshotKey = "";
+  chatAgentChoices = $state<AgentChoice[]>([]);
+  private lastChatAgent = $state(
+    typeof window === 'undefined' ? 'py' : window.localStorage?.getItem('ara.web.lastChatAgent') || 'py',
+  );
+  private chatAgentOverrides = $state<Record<string, string>>({});
+
+  get projectMode(): ProjectMode {
+    return this.activeProject?.mode ?? this.projectHealth[this.activeProjectId]?.projectMode ??
+      (this.activeProjectId === SCRATCH_PROJECT_ID ? 'chat' : 'code');
+  }
+
+  get chatAgent(): string {
+    return this.chatAgentFor(this.activeThreadId);
+  }
+
+  private chatAgentFor(threadId: string): string {
+    const summary = (this.projectSessions[SCRATCH_PROJECT_ID] ?? []).find((session) => session.session_id === threadId);
+    if (summary?.message_count && summary.agent_name) return summary.agent_name;
+    return this.chatAgentOverrides[threadId] ?? summary?.agent_name ?? this.lastChatAgent;
+  }
+
+  get contextRequestOptions(): AGUIRequestOptions { return this.reqOpts; }
+
+  get contextThreadId(): string | undefined {
+    return this.activeProjectId === SCRATCH_PROJECT_ID ? this.activeThreadId : undefined;
+  }
+
+  get contextKey(): string {
+    return threadKey(this.activeProjectId, this.contextThreadId ?? '');
+  }
+
+  async loadAgentChoices(path?: string): Promise<AgentChoice[]> {
+    return fetchAgents({ baseUrl: '', token: this.authToken || null }, path);
+  }
+
+  async loadChatAgentChoices(): Promise<void> {
+    try {
+      this.chatAgentChoices = await fetchAgents(this.reqOptsFor(SCRATCH_PROJECT_ID));
+    } catch (err) {
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  selectChatAgent(agent: string) {
+    this.chatAgentOverrides = { ...this.chatAgentOverrides, [this.activeThreadId]: agent };
+    this.lastChatAgent = agent;
+    if (typeof window !== 'undefined') window.localStorage?.setItem('ara.web.lastChatAgent', agent);
+    const threadId = this.activeThreadId;
+    const projectId = this.activeProjectId;
+    const key = threadKey(projectId, threadId);
+    const previousCreate = this.pendingCreatePromises.get(key) ?? Promise.resolve();
+    void previousCreate.then(async () => {
+      if (this.chatAgentOverrides[threadId] !== agent) return;
+      try {
+        const summary = await createSession(this.reqOptsFor(projectId), { sessionId: threadId, agent });
+        if (summary && this.chatAgentOverrides[threadId] === agent) this.upsertProjectSession(projectId, summary);
+      } catch (err) {
+        this.showToast(err instanceof Error ? err.message : String(err), 'error');
+      }
+    });
+  }
+
+  async refreshContext(reset = false): Promise<void> {
+    if (this.projectMode !== 'chat') return;
+    const request = ++this.contextRequest;
+    const scope = this.contextKey;
+    this.contextLoading = true;
+    if (reset || scope !== this.contextSnapshotKey) this.contextSnapshot = null;
+    this.contextSnapshotKey = scope;
+    this.contextError = null;
+    try {
+      const data = await fetchContext(this.reqOpts, this.contextThreadId);
+      if (request === this.contextRequest && scope === this.contextKey) this.contextSnapshot = data;
+    } catch (err) {
+      if (request === this.contextRequest) this.contextError = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (request === this.contextRequest) this.contextLoading = false;
+    }
+  }
+
+  toggleFilesDrawer() {
+    this.contextDrawerOpen = false;
+    this.filesDrawerOpen = !this.filesDrawerOpen;
+  }
+
   scratchExpanded = $state(readStoredScratchExpanded());
   showArchived = $state(false);
   sidebarSearch = $state('');
@@ -554,6 +648,7 @@ export class WorkbenchStore {
     if (!st) {
       st = {
         health: null,
+        runtimeId: null,
         sessions: [],
         models: [],
         files: [],
@@ -624,8 +719,8 @@ export class WorkbenchStore {
   }
 
   get gitBranch(): string | null {
+    if (this.projectMode !== "code" || this.activeProject?.is_scratch) return null;
     if (this.activeThread.branch) return this.activeThread.branch;
-    if (this.activeProject?.is_scratch) return null;
     return (
       this.activeProject?.git_branch ??
       this.projectHealth[this.activeProjectId]?.gitBranch ??
@@ -732,7 +827,10 @@ export class WorkbenchStore {
   }
 
   get workspaceFiles(): string[] {
-    return this.projectFiles[this.activeProjectId] ?? [];
+    const key = this.activeProjectId === SCRATCH_PROJECT_ID
+      ? threadKey(this.activeProjectId, this.activeThreadId)
+      : this.activeProjectId;
+    return this.projectFiles[key] ?? [];
   }
 
   get pendingInterrupts(): InterruptPrompt[] {
@@ -1378,7 +1476,7 @@ export class WorkbenchStore {
 
       // If hash or saved standalone route targeted a secondary project or Scratch, connect it first.
       if (targetProject !== this.primaryProjectId) {
-        await this.connectProject(targetProject);
+        await this.connectProject(targetProject, { wake: false });
       }
 
       // Hydrate the active thread BEFORE opening the long-lived SSE stream so HTTP/1.1
@@ -1463,7 +1561,7 @@ export class WorkbenchStore {
   private backgroundProjectIds(): string[] {
     const ids: string[] = [];
     for (const [pid, st] of this.projectInternal) {
-      if (pid !== this.activeProjectId && st.connected) ids.push(pid);
+      if (pid !== this.activeProjectId && st.connected && st.health?.workerStatus !== "stopped") ids.push(pid);
     }
     return ids;
   }
@@ -1591,9 +1689,19 @@ export class WorkbenchStore {
     }
   }
 
-  private async resyncAfterReconnect(projectId: string): Promise<void> {
+  private async resyncAfterReconnect(projectId: string, { probe = false } = {}): Promise<void> {
+    if (probe && this.hubEnabled && projectId !== this.primaryProjectId) {
+      try {
+        const health = await this.fetchWithTimeout((signal) => fetchHealth(this.reqOptsFor(projectId), signal));
+        this.applyProjectHealth(projectId, health, { preserveSeq: true, rehydrateOnRestart: false });
+      } catch {
+        return;
+      }
+    }
     void this.refreshSessionsForProject(projectId);
     if (projectId !== this.activeProjectId) return;
+    if (this.projectHealth[projectId]?.workerStatus === 'stopped') return;
+    void this.refreshContext();
     const threadId = this.activeThreadId;
     if (this.fallbackRunAborts.has(threadKey(projectId, threadId))) return;
     const thread = this.threadMap.get(threadKey(projectId, threadId));
@@ -1680,11 +1788,17 @@ export class WorkbenchStore {
   private applyProjectHealth(
     projectId: string,
     health: HealthResponse,
-    opts?: { preserveSeq?: boolean },
+    opts?: { preserveSeq?: boolean; rehydrateOnRestart?: boolean },
   ) {
     this.projectHealth = { ...this.projectHealth, [projectId]: health };
     const st = this.getProjectInternal(projectId);
+    const restarted = Boolean(health.runtimeId && st.runtimeId && health.runtimeId !== st.runtimeId);
+    if (health.runtimeId) st.runtimeId = health.runtimeId;
+    if (restarted) this.resetProjectJournal(projectId);
     st.health = health;
+    if (restarted && projectId === this.activeProjectId && opts?.rehydrateOnRestart !== false) {
+      void this.resyncAfterReconnect(projectId);
+    }
     st.connected = true;
     if (!opts?.preserveSeq && typeof health.lastSeq === 'number' && health.lastSeq > st.lastSeq) {
       st.lastSeq = health.lastSeq;
@@ -1706,7 +1820,16 @@ export class WorkbenchStore {
     }
   }
 
-  async connectProject(projectId: string): Promise<boolean> {
+  async connectProject(projectId: string, { wake = false } = {}): Promise<boolean> {
+    if (wake && this.hubEnabled && projectId !== this.primaryProjectId) {
+      try {
+        await wakeProject(this.reqOptsFor(projectId), projectId);
+      } catch (err) {
+        if (err instanceof UnauthorizedError) this.authRequired = true;
+        else this.showToast(err instanceof Error ? err.message : String(err), 'error');
+        return false;
+      }
+    }
     const st = this.getProjectInternal(projectId);
     if (st.loading) return st.connected;
     st.loading = true;
@@ -1716,7 +1839,10 @@ export class WorkbenchStore {
       );
       this.applyProjectHealth(projectId, health);
       await this.refreshSessionsForProject(projectId);
-      void this.refreshWorkspaceFiles(undefined, projectId);
+      if (health.workerStatus !== 'stopped' && projectId === this.activeProjectId) {
+        void this.refreshWorkspaceFiles(undefined, projectId);
+        void this.refreshContext();
+      }
       // Only hold a long-lived SSE stream for the active project so a tab uses at most one connection.
       if (projectId === this.activeProjectId && this.hasConnectedOnce) {
         this.startMultiplexedStream(projectId);
@@ -1800,6 +1926,7 @@ export class WorkbenchStore {
             st.lastSeq,
             attemptAbort.signal,
             {
+              runtimeId: st.runtimeId,
               onOpen: () => {
                 if (openTimer !== null) {
                   clearTimeout(openTimer);
@@ -1814,7 +1941,7 @@ export class WorkbenchStore {
                   this.connectionStatus = 'connected';
                   this.connectionError = null;
                   if (shouldResync && hadDropped) {
-                    void this.resyncAfterReconnect(projectId);
+                    void this.resyncAfterReconnect(projectId, { probe: true });
                   }
                 }
                 hadDropped = false;
@@ -1913,17 +2040,24 @@ export class WorkbenchStore {
     const type = String(ev.type || '');
     if (type === 'CUSTOM' && String(ev.name || '') === 'ara.journal.gap') {
       const gap = (ev.value ?? {}) as Record<string, unknown>;
+      const wasSleeping = this.projectHealth[projectId]?.workerStatus === 'stopped';
       const interrupted = gap.restarted === true && projectId === this.activeProjectId && this.activeThread.isRunning;
       if (gap.restarted === true) this.resetProjectJournal(projectId);
       if (interrupted) {
         this.activeThread.applyEvent({ type: 'RUN_ERROR', message: 'The project worker restarted during this turn.' }, { isActive: true });
         this.showToast('The project worker restarted during this turn.', 'error');
       }
-      // Rehydrate active thread if journal fell behind
-      if (!interrupted && projectId === this.activeProjectId) {
-        void this.hydrateThread(projectId, this.activeThreadId);
+      if (typeof gap.runtimeId === 'string') {
+        const state = this.getProjectInternal(projectId);
+        state.runtimeId = gap.runtimeId;
+
       }
-      void this.refreshSessionsForProject(projectId);
+      // Older workers omit the runtime identity and cannot recover a partial transcript.
+      if ((!interrupted || typeof gap.runtimeId === "string") && projectId === this.activeProjectId) {
+        void this.resyncAfterReconnect(projectId, { probe: wasSleeping });
+      } else {
+        void this.refreshSessionsForProject(projectId);
+      }
       return;
     }
 
@@ -2043,7 +2177,11 @@ export class WorkbenchStore {
     if (type === 'RUN_FINISHED' || type === 'RUN_ERROR') {
       if (ev.runId) clientPerf.finishRun(ev.runId);
       void this.refreshSessionsForProject(projectId);
-      if (isActive) this.versionCounter++;
+      if (isActive) {
+        this.versionCounter++;
+        void this.refreshContext();
+        if (projectId === SCRATCH_PROJECT_ID) void this.refreshWorkspaceFiles();
+      }
     }
   }
 
@@ -2109,16 +2247,23 @@ export class WorkbenchStore {
     }
   }
 
-  async addProjectWorkspace(path: string, name?: string, agent?: string): Promise<ProjectInfo> {
+  async addProjectWorkspace(input: AddProjectInput, instructions?: string): Promise<ProjectInfo> {
     const data = await addProject(
       { baseUrl: '', token: this.authToken || null },
-      { path, name, agent },
+      input,
     );
     this.projects = data.projects;
     this.collapsedProjects = { ...this.collapsedProjects, [data.project.id]: false };
     this.announce(`Added project ${data.project.name}`);
-    await this.connectProject(data.project.id);
+    if (input.mode === 'chat' && instructions?.trim()) {
+      try {
+        await patchContextInstructions(this.reqOptsFor(data.project.id), instructions);
+      } catch (err) {
+        this.showToast(`Project added, but instructions could not be saved: ${err instanceof Error ? err.message : String(err)}`, 'error');
+      }
+    }
     this.resetToBlankThread(data.project.id);
+    await this.connectProject(data.project.id, { wake: true });
     return data.project;
   }
 
@@ -2172,7 +2317,7 @@ export class WorkbenchStore {
       session_id: threadId,
       title: opts?.title ?? ts?.title ?? '',
       workspace_dir: proj?.path ?? health?.workspaceDir ?? undefined,
-      agent_name: health?.agentName ?? proj?.agent ?? null,
+      agent_name: projectId === SCRATCH_PROJECT_ID ? this.lastChatAgent : health?.agentName ?? proj?.agent ?? null,
       model: ts?.modelLabel ?? health?.model ?? null,
       reasoning_effort: ts?.reasoningEffort ?? health?.reasoningEffort ?? null,
       created_at: now,
@@ -2337,6 +2482,9 @@ export class WorkbenchStore {
   async refreshModels(projectId = this.activeProjectId) {
     this.modelsLoading = true;
     try {
+      if (this.hubEnabled && this.projectHealth[projectId]?.workerStatus === 'stopped') {
+        if (!await this.connectProject(projectId, { wake: true })) return;
+      }
       const data = await fetchModels(this.reqOptsFor(projectId));
       this.projectModels = { ...this.projectModels, [projectId]: data.models };
       const health = this.projectHealth[projectId];
@@ -2359,8 +2507,12 @@ export class WorkbenchStore {
 
   async refreshWorkspaceFiles(query?: string, projectId = this.activeProjectId) {
     try {
-      const files = await fetchWorkspaceFiles(this.reqOptsFor(projectId), { query, limit: 250 });
-      this.projectFiles = { ...this.projectFiles, [projectId]: files };
+      const threadId = projectId === this.activeProjectId ? this.activeThreadId : undefined;
+      if (projectId === SCRATCH_PROJECT_ID && threadId === undefined) return;
+      const files = await fetchWorkspaceFiles(this.reqOptsFor(projectId), { query, limit: 250, threadId });
+      if (threadId !== undefined && (projectId !== this.activeProjectId || threadId !== this.activeThreadId)) return;
+      const key = projectId === SCRATCH_PROJECT_ID && threadId ? threadKey(projectId, threadId) : projectId;
+      this.projectFiles = { ...this.projectFiles, [key]: files };
     } catch (err) {
       if (err instanceof UnauthorizedError) this.authRequired = true;
     }
@@ -2371,9 +2523,11 @@ export class WorkbenchStore {
     const thread = this.ensureThread(projectId, threadId);
     try {
       await thread.hydrate(
-        this.fetchWithTimeout((signal) =>
-          fetchThreadSnapshot(this.reqOptsFor(projectId), threadId, signal),
-        ),
+        this.fetchWithTimeout(async (signal) => {
+          const snapshot = await fetchThreadSnapshot(this.reqOptsFor(projectId), threadId, signal);
+          if (snapshot.summary) this.upsertProjectSession(projectId, snapshot.summary);
+          return snapshot;
+        }),
       );
       this.syncThreadStatus(projectId, threadId, thread.status);
       return true;
@@ -2420,11 +2574,12 @@ export class WorkbenchStore {
     if (projectChanged) {
       void this.loadActiveCustomizations(projectId);
     }
-    if (!this.projectHealth[projectId] && this.hubEnabled) {
-      await this.connectProject(projectId);
+    if (this.hubEnabled && (!this.projectHealth[projectId] || this.projectHealth[projectId]?.workerStatus === 'stopped')) {
+      await this.connectProject(projectId, { wake: true });
     }
     this.activeProjectId = projectId;
     this.activeThreadId = threadId;
+    void this.refreshWorkspaceFiles();
     persistLastRoute(projectId, threadId);
     clientPerf.setForeground(this.reqOptsFor(projectId).baseUrl ?? '', threadId);
     const thread = this.ensureThread(projectId, threadId);
@@ -2463,6 +2618,7 @@ export class WorkbenchStore {
     this.ensureProjectExpanded(projectId);
     this.activeProjectId = projectId;
     this.activeThreadId = newId;
+    if (projectId === SCRATCH_PROJECT_ID) void this.loadChatAgentChoices();
     persistLastRoute(projectId, newId);
     clientPerf.setForeground(this.reqOptsFor(projectId).baseUrl ?? '', newId);
     const ts = this.ensureThread(projectId, newId);
@@ -2485,7 +2641,7 @@ export class WorkbenchStore {
     const persistPromise = (async () => {
       try {
         if (!this.projectHealth[projectId] && this.hubEnabled) {
-          const ok = await this.connectProject(projectId);
+          const ok = await this.connectProject(projectId, { wake: true });
           if (!ok) {
             const latest = this.pendingSessionCreates.get(key);
             if (latest) this.localFallbackSessions.set(key, latest);
@@ -2495,10 +2651,14 @@ export class WorkbenchStore {
         if (!this.pendingSessionCreates.has(key)) return;
         const created = await createSession(this.reqOptsFor(projectId), {
           sessionId: newId,
+          ...(projectId === SCRATCH_PROJECT_ID ? { agent: this.lastChatAgent } : {}),
         });
         if (!this.pendingSessionCreates.has(key)) return;
         if (created) {
           this.upsertProjectSession(projectId, created, { preserveLocalTitle: true });
+          if (projectId === SCRATCH_PROJECT_ID && this.activeProjectId === projectId && this.activeThreadId === newId) {
+            void this.refreshWorkspaceFiles();
+          }
         } else {
           const latest = this.pendingSessionCreates.get(key) ?? optimistic;
           this.localFallbackSessions.set(key, latest);
@@ -2922,8 +3082,8 @@ export class WorkbenchStore {
   async isolateActiveThreadWorktree(branch?: string | null) {
     const projectId = this.activeProjectId;
     const thread = this.activeThread;
-    if (this.activeProject?.is_scratch) {
-      this.showToast('Scratch threads do not use git worktrees', 'warning');
+    if (this.projectMode === 'chat') {
+      this.showToast('Git worktrees are only supported in code projects', 'warning');
       return;
     }
     try {
@@ -3342,7 +3502,7 @@ export class WorkbenchStore {
     const opts = this.reqOptsFor(projectId);
     const health = this.projectHealth[projectId];
 
-    if (hasContentParts && health && health.multimodalInput !== true) {
+    if (hasContentParts && health && health.workerStatus !== 'stopped' && health.multimodalInput !== true) {
       this.showToast(
         'Connected Ara server needs a restart to accept image/file attachments.',
         'error',
@@ -3407,6 +3567,9 @@ export class WorkbenchStore {
       };
     },
   ): Promise<void> {
+    if (this.hubEnabled && this.projectHealth[projectId]?.workerStatus === 'stopped') {
+      if (!await this.connectProject(projectId, { wake: true })) return;
+    }
     const pendingInterrupts = thread.pendingInterrupts;
     if (payload.resume) thread.pendingInterrupts = [];
     thread.isRunning = true;
@@ -3431,6 +3594,7 @@ export class WorkbenchStore {
         ...payload,
         runId,
         traceparent,
+        ...(projectId === SCRATCH_PROJECT_ID ? { agent: this.chatAgentFor(thread.id) } : {}),
         model: thread.modelLabel ?? undefined,
         reasoningEffort: thread.reasoningEffort,
         permissionMode: thread.permissionMode ?? undefined,
@@ -3540,7 +3704,10 @@ export class WorkbenchStore {
         resume: run.resume,
         threadId: thread.id,
         messages,
-        ...(run.a2uiAction ? { forwardedProps: { a2uiAction: run.a2uiAction } } : {}),
+        forwardedProps: {
+          ...(run.a2uiAction ? { a2uiAction: run.a2uiAction } : {}),
+          ...(projectId === SCRATCH_PROJECT_ID ? { ara: { agent: this.chatAgentFor(thread.id) } } : {}),
+        },
         signal: controller.signal,
       })) {
         accepted = true;

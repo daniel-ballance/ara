@@ -146,12 +146,14 @@ _OTEL_DIAGNOSTIC_LOGGERS: tuple[str, ...] = (
 
 _STATIC_HTTP_PATHS = frozenset({
     "/", "/index.html", "/manifest.webmanifest", "/sw.js", "/favicon.svg", "/apple-touch-icon.png",
+    "/agents", "/context", "/context/instructions", "/context/uploads", "/context/artifacts", "/_internal/drain",
     "/health", "/events", "/ag-ui", "/commands", "/a2ui/action", "/reload",
     "/customizations", "/sessions", "/sessions/fork", "/threads/events", "/models", "/model",
     "/reasoning", "/permission-mode", "/files", "/projects", "/fs/dirs", "/debug/perf", "/telemetry/client",
 })
 _DYNAMIC_HTTP_ROUTES = (
     "/ext/{asset_id}",
+    "/context/uploads/{name}",
     "/sessions/{session_id}",
     "/sessions/{session_id}/resume",
     "/threads/{thread_id}",
@@ -169,7 +171,7 @@ _HTTP_ROUTE_PATTERNS = tuple(
 )
 _PROJECT_PREFIX = re.compile(r"/p/[^/]+(?=/|$)")
 _SKIP_HTTP_PATHS = frozenset({
-    "/health", "/events", "/threads/events", "/threads/{thread_id}/events", "/debug/perf", "/telemetry/client",
+    "/health", "/events", "/threads/events", "/threads/{thread_id}/events", "/debug/perf", "/telemetry/client", "/_internal/drain",
 })
 _HTTP_METHODS = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "CONNECT", "TRACE"})
 
@@ -269,6 +271,8 @@ def _normalize_http_route(path: str) -> str:
         return prefix + "/assets/*"
     if path.startswith("/icons/") or path == "/icons":
         return prefix + "/icons/*"
+    if path.startswith("/context/artifacts/"):
+        return prefix + "/context/artifacts/{path}"
     for pattern, route in _HTTP_ROUTE_PATTERNS:
         if pattern.fullmatch(path):
             return prefix + route
