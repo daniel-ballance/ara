@@ -69,9 +69,39 @@ function escapeAttr(raw: string): string {
   return escapeHtml(raw).replaceAll('"', '&quot;').replaceAll("'", '&#39;');
 }
 
+const CHATGPT_PUA_STRAY_RE = /[\ue200-\ue206]/g;
+const CHATGPT_PUA_SPAN_RE = /\ue200([^\ue200\ue201\n]*)\ue201/g;
+const CHATGPT_PUA_UNCLOSED_LINE_RE = /\ue200[^\ue200\ue201\n]*(?=\n|$)/g;
+
+/**
+ * Strip ChatGPT/Codex Private Use Area citation/markup spans (`\ue200cite\ue202...\ue201`,
+ * `\ue203...\ue204`) while preserving human-readable `\ue200entity\ue202["type","Name",...]\ue201`
+ * display labels so already-persisted sessions also render cleanly.
+ */
+export function stripChatGPTPuaMarkup(raw: string): string {
+  if (!raw || !/[\ue200-\ue206]/.test(raw)) return raw;
+  const cleaned = raw
+    .replace(CHATGPT_PUA_SPAN_RE, (_match, body: string) => {
+      const parts = body.split('\ue202');
+      if (parts[0] === 'entity' && parts.length >= 2) {
+        try {
+          const parsed: unknown = JSON.parse(parts[1]);
+          if (Array.isArray(parsed) && typeof parsed[1] === 'string') {
+            return parsed[1];
+          }
+        } catch {
+          return '';
+        }
+      }
+      return '';
+    })
+    .replace(CHATGPT_PUA_UNCLOSED_LINE_RE, '');
+  return cleaned.replace(CHATGPT_PUA_STRAY_RE, '');
+}
+
 export function renderMarkdownToHtml(markdown: string): string {
   if (!markdown) return '';
-  const rendered = marked.parse(markdown, { async: false });
+  const rendered = marked.parse(stripChatGPTPuaMarkup(markdown), { async: false });
   return typeof rendered === 'string' ? rendered : '';
 }
 

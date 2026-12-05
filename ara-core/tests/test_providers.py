@@ -207,3 +207,98 @@ async def test_provider_cold_start_only_on_connect_and_restart(tmp_path, monkeyp
     finally:
         await session.reset()
         shutdown_telemetry()
+
+
+def test_chatgpt_pua_markup_strip_and_stream_sanitizer() -> None:
+    from ara.providers.chatgpt.model import (
+        _ChatGPTPuaStreamSanitizer,
+        strip_chatgpt_pua_markup,
+    )
+
+    sample = (
+        "He led by **2,284,967 votes**. "
+        "\ue200cite\ue202turn683969view2\ue202turn625332view0\ue201\n"
+        "In \ue200entity\ue202[\"location\",\"Pennsylvania\",\"US\"]\ue201, "
+        "\ue203Electoral College\ue204 votes decided it."
+        "\ue200filecite\ue202turn1file0\ue201"
+    )
+    expected = (
+        "He led by **2,284,967 votes**. \n"
+        "In Pennsylvania, Electoral College votes decided it."
+    )
+    assert strip_chatgpt_pua_markup(sample) == expected
+
+    # Incremental streaming across 1-character chunks must match batch output identically.
+    sanitizer = _ChatGPTPuaStreamSanitizer()
+    streamed = "".join(sanitizer.feed(ch) for ch in sample)
+    sanitizer.flush()
+    assert streamed == expected
+
+    # Unclosed PUA tag at end of line or EOF is dropped without swallowing the next line.
+    unclosed = "Line 1 \ue200cite\ue202turn0view0\nLine 2 \ue200cite\ue202turn1"
+    assert strip_chatgpt_pua_markup(unclosed) == "Line 1 \nLine 2 "
+    sanitizer2 = _ChatGPTPuaStreamSanitizer()
+    assert "".join(sanitizer2.feed(ch) for ch in unclosed) == "Line 1 \nLine 2 "
+    sanitizer2.flush()
+
+
+@pytest.mark.anyio
+async def test_chatgpt_sanitizing_response_event_stream() -> None:
+    pytest.importorskip("openai")
+    from openai.types import responses as openai_responses
+
+    from ara.providers.chatgpt.model import _SanitizingResponseEventStream
+
+    raw_events = [
+        openai_responses.ResponseTextDeltaEvent(
+            type="response.output_text.delta",
+            item_id="msg_1",
+            output_index=0,
+            content_index=0,
+            delta="Result: 312. ",
+            logprobs=[],
+            sequence_number=1,
+        ),
+        openai_responses.ResponseTextDeltaEvent(
+            type="response.output_text.delta",
+            item_id="msg_1",
+            output_index=0,
+            content_index=0,
+            delta="\ue200cite\ue202turn683969",
+            logprobs=[],
+            sequence_number=2,
+        ),
+        openai_responses.ResponseTextDeltaEvent(
+            type="response.output_text.delta",
+            item_id="msg_1",
+            output_index=0,
+            content_index=0,
+            delta="view2\ue201 Done.",
+            logprobs=[],
+            sequence_number=3,
+        ),
+        openai_responses.ResponseTextDoneEvent(
+            type="response.output_text.done",
+            item_id="msg_1",
+            output_index=0,
+            content_index=0,
+            text="Result: 312. \ue200cite\ue202turn683969view2\ue201 Done.",
+            logprobs=[],
+            sequence_number=4,
+        ),
+    ]
+
+    class _FakeStream:
+        def __aiter__(self):
+            async def _gen():
+                for ev in raw_events:
+                    yield ev
+
+            return _gen()
+
+    out = [ev async for ev in _SanitizingResponseEventStream(_FakeStream())]
+    deltas = [ev.delta for ev in out if isinstance(ev, openai_responses.ResponseTextDeltaEvent)]
+    done = [ev.text for ev in out if isinstance(ev, openai_responses.ResponseTextDoneEvent)]
+    assert "".join(deltas) == "Result: 312.  Done."
+    assert done == ["Result: 312.  Done."]
+    assert len(deltas) == 2  # pure-citation middle delta skipped completely
