@@ -2321,6 +2321,82 @@ class AraRuntime:
                 recent_inline=recent_inline,
             )
 
+        async def _on_test_action(
+            *,
+            surface_id: str,
+            action: str,
+            state: dict[str, Any] | None = None,
+            context: dict[str, Any] | None = None,
+        ) -> SurfaceActionTestResult:
+            from ara.core.a2ui import SurfaceActionTestResult
+            from ara.core.surface_runtime import SurfaceHandlerError
+
+            cur_state = self.get_surface_state(thread_id)
+            rec = cur_state.get_active(surface_id)
+            if rec is None:
+                return SurfaceActionTestResult(ok=False, error=f"Surface {surface_id!r} not found.")
+            if not isinstance(rec.payload, A2UIPayload):
+                return SurfaceActionTestResult(ok=False, error=f"Surface {surface_id!r} is not an A2UI surface.")
+            if not rec.payload.handler_code:
+                return SurfaceActionTestResult(
+                    ok=True,
+                    mode="prompt",
+                    handled=False,
+                    message="No handler_code attached; this action dispatches as a prompt-only turn.",
+                )
+            test_state = state if isinstance(state, dict) else dict(rec.payload.data_model)
+            try:
+                outcome = await self._surface_handler_runner.execute(
+                    rec.payload.handler_code,
+                    action=action,
+                    state=test_state,
+                    context=dict(context or {}),
+                )
+            except SurfaceHandlerError as exc:
+                return SurfaceActionTestResult(ok=False, handled=True, valid_update=False, error=str(exc))
+
+            if not outcome.handled:
+                return SurfaceActionTestResult(
+                    ok=True,
+                    mode="prompt",
+                    handled=False,
+                    message="Handler returned None; this action falls through to a prompt-only turn.",
+                )
+
+            if outcome.has_state_mutation and rec.placement == "canvas":
+                try:
+                    cur_state.update_surface(
+                        surface_ref=rec.instance_id,
+                        actor="user",
+                        components=outcome.components,
+                        remove_component_ids=outcome.remove_component_ids,
+                        data_model=outcome.data_model,
+                        title=outcome.title,
+                    )
+                except CanvasError as exc:
+                    return SurfaceActionTestResult(
+                        ok=False,
+                        mode="code+prompt" if outcome.prompt else "code",
+                        handled=True,
+                        data_model=outcome.data_model,
+                        title=outcome.title,
+                        message=outcome.message,
+                        prompt=outcome.prompt,
+                        valid_update=False,
+                        error=exc.message,
+                    )
+
+            return SurfaceActionTestResult(
+                ok=True,
+                mode="code+prompt" if outcome.prompt else "code",
+                handled=True,
+                data_model=outcome.data_model,
+                title=outcome.title,
+                message=outcome.message,
+                prompt=outcome.prompt,
+                valid_update=True,
+            )
+
         def _get_manifest() -> str:
             return self.get_surface_state(thread_id).format_agent_manifest()
 
@@ -2335,6 +2411,7 @@ class AraRuntime:
             on_arrange=_on_arrange,
             on_remove=_on_remove,
             on_read=_on_read,
+            on_test_action=_on_test_action,
             get_manifest=_get_manifest,
             get_turn_index=_get_turn_index,
         )

@@ -286,8 +286,9 @@ def _build_validated_a2ui_payload(
             "invalid_payload",
             f"Invalid A2UI v1.0 payload ({type(exc).__name__}): {exc}",
             hint=(
-                "Provide a flat adjacency list of official A2UI v1.0 Basic Catalog components "
-                "with unique string `id` values, PascalCase `component` names, and a `'root'` node."
+                "Provide a flat adjacency list of A2UI v1.0 components with unique snake_case/alphanumeric `id` values "
+                "(NO hyphens `-`), PascalCase `component` names, and a `'root'` node. "
+                "Call `describe_ui_components(names=[...])` to verify exact prop types and `variant` enums."
             ),
         ) from exc
 

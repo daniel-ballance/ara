@@ -432,3 +432,94 @@ def test_dispatch_model_surface_action_three_modes_and_inline_immutability(tmp_p
             await runtime.aclose()
 
     asyncio.run(_run())
+
+
+def test_describe_ui_components_unwraps_all_basic_catalog_enums_and_types() -> None:
+    from ara.core.a2ui_catalog import _COMPONENT_DOCS
+
+    res = describe_ui_components([d.name for d in _COMPONENT_DOCS])
+    assert res.ok
+    assert res.unknown == []
+    by_name = {c.name: c for c in res.components}
+    for comp in res.components:
+        for prop_name, spec in comp.props.items():
+            assert spec and spec != {"required": True}, f"Empty prop spec for {comp.name}.{prop_name}"
+
+    assert by_name["Button"].props["variant"]["enum"] == ["default", "primary", "borderless"]
+    assert set(by_name["Text"].props["variant"]["enum"]) == {"body", "caption"}
+    assert "smallFeature" in by_name["Image"].props["variant"]["enum"]
+    assert "cover" in by_name["Image"].props["fit"]["enum"]
+    assert set(by_name["ChoicePicker"].props["variant"]["enum"]) == {"multipleSelection", "mutuallyExclusive"}
+    assert by_name["ChoicePicker"].props["value"]["type"] == "array<string> | DataBinding"
+    assert "label" in by_name["ChoicePicker"].props["options"]["items"]
+    assert by_name["DateTimeInput"].props["min"]["type"] == "DynamicString"
+
+
+def test_test_surface_action_dry_run_validates_without_mutating_canvas(tmp_path: Path) -> None:
+    async def _run() -> None:
+        agent = Agent(FunctionModel(lambda _m, _i: ModelResponse(parts=[TextPart("ok")])))
+        runtime = AraRuntime(agent, workspace_dir=tmp_path, allow_extensions=False)
+        try:
+            tid = "thread-dryrun"
+            st = runtime.get_surface_state(tid)
+            next_st, commit, rec, _ = st.render_surface(
+                surface_id="quiz",
+                target="canvas",
+                owner_kind="model",
+                actor="model",
+                components=_quiz_components(),
+                data_model={"answers": {"q1": [], "q2": []}, "scored": False, "score": 0, "summary": ""},
+                handler_code=QUIZ_HANDLER_CODE,
+            )
+            await runtime._commit_surface_state(tid, next_st, commit, via_active_stream=False)
+
+            cap = runtime._build_canvas_capability(tid)
+            assert cap.on_test_action is not None
+
+            # Dry-run code-only action
+            r_score = await cap.on_test_action(
+                surface_id="quiz",
+                action="score",
+                state={"answers": {"q1": ["a"], "q2": ["b"]}, "scored": False},
+            )
+            assert r_score.ok and r_score.mode == "code" and r_score.handled and r_score.valid_update
+            assert r_score.data_model is not None and r_score.data_model["summary"] == "2/2"
+
+            # Dry-run code+prompt action
+            r_explain = await cap.on_test_action(
+                surface_id="quiz",
+                action="explain",
+                state={"answers": {"q1": ["a"], "q2": ["a"]}, "scored": True},
+            )
+            assert r_explain.ok and r_explain.mode == "code+prompt" and r_explain.prompt
+
+            # Dry-run fallthrough prompt-only action
+            r_ask = await cap.on_test_action(surface_id="quiz", action="freeform_ask")
+            assert r_ask.ok and r_ask.mode == "prompt" and not r_ask.handled
+
+            # Live Canvas surface MUST remain untouched at content_rev == 1
+            live = runtime.get_surface_state(tid).get_active(rec.instance_id)
+            assert live is not None
+            assert live.content_rev == 1
+            assert live.payload.data_model["scored"] is False
+
+            # Dry-run catches invalid component patches returned by a buggy handler
+            bad_st = runtime.get_surface_state(tid)
+            bad_next, bad_commit, _, _ = bad_st.render_surface(
+                surface_id="bad_patch",
+                target="canvas",
+                owner_kind="model",
+                actor="model",
+                components=[{"id": "root", "component": "Text", "text": "hi"}],
+                handler_code=(
+                    "def handle_action(action, state, context):\n"
+                    "    return {'components': [{'id': 'bad-id', 'component': 'Text', 'text': 'nope'}]}\n"
+                ),
+            )
+            await runtime._commit_surface_state(tid, bad_next, bad_commit, via_active_stream=False)
+            r_bad = await cap.on_test_action(surface_id="bad_patch", action="go")
+            assert not r_bad.ok and not r_bad.valid_update and r_bad.error
+        finally:
+            await runtime.aclose()
+
+    asyncio.run(_run())

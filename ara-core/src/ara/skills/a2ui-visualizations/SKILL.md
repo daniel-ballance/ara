@@ -15,10 +15,11 @@ Use this guide when building rich visual explanations, data dashboards, maps, ar
 
 ## 2. Progressive Component Discovery Workflow
 
-Never guess extended component props from memory:
+Never guess extended component props or inspect Ara's source code for schemas—everything you need is in the discovery tools:
 1. Call `search_ui_components(query="...")` (or pass `category` in `data`, `charts`, `geo`, `diagrams`, `layout`, `content`, `inputs`) to pick the best components for the task.
-2. Call `describe_ui_components(names=[...])` for the exact components you plan to use to get live server-validated prop schemas and a golden JSON example.
-3. Render with `render_surface(...)`. Keep surrounding chat prose to 1–3 concise sentences highlighting the takeaway—don't repeat numbers already displayed on the surface.
+2. Call `describe_ui_components(names=[...])` for the exact components you plan to use to get live server-validated prop schemas, exact `variant` enums, notes, and a golden JSON example.
+3. Render with `render_surface(...)` using **snake_case / alphanumeric component IDs (NO hyphens `-`**; `surface_id` may use hyphens). Keep surrounding chat prose to 1–3 concise sentences highlighting the takeaway—don't repeat numbers already displayed on the surface.
+4. When attaching `handler_code`, verify each action branch in one step with read-only `test_surface_action(surface_id, action, state=...)` (no shell scripts needed).
 
 ## 3. Visual Selection Matrix
 
@@ -48,7 +49,12 @@ Never guess extended component props from memory:
   - For `GeoMap(scope="us-states")`, use standard 2-letter USPS codes (`"PA"`, `"CA"`, `"DC"`).
 - **Mermaid safety in `Diagram`:** Always quote node labels containing parentheses, brackets, or punctuation (e.g. `A["Worker (async)"]`) and avoid HTML tags inside labels.
 - **Clean visual restraint (no emoji clutter):** Avoid spraying raw Unicode emoji (`🗳️`, `🛂`, `🔴`, `🤷`, `✨`) into headings, quiz options, button labels, or `Metric` labels—rely on clean typography, `tone`, `color`, and A2UI `Icon` components instead.
-- **Interactive quizzes & forms:** Group each question in its own `Card` (or group multi-step sections under `Tabs`), use `ChoicePicker` with concise, scannable option text, put the primary submit `Button` directly after the questions, and gate the result panel with `Show(when={"@path": "/scored"}, child="result_card")` so no blank result panel appears before submit.
+- **Formatting & component contracts (avoid common gotchas):**
+  - `Table` `format: "percent"` and `Chart` `valueFormat: "percent"` append `%` directly (`49.8` → `49.8%`; do **not** pass `0.498`).
+  - `ChoicePicker` `value` always binds a list of selected option values (`[]` initially, `["trump"]` even when `variant="mutuallyExclusive"`).
+  - `Text` `variant` only accepts `"body"` or `"caption"` (use Markdown `##` / `###` inside `text` for headings). `Button` `variant` only accepts `"default"`, `"primary"`, or `"borderless"`.
+  - For sibling portrait/profile cards, pass matching `Image` `variant: "smallFeature"` (or `"avatar"`) + `fit: "cover"` so different source aspect ratios align cleanly.
+- **Interactive quizzes & forms:** Group each question in its own `Card` (or group multi-step sections under `Tabs`), use `ChoicePicker` with concise, scannable option text, put the primary submit `Button` directly after the questions, and gate the result panel with `Show(when={"@path": "/scored"}, child="result_card")`. Drive live `Metric` tiles and `SegmentedBar` (`segments: {"@path": "/segments"}`) inside the results panel directly from `data_model` rather than plain text blocks.
 
 ## 5. Interactive Action Modes (Never Burn an LLM Turn for Deterministic UI Logic!)
 
@@ -63,7 +69,9 @@ Do **not** route resets, toggles, scoring, filtering, or calculators back to you
    - Pair with `Show(when=..., child=..., fallback=...)` and `eq`/`neq`/`not`/`and`/`or` to show/hide sections purely from `data_model`.
 
 2. **Surface-scoped sandboxed Python (`handler_code` on `render_surface` / `update_surface`, ~5 ms, 0 `/trust`):**
-   - Pass a pure-Python string defining `def handle_action(action, state, context):` (runs in Pydantic Monty with zero I/O or external calls; receives the live client `state` dict automatically).
+   - Pass a pure-Python string defining `def handle_action(action, state, context):` (runs in Pydantic Monty with zero I/O or external calls).
+   - **Live form state is automatic:** the client automatically sends the user's current `data_model` as `state` on every button click—you do **not** need to copy form bindings into `action.event.context`.
+   - **Dry-run verification:** call read-only `test_surface_action(surface_id, action, state=...)` right after `render_surface` to test all branches (`score`, `reset`, `explain`, error paths) and validate returned updates without mutating the Canvas.
    - Return shape controls the exact execution mode per button:
      - **Code only (0 LLM tokens):** `return {"data_model": next_state, "message": "Scored!"}` (also supports optional `components`, `remove_component_ids`, `title`).
      - **Code + Prompt (updates UI immediately, then wakes you with computed context):** `return {"data_model": next_state, "message": "Scored — asking Ara for deeper analysis...", "prompt": f"User scored {score}/5; explain Q3."}`

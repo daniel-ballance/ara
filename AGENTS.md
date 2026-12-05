@@ -124,17 +124,26 @@ It prioritizes small, readable, well-commented modules serving as a reference fo
 
 - Keep `ara-web.service` (`~/.config/systemd/user/ara-web.service`, bound to `127.0.0.1:8000` and exposed on Tailscale Serve HTTPS `:443`) as the **single persistent service** for running Ara Web on this machine.
 - Do **not** create extra long-lived `ara serve` systemd services or additional Tailscale Serve ports for feature work (ephemeral local servers used during isolated testing/QA should be stopped when done).
-- Whenever changes are committed or merged to `origin/main`, rebuild and restart the single service in place so the deployed instance stays current with `origin/main`:
+- **Default end-to-end delivery loop:** Unless the user asks for a draft/PR-only change or explicitly says not to ship, complete the whole pipeline after verifying edits:
+  1. Commit verified changes on the working branch.
+  2. Merge / fast-forward into `main` and push to `origin/main`.
+  3. Sync the local primary `main` checkout (where `ara-web.service` runs, e.g. `/home/danballance/Code/ara`) with `origin/main`.
+  4. Sync Python/Web deps if lockfiles changed, rebuild `ara-web/dist` if `ara-web/` changed, restart `ara-web.service` in place, and verify `systemctl --user is-active ara-web.service` + `curl -fsS http://127.0.0.1:8000/health`:
 
 ```bash
+# In the primary main checkout (e.g. /home/danballance/Code/ara)
+git fetch origin && git merge --ff-only origin/main
+
 # Sync Python deps if pyproject.toml / uv.lock changed
 uv sync --extra all
 
 # Rebuild ara-web/dist if ara-web/ changed
 npm --prefix ara-web run build
 
-# Replace the running instance in place
+# Replace the running instance in place and verify health
 systemctl --user restart ara-web.service
+systemctl --user is-active ara-web.service
+curl -fsS http://127.0.0.1:8000/health
 ```
 
 ## Verification Commands

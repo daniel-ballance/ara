@@ -1147,6 +1147,7 @@
   }
 
   .a2ui-image {
+    display: block;
     max-inline-size: 100%;
     border-radius: var(--r-md);
   }
@@ -1160,6 +1161,26 @@
     inline-size: 2.5rem;
     block-size: 2.5rem;
     border-radius: var(--r-full);
+    object-position: center 20%;
+  }
+
+  .a2ui-image[data-variant='smallFeature'] {
+    inline-size: 7.5rem;
+    block-size: 7.5rem;
+    object-position: center 20%;
+  }
+
+  .a2ui-image[data-variant='mediumFeature'] {
+    max-block-size: 12.5rem;
+  }
+
+  .a2ui-image[data-variant='largeFeature'] {
+    max-block-size: 20rem;
+  }
+
+  .a2ui-image[data-variant='header'] {
+    inline-size: 100%;
+    max-block-size: 14rem;
   }
 
   .a2ui-video {

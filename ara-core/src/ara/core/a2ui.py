@@ -881,7 +881,8 @@ _A2UI_DESIGN_AND_CATALOG_RULES = (
     "saving or mutating if the button only sends a message back to you).\n"
     "A2UI v1.0 catalog & progressive discovery:\n"
     "- `surface_id` must NOT contain `:` (reserved for read-only core extension tiles).\n"
-    "- `components` is a FLAT adjacency list of objects, each with unique string `id` and "
+    "- `components` is a FLAT adjacency list of objects, each with unique identifier `id` "
+    "(snake_case/alphanumeric — **NO hyphens `-`**; `surface_id` may use hyphens) and "
     "`component` (PascalCase name). One component MUST have `id: \"root\"`.\n"
     "- Parent containers reference children by string ID (`child: \"id\"`, `children: [\"id1\", ...]`, "
     "or dynamic template `children: {\"componentId\": \"tpl\", \"path\": \"/items\"}`).\n"
@@ -890,7 +891,7 @@ _A2UI_DESIGN_AND_CATALOG_RULES = (
     "validation checks use `@checks: [{\"condition\": ..., \"message\": \"...\"}]`.\n"
     "- Buttons require `child` (ID of a `Text`/`Row` label) and `action`. Pick the lightest action mode:\n"
     "  1) **Client state (0 ms, 0 tokens):** `{\"functionCall\": {\"@call\": \"setData\"|\"mergeData\"|\"toggleData\"|\"resetData\"|\"batch\"|\"openUrl\", \"args\": {...}}}` for resets, toggles, wizards, and local visibility.\n"
-    "  2) **Sandboxed Python (`handler_code` on `render_surface`/`update_surface`, 0 `/trust`):** pass a pure-Python module defining `def handle_action(action, state, context):` for deterministic **code-only** (`return {\"data_model\": ..., \"message\": ...}`), **code+prompt** (`return {\"data_model\": ..., \"prompt\": ...}`), or fallthrough **prompt-only** (`return None`).\n"
+    "  2) **Sandboxed Python (`handler_code` on `render_surface`/`update_surface`, 0 `/trust`):** pass a pure-Python module defining `def handle_action(action, state, context):` — `state` automatically receives the live client `data_model` even when `context` is `{}` — for deterministic **code-only** (`return {\"data_model\": ..., \"message\": ...}`), **code+prompt** (`return {\"data_model\": ..., \"prompt\": ...}`), or fallthrough **prompt-only** (`return None`). Verify handlers with `test_surface_action(...)`.\n"
     "  3) **Prompt-only:** `{\"event\": {\"name\": \"...\", \"context\": {...}, \"userMessage\": \"...\"}}` with no handler when real agent reasoning or tool use is needed.\n"
     "- Core layout/content/input components: `Column`, `Row`, `List`, "
     "`Card` (for distinct sub-panels inside a Row/Column, never as `root` or nested), "
@@ -1274,6 +1275,20 @@ class CanvasReadResult(BaseModel):
     surface: dict[str, Any] | None = None
 
 
+class SurfaceActionTestResult(BaseModel):
+    """Typed dry-run return schema for `test_surface_action`."""
+
+    ok: bool
+    mode: Literal["code", "code+prompt", "prompt"] | None = None
+    handled: bool = False
+    data_model: dict[str, Any] | None = None
+    title: str | None = None
+    message: str | None = None
+    prompt: str | None = None
+    valid_update: bool = True
+    error: str | None = None
+
+
 @dataclass(kw_only=True)
 class CanvasCapability(AbstractCapability[Any]):
     """Per-run Pydantic AI capability exposing Dynamic Canvas tools + dynamic manifest.
@@ -1291,6 +1306,7 @@ class CanvasCapability(AbstractCapability[Any]):
     on_read: Callable[..., Awaitable[CanvasReadResult]]
     get_manifest: Callable[[], str]
     get_turn_index: Callable[[], int]
+    on_test_action: Callable[..., Awaitable[SurfaceActionTestResult]] | None = None
     id: str = "ara_canvas"
     include_instructions: bool = True
     _toolset: FunctionToolset[Any] = field(init=False, repr=False)
@@ -1456,6 +1472,25 @@ class CanvasCapability(AbstractCapability[Any]):
         ) -> CanvasReadResult:
             """Inspect the Canvas inventory or full component details of one surface (read-only)."""
             return await self.on_read(surface_id=surface_id, offset=offset, limit=limit)
+
+        @toolset.tool(metadata={"read_only": True})
+        async def test_surface_action(
+            ctx: RunContext[Any],
+            surface_id: str,
+            action: str,
+            state: dict[str, Any] | None = None,
+            context: dict[str, Any] | None = None,
+        ) -> SurfaceActionTestResult:
+            """Dry-run a surface's `handler_code` in Monty against synthetic `state`/`context` and validate returned updates without mutating the Canvas (read-only)."""
+            del ctx
+            if self.on_test_action is None:
+                return SurfaceActionTestResult(ok=False, error="Surface handler testing is unavailable.")
+            return await self.on_test_action(
+                surface_id=surface_id,
+                action=action,
+                state=state,
+                context=context,
+            )
 
         @toolset.tool(name="search_ui_components", metadata={"read_only": True})
         async def _search_ui_components(
