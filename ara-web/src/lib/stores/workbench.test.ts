@@ -1000,3 +1000,115 @@ it('refreshes running / needs-attention status of non-active projects by polling
   expect(sseUrls.every((u) => !u.startsWith('/p/proj-b'))).toBe(true);
   store.disconnect();
 });
+
+it('keeps UI-reflected mutations visually silent (announce only) and renders compaction inline', async () => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/model')) {
+        return Response.json({
+          model: 'openai:gpt-5',
+          modelDisplayName: 'GPT-5',
+          reasoningEffort: 'high',
+          contextWindow: 200000,
+        });
+      }
+      if (url.endsWith('/reasoning')) {
+        return Response.json({ reasoningEffort: 'medium' });
+      }
+      if (url.endsWith('/permission-mode')) {
+        return Response.json({ permissionMode: 'read-only' });
+      }
+      if (url.endsWith('/compact')) {
+        return Response.json({
+          result: {
+            thread_id: 't1',
+            before_messages: 18,
+            after_messages: 6,
+            before_tokens: 12000,
+            after_tokens: 3400,
+            compacted: true,
+          },
+          snapshot: { type: 'MESSAGES_SNAPSHOT', messages: [] },
+        });
+      }
+      if (url.includes('/snapshot')) {
+        return Response.json({
+          threadId: 't1',
+          status: 'idle',
+          lastSeq: 1,
+          summary: { session_id: 't1', title: 'T1', created_at: '', updated_at: '', message_count: 1 },
+          snapshot: { type: 'MESSAGES_SNAPSHOT', messages: [{ id: 'u1', role: 'user', content: 'Hello' }] },
+          liveEvents: [],
+          pendingInterrupts: [],
+          pendingAskUser: null,
+          queue: [],
+        });
+      }
+      if (url.includes('/sessions')) return Response.json({ sessions: [] });
+      return Response.json({});
+    }),
+  );
+
+  const store = new WorkbenchStore();
+  store.activeThreadId = 't1';
+
+  await store.selectModel('openai:gpt-5');
+  expect(store.toast).toBeNull();
+  await Promise.resolve();
+  expect(store.liveAnnouncement).toContain('GPT-5');
+
+  await store.selectReasoningEffort('medium');
+  expect(store.toast).toBeNull();
+  await Promise.resolve();
+  expect(store.liveAnnouncement).toContain('Reasoning effort');
+
+  await store.selectPermissionMode('read-only');
+  expect(store.toast).toBeNull();
+  await Promise.resolve();
+  expect(store.liveAnnouncement).toContain('Permissions');
+
+  await store.compactActiveThread();
+  expect(store.toast).toBeNull();
+  expect(store.items).toContainEqual(
+    expect.objectContaining({
+      kind: 'notice',
+      level: 'info',
+      category: 'system',
+      text: 'Compacted 18 → 6 msgs (~12000 → ~3400 tok)',
+    }),
+  );
+
+  // Blocked compaction during an active run still surfaces a warning toast.
+  store.activeThread.isRunning = true;
+  await store.compactActiveThread();
+  expect(store.toast).toMatchObject({
+    tone: 'warning',
+    text: 'Cannot compact while a turn is running',
+  });
+
+  store.disconnect();
+});
+
+it('pauses and resumes toast auto-dismiss timer cleanly', () => {
+  vi.useFakeTimers();
+  try {
+    createFakeBrowserEnv();
+    const store = new WorkbenchStore();
+    store.showToast('Reloaded extensions & customizations', 'info');
+    expect(store.toast?.text).toBe('Reloaded extensions & customizations');
+
+    vi.advanceTimersByTime(1500);
+    store.pauseToastTimer();
+    vi.advanceTimersByTime(10_000);
+    expect(store.toast?.text).toBe('Reloaded extensions & customizations');
+
+    store.resumeToastTimer();
+    vi.advanceTimersByTime(1200);
+    expect(store.toast).toBeNull();
+    store.disconnect();
+  } finally {
+    vi.useRealTimers();
+  }
+});

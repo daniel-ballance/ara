@@ -424,6 +424,10 @@ export class WorkbenchStore {
   private localFallbackSessions = new Map<string, SessionSummary>();
   private toastTimer: number | null = null;
   private toastSeq = 0;
+  private toastDeadlineMs = 0;
+  private toastRemainingMs = 0;
+  private undoDeadlineMs = 0;
+  private undoRemainingMs = 0;
   private hashListener: (() => void) | null = null;
   private beforeUnloadListener: ((e: BeforeUnloadEvent) => void) | null = null;
   private visibilityListener: (() => void) | null = null;
@@ -862,23 +866,55 @@ export class WorkbenchStore {
   // ── UI announcements, toasts, theme & layout ──────────────────────────
 
   announce(msg: string) {
+    if (typeof document !== 'undefined') {
+      const notify = (document as Document & { ariaNotify?: (text: string) => void }).ariaNotify;
+      if (typeof notify === 'function') {
+        try {
+          notify.call(document, msg);
+          return;
+        } catch {
+          // Fall back to live region below
+        }
+      }
+    }
     this.liveAnnouncement = '';
     queueMicrotask(() => {
       this.liveAnnouncement = msg;
     });
   }
 
+  private scheduleToastTimeout(id: number, durationMs: number) {
+    if (typeof window === 'undefined') return;
+    if (this.toastTimer !== null) window.clearTimeout(this.toastTimer);
+    this.toastRemainingMs = durationMs;
+    this.toastDeadlineMs = Date.now() + durationMs;
+    this.toastTimer = window.setTimeout(() => {
+      if (this.toast?.id === id) this.toast = null;
+      this.toastTimer = null;
+      this.toastRemainingMs = 0;
+    }, durationMs);
+  }
+
   showToast(text: string, tone: 'info' | 'warning' | 'error' = 'info') {
     const id = ++this.toastSeq;
     this.toast = { id, text, tone };
     this.announce(text);
-    if (typeof window !== 'undefined') {
-      if (this.toastTimer !== null) window.clearTimeout(this.toastTimer);
-      this.toastTimer = window.setTimeout(() => {
-        if (this.toast?.id === id) this.toast = null;
-        this.toastTimer = null;
-      }, 4200);
+    const durationMs = tone === 'error' ? 4800 : tone === 'warning' ? 3800 : 2600;
+    this.scheduleToastTimeout(id, durationMs);
+  }
+
+  pauseToastTimer() {
+    if (this.toastTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.toastTimer);
+      this.toastTimer = null;
+      this.toastRemainingMs = Math.max(800, this.toastDeadlineMs - Date.now());
     }
+  }
+
+  resumeToastTimer() {
+    if (!this.toast || this.toastTimer !== null) return;
+    const ms = this.toastRemainingMs > 0 ? this.toastRemainingMs : 1800;
+    this.scheduleToastTimeout(this.toast.id, ms);
   }
 
   dismissToast() {
@@ -886,7 +922,43 @@ export class WorkbenchStore {
       window.clearTimeout(this.toastTimer);
       this.toastTimer = null;
     }
+    this.toastRemainingMs = 0;
     this.toast = null;
+  }
+
+  private scheduleUndoTimeout(durationMs: number) {
+    if (typeof window === 'undefined') return;
+    if (this.undoTimer !== null) window.clearTimeout(this.undoTimer);
+    this.undoRemainingMs = durationMs;
+    this.undoDeadlineMs = Date.now() + durationMs;
+    this.undoTimer = window.setTimeout(() => {
+      this.undoDismiss = null;
+      this.undoTimer = null;
+      this.undoRemainingMs = 0;
+    }, durationMs);
+  }
+
+  pauseUndoTimer() {
+    if (this.undoTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.undoTimer);
+      this.undoTimer = null;
+      this.undoRemainingMs = Math.max(1500, this.undoDeadlineMs - Date.now());
+    }
+  }
+
+  resumeUndoTimer() {
+    if (!this.undoDismiss || this.undoTimer !== null) return;
+    const ms = this.undoRemainingMs > 0 ? this.undoRemainingMs : 3000;
+    this.scheduleUndoTimeout(ms);
+  }
+
+  dismissUndo() {
+    if (this.undoTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.undoTimer);
+      this.undoTimer = null;
+    }
+    this.undoRemainingMs = 0;
+    this.undoDismiss = null;
   }
 
   setTheme(choice: ThemeChoice) {
@@ -2001,7 +2073,7 @@ export class WorkbenchStore {
     );
     this.projects = data.projects;
     this.collapsedProjects = { ...this.collapsedProjects, [data.project.id]: false };
-    this.showToast(`Added project ${data.project.name}`, 'info');
+    this.announce(`Added project ${data.project.name}`);
     await this.connectProject(data.project.id);
     this.resetToBlankThread(data.project.id);
     return data.project;
@@ -2438,7 +2510,7 @@ export class WorkbenchStore {
       if (ts) ts.title = updated.title;
       await this.refreshSessionsForProject(projectId);
       this.syncDocumentTitle();
-      this.showToast(`Renamed to “${updated.title}”`, 'info');
+      this.announce(`Renamed to “${updated.title}”`);
     } catch (err) {
       this.showToast(err instanceof Error ? err.message : String(err), 'error');
     }
@@ -2454,7 +2526,7 @@ export class WorkbenchStore {
       const ts = this.threadMap.get(threadKey(projectId, sessionId));
       if (ts) ts.pinned = Boolean(updated.pinned);
       await this.refreshSessionsForProject(projectId);
-      this.showToast(nextPinned ? 'Pinned thread' : 'Unpinned thread', 'info');
+      this.announce(nextPinned ? 'Pinned thread' : 'Unpinned thread');
     } catch (err) {
       this.showToast(err instanceof Error ? err.message : String(err), 'error');
     }
@@ -2472,7 +2544,7 @@ export class WorkbenchStore {
       const ts = this.threadMap.get(threadKey(projectId, sessionId));
       if (ts) ts.archived = Boolean(updated.archived);
       await this.refreshSessionsForProject(projectId);
-      this.showToast(nextArchived ? 'Archived thread' : 'Restored thread', 'info');
+      this.announce(nextArchived ? 'Archived thread' : 'Restored thread');
     } catch (err) {
       this.showToast(err instanceof Error ? err.message : String(err), 'error');
     }
@@ -2714,7 +2786,7 @@ export class WorkbenchStore {
         this.resetToBlankThread(projectId);
       }
       await this.refreshSessionsForProject(projectId);
-      this.showToast('Thread deleted', 'info');
+      this.announce('Thread deleted');
     } catch (err) {
       if (err instanceof UnauthorizedError) {
         this.authRequired = true;
@@ -2741,7 +2813,7 @@ export class WorkbenchStore {
       );
       await this.refreshSessionsForProject(projectId);
       await this.selectThread(projectId, data.summary.session_id);
-      this.showToast(`Forked thread “${data.summary.title}”`, 'info');
+      this.announce(`Forked thread “${data.summary.title}”`);
     } catch (err) {
       if (err instanceof UnauthorizedError) {
         this.authRequired = true;
@@ -2763,12 +2835,17 @@ export class WorkbenchStore {
       await this.hydrateThread(projectId, thread.id);
       this.versionCounter++;
       const r = data.result;
-      this.showToast(
-        r.compacted
-          ? `Compacted ${r.before_messages} → ${r.after_messages} msgs (~${r.before_tokens} → ~${r.after_tokens} tok)`
-          : 'History already compact',
-        'info',
-      );
+      const noticeText = r.compacted
+        ? `Compacted ${r.before_messages} → ${r.after_messages} msgs (~${r.before_tokens} → ~${r.after_tokens} tok)`
+        : 'History already compact';
+      thread.items.push({
+        kind: 'notice',
+        id: makeId('notice'),
+        text: noticeText,
+        level: 'info',
+        category: 'system',
+      });
+      this.announce(noticeText);
     } catch (err) {
       this.showToast(err instanceof Error ? err.message : String(err), 'error');
     }
@@ -2812,7 +2889,7 @@ export class WorkbenchStore {
       thread.branch = info.branch;
       this.versionCounter++;
       await this.refreshSessionsForProject(projectId);
-      this.showToast(`Isolated thread in worktree (${info.branch})`, 'info');
+      this.announce(`Isolated thread in worktree (${info.branch})`);
     } catch (err) {
       this.showToast(err instanceof Error ? err.message : String(err), 'error');
     }
@@ -2842,7 +2919,7 @@ export class WorkbenchStore {
         };
       }
       this.versionCounter++;
-      this.showToast(`Switched model to ${formatPrettyModel(data.model, data.modelDisplayName)}`, 'info');
+      this.announce(`Switched model to ${formatPrettyModel(data.model, data.modelDisplayName)}`);
       return true;
     } catch (err) {
       if (err instanceof UnauthorizedError) {
@@ -2868,7 +2945,7 @@ export class WorkbenchStore {
         };
       }
       this.versionCounter++;
-      this.showToast(`Reasoning effort: ${formatEffortLabel(data.reasoningEffort)}`, 'info');
+      this.announce(`Reasoning effort: ${formatEffortLabel(data.reasoningEffort)}`);
       return true;
     } catch (err) {
       if (err instanceof UnauthorizedError) {
@@ -2901,7 +2978,7 @@ export class WorkbenchStore {
         };
       }
       this.versionCounter++;
-      this.showToast(`Permissions: ${formatPermissionMode(data.permissionMode)}`, 'info');
+      this.announce(`Permissions: ${formatPermissionMode(data.permissionMode)}`);
       return true;
     } catch (err) {
       if (err instanceof UnauthorizedError) {
@@ -3031,9 +3108,8 @@ export class WorkbenchStore {
         if (!thread.queue.some((q) => q.id === entry.id)) {
           thread.queue = [...thread.queue, entry];
         }
-        this.showToast(
+        this.announce(
           queueMode === 'steer' ? 'Queued steer for next step' : 'Queued follow-up after turn',
-          'info',
         );
       } catch (err) {
         this.showToast(err instanceof Error ? err.message : String(err), 'error');
@@ -3609,11 +3685,8 @@ export class WorkbenchStore {
           title,
           undoToken: res.undoToken,
         };
-        if (this.undoTimer !== null) window.clearTimeout(this.undoTimer);
-        this.undoTimer = window.setTimeout(() => {
-          this.undoDismiss = null;
-          this.undoTimer = null;
-        }, 9500);
+        this.announce(`Dismissed “${title}”. Actions available`);
+        this.scheduleUndoTimeout(9500);
       }
     } catch (err) {
       if (err instanceof UnauthorizedError) {
@@ -3627,11 +3700,7 @@ export class WorkbenchStore {
   async restoreDismissedSurface() {
     const pending = this.undoDismiss;
     if (!pending) return;
-    this.undoDismiss = null;
-    if (this.undoTimer !== null) {
-      window.clearTimeout(this.undoTimer);
-      this.undoTimer = null;
-    }
+    this.dismissUndo();
     try {
       const res = await restoreThreadSurface(
         this.reqOptsFor(pending.projectId),
@@ -3761,7 +3830,7 @@ export class WorkbenchStore {
     const projectId = this.activeProjectId;
     const thread = this.activeThread;
     if (thread.isRunning) {
-      this.showToast('Wait for the current turn to finish before triggering this action.', 'info');
+      this.showToast('Wait for the current turn to finish before triggering this action.', 'warning');
       return;
     }
     const opts = this.reqOptsFor(projectId);
