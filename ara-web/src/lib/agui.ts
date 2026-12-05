@@ -2,15 +2,20 @@ import type {
   AGUIEvent,
   CanvasCommitValue,
   ClientPerfBatch,
+  CommandSpec,
   DirectoryListing,
+  ExtensionsSnapshot,
   HealthResponse,
   InterruptDecision,
   ModelChoice,
   PermissionMode,
+  PluginLoadError,
+  PluginSummary,
   ProjectInfo,
   QueuedPrompt,
   ReasoningEffort,
   SessionSummary,
+  StatusChip,
   ThreadSnapshotResponse,
   ThreadSurfacesProjection,
   TileSize,
@@ -724,6 +729,138 @@ export async function reloadPlugins(opts: AGUIRequestOptions): Promise<Record<st
   if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
   if (!resp.ok) throw new Error(await readErrorDetail(resp));
   return (await resp.json()) as Record<string, unknown>;
+}
+
+export interface ExtensionsMutationResponse {
+  ok: boolean;
+  warning?: string | null;
+  error?: string | null;
+  revoked?: boolean;
+  reload?: {
+    plugins?: PluginSummary[];
+    errors?: PluginLoadError[];
+    untrusted_workspace?: boolean;
+    untrusted_items?: string[];
+  };
+  commands?: CommandSpec[];
+  statusChips?: StatusChip[];
+  extensions: ExtensionsSnapshot;
+}
+
+export async function fetchExtensions(
+  opts: AGUIRequestOptions,
+  signal?: AbortSignal,
+): Promise<ExtensionsSnapshot> {
+  const resp = await fetch(buildUrl(opts.baseUrl ?? '', '/extensions'), {
+    headers: buildHeaders(opts.token, { Accept: 'application/json' }),
+    signal,
+  });
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
+  return (await resp.json()) as ExtensionsSnapshot;
+}
+
+export async function setPluginEnabled(
+  opts: AGUIRequestOptions,
+  name: string,
+  enabled: boolean,
+  scope: 'user' | 'workspace' = 'user',
+): Promise<ExtensionsMutationResponse> {
+  const resp = await fetch(
+    buildUrl(opts.baseUrl ?? '', `/plugins/${encodeURIComponent(name)}`),
+    {
+      method: 'PATCH',
+      headers: buildHeaders(opts.token, {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      }),
+      body: JSON.stringify({ enabled, scope }),
+    },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
+  return (await resp.json()) as ExtensionsMutationResponse;
+}
+
+export async function setMcpServerEnabled(
+  opts: AGUIRequestOptions,
+  name: string,
+  enabled: boolean,
+  scope?: 'user' | 'workspace',
+): Promise<ExtensionsMutationResponse> {
+  const resp = await fetch(
+    buildUrl(opts.baseUrl ?? '', `/mcp/${encodeURIComponent(name)}`),
+    {
+      method: 'PATCH',
+      headers: buildHeaders(opts.token, {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      }),
+      body: JSON.stringify(scope ? { enabled, scope } : { enabled }),
+    },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
+  return (await resp.json()) as ExtensionsMutationResponse;
+}
+
+export async function connectMcpServer(
+  opts: AGUIRequestOptions,
+  name: string,
+  reconnect = false,
+): Promise<ExtensionsMutationResponse> {
+  const action = reconnect ? 'reconnect' : 'connect';
+  const resp = await fetch(
+    buildUrl(opts.baseUrl ?? '', `/mcp/${encodeURIComponent(name)}/${action}`),
+    {
+      method: 'POST',
+      headers: buildHeaders(opts.token, { Accept: 'application/json' }),
+    },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
+  return (await resp.json()) as ExtensionsMutationResponse;
+}
+
+export async function reconnectAllMcpServers(
+  opts: AGUIRequestOptions,
+): Promise<ExtensionsMutationResponse> {
+  const resp = await fetch(buildUrl(opts.baseUrl ?? '', '/mcp/reconnect'), {
+    method: 'POST',
+    headers: buildHeaders(opts.token, { Accept: 'application/json' }),
+  });
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
+  return (await resp.json()) as ExtensionsMutationResponse;
+}
+
+export async function approveWorkspaceTrust(
+  opts: AGUIRequestOptions,
+  scope: 'workspace' | 'mcp' = 'workspace',
+): Promise<ExtensionsMutationResponse> {
+  const resp = await fetch(buildUrl(opts.baseUrl ?? '', '/trust'), {
+    method: 'POST',
+    headers: buildHeaders(opts.token, {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    }),
+    body: JSON.stringify({ scope }),
+  });
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
+  return (await resp.json()) as ExtensionsMutationResponse;
+}
+
+export async function revokeWorkspaceTrust(
+  opts: AGUIRequestOptions,
+): Promise<ExtensionsMutationResponse> {
+  const resp = await fetch(buildUrl(opts.baseUrl ?? '', '/trust'), {
+    method: 'DELETE',
+    headers: buildHeaders(opts.token, { Accept: 'application/json' }),
+  });
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
+  return (await resp.json()) as ExtensionsMutationResponse;
 }
 
 async function* parseSseStream(

@@ -173,6 +173,20 @@ class PatchProjectRequest(BaseModel):
     color: str | None = None
 
 
+class TogglePluginRequest(BaseModel):
+    enabled: bool
+    scope: Literal["user", "workspace"] = "user"
+
+
+class ToggleMcpServerRequest(BaseModel):
+    enabled: bool
+    scope: Literal["user", "workspace"] | None = None
+
+
+class TrustWorkspaceRequest(BaseModel):
+    scope: Literal["workspace", "mcp"] = "workspace"
+
+
 class SurfacePromoteRequest(BaseModel):
     expected_layout_rev: int | None = Field(default=None, alias="expectedLayoutRev")
     size: Literal["compact", "normal", "wide"] | None = None
@@ -379,6 +393,277 @@ class _BearerAuthMiddleware:
                     await resp(scope, receive, send)
                     return
         await self._app(scope, receive, send)
+
+
+def _validate_extension_name(raw: str) -> str:
+    """Validate a plugin or MCP server name passed in a URL path segment."""
+    name = raw.strip()
+    if (
+        not name
+        or name != raw
+        or len(name) > 128
+        or "/" in name
+        or "\\" in name
+        or ".." in name
+        or any(ord(ch) < 32 or ch.isspace() for ch in name)
+    ):
+        raise ValueError(f"Invalid extension or server name: {raw!r}")
+    return name
+
+
+def _describe_extensions_snapshot(runtime: AraRuntime) -> dict[str, Any]:
+    """Build a complete, read-only Settings snapshot for plugins, trust, prompts, packages, and MCP."""
+    import importlib.metadata
+
+    from ara.core.mcp_plugin import (
+        _MCPState,
+        _sanitize_mcp_target,
+        has_untrusted_project_mcp,
+        list_mcp_server_entries,
+    )
+    from ara.packages import list_installed_packages
+    from ara.plugin_config import _read_plugins_table, is_plugin_enabled, read_plugin_configs
+    from ara.trust import (
+        discover_untrusted_project_items,
+        is_project_mcp_trusted,
+        is_workspace_trusted,
+    )
+
+    workspace_dir = runtime.workspace_dir.resolve()
+    workspace_name, _git_branch = _resolve_git_metadata(workspace_dir)
+    allow_extensions = getattr(runtime, "_allow_extensions", True)
+    registry = runtime.plugins
+    trust_override = getattr(registry, "_trust_override", None)
+    trusted = (
+        bool(trust_override)
+        if trust_override is not None
+        else (allow_extensions and is_workspace_trusted(workspace_dir))
+    )
+    mcp_trusted = (
+        bool(trust_override)
+        if trust_override is not None
+        else (allow_extensions and is_project_mcp_trusted(workspace_dir))
+    )
+    untrusted_items = (
+        discover_untrusted_project_items(workspace_dir)
+        if (allow_extensions and not trusted)
+        else []
+    )
+
+    configs = read_plugin_configs(workspace_dir, trusted=trusted)
+    proj_plugins = _read_plugins_table(workspace_dir / ".ara.toml") if trusted else {}
+
+    def _workspace_override(name: str) -> bool | None:
+        entry = proj_plugins.get(name)
+        if isinstance(entry, dict) and "enabled" in entry:
+            return entry["enabled"] is True
+        return None
+
+    gen = registry.current
+    plugins_list: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+
+    for ext in gen.extensions:
+        summary = ext.summary()
+        seen_names.add(summary.name)
+        plugins_list.append(
+            {
+                "name": summary.name,
+                "description": summary.description,
+                "source": ext.source,
+                "sourceLabel": ext.source_label,
+                "enabled": True,
+                "configurable": summary.name != "ara",
+                "workspaceOverride": _workspace_override(summary.name),
+                "commands": list(summary.commands),
+                "actions": list(summary.actions),
+                "capabilityCount": summary.capability_count,
+                "hasStatusChips": summary.has_status_chips,
+            }
+        )
+
+    # Also surface disabled plugins without importing their code so Settings can re-enable them.
+    if allow_extensions:
+        for builtin in getattr(registry, "_builtins", ()):
+            bname = builtin.name or "builtin"
+            if bname == "ara" or bname in seen_names:
+                continue
+            if not is_plugin_enabled(bname, configs):
+                seen_names.add(bname)
+                plugins_list.append(
+                    {
+                        "name": bname,
+                        "description": builtin.description,
+                        "source": "builtin",
+                        "sourceLabel": f"builtin:{bname}",
+                        "enabled": False,
+                        "configurable": True,
+                        "workspaceOverride": _workspace_override(bname),
+                        "commands": [],
+                        "actions": [],
+                        "capabilityCount": 0,
+                        "hasStatusChips": False,
+                    }
+                )
+
+        scan_dirs: list[tuple[Path, str]] = []
+        explicit_dirs = getattr(registry, "_explicit_plugin_dirs", ())
+        if explicit_dirs:
+            scan_dirs.extend(explicit_dirs)
+        else:
+            if trusted:
+                scan_dirs.append((workspace_dir / ".ara" / "plugins", "workspace"))
+            scan_dirs.append((Path.home() / ".ara" / "plugins", "user"))
+
+        for directory, src in scan_dirs:
+            if not directory.is_dir():
+                continue
+            for path in sorted(directory.glob("*.py")):
+                if path.name.startswith("_"):
+                    continue
+                stem = path.stem
+                if stem == "ara" or stem in seen_names:
+                    continue
+                if not is_plugin_enabled(stem, configs):
+                    seen_names.add(stem)
+                    plugins_list.append(
+                        {
+                            "name": stem,
+                            "description": "",
+                            "source": src,
+                            "sourceLabel": str(path),
+                            "enabled": False,
+                            "configurable": True,
+                            "workspaceOverride": _workspace_override(stem),
+                            "commands": [],
+                            "actions": [],
+                            "capabilityCount": 0,
+                            "hasStatusChips": False,
+                        }
+                    )
+
+        if getattr(registry, "_load_entry_points", True):
+            for ep in importlib.metadata.entry_points(group="ara.plugins"):
+                ep_name = ep.name
+                if ep_name == "ara" or ep_name in seen_names:
+                    continue
+                if not is_plugin_enabled(ep_name, configs):
+                    seen_names.add(ep_name)
+                    plugins_list.append(
+                        {
+                            "name": ep_name,
+                            "description": "",
+                            "source": "package",
+                            "sourceLabel": f"entrypoint:{ep_name}",
+                            "enabled": False,
+                            "configurable": True,
+                            "workspaceOverride": _workspace_override(ep_name),
+                            "commands": [],
+                            "actions": [],
+                            "capabilityCount": 0,
+                            "hasStatusChips": False,
+                        }
+                    )
+
+    prompts_list = [
+        {
+            "name": tpl.name,
+            "description": tpl.description,
+            "source": tpl.source,
+        }
+        for tpl in sorted(gen.prompts.values(), key=lambda t: t.name.lower())
+    ]
+
+    packages_list: list[dict[str, Any]] = []
+    if allow_extensions and getattr(registry, "_load_entry_points", True):
+        try:
+            packages_list = [
+                pkg.to_dict() for pkg in list_installed_packages(workspace_dir)
+            ]
+        except Exception:
+            packages_list = []
+
+    # MCP servers: merge configured entries (including disabled) with live runtime connections.
+    mcp_plugin_enabled = is_plugin_enabled("mcp", configs)
+    mcp_entries: dict[str, dict[str, Any]] = {}
+    if allow_extensions:
+        for entry in list_mcp_server_entries(workspace_dir, trust_project=mcp_trusted):
+            mcp_entries[entry["name"]] = {
+                **entry,
+                "state": "disabled" if not entry["enabled"] else "lazy",
+                "lastError": None,
+                "pendingTasks": 0,
+            }
+
+    mcp_ext = gen.get("mcp")
+    mcp_state: _MCPState | None = None
+    if mcp_ext is not None and mcp_ext.host is not None and isinstance(mcp_ext.host.state, _MCPState):
+        mcp_state = mcp_ext.host.state
+
+    recent_events: list[dict[str, Any]] = []
+    if mcp_state is not None:
+        for name, conn in mcp_state.connections.items():
+            conn_state = (
+                "connected"
+                if conn.connected
+                else ("error" if conn.last_error else "lazy")
+            )
+            if name in mcp_entries:
+                mcp_entries[name]["state"] = conn_state
+                mcp_entries[name]["lastError"] = conn.last_error
+                mcp_entries[name]["pendingTasks"] = conn.pending_count
+            else:
+                transport, target = _sanitize_mcp_target(
+                    url=conn.config.url,
+                    command=conn.config.command,
+                    args=conn.config.args,
+                    in_process=conn.config.server is not None,
+                )
+                mcp_entries[name] = {
+                    "name": name,
+                    "scope": "runtime",
+                    "transport": transport,
+                    "target": target,
+                    "enabled": True,
+                    "events": list(conn.config.events),
+                    "taskMode": conn.config.task_mode,
+                    "canToggle": False,
+                    "state": conn_state,
+                    "lastError": conn.last_error,
+                    "pendingTasks": conn.pending_count,
+                }
+        recent_events = [
+            {
+                "server": ev.server,
+                "eventName": ev.event_name,
+                "eventId": ev.event_id,
+            }
+            for ev in list(mcp_state.recent_events)[-5:]
+        ]
+
+    untrusted_mcp = (
+        mcp_state.untrusted_project_file
+        if mcp_state is not None
+        else (allow_extensions and has_untrusted_project_mcp(workspace_dir))
+    )
+
+    return {
+        "workspaceName": workspace_name,
+        "workspaceDir": str(workspace_dir),
+        "trusted": trusted,
+        "mcpTrusted": mcp_trusted,
+        "untrustedItems": untrusted_items,
+        "plugins": plugins_list,
+        "pluginErrors": [e.model_dump(mode="json") for e in gen.errors],
+        "prompts": prompts_list,
+        "packages": packages_list,
+        "mcp": {
+            "pluginEnabled": mcp_plugin_enabled,
+            "untrustedProjectFile": untrusted_mcp,
+            "servers": [mcp_entries[k] for k in sorted(mcp_entries.keys(), key=str.lower)],
+            "recentEvents": recent_events,
+        },
+    }
 
 
 def create_agui_app(
@@ -959,7 +1244,242 @@ def create_agui_app(
                 **result.model_dump(mode="json"),
                 "commands": [c.model_dump(mode="json") for c in runtime.list_commands()],
                 "statusChips": [c.model_dump(mode="json") for c in runtime.status_chips()],
-            }
+                "extensions": _describe_extensions_snapshot(runtime),
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def get_extensions_endpoint(_request: Request) -> JSONResponse:
+        return JSONResponse(
+            _describe_extensions_snapshot(runtime),
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def patch_plugin_endpoint(request: Request) -> JSONResponse:
+        if (err_resp := _require_json_content_type(request)) is not None:
+            return err_resp
+        try:
+            name = _validate_extension_name(request.path_params["name"])
+        except ValueError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
+        if name == "ara":
+            return JSONResponse(
+                {"detail": "The core 'ara' extension cannot be disabled."}, status_code=400
+            )
+        raw = await request.body()
+        try:
+            req = TogglePluginRequest.model_validate_json(raw)
+        except ValidationError as exc:
+            return JSONResponse({"detail": exc.errors()}, status_code=422)
+
+        from ara.plugin_config import set_plugin_enabled
+        from ara.trust import is_workspace_trusted
+
+        if req.scope == "workspace" and not is_workspace_trusted(runtime.workspace_dir):
+            return JSONResponse(
+                {
+                    "detail": (
+                        "Workspace is not trusted yet; trust the workspace before writing "
+                        "project-scoped plugin settings in `.ara.toml`, or use global scope."
+                    )
+                },
+                status_code=400,
+            )
+        try:
+            _path, warning = set_plugin_enabled(
+                name,
+                req.enabled,
+                project_dir=runtime.workspace_dir,
+                workspace_scope=(req.scope == "workspace"),
+            )
+        except (OSError, ValueError) as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
+
+        result = await runtime.request_reload()
+        return JSONResponse(
+            {
+                "ok": True,
+                "warning": warning,
+                "reload": result.model_dump(mode="json"),
+                "commands": [c.model_dump(mode="json") for c in runtime.list_commands()],
+                "statusChips": [c.model_dump(mode="json") for c in runtime.status_chips()],
+                "extensions": _describe_extensions_snapshot(runtime),
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def patch_mcp_server_endpoint(request: Request) -> JSONResponse:
+        if (err_resp := _require_json_content_type(request)) is not None:
+            return err_resp
+        try:
+            name = _validate_extension_name(request.path_params["name"])
+        except ValueError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
+        raw = await request.body()
+        try:
+            req = ToggleMcpServerRequest.model_validate_json(raw)
+        except ValidationError as exc:
+            return JSONResponse({"detail": exc.errors()}, status_code=422)
+
+        from ara.core.mcp_plugin import set_mcp_server_enabled
+
+        try:
+            set_mcp_server_enabled(
+                name,
+                req.enabled,
+                workspace_dir=runtime.workspace_dir,
+                scope=req.scope,
+            )
+        except PermissionError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=403)
+        except KeyError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=404)
+        except (OSError, ValueError) as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
+
+        result = await runtime.request_reload()
+        return JSONResponse(
+            {
+                "ok": True,
+                "reload": result.model_dump(mode="json"),
+                "commands": [c.model_dump(mode="json") for c in runtime.list_commands()],
+                "statusChips": [c.model_dump(mode="json") for c in runtime.status_chips()],
+                "extensions": _describe_extensions_snapshot(runtime),
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def _mcp_connection_action(
+        name: str | None, *, reconnect: bool
+    ) -> JSONResponse:
+        from ara.core.mcp_plugin import _MCPState
+
+        await runtime.start()
+        active_gen = runtime.plugins.current
+        active_gen.acquire()
+        try:
+            mcp_ext = active_gen.get("mcp")
+            mcp_state = (
+                mcp_ext.host.state
+                if (mcp_ext is not None and mcp_ext.host is not None and isinstance(mcp_ext.host.state, _MCPState))
+                else None
+            )
+            if mcp_state is None:
+                return JSONResponse(
+                    {"detail": "MCP extension is not active."}, status_code=404
+                )
+            if name is not None:
+                conn = mcp_state.connections.get(name)
+                if conn is None:
+                    return JSONResponse(
+                        {"detail": f"MCP server {name!r} is not active."}, status_code=404
+                    )
+                ok = await (conn.reconnect() if reconnect else conn.ensure_connected())
+                if mcp_ext is not None and mcp_ext.host is not None:
+                    await mcp_ext.host.refresh_status()
+                return JSONResponse(
+                    {
+                        "ok": ok,
+                        "error": conn.last_error,
+                        "statusChips": [c.model_dump(mode="json") for c in runtime.status_chips()],
+                        "extensions": _describe_extensions_snapshot(runtime),
+                    },
+                    headers={"Cache-Control": "no-store"},
+                )
+            results: dict[str, bool] = {}
+            for srv_name, conn in mcp_state.connections.items():
+                results[srv_name] = await conn.reconnect()
+            if mcp_ext is not None and mcp_ext.host is not None:
+                await mcp_ext.host.refresh_status()
+            return JSONResponse(
+                {
+                    "ok": all(results.values()) if results else True,
+                    "results": results,
+                    "statusChips": [c.model_dump(mode="json") for c in runtime.status_chips()],
+                    "extensions": _describe_extensions_snapshot(runtime),
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+        finally:
+            active_gen.release()
+
+    async def reconnect_all_mcp_endpoint(_request: Request) -> JSONResponse:
+        return await _mcp_connection_action(None, reconnect=True)
+
+    async def connect_mcp_server_endpoint(request: Request) -> JSONResponse:
+        try:
+            name = _validate_extension_name(request.path_params["name"])
+        except ValueError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
+        return await _mcp_connection_action(name, reconnect=False)
+
+    async def reconnect_mcp_server_endpoint(request: Request) -> JSONResponse:
+        try:
+            name = _validate_extension_name(request.path_params["name"])
+        except ValueError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
+        return await _mcp_connection_action(name, reconnect=True)
+
+    async def get_trust_endpoint(_request: Request) -> JSONResponse:
+        snap = _describe_extensions_snapshot(runtime)
+        return JSONResponse(
+            {
+                "workspaceName": snap["workspaceName"],
+                "workspaceDir": snap["workspaceDir"],
+                "trusted": snap["trusted"],
+                "mcpTrusted": snap["mcpTrusted"],
+                "untrustedItems": snap["untrustedItems"],
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def post_trust_endpoint(request: Request) -> JSONResponse:
+        scope: Literal["workspace", "mcp"] = "workspace"
+        raw = await request.body()
+        if raw.strip():
+            if (err_resp := _require_json_content_type(request)) is not None:
+                return err_resp
+            try:
+                req = TrustWorkspaceRequest.model_validate_json(raw)
+                scope = req.scope
+            except ValidationError as exc:
+                return JSONResponse({"detail": exc.errors()}, status_code=422)
+
+        from ara.trust import trust_project_mcp, trust_workspace
+
+        if scope == "mcp":
+            trust_project_mcp(runtime.workspace_dir)
+        else:
+            trust_workspace(runtime.workspace_dir)
+
+        result = await runtime.request_reload()
+        return JSONResponse(
+            {
+                "ok": True,
+                "scope": scope,
+                "reload": result.model_dump(mode="json"),
+                "commands": [c.model_dump(mode="json") for c in runtime.list_commands()],
+                "statusChips": [c.model_dump(mode="json") for c in runtime.status_chips()],
+                "extensions": _describe_extensions_snapshot(runtime),
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def delete_trust_endpoint(_request: Request) -> JSONResponse:
+        from ara.trust import revoke_workspace_trust
+
+        revoked = revoke_workspace_trust(runtime.workspace_dir)
+        result = await runtime.request_reload()
+        return JSONResponse(
+            {
+                "ok": True,
+                "revoked": revoked,
+                "reload": result.model_dump(mode="json"),
+                "commands": [c.model_dump(mode="json") for c in runtime.list_commands()],
+                "statusChips": [c.model_dump(mode="json") for c in runtime.status_chips()],
+                "extensions": _describe_extensions_snapshot(runtime),
+            },
+            headers={"Cache-Control": "no-store"},
         )
 
     # ── Server-owned thread runs, ordered journal replay, queue, compact & export ──
@@ -1483,6 +2003,15 @@ def create_agui_app(
         Route("/ask-user/{request_id}", answer_ask_user_endpoint, methods=["POST"]),
         Route("/commands", run_command, methods=["POST"]),
         Route("/reload", reload_plugins, methods=["POST"]),
+        Route("/extensions", get_extensions_endpoint, methods=["GET"]),
+        Route("/plugins/{name}", patch_plugin_endpoint, methods=["PATCH"]),
+        Route("/mcp/reconnect", reconnect_all_mcp_endpoint, methods=["POST"]),
+        Route("/mcp/{name}", patch_mcp_server_endpoint, methods=["PATCH"]),
+        Route("/mcp/{name}/connect", connect_mcp_server_endpoint, methods=["POST"]),
+        Route("/mcp/{name}/reconnect", reconnect_mcp_server_endpoint, methods=["POST"]),
+        Route("/trust", get_trust_endpoint, methods=["GET"]),
+        Route("/trust", post_trust_endpoint, methods=["POST"]),
+        Route("/trust", delete_trust_endpoint, methods=["DELETE"]),
         Route("/sessions", list_sessions_endpoint, methods=["GET"]),
         Route("/sessions", create_session_endpoint, methods=["POST"]),
         Route("/sessions/fork", fork_session_endpoint, methods=["POST"]),

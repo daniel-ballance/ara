@@ -28,10 +28,11 @@
     makeMonogram,
     type EditIndexEntry,
   } from './lib/timeline';
-  import type { UserAttachmentPreview, UserContentPart } from './lib/types';
+  import type { SettingsTabId, UserAttachmentPreview, UserContentPart } from './lib/types';
 
   let modelDialogOpen = $state(false);
   let settingsDialogOpen = $state(false);
+  let settingsInitialTab = $state<SettingsTabId>('general');
   let addProjectDialogOpen = $state(false);
   let paletteOpen = $state(false);
   let mobileDrawerEl: HTMLDialogElement | undefined = $state();
@@ -1593,15 +1594,24 @@
 
 <SettingsDialog
   open={settingsDialogOpen}
+  initialTab={settingsInitialTab}
   authToken={store.authToken}
   authRequired={store.authRequired}
   theme={store.theme}
   preset={store.preset}
   customThemes={store.customThemes}
+  customizationStyles={store.customizationStyles}
+  customizationScripts={store.customizationScripts}
+  customizationErrors={store.customizationErrors}
   permissionMode={store.permissionMode}
+  workspaceName={store.workspaceName}
   plugins={store.plugins}
   pluginErrors={store.pluginErrors}
   untrustedItems={store.untrustedItems}
+  extensionsSnapshot={store.extensionsSnapshot}
+  extensionsLoading={store.extensionsLoading}
+  extensionsError={store.extensionsError}
+  extensionsBusyKey={store.extensionsBusyKey}
   onClose={() => {
     settingsDialogOpen = false;
   }}
@@ -1610,13 +1620,21 @@
   sidebarLayout={store.sidebarLayout}
   onSidebarLayoutChange={(layout) => store.setSidebarLayout(layout)}
   onAutoSettleChange={(days) => store.setAutoSettleDays(days)}
+  onPermissionModeChange={(mode) => void store.setPermissionMode(mode)}
   onSaveToken={(token, remember) => {
     store.setAuthToken(token, remember);
     void store.connect();
   }}
   onThemeChange={(choice) => store.setTheme(choice)}
   onPresetChange={(choice) => store.setPreset(choice)}
-  onReloadPlugins={() => void store.submitInput('/reload')}
+  onReloadPlugins={() => void store.reloadServerPlugins()}
+  onRefreshExtensions={() => void store.loadExtensionsSnapshot()}
+  onTogglePlugin={(name, enabled, scope) => void store.togglePluginEnabled(name, enabled, scope)}
+  onToggleMcpServer={(name, enabled, scope) => void store.toggleMcpServerEnabled(name, enabled, scope)}
+  onConnectMcpServer={(name, reconnect) => void store.connectMcp(name, reconnect)}
+  onReconnectAllMcp={() => void store.reconnectAllMcp()}
+  onTrustWorkspace={(scope) => void store.trustActiveWorkspace(scope)}
+  onRevokeTrust={() => void store.revokeActiveWorkspaceTrust()}
 />
 
 <div class="toast-stack" role="region" aria-label="Notifications">

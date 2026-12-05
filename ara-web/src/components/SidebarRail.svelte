@@ -1195,7 +1195,7 @@
         onclick={onOpenSettings}
       >
         <Icon name={authRequired ? 'key-round' : 'settings'} size={14} />
-        <span>{authRequired ? 'Sign in with token' : 'Settings & themes'}</span>
+        <span>{authRequired ? 'Sign in with token' : 'Settings'}</span>
       </button>
     </div>
   </div>

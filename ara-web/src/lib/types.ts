@@ -58,6 +58,76 @@ export interface CustomizationsManifest {
   untrusted: string[];
 }
 
+export type SettingsTabId = 'general' | 'appearance' | 'plugins' | 'mcp';
+
+export interface ExtensionPluginItem {
+  name: string;
+  description: string;
+  source: 'builtin' | 'workspace' | 'user' | 'package' | string;
+  sourceLabel: string;
+  enabled: boolean;
+  configurable: boolean;
+  workspaceOverride: boolean | null;
+  commands: string[];
+  actions: string[];
+  capabilityCount: number;
+  hasStatusChips: boolean;
+}
+
+export interface PromptSummaryItem {
+  name: string;
+  description: string;
+  source: string;
+}
+
+export interface InstalledPackageSummary {
+  name: string;
+  version: string;
+  in_overlay: boolean;
+  enabled: boolean;
+  plugins: string[];
+  tui: string[];
+  resources: string[];
+}
+
+export interface McpServerItem {
+  name: string;
+  scope: 'user' | 'workspace' | 'runtime';
+  transport: 'stdio' | 'http' | 'in_process' | 'unknown';
+  target: string;
+  enabled: boolean;
+  events: string[];
+  taskMode: string;
+  canToggle: boolean;
+  state: 'connected' | 'lazy' | 'error' | 'disabled';
+  lastError: string | null;
+  pendingTasks: number;
+}
+
+export interface McpRecentEvent {
+  server: string;
+  eventName: string;
+  eventId: string;
+}
+
+export interface ExtensionsSnapshot {
+  workspaceName: string;
+  workspaceDir: string;
+  trusted: boolean;
+  mcpTrusted: boolean;
+  untrustedItems: string[];
+  plugins: ExtensionPluginItem[];
+  pluginErrors: PluginLoadError[];
+  prompts: PromptSummaryItem[];
+  packages: InstalledPackageSummary[];
+  mcp: {
+    pluginEnabled: boolean;
+    untrustedProjectFile: boolean;
+    servers: McpServerItem[];
+    recentEvents: McpRecentEvent[];
+  };
+}
+
 export interface ProjectInfo {
   id: string;
   name: string;

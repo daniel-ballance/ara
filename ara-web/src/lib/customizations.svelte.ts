@@ -18,7 +18,7 @@ import {
   UnauthorizedError,
   type AGUIRequestOptions,
 } from './agui';
-import type { A2UIComponent, AGUIEvent, CustomThemeMeta } from './types';
+import type { A2UIComponent, AGUIEvent, CustomThemeMeta, WebAssetMeta } from './types';
 
 const PROTECTED_A2UI_KINDS = new Set(['button', 'action']);
 
@@ -103,6 +103,8 @@ function wrapInCustomizationsLayer(css: string): string {
 
 export class CustomizationManager {
   themes = $state<CustomThemeMeta[]>([]);
+  styles = $state<WebAssetMeta[]>([]);
+  scripts = $state<WebAssetMeta[]>([]);
   revision = $state<string>('');
   untrusted = $state<string[]>([]);
   errors = $state<Array<{ source: string; error: string }>>([]);
@@ -166,6 +168,8 @@ export class CustomizationManager {
     this.loaded = false;
     this.revision = '';
     this.themes = [];
+    this.styles = [];
+    this.scripts = [];
     this.untrusted = [];
     this.errors = [];
     this.callbacks.onThemesChanged?.([]);
@@ -347,6 +351,8 @@ export class CustomizationManager {
     this.loaded = true;
     this.revision = manifest.revision ?? '';
     this.themes = Array.isArray(manifest.themes) ? manifest.themes : [];
+    this.styles = Array.isArray(manifest.styles) ? manifest.styles : [];
+    this.scripts = Array.isArray(manifest.scripts) ? manifest.scripts : [];
     this.untrusted = Array.isArray(manifest.untrusted) ? manifest.untrusted : [];
     this.errors = loadErrors;
 

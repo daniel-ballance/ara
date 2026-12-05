@@ -3,10 +3,12 @@ import {
   UnauthorizedError,
   ThreadRunRequestError,
   addProject,
+  approveWorkspaceTrust,
   arrangeThreadSurfaces,
   browseDirectories,
   cancelThreadRun,
   compactThread,
+  connectMcpServer,
   createSession,
   createThreadWorktree,
   deleteProject,
@@ -16,6 +18,7 @@ import {
   dispatchA2UIAction,
   enqueueThreadPrompt,
   exportThreadBlob,
+  fetchExtensions,
   fetchHealth,
   fetchModels,
   fetchProjects,
@@ -27,10 +30,14 @@ import {
   patchSession,
   patchThreadQueueItem,
   promoteThreadSurface,
+  reconnectAllMcpServers,
   reloadPlugins,
   resetThreadSurfacesLayout,
   restoreThreadSurface,
+  revokeWorkspaceTrust,
+  setMcpServerEnabled,
   setPermissionMode,
+  setPluginEnabled,
   setReasoningEffort,
   startThreadRun,
   streamAguiRun,
@@ -40,6 +47,7 @@ import {
   switchModel,
   triggerThreadSurfaceAction,
   type AGUIRequestOptions,
+  type ExtensionsMutationResponse,
 } from '../agui';
 import * as clientPerf from '../client-perf';
 import { CustomizationManager } from '../customizations.svelte';
@@ -65,6 +73,7 @@ import type {
   CommandSpec,
   CustomThemeMeta,
   DirectoryListing,
+  ExtensionsSnapshot,
   HealthResponse,
   InterruptDecision,
   InterruptPrompt,
@@ -86,6 +95,7 @@ import type {
   UsageTotals,
   UserAttachmentPreview,
   UserContentPart,
+  WebAssetMeta,
 } from '../types';
 import { updateCanvasDraft, defaultMakeId as makeId } from './reducer';
 import { ThreadStore } from './thread.svelte';
@@ -379,6 +389,10 @@ export class WorkbenchStore {
   projectModels = $state<Record<string, ModelChoice[]>>({});
   projectFiles = $state<Record<string, string[]>>({});
   projectHealth = $state<Record<string, HealthResponse>>({});
+  projectExtensions = $state<Record<string, ExtensionsSnapshot>>({});
+  extensionsLoading = $state(false);
+  extensionsError = $state<string | null>(null);
+  extensionsBusyKey = $state<string | null>(null);
   threadStatusMap = $state<Record<string, ThreadStatus>>({});
   /** When each working thread's run began (server time when known, else when we saw it start). */
   threadRunStartedMap = $state<Record<string, string>>({});
@@ -685,6 +699,22 @@ export class WorkbenchStore {
 
   get customThemes(): CustomThemeMeta[] {
     return this.customizations.themes;
+  }
+
+  get customizationStyles(): WebAssetMeta[] {
+    return this.customizations.styles;
+  }
+
+  get customizationScripts(): WebAssetMeta[] {
+    return this.customizations.scripts;
+  }
+
+  get customizationErrors(): Array<{ source: string; error: string }> {
+    return this.customizations.errors;
+  }
+
+  get extensionsSnapshot(): ExtensionsSnapshot | null {
+    return this.projectExtensions[this.activeProjectId] ?? null;
   }
 
   get statusChips(): StatusChip[] {
@@ -3048,8 +3078,207 @@ export class WorkbenchStore {
     }
   }
 
+  private applyExtensionsMutation(projectId: string, data: ExtensionsMutationResponse) {
+    if (data.extensions) {
+      this.projectExtensions = {
+        ...this.projectExtensions,
+        [projectId]: data.extensions,
+      };
+    }
+    const health = this.projectHealth[projectId];
+    if (health) {
+      const reload = data.reload;
+      this.projectHealth = {
+        ...this.projectHealth,
+        [projectId]: {
+          ...health,
+          plugins: Array.isArray(reload?.plugins) ? reload.plugins : health.plugins,
+          pluginErrors: Array.isArray(reload?.errors)
+            ? reload.errors
+            : data.extensions?.pluginErrors ?? health.pluginErrors,
+          untrustedWorkspace:
+            typeof reload?.untrusted_workspace === 'boolean'
+              ? reload.untrusted_workspace
+              : data.extensions
+                ? !data.extensions.trusted && data.extensions.untrustedItems.length > 0
+                : health.untrustedWorkspace,
+          untrustedItems: Array.isArray(reload?.untrusted_items)
+            ? reload.untrusted_items
+            : data.extensions?.untrustedItems ?? health.untrustedItems,
+          commands: Array.isArray(data.commands) ? data.commands : health.commands,
+          statusChips: Array.isArray(data.statusChips) ? data.statusChips : health.statusChips,
+        },
+      };
+    }
+  }
+
+  async loadExtensionsSnapshot(projectId = this.activeProjectId): Promise<void> {
+    if (!this.connected && this.authRequired) return;
+    this.extensionsLoading = true;
+    this.extensionsError = null;
+    try {
+      const snap = await fetchExtensions(this.reqOptsFor(projectId));
+      this.projectExtensions = {
+        ...this.projectExtensions,
+        [projectId]: snap,
+      };
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        return;
+      }
+      this.extensionsError = err instanceof Error ? err.message : String(err);
+    } finally {
+      this.extensionsLoading = false;
+    }
+  }
+
+  async togglePluginEnabled(
+    name: string,
+    enabled: boolean,
+    scope: 'user' | 'workspace' = 'user',
+  ): Promise<void> {
+    const projectId = this.activeProjectId;
+    this.extensionsBusyKey = `plugin:${name}`;
+    try {
+      const data = await setPluginEnabled(this.reqOptsFor(projectId), name, enabled, scope);
+      this.applyExtensionsMutation(projectId, data);
+      await this.loadActiveCustomizations(projectId, true);
+      if (data.warning) {
+        this.showToast(data.warning, 'warning');
+      } else {
+        this.showToast(
+          `${enabled ? 'Enabled' : 'Disabled'} plugin ${name}`,
+          'info',
+        );
+      }
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        return;
+      }
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      if (this.extensionsBusyKey === `plugin:${name}`) this.extensionsBusyKey = null;
+    }
+  }
+
+  async toggleMcpServerEnabled(
+    name: string,
+    enabled: boolean,
+    scope?: 'user' | 'workspace',
+  ): Promise<void> {
+    const projectId = this.activeProjectId;
+    this.extensionsBusyKey = `mcp:${name}`;
+    try {
+      const data = await setMcpServerEnabled(this.reqOptsFor(projectId), name, enabled, scope);
+      this.applyExtensionsMutation(projectId, data);
+      this.showToast(
+        `${enabled ? 'Enabled' : 'Disabled'} MCP server ${name}`,
+        'info',
+      );
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        return;
+      }
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      if (this.extensionsBusyKey === `mcp:${name}`) this.extensionsBusyKey = null;
+    }
+  }
+
+  async connectMcp(name: string, reconnect = false): Promise<void> {
+    const projectId = this.activeProjectId;
+    const key = `mcp-connect:${name}`;
+    this.extensionsBusyKey = key;
+    try {
+      const data = await connectMcpServer(this.reqOptsFor(projectId), name, reconnect);
+      this.applyExtensionsMutation(projectId, data);
+      if (data.ok) {
+        this.showToast(
+          `${reconnect ? 'Reconnected' : 'Connected'} MCP server ${name}`,
+          'info',
+        );
+      } else {
+        this.showToast(data.error || `Failed to connect to ${name}`, 'error');
+      }
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        return;
+      }
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      if (this.extensionsBusyKey === key) this.extensionsBusyKey = null;
+    }
+  }
+
+  async reconnectAllMcp(): Promise<void> {
+    const projectId = this.activeProjectId;
+    this.extensionsBusyKey = 'mcp:reconnect-all';
+    try {
+      const data = await reconnectAllMcpServers(this.reqOptsFor(projectId));
+      this.applyExtensionsMutation(projectId, data);
+      this.showToast(
+        data.ok ? 'Reconnected MCP servers' : 'Some MCP servers failed to reconnect',
+        data.ok ? 'info' : 'warning',
+      );
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        return;
+      }
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      if (this.extensionsBusyKey === 'mcp:reconnect-all') this.extensionsBusyKey = null;
+    }
+  }
+
+  async trustActiveWorkspace(scope: 'workspace' | 'mcp' = 'workspace'): Promise<void> {
+    const projectId = this.activeProjectId;
+    this.extensionsBusyKey = 'trust';
+    try {
+      const data = await approveWorkspaceTrust(this.reqOptsFor(projectId), scope);
+      this.applyExtensionsMutation(projectId, data);
+      await this.loadActiveCustomizations(projectId, true);
+      this.showToast(
+        scope === 'mcp' ? 'Approved workspace .mcp.json' : 'Workspace trusted and reloaded',
+        'info',
+      );
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        return;
+      }
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      if (this.extensionsBusyKey === 'trust') this.extensionsBusyKey = null;
+    }
+  }
+
+  async revokeActiveWorkspaceTrust(): Promise<void> {
+    const projectId = this.activeProjectId;
+    this.extensionsBusyKey = 'trust';
+    try {
+      const data = await revokeWorkspaceTrust(this.reqOptsFor(projectId));
+      this.applyExtensionsMutation(projectId, data);
+      await this.loadActiveCustomizations(projectId, true);
+      this.showToast('Revoked workspace trust', 'info');
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        return;
+      }
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      if (this.extensionsBusyKey === 'trust') this.extensionsBusyKey = null;
+    }
+  }
+
   async reloadServerPlugins() {
     const projectId = this.activeProjectId;
+    this.extensionsBusyKey = 'reload';
     try {
       const data = await reloadPlugins(this.reqOptsFor(projectId));
       const health = this.projectHealth[projectId];
@@ -3072,6 +3301,12 @@ export class WorkbenchStore {
           },
         };
       }
+      if (data.extensions && typeof data.extensions === 'object') {
+        this.projectExtensions = {
+          ...this.projectExtensions,
+          [projectId]: data.extensions as ExtensionsSnapshot,
+        };
+      }
       await this.loadActiveCustomizations(projectId, true);
       this.showToast('Reloaded extensions & customizations', 'info');
     } catch (err) {
@@ -3080,6 +3315,8 @@ export class WorkbenchStore {
         return;
       }
       this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      if (this.extensionsBusyKey === 'reload') this.extensionsBusyKey = null;
     }
   }
 

@@ -330,7 +330,8 @@
       {
         id: 'act-settings',
         group: 'Actions',
-        label: 'Settings & appearance',
+        label: 'Settings',
+        subtitle: 'General, appearance, plugins, MCP',
         icon: 'settings',
         shortcut: '⌘,',
         run: onOpenSettings,
