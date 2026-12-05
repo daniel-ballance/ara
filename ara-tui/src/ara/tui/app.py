@@ -1972,6 +1972,7 @@ class AraTuiApp(App[None]):
                     message.name,
                     label=message.user_message or message.name,
                     payload=message.context,
+                    data_model=message.data_model,
                     source_component_id=message.source_component_id,
                     timestamp=message.timestamp,
                     user_message=message.user_message,
@@ -1981,13 +1982,16 @@ class AraTuiApp(App[None]):
                     self.state.add_notice(f"Surface action failed: {exc}", level="error")
                 )
                 return
-            if isinstance(res, dict) and res.get("mode") == "turn" and isinstance(res.get("prompt"), str):
-                if self._is_busy:
-                    await self._apply_actions(self.state.add_notice("Another operation is already running.", level="warning"))
-                    return
-                await self._dismiss_welcome()
-                if not self._is_busy:
-                    await self._start_run(prompt=res["prompt"])
+            if isinstance(res, dict):
+                if isinstance(res.get("message"), str) and res["message"].strip():
+                    await self._apply_actions(self.state.add_notice(res["message"], level="info"))
+                if res.get("mode") in ("turn", "code+prompt") and isinstance(res.get("prompt"), str):
+                    if self._is_busy:
+                        await self._apply_actions(self.state.add_notice("Another operation is already running.", level="warning"))
+                        return
+                    await self._dismiss_welcome()
+                    if not self._is_busy:
+                        await self._start_run(prompt=res["prompt"])
             return
 
         action_envelope: dict[str, Any] = {

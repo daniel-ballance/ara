@@ -366,6 +366,7 @@ class InProcessAGUITransport:
         *,
         label: str = "",
         payload: dict[str, Any] | None = None,
+        data_model: dict[str, Any] | None = None,
         source_component_id: str = "root",
         timestamp: str | None = None,
         user_message: str | None = None,
@@ -376,6 +377,7 @@ class InProcessAGUITransport:
             action_id,
             label=label or user_message or action_id,
             payload=payload,
+            data_model=data_model,
             start_run=False,
             surface_id=surface_id,
             source_component_id=source_component_id,
@@ -817,6 +819,7 @@ class HttpAGUITransport:
         *,
         label: str = "",
         payload: dict[str, Any] | None = None,
+        data_model: dict[str, Any] | None = None,
         source_component_id: str = "root",
         timestamp: str | None = None,
         user_message: str | None = None,
@@ -833,17 +836,18 @@ class HttpAGUITransport:
         }
         if user_message:
             action_obj["userMessage"] = user_message
-        body = TypeAdapter(dict[str, Any]).dump_json(
-            {
-                "instanceId": instance_id,
-                "surfaceId": surface_id,
-                "action": action_obj,
-                "actionId": action_id,
-                "label": label or user_message or action_id,
-                "payload": payload or {},
-                "startRun": False,
-            }
-        ).decode("utf-8")
+        req_payload: dict[str, Any] = {
+            "instanceId": instance_id,
+            "surfaceId": surface_id,
+            "action": action_obj,
+            "actionId": action_id,
+            "label": label or user_message or action_id,
+            "payload": payload or {},
+            "startRun": False,
+        }
+        if data_model is not None:
+            req_payload["dataModel"] = data_model
+        body = TypeAdapter(dict[str, Any]).dump_json(req_payload).decode("utf-8")
         headers = {"Content-Type": "application/json", **self._headers}
         resp = await self._client.post(
             urljoin(self._base_url, f"threads/{encoded_tid}/surface-action"),

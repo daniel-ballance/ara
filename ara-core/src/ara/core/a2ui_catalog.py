@@ -24,6 +24,7 @@ from functools import lru_cache
 from typing import Any, Literal
 
 lazy from a2ui.core.catalog.components import ComponentApi
+lazy from a2ui.core.catalog.functions import FunctionApi, create_function_implementation
 from pydantic import BaseModel, Field
 
 ARA_CATALOG_ID = "https://ara.dev/specification/v1_0/catalogs/ara/catalog.json"
@@ -40,6 +41,7 @@ UIComponentCategory = Literal[
 
 EXTENDED_COMPONENT_NAMES: frozenset[str] = frozenset(
     {
+        "Show",
         "Metric",
         "SegmentedBar",
         "Table",
@@ -50,8 +52,22 @@ EXTENDED_COMPONENT_NAMES: frozenset[str] = frozenset(
     }
 )
 
+EXTENDED_FUNCTION_NAMES: frozenset[str] = frozenset(
+    {
+        "setData",
+        "mergeData",
+        "toggleData",
+        "resetData",
+        "batch",
+        "eq",
+        "neq",
+    }
+)
+
 _DYN_STR: dict[str, Any] = {"$ref": "#/$defs/DynamicString"}
+_DYN_BOOL: dict[str, Any] = {"$ref": "#/$defs/DynamicBoolean"}
 _DATA_BINDING: dict[str, Any] = {"$ref": "#/$defs/DataBinding"}
+_FUNC_CALL: dict[str, Any] = {"$ref": "#/$defs/FunctionCall"}
 _WEIGHT: dict[str, Any] = {"$ref": "#/$defs/Weight"}
 _COMP_ID: dict[str, Any] = {"$ref": "#/$defs/ComponentId"}
 _TONES = ["neutral", "positive", "negative", "warning", "accent"]
@@ -335,18 +351,146 @@ def _build_extended_component_apis() -> tuple[Any, ...]:
         },
     )
 
-    return (metric, segmented_bar, table, code_block, chart, geo_map, diagram)
+    show = ComponentApi(
+        name="Show",
+        schema={
+            "type": "object",
+            "properties": {
+                "id": _COMP_ID,
+                "component": {"const": "Show"},
+                "when": _DYN_BOOL,
+                "child": _COMP_ID,
+                "fallback": _COMP_ID,
+                "weight": _WEIGHT,
+            },
+            "required": ["id", "component", "when", "child"],
+            "additionalProperties": False,
+        },
+    )
+
+    return (show, metric, segmented_bar, table, code_block, chart, geo_map, diagram)
+
+
+def _build_extended_function_apis() -> tuple[Any, ...]:
+    """Construct `FunctionApi` definitions for client-side state actions and comparisons."""
+    set_data = FunctionApi(
+        name="setData",
+        return_type="void",
+        requires_user_activation=True,
+        description="Set a JSON Pointer path in the surface's client dataModel without calling the model.",
+        schema={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "minLength": 1},
+                "value": {},
+            },
+            "required": ["path", "value"],
+            "additionalProperties": False,
+        },
+    )
+    merge_data = FunctionApi(
+        name="mergeData",
+        return_type="void",
+        requires_user_activation=True,
+        description="Shallow-merge an object into the surface's client dataModel (at root or `path`) without calling the model.",
+        schema={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "values": {"type": "object"},
+            },
+            "required": ["values"],
+            "additionalProperties": False,
+        },
+    )
+    toggle_data = FunctionApi(
+        name="toggleData",
+        return_type="void",
+        requires_user_activation=True,
+        description="Flip a boolean at JSON Pointer `path` in the surface's client dataModel without calling the model.",
+        schema={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "minLength": 1},
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+    )
+    reset_data = FunctionApi(
+        name="resetData",
+        return_type="void",
+        requires_user_activation=True,
+        description="Reset all or selected JSON Pointer `paths` in the client dataModel back to initial values (or provided `values`).",
+        schema={
+            "type": "object",
+            "properties": {
+                "paths": {"type": "array", "items": {"type": "string"}, "maxItems": 64},
+                "values": {"type": "object"},
+            },
+            "additionalProperties": False,
+        },
+    )
+    batch = FunctionApi(
+        name="batch",
+        return_type="void",
+        requires_user_activation=True,
+        description="Execute up to 16 client-side action functionCalls sequentially in one click.",
+        schema={
+            "type": "object",
+            "properties": {
+                "calls": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 16,
+                    "items": _FUNC_CALL,
+                },
+            },
+            "required": ["calls"],
+            "additionalProperties": False,
+        },
+    )
+    eq = create_function_implementation(
+        FunctionApi(
+            name="eq",
+            return_type="boolean",
+            description="Return true when resolved `a` equals resolved `b`.",
+            schema={
+                "type": "object",
+                "properties": {"a": {}, "b": {}},
+                "required": ["a", "b"],
+                "additionalProperties": False,
+            },
+        ),
+        lambda args, _ctx, _abort=None: args.get("a") == args.get("b"),
+    )
+    neq = create_function_implementation(
+        FunctionApi(
+            name="neq",
+            return_type="boolean",
+            description="Return true when resolved `a` does not equal resolved `b`.",
+            schema={
+                "type": "object",
+                "properties": {"a": {}, "b": {}},
+                "required": ["a", "b"],
+                "additionalProperties": False,
+            },
+        ),
+        lambda args, _ctx, _abort=None: args.get("a") != args.get("b"),
+    )
+    return (set_data, merge_data, toggle_data, reset_data, batch, eq, neq)
 
 
 @lru_cache(maxsize=1)
 def get_ara_catalog() -> Any:
-    """Return the singleton Ara Extended A2UI v1.0 Catalog (`BasicCatalog` + viz components)."""
+    """Return the singleton Ara Extended A2UI v1.0 Catalog (`BasicCatalog` + viz/interactive extensions)."""
     from ara.core.a2ui import get_basic_catalog
 
     basic = get_basic_catalog()
     return basic.derive(
         catalog_id=ARA_CATALOG_ID,
         components=[*basic.components.keys(), *_build_extended_component_apis()],
+        functions=[*basic.functions.keys(), *_build_extended_function_apis()],
     )
 
 
@@ -357,12 +501,27 @@ def get_supported_catalogs() -> list[Any]:
     return [get_basic_catalog(), get_ara_catalog()]
 
 
+def _value_uses_extended_function(value: Any) -> bool:
+    if isinstance(value, Mapping):
+        call_name = value.get("@call")
+        if isinstance(call_name, str) and call_name in EXTENDED_FUNCTION_NAMES:
+            return True
+        return any(_value_uses_extended_function(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_value_uses_extended_function(item) for item in value)
+    return False
+
+
 def uses_extended_components(components: Sequence[Mapping[str, Any]] | None) -> bool:
-    """Return True if any component dict uses an Ara extended visualization component."""
+    """Return True if any component dict uses an Ara extended component or function."""
     if not components:
         return False
     return any(
-        isinstance(comp, Mapping) and comp.get("component") in EXTENDED_COMPONENT_NAMES
+        isinstance(comp, Mapping)
+        and (
+            comp.get("component") in EXTENDED_COMPONENT_NAMES
+            or _value_uses_extended_function(comp)
+        )
         for comp in components
     )
 
@@ -544,6 +703,25 @@ _COMPONENT_DOCS: tuple[_ComponentDoc, ...] = (
             "source": "flowchart LR\n  Client[\"ara-web\"] --> Server[\"ara serve\"]\n  Server --> Runtime[\"AraRuntime\"]",
         },
     ),
+    # --- Extended Conditional Visibility ---
+    _ComponentDoc(
+        name="Show",
+        category="layout",
+        catalog="ara",
+        summary="Conditionally renders `child` when `when` (DynamicBoolean: boolean, `@path`, or `@call` like `eq`/`neq`/`not`/`and`/`or`) is truthy, else optional `fallback`.",
+        keywords=("show", "if", "conditional", "visible", "hide", "toggle", "reveal", "wizard", "step", "results"),
+        notes=(
+            "Use `Show` with `data_model` flags (e.g. `/scored`, `/step`) and client `functionCall` actions "
+            "(`setData`, `toggleData`, `resetData`) or `handler_code` to reveal quiz results, step panels, or empty states cleanly."
+        ),
+        example={
+            "id": "results_gate",
+            "component": "Show",
+            "when": {"@path": "/scored"},
+            "child": "result_card",
+            "fallback": "unscored_hint",
+        },
+    ),
     # --- Basic Catalog: Layout ---
     _ComponentDoc(
         name="Column",
@@ -645,13 +823,18 @@ _COMPONENT_DOCS: tuple[_ComponentDoc, ...] = (
         category="inputs",
         catalog="basic",
         summary="Action button (`child`, `action`, `variant?: 'default'|'primary'|'borderless'`, `@checks?`).",
-        keywords=("button", "action", "submit", "click", "cta", "link"),
+        keywords=("button", "action", "submit", "click", "cta", "link", "reset", "toggle", "handler"),
+        notes=(
+            "Choose the lightest action mode: "
+            "(1) Client-side `functionCall` (`setData`, `mergeData`, `toggleData`, `resetData`, `batch`, `openUrl`) for 0ms local state changes; "
+            "(2) `event` paired with surface `handler_code` (sandboxed Python) for deterministic code-only or code+prompt logic; "
+            "(3) `event` without a handler for prompt-only agent turns."
+        ),
         example={
-            "id": "btn_refresh",
+            "id": "btn_reset",
             "component": "Button",
-            "child": "btn_lbl",
-            "variant": "primary",
-            "action": {"event": {"name": "refresh", "context": {}, "userMessage": "Refresh the metrics."}},
+            "child": "btn_reset_lbl",
+            "action": {"functionCall": {"@call": "resetData", "args": {}}},
         },
     ),
     _ComponentDoc(

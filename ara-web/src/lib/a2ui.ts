@@ -93,6 +93,7 @@ export interface A2UISurfaceState {
   sendDataModel: boolean;
   components: Record<string, A2UIComponentDef>;
   dataModel: Record<string, unknown>;
+  initialDataModel?: Record<string, unknown>;
   deleted: boolean;
 }
 
@@ -280,6 +281,7 @@ export function surfaceRecordToA2UIState(rec: {
     sendDataModel?: boolean;
     components?: unknown[];
     dataModel?: Record<string, unknown>;
+    initialDataModel?: Record<string, unknown>;
   };
 }): A2UISurfaceState {
   const catalogId =
@@ -301,12 +303,16 @@ export function surfaceRecordToA2UIState(rec: {
     }
   }
   const dataModel = isPlainObject(rec.payload.dataModel) ? clonePlain(rec.payload.dataModel) : {};
+  const initialDataModel = isPlainObject(rec.payload.initialDataModel)
+    ? clonePlain(rec.payload.initialDataModel)
+    : clonePlain(dataModel);
   return {
     surfaceId: rec.surfaceId,
     catalogId,
     sendDataModel: Boolean(rec.payload.sendDataModel),
     components,
     dataModel,
+    initialDataModel,
     deleted: false,
   };
 }
@@ -323,6 +329,7 @@ export function applyA2UIOperations(
         sendDataModel: prev.sendDataModel,
         components: createComponentMap(prev.components),
         dataModel: clonePlain(prev.dataModel),
+        ...(prev.initialDataModel ? { initialDataModel: clonePlain(prev.initialDataModel) } : {}),
         deleted: prev.deleted,
       }
     : createEmptySurface(surfaceId);
@@ -358,6 +365,7 @@ export function applyA2UIOperations(
         sendDataModel: Boolean(cs.sendDataModel),
         components: nextComponents,
         dataModel: nextData,
+        initialDataModel: clonePlain(nextData),
         deleted: false,
       };
       continue;
@@ -800,7 +808,31 @@ function evalBasicFunction(
     return !coerceCheckBoolean(resolve(args.value));
   }
 
+  if (name === 'eq') {
+    return deepEqualValues(resolve(args.a), resolve(args.b));
+  }
+
+  if (name === 'neq') {
+    return !deepEqualValues(resolve(args.a), resolve(args.b));
+  }
+
   return undefined;
+}
+
+function deepEqualValues(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((item, i) => deepEqualValues(item, b[i]));
+  }
+  if (isPlainObject(a) && isPlainObject(b)) {
+    const keysA = Object.keys(a);
+    const keysB = Object.keys(b);
+    return (
+      keysA.length === keysB.length &&
+      keysA.every((k) => Object.hasOwn(b, k) && deepEqualValues(a[k], b[k]))
+    );
+  }
+  return false;
 }
 
 export function resolveDynamicValue(
@@ -860,7 +892,89 @@ export function evaluateChecks(
 export type ResolvedButtonAction =
   | { kind: 'event'; message: A2UIActionMessage }
   | { kind: 'openUrl'; url: string }
+  | { kind: 'dataModel'; nextDataModel: Record<string, unknown>; openUrl?: string }
   | null;
+
+const CLIENT_DATA_ACTION_NAMES = new Set([
+  'setData',
+  'mergeData',
+  'toggleData',
+  'resetData',
+  'batch',
+]);
+
+function applySingleClientCall(
+  fnCall: Record<string, unknown>,
+  curModel: Record<string, unknown>,
+  initialDataModel: Record<string, unknown> | undefined,
+  basePath: string,
+  index?: number,
+): { nextModel: Record<string, unknown>; changed: boolean; openUrl?: string } {
+  const name = typeof fnCall['@call'] === 'string' ? fnCall['@call'] : '';
+  const args = isPlainObject(fnCall.args) ? fnCall.args : {};
+
+  if (name === 'openUrl') {
+    const url = safeHref(resolveDynamicValue(args.url, curModel, basePath, index));
+    return { nextModel: curModel, changed: false, ...(url ? { openUrl: url } : {}) };
+  }
+
+  if (name === 'setData' && typeof args.path === 'string' && args.path) {
+    const resolvedVal = resolveDynamicValue(args.value, curModel, basePath, index);
+    return {
+      nextModel: setJsonPointer(curModel, args.path, resolvedVal, basePath),
+      changed: true,
+    };
+  }
+
+  if (name === 'toggleData' && typeof args.path === 'string' && args.path) {
+    const current = resolveJsonPointer(curModel, args.path, basePath);
+    return {
+      nextModel: setJsonPointer(curModel, args.path, !Boolean(current), basePath),
+      changed: true,
+    };
+  }
+
+  if (name === 'mergeData' && isPlainObject(args.values)) {
+    const resolvedEntries: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(args.values)) {
+      if (DANGEROUS_KEYS.has(k)) continue;
+      resolvedEntries[k] = resolveDynamicValue(v, curModel, basePath, index);
+    }
+    const targetPath = typeof args.path === 'string' && args.path.trim() ? args.path.trim() : '/';
+    if (targetPath === '/') {
+      return {
+        nextModel: { ...clonePlain(curModel), ...clonePlain(resolvedEntries) },
+        changed: true,
+      };
+    }
+    const existing = resolveJsonPointer(curModel, targetPath, basePath);
+    const merged = isPlainObject(existing)
+      ? { ...clonePlain(existing), ...clonePlain(resolvedEntries) }
+      : clonePlain(resolvedEntries);
+    return {
+      nextModel: setJsonPointer(curModel, targetPath, merged, basePath),
+      changed: true,
+    };
+  }
+
+  if (name === 'resetData') {
+    const source = isPlainObject(args.values)
+      ? clonePlain(args.values)
+      : clonePlain(initialDataModel ?? {});
+    if (Array.isArray(args.paths) && args.paths.length > 0) {
+      let next = clonePlain(curModel);
+      for (const rawPath of args.paths.slice(0, 64)) {
+        if (typeof rawPath !== 'string' || !rawPath) continue;
+        const resetVal = resolveJsonPointer(source, rawPath, basePath);
+        next = setJsonPointer(next, rawPath, resetVal, basePath);
+      }
+      return { nextModel: next, changed: true };
+    }
+    return { nextModel: source, changed: true };
+  }
+
+  return { nextModel: curModel, changed: false };
+}
 
 export function resolveButtonAction(
   surfaceId: string,
@@ -869,6 +983,7 @@ export function resolveButtonAction(
   dataModel: Record<string, unknown>,
   basePath = '',
   index?: number,
+  initialDataModel?: Record<string, unknown>,
 ): ResolvedButtonAction {
   if (!isPlainObject(actionDef)) return null;
 
@@ -901,10 +1016,43 @@ export function resolveButtonAction(
     };
   }
 
-  if (isPlainObject(actionDef.functionCall) && actionDef.functionCall['@call'] === 'openUrl') {
-    const args = isPlainObject(actionDef.functionCall.args) ? actionDef.functionCall.args : {};
-    const url = safeHref(resolveDynamicValue(args.url, dataModel, basePath, index));
-    if (url) return { kind: 'openUrl', url };
+  if (isPlainObject(actionDef.functionCall) && typeof actionDef.functionCall['@call'] === 'string') {
+    const callName = actionDef.functionCall['@call'];
+    if (callName === 'openUrl') {
+      const args = isPlainObject(actionDef.functionCall.args) ? actionDef.functionCall.args : {};
+      const url = safeHref(resolveDynamicValue(args.url, dataModel, basePath, index));
+      if (url) return { kind: 'openUrl', url };
+      return null;
+    }
+    if (callName === 'batch') {
+      const args = isPlainObject(actionDef.functionCall.args) ? actionDef.functionCall.args : {};
+      const calls = Array.isArray(args.calls) ? args.calls.slice(0, 16) : [];
+      let cur = clonePlain(dataModel);
+      let anyChanged = false;
+      let openUrl: string | undefined;
+      for (const rawCall of calls) {
+        if (!isPlainObject(rawCall) || rawCall['@call'] === 'batch') continue;
+        const step = applySingleClientCall(rawCall, cur, initialDataModel, basePath, index);
+        cur = step.nextModel;
+        anyChanged ||= step.changed;
+        if (step.openUrl) openUrl = step.openUrl;
+      }
+      if (anyChanged) {
+        return { kind: 'dataModel', nextDataModel: cur, ...(openUrl ? { openUrl } : {}) };
+      }
+      if (openUrl) return { kind: 'openUrl', url: openUrl };
+      return null;
+    }
+    if (CLIENT_DATA_ACTION_NAMES.has(callName)) {
+      const step = applySingleClientCall(
+        actionDef.functionCall,
+        dataModel,
+        initialDataModel,
+        basePath,
+        index,
+      );
+      if (step.changed) return { kind: 'dataModel', nextDataModel: step.nextModel };
+    }
   }
 
   return null;
@@ -964,7 +1112,7 @@ export function isSurfaceWithinBudget(surface: A2UISurfaceState): boolean {
     if (++count > MAX_SURFACE_NODES || ancestors.length > MAX_SURFACE_DEPTH) return false;
     const children = resolveA2UIChildren(node.children, surface.dataModel, path,
       undefined, MAX_SURFACE_NODES - count + 1);
-    for (const child of [node.child, node.trigger, node.content]) {
+    for (const child of [node.child, node.trigger, node.content, node.fallback]) {
       if (typeof child === 'string') children.push({ id: child, childBasePath: path, key: child });
     }
     if (Array.isArray(node.tabs)) {

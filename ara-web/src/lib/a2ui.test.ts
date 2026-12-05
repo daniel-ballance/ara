@@ -251,6 +251,126 @@ it('rejects exponential DAG fan-out quickly and tolerates cycles', () => {
   expect(isSurfaceWithinBudget(cyclic)).toBe(true);
 });
 
+describe('Tier 1 client-side A2UI actions and Show visibility helpers', () => {
+  it('evaluates eq and neq functions including arrays and primitives', () => {
+    const dm = { step: 2, selected: ['a'] };
+    expect(resolveDynamicValue({ '@call': 'eq', args: { a: { '@path': '/step' }, b: 2 } }, dm)).toBe(true);
+    expect(resolveDynamicValue({ '@call': 'eq', args: { a: { '@path': '/selected' }, b: ['a'] } }, dm)).toBe(true);
+    expect(resolveDynamicValue({ '@call': 'neq', args: { a: { '@path': '/step' }, b: 1 } }, dm)).toBe(true);
+    expect(resolveDynamicValue({ '@call': 'neq', args: { a: { '@path': '/step' }, b: 2 } }, dm)).toBe(false);
+  });
+
+  it('executes setData, toggleData, mergeData, resetData, and batch purely on the client', () => {
+    const initial = { answers: { q1: [], q2: [] }, scored: false, step: 1 };
+    const current = { answers: { q1: ['a'], q2: ['b'] }, scored: true, step: 2 };
+
+    const setRes = resolveButtonAction(
+      'quiz',
+      'btn_step',
+      { functionCall: { '@call': 'setData', args: { path: '/step', value: 3 } } },
+      current,
+      '',
+      undefined,
+      initial,
+    );
+    expect(setRes).toEqual({ kind: 'dataModel', nextDataModel: { ...current, step: 3 } });
+
+    const togRes = resolveButtonAction(
+      'quiz',
+      'btn_tog',
+      { functionCall: { '@call': 'toggleData', args: { path: '/scored' } } },
+      current,
+      '',
+      undefined,
+      initial,
+    );
+    expect(togRes).toEqual({ kind: 'dataModel', nextDataModel: { ...current, scored: false } });
+
+    const mergeRes = resolveButtonAction(
+      'quiz',
+      'btn_merge',
+      { functionCall: { '@call': 'mergeData', args: { path: '/answers', values: { q1: ['b'] } } } },
+      current,
+      '',
+      undefined,
+      initial,
+    );
+    expect(mergeRes?.kind === 'dataModel' && (mergeRes.nextDataModel.answers as Record<string, unknown>)).toEqual({
+      q1: ['b'],
+      q2: ['b'],
+    });
+
+    const resetAll = resolveButtonAction(
+      'quiz',
+      'btn_reset',
+      { functionCall: { '@call': 'resetData', args: {} } },
+      current,
+      '',
+      undefined,
+      initial,
+    );
+    expect(resetAll).toEqual({ kind: 'dataModel', nextDataModel: initial });
+
+    const resetPaths = resolveButtonAction(
+      'quiz',
+      'btn_reset_p',
+      { functionCall: { '@call': 'resetData', args: { paths: ['/answers/q1', '/scored'] } } },
+      current,
+      '',
+      undefined,
+      initial,
+    );
+    expect(resetPaths).toEqual({
+      kind: 'dataModel',
+      nextDataModel: { answers: { q1: [], q2: ['b'] }, scored: false, step: 2 },
+    });
+
+    const batchRes = resolveButtonAction(
+      'quiz',
+      'btn_batch',
+      {
+        functionCall: {
+          '@call': 'batch',
+          args: {
+            calls: [
+              { '@call': 'resetData', args: {} },
+              { '@call': 'setData', args: { path: '/step', value: 2 } },
+              { '@call': 'openUrl', args: { url: 'https://example.com' } },
+            ],
+          },
+        },
+      },
+      current,
+      '',
+      undefined,
+      initial,
+    );
+    expect(batchRes).toEqual({
+      kind: 'dataModel',
+      nextDataModel: { ...initial, step: 2 },
+      openUrl: 'https://example.com/',
+    });
+  });
+
+  it('walks Show.fallback during budget checking', () => {
+    const surf = applyA2UIOperations(null, 'show-budget', [{
+      version: '1.0',
+      createSurface: {
+        surfaceId: 'show-budget',
+        catalogId: BASIC_CATALOG_ID,
+        components: [
+          { id: 'root', component: 'Show', when: true, child: 'ok', fallback: 'big_list' },
+          { id: 'ok', component: 'Text', text: 'OK' },
+          { id: 'big_list', component: 'List', children: { componentId: 'row', path: '/items' } },
+          { id: 'row', component: 'Text', text: 'r' },
+        ],
+        dataModel: { items: Array(1025).fill('x') },
+      },
+    }]);
+    expect(isSurfaceWithinBudget(surf)).toBe(false);
+  });
+});
+
 it('maps every official A2UI v1.0 Basic Catalog icon name to a valid SVG icon', () => {
   const catalogIcons = [
     'accountCircle', 'add', 'arrowBack', 'arrowForward', 'attachFile', 'calendarToday',

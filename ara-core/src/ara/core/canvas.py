@@ -131,6 +131,8 @@ class A2UIPayload(BaseModel):
     title: str | None = None
     components: list[dict[str, Any]] = Field(default_factory=list)
     data_model: dict[str, Any] = Field(default_factory=dict, alias="dataModel")
+    initial_data_model: dict[str, Any] | None = Field(default=None, alias="initialDataModel")
+    handler_code: str | None = Field(default=None, alias="handlerCode")
     send_data_model: bool = Field(default=False, alias="sendDataModel")
 
 
@@ -250,9 +252,22 @@ def _build_validated_a2ui_payload(
     catalog_id: str = BASIC_CATALOG_ID,
     title: str | None = None,
     scope_prefix: str | None = None,
+    handler_code: str | None = None,
 ) -> tuple[A2UIPayload, dict[str, str]]:
     """Build and strictly validate a canonical A2UI v1.0 Basic Catalog payload."""
     from a2ui.core.exceptions import A2uiError
+    from ara.core.surface_runtime import SurfaceHandlerError, validate_handler_code
+
+    validated_handler_code: str | None = None
+    if handler_code is not None and handler_code.strip():
+        try:
+            validated_handler_code = validate_handler_code(handler_code)
+        except SurfaceHandlerError as exc:
+            raise CanvasError(
+                "invalid_handler_code",
+                str(exc),
+                hint="Define a top-level sync function `def handle_action(action, state, context):` returning a dict or None.",
+            ) from exc
 
     try:
         _validate_data_model_keys(data_model)
@@ -296,6 +311,8 @@ def _build_validated_a2ui_payload(
         title=resolved_title,
         components=final_comps,
         data_model=final_dm,
+        initial_data_model=copy.deepcopy(final_dm) if final_dm else None,
+        handler_code=validated_handler_code,
         send_data_model=bool(cs.get("sendDataModel", False)),
     )
     return payload, button_actions
@@ -459,12 +476,19 @@ def _layout_to_wire(layout: CanvasLayout) -> dict[str, Any]:
 
 def _surface_to_wire(rec: SurfaceRecord) -> dict[str, Any]:
     removed_a2ui = rec.placement == "removed" and isinstance(rec.payload, A2UIPayload)
+    exclude_fields: set[str] | None = None
+    if isinstance(rec.payload, A2UIPayload):
+        exclude_fields = {"handler_code"}
+        if removed_a2ui:
+            exclude_fields |= {"components", "data_model", "initial_data_model"}
     payload = rec.payload.model_dump(
         mode="json", by_alias=True, exclude_none=True,
-        exclude={"components", "data_model"} if removed_a2ui else None,
+        exclude=exclude_fields,
     )
     if removed_a2ui:
         payload.update(components=[], dataModel={})
+    elif isinstance(rec.payload, A2UIPayload) and rec.payload.handler_code:
+        payload["hasHandlers"] = True
     out: dict[str, Any] = {
         "instanceId": rec.instance_id,
         "surfaceId": rec.surface_id,
@@ -650,6 +674,7 @@ class ThreadSurfaceState(BaseModel):
         root: Any | None = None,
         components: Sequence[Any] | None = None,
         data_model: dict[str, Any] | None = None,
+        handler_code: str | None = None,
         send_data_model: bool = False,
         catalog_id: str = BASIC_CATALOG_ID,
         scope_prefix: str | None = None,
@@ -707,6 +732,7 @@ class ThreadSurfaceState(BaseModel):
                 catalog_id=catalog_id,
                 title=title,
                 scope_prefix=scope_prefix,
+                handler_code=handler_code,
             )
         _check_payload_size(payload)
         resolved_binding = (
@@ -870,6 +896,7 @@ class ThreadSurfaceState(BaseModel):
         data_model: dict[str, Any] | None = None,
         data_model_path: str | None = None,
         data_model_value: Any = _UNSET,
+        handler_code: Any = _UNSET,
         extension_binding: ExtensionBinding | None = None,
         scope_prefix: str | None = None,
         reveal_hint: RevealHint = "none",
@@ -983,11 +1010,31 @@ class ThreadSurfaceState(BaseModel):
                 f"Updated A2UI v1.0 surface failed topology check ({type(exc).__name__}): {exc}",
             ) from exc
 
+        new_handler_code = rec.payload.handler_code
+        if handler_code is not _UNSET:
+            if handler_code is None or (isinstance(handler_code, str) and not handler_code.strip()):
+                new_handler_code = None
+            else:
+                from ara.core.surface_runtime import SurfaceHandlerError, validate_handler_code
+
+                try:
+                    new_handler_code = validate_handler_code(handler_code)
+                except SurfaceHandlerError as exc:
+                    raise CanvasError(
+                        "invalid_handler_code",
+                        str(exc),
+                        hint="Define a top-level sync function `def handle_action(action, state, context):` returning a dict or None.",
+                    ) from exc
+
         new_payload = A2UIPayload(
             catalog_id=rec.payload.catalog_id,
             title=new_title,
             components=new_comps,
             data_model=new_dm,
+            initial_data_model=copy.deepcopy(rec.payload.initial_data_model)
+            if rec.payload.initial_data_model is not None
+            else None,
+            handler_code=new_handler_code,
             send_data_model=rec.payload.send_data_model,
         )
 
@@ -1576,6 +1623,8 @@ class ThreadSurfaceState(BaseModel):
                 ]
                 if rec.stale:
                     flags.append("stale")
+                if isinstance(rec.payload, A2UIPayload) and rec.payload.handler_code:
+                    flags.append("handlers")
                 comp_summary = ""
                 if isinstance(rec.payload, A2UIPayload) and rec.payload.components:
                     preview = [

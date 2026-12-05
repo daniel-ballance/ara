@@ -278,12 +278,13 @@ def _assert_canonical_value(val: Any, *, path: str) -> None:
             f"Non-canonical key {k!r} at {path}: use A2UI v1.0 camelCase / '@'-prefixed wire keys."
         )
     for k, v in val.items():
-        if k == "context":
-            # User action context maps may contain arbitrary developer keys,
-            # though nested values must still use canonical `@path`/`@call`.
+        if k == "context" or (k == "args" and "@call" in keys):
+            # User action context maps and `@call` function argument maps may use
+            # arbitrary parameter names (e.g. `toggleData` takes `args: {"path": ...}`),
+            # while nested values must still use canonical `@path`/`@call`.
             if isinstance(v, Mapping):
                 for ck, cv in v.items():
-                    _assert_canonical_value(cv, path=f"{path}.context.{ck}")
+                    _assert_canonical_value(cv, path=f"{path}.{k}.{ck}")
             continue
         _assert_canonical_value(v, path=f"{path}.{k}")
 
@@ -385,7 +386,7 @@ def validate_surface_topology(
                 if isinstance(tab, Mapping) and isinstance(tab.get("child"), str):
                     _walk(tab["child"], base_path, next_anc, depth + 1)
 
-        for slot in ("trigger", "content"):
+        for slot in ("trigger", "content", "fallback"):
             slot_id = comp.get(slot)
             if isinstance(slot_id, str) and slot_id:
                 _walk(slot_id, base_path, next_anc, depth + 1)
@@ -459,7 +460,7 @@ def scope_component_ids(
             for tab in copied["tabs"]:
                 if isinstance(tab, dict) and isinstance(tab.get("child"), str):
                     tab["child"] = _map_id(tab["child"])
-        for slot in ("trigger", "content"):
+        for slot in ("trigger", "content", "fallback"):
             if isinstance(copied.get(slot), str):
                 copied[slot] = _map_id(copied[slot])
 
@@ -887,10 +888,13 @@ _A2UI_DESIGN_AND_CATALOG_RULES = (
     "- Dynamic data bindings use `{\"@path\": \"/pointer\"}` (or relative path inside templates); "
     "functions use `{\"@call\": \"formatString\", \"args\": {\"value\": \"...\"}}`; "
     "validation checks use `@checks: [{\"condition\": ..., \"message\": \"...\"}]`.\n"
-    "- Buttons require `child` (ID of a `Text`/`Row` label) and `action: {\"event\": {\"name\": \"...\", "
-    "\"context\": {...}, \"userMessage\": \"...\"}}` (or `{\"functionCall\": {\"@call\": \"openUrl\", ...}}`).\n"
+    "- Buttons require `child` (ID of a `Text`/`Row` label) and `action`. Pick the lightest action mode:\n"
+    "  1) **Client state (0 ms, 0 tokens):** `{\"functionCall\": {\"@call\": \"setData\"|\"mergeData\"|\"toggleData\"|\"resetData\"|\"batch\"|\"openUrl\", \"args\": {...}}}` for resets, toggles, wizards, and local visibility.\n"
+    "  2) **Sandboxed Python (`handler_code` on `render_surface`/`update_surface`, 0 `/trust`):** pass a pure-Python module defining `def handle_action(action, state, context):` for deterministic **code-only** (`return {\"data_model\": ..., \"message\": ...}`), **code+prompt** (`return {\"data_model\": ..., \"prompt\": ...}`), or fallthrough **prompt-only** (`return None`).\n"
+    "  3) **Prompt-only:** `{\"event\": {\"name\": \"...\", \"context\": {...}, \"userMessage\": \"...\"}}` with no handler when real agent reasoning or tool use is needed.\n"
     "- Core layout/content/input components: `Column`, `Row`, `List`, "
     "`Card` (for distinct sub-panels inside a Row/Column, never as `root` or nested), "
+    "`Show` (conditional visibility: `when`, `child`, optional `fallback`), "
     "`Tabs`, `Modal`, `Divider`, `Text` (Markdown-capable), `Icon`, `Image`, `Video`, "
     "`AudioPlayer`, `Button`, `TextField`, `CheckBox`, `ChoicePicker`, `Slider`, `DateTimeInput`.\n"
     "- Extended visualization components (auto-validated via Ara's extended catalog): "
@@ -902,7 +906,7 @@ _A2UI_DESIGN_AND_CATALOG_RULES = (
     "schemas and a JSON example before rendering any extended or unfamiliar component.\n"
     "- Standard functions (`@call`): `required`, `regex`, `length`, `numeric`, `email`, "
     "`formatString`, `formatNumber`, `formatCurrency`, `formatDate`, `pluralize`, `openUrl`, "
-    "`and`, `or`, `not`."
+    "`and`, `or`, `not`, `eq`, `neq`, `setData`, `mergeData`, `toggleData`, `resetData`, `batch`."
 )
 
 
@@ -1345,8 +1349,9 @@ class CanvasCapability(AbstractCapability[Any]):
             size: Literal["compact", "normal", "wide"] = "normal",
             after_id: str | None = None,
             op_id: str | None = None,
+            handler_code: str | None = None,
         ) -> SurfaceToolResult:
-            """Create a new A2UI v1.0 Basic Catalog surface inline (`inline`: quick single-glance, frozen) or on Canvas (`canvas`: dense/multi-view/live). Start `root` with a `Column` (not `Card`; the host already frames the surface)."""
+            """Create a new A2UI v1.0 surface inline (`inline`: quick single-glance, frozen) or on Canvas (`canvas`: dense/multi-view/live). Start `root` with a `Column` (not `Card`). Optional `handler_code` attaches a sandboxed Python `def handle_action(action, state, context):` module for zero-token code-only or code+prompt button logic."""
             anchor = self._current_anchor(ctx) if target == "inline" else None
             res, commit = await self.on_render(
                 surface_id=surface_id,
@@ -1358,6 +1363,7 @@ class CanvasCapability(AbstractCapability[Any]):
                 after_id=after_id,
                 anchor=anchor,
                 op_id=op_id,
+                handler_code=handler_code,
             )
             if commit is not None:
                 await ctx.emit(CanvasCommitEvent(commit=commit, already_journaled=True))
@@ -1374,8 +1380,9 @@ class CanvasCapability(AbstractCapability[Any]):
             data_model_value: Any = None,
             remove_component_ids: list[str] | None = None,
             title: str | None = None,
+            handler_code: str | None = None,
         ) -> SurfaceToolResult:
-            """Update an existing live Canvas tile's A2UI v1.0 components or dataModel (rejected for frozen inline cards)."""
+            """Update an existing live Canvas tile's A2UI v1.0 components, dataModel, or sandboxed `handler_code` (pass `""` to clear; rejected for frozen inline cards)."""
             res, commit = await self.on_update(
                 surface_id=surface_id,
                 expected_content_rev=expected_content_rev,
@@ -1386,6 +1393,8 @@ class CanvasCapability(AbstractCapability[Any]):
                 data_model_value=data_model_value,
                 has_data_model_path=data_model_path is not None,
                 remove_component_ids=remove_component_ids,
+                handler_code=handler_code,
+                has_handler_code=handler_code is not None,
             )
             if commit is not None:
                 await ctx.emit(CanvasCommitEvent(commit=commit, already_journaled=True))

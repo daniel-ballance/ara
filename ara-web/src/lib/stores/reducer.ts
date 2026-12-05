@@ -157,14 +157,22 @@ function mergeDraft(baseline: unknown, local: unknown, incoming: unknown): unkno
 }
 
 function mergeCanvasRecord(
-  slice: CanvasSliceState, rec: SurfaceRecord, baselines: CanvasSliceState['canvasDraftBaselines'],
+  slice: CanvasSliceState,
+  rec: SurfaceRecord,
+  baselines: CanvasSliceState['canvasDraftBaselines'],
+  replaceDraft = false,
 ): SurfaceRecord {
   const next = structuredClone(rec);
   const id = rec.instanceId;
   const previous = slice.surfacesById[id];
   const baseline = slice.canvasDraftBaselines[id];
-  if (!baseline || previous?.payload.kind !== 'a2ui'
-      || next.placement === 'removed' || next.payload.kind !== 'a2ui') {
+  if (
+    replaceDraft
+    || !baseline
+    || previous?.payload.kind !== 'a2ui'
+    || next.placement === 'removed'
+    || next.payload.kind !== 'a2ui'
+  ) {
     delete baselines[id];
     return next;
   }
@@ -185,11 +193,12 @@ export function applyCanvasCommit(
   slice.canvasNeedsResync ||= commit.canvasRev > slice.canvasRev + 1;
   const nextMap = { ...slice.surfacesById };
   const baselines = { ...slice.canvasDraftBaselines };
+  const replaceDraft = commit.op === 'update' && commit.actor === 'user';
   const changed = Array.isArray(commit.surfaces) ? [...commit.surfaces] : [];
   if (commit.surface) changed.unshift(commit.surface);
   for (const rec of changed) {
     if (rec && typeof rec.instanceId === 'string') {
-      nextMap[rec.instanceId] = mergeCanvasRecord(slice, rec, baselines);
+      nextMap[rec.instanceId] = mergeCanvasRecord(slice, rec, baselines, replaceDraft);
     }
   }
   slice.surfacesById = nextMap;

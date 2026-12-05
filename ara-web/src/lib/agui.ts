@@ -1107,6 +1107,7 @@ export async function triggerThreadSurfaceAction(
     sourceComponentId?: string;
     label?: string;
     payload?: Record<string, unknown>;
+    dataModel?: Record<string, unknown>;
     action?: {
       name: string;
       surfaceId: string;
@@ -1116,7 +1117,15 @@ export async function triggerThreadSurfaceAction(
       userMessage?: string;
     };
   },
-): Promise<{ ok: boolean; mode: 'extension' | 'steer' | 'turn'; instanceId: string; runId?: string | null; entryId?: string | null }> {
+): Promise<{
+  ok: boolean;
+  mode: 'extension' | 'code' | 'code+prompt' | 'steer' | 'turn';
+  instanceId: string;
+  runId?: string | null;
+  entryId?: string | null;
+  message?: string | null;
+  dataModel?: Record<string, unknown> | null;
+}> {
   const resp = await fetch(
     buildUrl(opts.baseUrl ?? '', `/threads/${encodeURIComponent(threadId)}/surface-action`),
     {
@@ -1132,9 +1141,11 @@ export async function triggerThreadSurfaceAction(
   if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
   return (await resp.json()) as {
     ok: boolean;
-    mode: 'extension' | 'steer' | 'turn';
+    mode: 'extension' | 'code' | 'code+prompt' | 'steer' | 'turn';
     instanceId: string;
     runId?: string | null;
     entryId?: string | null;
+    message?: string | null;
+    dataModel?: Record<string, unknown> | null;
   };
 }

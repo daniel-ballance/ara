@@ -10,6 +10,7 @@ canonical v1.0 `action` dispatch.
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import re
@@ -179,6 +180,7 @@ class A2UIActionTriggered(Message):
         context: dict[str, Any] | None = None,
         user_message: str | None = None,
         instance_id: str | None = None,
+        data_model: dict[str, Any] | None = None,
     ) -> None:
         super().__init__()
         self.name = name
@@ -188,6 +190,7 @@ class A2UIActionTriggered(Message):
         self.context = dict(context or {})
         self.user_message = user_message
         self.instance_id = instance_id
+        self.data_model = dict(data_model) if isinstance(data_model, dict) else None
 
 
 class A2UIPinRequested(Message):
@@ -230,11 +233,15 @@ class A2UISurfaceBlock(Vertical):
         self._resolver: NodeResolver | None = None
         self._rendered_revision: int = -1
         self._rendered_item_id: int = -1
-        self._action_callbacks: dict[str, tuple[ComponentNode, Callable[[], None] | None, str | None]] = {}
+        self._action_callbacks: dict[
+            str,
+            tuple[ComponentNode, Callable[[], None] | None, str | None, Mapping[str, Any]],
+        ] = {}
         self._field_errors: list[tuple[Static, ComponentNode]] = []
         self._focus_keys: dict[str, tuple[str, str]] = {}
         self._drafts: dict[str, Any] = {}
         self._server_model: Any = None
+        self._initial_data_model: dict[str, Any] | None = None
         self._bound_text_widgets: list[tuple[Widget, ComponentNode, bool]] = []
         self._bound_buttons: list[tuple[Button, ComponentNode]] = []
         self._input_bindings: dict[str, tuple[Any, str]] = {}
@@ -252,6 +259,13 @@ class A2UISurfaceBlock(Vertical):
         return self._item.surface_id or self._item.id
 
     def _on_processor_action(self, action: dict[str, Any]) -> None:
+        dm: dict[str, Any] | None = None
+        if self._processor is not None:
+            surf = self._processor.model.get_surface(self._effective_surface_id)
+            if surf is not None:
+                raw_dm = surf.data_model.get("/")
+                if isinstance(raw_dm, dict):
+                    dm = copy.deepcopy(raw_dm)
         self.post_message(
             A2UIActionTriggered(
                 name=str(action.get("name") or ""),
@@ -265,6 +279,7 @@ class A2UISurfaceBlock(Vertical):
                 if isinstance(action.get("userMessage"), str)
                 else None,
                 instance_id=self._item.instance_id,
+                data_model=dm,
             )
         )
 
@@ -303,7 +318,10 @@ class A2UISurfaceBlock(Vertical):
         surface = self._processor.model.get_surface(self._effective_surface_id)
         if surface is not None:
             try:
-                server_model = DataModel(surface.data_model.get("/"))
+                raw_root_dm = surface.data_model.get("/")
+                if self._initial_data_model is None and isinstance(raw_root_dm, dict):
+                    self._initial_data_model = copy.deepcopy(raw_root_dm)
+                server_model = DataModel(raw_root_dm)
                 # Incoming snapshots carry the server's data. Keep local edits on
                 # paths whose server value did not change.
                 if self._server_model is not None:
@@ -539,6 +557,80 @@ class A2UISurfaceBlock(Vertical):
                 return _safe_open_url(resolved)
         return None
 
+    def _apply_client_function_call(self, node: ComponentNode, fn_call: Mapping[str, Any]) -> tuple[bool, str | None]:
+        """Execute Ara client-side state functionCalls (`setData`, `mergeData`, `toggleData`, `resetData`, `batch`)."""
+        if self._processor is None:
+            return False, None
+        surface = self._processor.model.get_surface(self._effective_surface_id)
+        if surface is None:
+            return False, None
+
+        def _exec_one(call_obj: Mapping[str, Any]) -> tuple[bool, str | None]:
+            name = call_obj.get("@call")
+            args = call_obj.get("args") if isinstance(call_obj.get("args"), Mapping) else {}
+            if name == "openUrl":
+                return False, _safe_open_url(node.data_context.resolve_dynamic_value(args.get("url")))
+            if name == "setData" and isinstance(args.get("path"), str) and args["path"]:
+                val = node.data_context.resolve_dynamic_value(args.get("value"))
+                surface.data_model.set(args["path"], copy.deepcopy(val))
+                self._drafts[args["path"]] = copy.deepcopy(val)
+                return True, None
+            if name == "toggleData" and isinstance(args.get("path"), str) and args["path"]:
+                cur = surface.data_model.get(args["path"])
+                nxt = not bool(cur)
+                surface.data_model.set(args["path"], nxt)
+                self._drafts[args["path"]] = nxt
+                return True, None
+            if name == "mergeData" and isinstance(args.get("values"), Mapping):
+                resolved_vals = {
+                    str(k): copy.deepcopy(node.data_context.resolve_dynamic_value(v))
+                    for k, v in args["values"].items()
+                    if k not in ("__proto__", "constructor", "prototype")
+                }
+                target_path = str(args.get("path") or "/").strip() or "/"
+                existing = surface.data_model.get(target_path)
+                merged = {**(existing if isinstance(existing, dict) else {}), **resolved_vals}
+                surface.data_model.set(target_path, merged)
+                if target_path == "/":
+                    self._drafts.update(resolved_vals)
+                else:
+                    self._drafts[target_path] = copy.deepcopy(merged)
+                return True, None
+            if name == "resetData":
+                src = (
+                    copy.deepcopy(dict(args["values"]))
+                    if isinstance(args.get("values"), Mapping)
+                    else copy.deepcopy(self._initial_data_model or {})
+                )
+                paths = args.get("paths")
+                if isinstance(paths, list) and paths:
+                    src_model = DataModel(src)
+                    for raw_p in paths[:64]:
+                        if isinstance(raw_p, str) and raw_p:
+                            val = copy.deepcopy(src_model.get(raw_p))
+                            surface.data_model.set(raw_p, val)
+                            self._drafts[raw_p] = val
+                else:
+                    surface.data_model.set("/", src)
+                    self._drafts.clear()
+                return True, None
+            return False, None
+
+        call_name = fn_call.get("@call")
+        if call_name == "batch":
+            args = fn_call.get("args") if isinstance(fn_call.get("args"), Mapping) else {}
+            calls = args.get("calls") if isinstance(args.get("calls"), list) else []
+            changed = False
+            open_url: str | None = None
+            for sub in calls[:16]:
+                if isinstance(sub, Mapping) and sub.get("@call") != "batch":
+                    sub_changed, sub_url = _exec_one(sub)
+                    changed = changed or sub_changed
+                    if sub_url:
+                        open_url = sub_url
+            return changed, open_url
+        return _exec_one(fn_call)
+
     def _render_node(
         self,
         node: ComponentNode,
@@ -577,6 +669,15 @@ class A2UISurfaceBlock(Vertical):
                     _plain_text(f"[custom renderer {kind!r} failed: {type(exc).__name__}: {exc}]", style="dim"),
                     classes="a2ui-fallback a2ui-custom-error",
                 )
+
+        if kind == "Show":
+            show_child = bool(_unwrap(node.props.get("when")))
+            target = node.props.get("child") if show_child else node.props.get("fallback")
+            if isinstance(target, ComponentNode):
+                return self._render_node(
+                    target, path=f"{path}-s", ancestors=next_anc, depth=depth + 1, budget=budget
+                )
+            return Static("", classes="a2ui-empty")
 
         if kind == "Card":
             child = node.props.get("child")
@@ -679,6 +780,7 @@ class A2UISurfaceBlock(Vertical):
                 node,
                 action_fn if callable(action_fn) else None,
                 open_url,
+                raw_action,
             )
             classes = f"a2ui-button chip-btn a2ui-btn-{variant}"
             btn = Button(
@@ -1110,8 +1212,25 @@ class A2UISurfaceBlock(Vertical):
             event.stop()
             if self._item.stale:
                 return
-            node, action_fn, open_url = self._action_callbacks[btn_id]
+            node, action_fn, open_url, raw_action = self._action_callbacks[btn_id]
             if not bool(node.is_valid):
+                return
+            fn_call = raw_action.get("functionCall")
+            if isinstance(fn_call, Mapping) and fn_call.get("@call") in (
+                "setData",
+                "mergeData",
+                "toggleData",
+                "resetData",
+                "batch",
+            ):
+                changed, batch_url = self._apply_client_function_call(node, fn_call)
+                if changed:
+                    await self._rerender()
+                if batch_url:
+                    try:
+                        self.app.open_url(batch_url)
+                    except Exception:
+                        pass
                 return
             if open_url:
                 try:

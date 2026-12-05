@@ -284,6 +284,8 @@ export interface A2UISurfacePayload {
   title?: string | null;
   components: A2UIComponentDef[];
   dataModel?: Record<string, unknown>;
+  initialDataModel?: Record<string, unknown>;
+  hasHandlers?: boolean;
   sendDataModel?: boolean;
 }
 

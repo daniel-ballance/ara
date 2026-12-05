@@ -201,6 +201,7 @@ class SurfaceActionRequest(BaseModel):
     source_component_id: str | None = Field(default=None, alias="sourceComponentId")
     label: str = ""
     payload: dict[str, Any] = Field(default_factory=dict)
+    data_model: dict[str, Any] | None = Field(default=None, alias="dataModel")
     action: dict[str, Any] | None = None
     start_run: bool = Field(default=True, alias="startRun")
     model: str | None = None
@@ -1454,6 +1455,7 @@ def create_agui_app(
                 action_name,
                 label=user_message or action_name,
                 payload=context,
+                data_model=req.data_model,
                 start_run=req.start_run,
                 source_component_id=source_component_id,
                 timestamp=timestamp,

@@ -3677,16 +3677,26 @@ export class WorkbenchStore {
     const thread = this.activeThread;
     const { action } = actionMsg;
     const projectId = thread.projectId;
+    const currentRec = thread.surfacesById[instanceId];
+    const currentDataModel =
+      currentRec?.payload.kind === 'a2ui' ? currentRec.payload.dataModel : undefined;
     this.startMultiplexedStream(projectId);
     try {
-      await triggerThreadSurfaceAction(this.reqOptsFor(projectId), thread.id, {
+      const res = await triggerThreadSurfaceAction(this.reqOptsFor(projectId), thread.id, {
         instanceId,
         surfaceId: action.surfaceId,
         action,
+        ...(currentDataModel ? { dataModel: currentDataModel } : {}),
         model: thread.modelLabel ?? undefined,
         reasoningEffort: thread.reasoningEffort ?? undefined,
         permissionMode: thread.permissionMode ?? undefined,
       });
+      if (res.dataModel && typeof res.dataModel === 'object') {
+        updateCanvasDraft(thread, instanceId, res.dataModel);
+      }
+      if (res.message) {
+        this.showToast(res.message, 'info');
+      }
     } catch (err) {
       if (err instanceof UnauthorizedError) {
         this.authRequired = true;

@@ -258,10 +258,18 @@
       surface.dataModel,
       basePath,
       itemIndex,
+      surface.initialDataModel,
     );
     if (!resolved) return;
     if (resolved.kind === 'openUrl') {
       window.open(resolved.url, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    if (resolved.kind === 'dataModel') {
+      onDataChange(resolved.nextDataModel);
+      if (resolved.openUrl) {
+        window.open(resolved.openUrl, '_blank', 'noopener,noreferrer');
+      }
       return;
     }
     onAction(resolved.message);
@@ -321,6 +329,26 @@
         disabled,
       }}
     ></div>
+
+  {:else if kind === 'Show'}
+    {@const showChild = Boolean(resolveDynamicValue(comp.when, surface.dataModel, basePath, itemIndex))}
+    {@const targetId = showChild ? comp.child : comp.fallback}
+    {#if typeof targetId === 'string' && targetId}
+      <Self
+        {surface}
+        componentId={targetId}
+        {basePath}
+        {itemIndex}
+        depth={depth + 1}
+        ancestors={nextAncestors}
+        {disabled}
+        {getCustomRenderer}
+        {customVersion}
+        {onAction}
+        {onDataChange}
+        {onCopied}
+      />
+    {/if}
 
   {:else if kind === 'Card'}
     <div class="a2ui-card" style={weightStyle} aria-label={a11yLabel} aria-live={a11yLive}>

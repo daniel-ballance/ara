@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { applyAguiEvent, createReducerState, recordWireEvent } from './reducer';
+import {
+  applyAguiEvent,
+  applyCanvasCommit,
+  createEmptyCanvasSlice,
+  createReducerState,
+  recordWireEvent,
+  updateCanvasDraft,
+} from './reducer';
 
 describe('AG-UI transcript reducer', () => {
   it('streams reasoning, tool call, tool result, and assistant text with usage', () => {
@@ -160,5 +167,74 @@ describe('AG-UI transcript reducer', () => {
       },
     });
     expect(state.items.find((i) => i.id === 'surf-1')).toBeUndefined();
+  });
+
+  it('replaces client drafts on user-triggered code handler commits (even when resetting to baseline)', () => {
+    const slice = createEmptyCanvasSlice();
+    const baselineModel = { answers: { q1: [] as string[] }, scored: false };
+    applyCanvasCommit(slice, {
+      version: 1,
+      threadId: 't1',
+      canvasRev: 1,
+      op: 'render',
+      actor: 'model',
+      revealHint: 'auto',
+      layout: { order: ['sf_1'], layoutRev: 1, userArranged: false },
+      surface: {
+        instanceId: 'sf_1',
+        surfaceId: 'quiz',
+        ownerKind: 'model',
+        placement: 'canvas',
+        contentRev: 1,
+        size: 'normal',
+        stale: false,
+        createdAt: '2026-12-05T00:00:00Z',
+        updatedAt: '2026-12-05T00:00:00Z',
+        payload: {
+          kind: 'a2ui',
+          components: [{ id: 'root', component: 'Column', children: [] }],
+          dataModel: baselineModel,
+        },
+      },
+    });
+
+    // User selects an answer locally (creating a draft baseline)
+    updateCanvasDraft(slice, 'sf_1', { answers: { q1: ['a'] }, scored: false });
+    expect(slice.surfacesById['sf_1'].payload.kind === 'a2ui' && slice.surfacesById['sf_1'].payload.dataModel).toEqual({
+      answers: { q1: ['a'] },
+      scored: false,
+    });
+
+    // Server user-triggered handler resets dataModel back to exact baseline values
+    applyCanvasCommit(slice, {
+      version: 1,
+      threadId: 't1',
+      canvasRev: 2,
+      op: 'update',
+      actor: 'user',
+      revealHint: 'none',
+      layout: { order: ['sf_1'], layoutRev: 1, userArranged: false },
+      surface: {
+        instanceId: 'sf_1',
+        surfaceId: 'quiz',
+        ownerKind: 'model',
+        placement: 'canvas',
+        contentRev: 2,
+        size: 'normal',
+        stale: false,
+        createdAt: '2026-12-05T00:00:00Z',
+        updatedAt: '2026-12-05T00:00:01Z',
+        payload: {
+          kind: 'a2ui',
+          components: [{ id: 'root', component: 'Column', children: [] }],
+          dataModel: baselineModel,
+        },
+      },
+    });
+
+    expect(slice.surfacesById['sf_1'].payload.kind === 'a2ui' && slice.surfacesById['sf_1'].payload.dataModel).toEqual(
+      baselineModel,
+    );
+    expect(slice.canvasDraftBaselines['sf_1']).toBeUndefined();
   });
 });
