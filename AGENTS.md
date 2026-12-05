@@ -120,6 +120,23 @@ It prioritizes small, readable, well-commented modules serving as a reference fo
   - `defer_loading: true` hides a capability's tools behind `load_capability` (zero turn-0 prompt overhead), **not** its toolset's `__aenter__` hook—which is why `_shims/main/cdp_browser.py` defers Chrome startup until the first `browser_cdp` call.
   - `IncludeToolReturnSchemas(tools="all")` emits warnings on top-level text/dynamic tools (`advisor`, `run_workflow`) unless they explicitly set `include_return_schema=False`.
 
+## Local Deployment (`ara-web.service`)
+
+- Keep `ara-web.service` (`~/.config/systemd/user/ara-web.service`, bound to `127.0.0.1:8000` and exposed on Tailscale Serve HTTPS `:443`) as the **single persistent service** for running Ara Web on this machine.
+- Do **not** create extra long-lived `ara serve` systemd services or additional Tailscale Serve ports for feature work (ephemeral local servers used during isolated testing/QA should be stopped when done).
+- Whenever changes are committed or merged to `origin/main`, rebuild and restart the single service in place so the deployed instance stays current with `origin/main`:
+
+```bash
+# Sync Python deps if pyproject.toml / uv.lock changed
+uv sync --extra all
+
+# Rebuild ara-web/dist if ara-web/ changed
+npm --prefix ara-web run build
+
+# Replace the running instance in place
+systemctl --user restart ara-web.service
+```
+
 ## Verification Commands
 
 ```bash
