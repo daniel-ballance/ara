@@ -23,6 +23,7 @@ lazy from a2ui.core.resolution import ComponentNode, NodeResolver
 lazy from a2ui.core.state.data_model import DataModel
 from rich.markup import escape
 from rich.syntax import Syntax
+from rich.table import Table as RichTable
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import Horizontal, HorizontalScroll, Vertical
@@ -30,7 +31,7 @@ from textual.message import Message
 from textual.widget import Widget
 from textual.widgets import Button, Checkbox, Input, Markdown, Rule, Static, TextArea
 
-from ara.core.a2ui import MAX_SURFACE_DEPTH, MAX_SURFACE_NODES, get_basic_catalog
+from ara.core.a2ui import MAX_SURFACE_DEPTH, MAX_SURFACE_NODES, get_supported_catalogs
 from ara.tui.models import A2UISurfaceItem
 from ara.tui.terminal import sanitize_terminal
 
@@ -286,7 +287,7 @@ class A2UISurfaceBlock(Vertical):
             self._processor = None
 
         self._processor = MessageProcessor(
-            catalogs=[get_basic_catalog()],
+            catalogs=get_supported_catalogs(),
             action_handler=self._on_processor_action,
         )
         self._last_error = None
@@ -890,6 +891,153 @@ class A2UISurfaceBlock(Vertical):
                     )
                 )
             return Vertical(*widgets, classes="a2ui-modal")
+
+        if kind == "Metric":
+            label = sanitize_terminal(str(_unwrap(node.props.get("label")) or ""))
+            val = sanitize_terminal(str(_unwrap(node.props.get("value")) or ""))
+            delta = sanitize_terminal(str(_unwrap(node.props.get("delta")) or ""))
+            caption = sanitize_terminal(str(_unwrap(node.props.get("caption")) or ""))
+            spark_raw = _unwrap(node.props.get("sparkline"))
+            spark_txt = ""
+            if isinstance(spark_raw, list):
+                nums = [float(x) for x in spark_raw if isinstance(x, (int, float))]
+                if len(nums) >= 2:
+                    lo, hi = min(nums), max(nums)
+                    span = (hi - lo) or 1.0
+                    bars = "▁▂▃▄▅▆▇█"
+                    spark_txt = " " + "".join(
+                        bars[min(7, max(0, int((n - lo) / span * 7)))] for n in nums[:24]
+                    )
+            line = Text()
+            line.append(f"{label}: ", style="dim")
+            line.append(val, style="bold")
+            if delta:
+                line.append(f" ({delta})", style="cyan")
+            if spark_txt:
+                line.append(spark_txt, style="dim")
+            if caption:
+                line.append(f"\n{caption}", style="dim")
+            return Static(line, classes="a2ui-card a2ui-metric")
+
+        if kind == "SegmentedBar":
+            title = sanitize_terminal(str(_unwrap(node.props.get("title")) or ""))
+            segs = _unwrap(node.props.get("segments"))
+            unit = sanitize_terminal(str(_unwrap(node.props.get("unit")) or ""))
+            threshold = _unwrap(node.props.get("threshold"))
+            thresh_lbl = sanitize_terminal(str(_unwrap(node.props.get("thresholdLabel")) or ""))
+            suffix = f" {unit}" if unit else ""
+            lines: list[str] = []
+            if title:
+                lines.append(title)
+            if isinstance(segs, list) and segs:
+                vals = [
+                    (sanitize_terminal(str(s.get("label", ""))), float(s.get("value", 0)))
+                    for s in segs
+                    if isinstance(s, Mapping) and isinstance(s.get("value"), (int, float))
+                ]
+                total_v = _safe_float(_unwrap(node.props.get("total")), sum(v for _, v in vals) or 1.0)
+                total_v = max(total_v, sum(v for _, v in vals) or 1.0)
+                width = 28
+                bar = ""
+                glyphs = "█▓▒░"
+                for idx, (_lbl, v) in enumerate(vals):
+                    n = max(1 if v > 0 else 0, round((v / total_v) * width))
+                    bar += glyphs[idx % len(glyphs)] * n
+                bar = bar[:width].ljust(width, "·")
+                t_note = f"  [{thresh_lbl or f'target {threshold}{suffix}'}]" if (thresh_lbl or threshold is not None) else ""
+                lines.append(f"[{bar}]{t_note}")
+                lines.append(
+                    "  ".join(f"{lbl}: {v:g}{suffix} ({(v / total_v) * 100:.1f}%)" for lbl, v in vals)
+                )
+            return Static(_plain_text("\n".join(lines) or "(empty bar)"), classes="a2ui-card")
+
+        if kind == "Table":
+            title = sanitize_terminal(str(_unwrap(node.props.get("title")) or ""))
+            cols = _unwrap(node.props.get("columns"))
+            rows = _unwrap(node.props.get("rows"))
+            rich_tbl = RichTable(title=title or None, expand=True, box=None, padding=(0, 1))
+            col_specs: list[tuple[str, str]] = []
+            if isinstance(cols, list):
+                for c in cols:
+                    if isinstance(c, Mapping) and isinstance(c.get("key"), str):
+                        lbl = sanitize_terminal(str(c.get("label") or c["key"]))
+                        align = str(c.get("align") or ("right" if c.get("format") in ("number", "percent", "currency", "compact") else "left"))
+                        rich_tbl.add_column(lbl, justify="right" if align == "right" else "left")
+                        col_specs.append((c["key"], str(c.get("format") or "text")))
+            if isinstance(rows, list) and col_specs:
+                for row in rows[:50]:
+                    if isinstance(row, Mapping):
+                        cells = []
+                        for key, fmt in col_specs:
+                            raw_v = row.get(key)
+                            if raw_v is None:
+                                cells.append("—")
+                            elif fmt == "percent" and isinstance(raw_v, (int, float)):
+                                cells.append(f"{raw_v:g}%")
+                            else:
+                                cells.append(sanitize_terminal(str(raw_v)))
+                        rich_tbl.add_row(*cells)
+            return Static(rich_tbl, classes="a2ui-card")
+
+        if kind == "CodeBlock":
+            code = sanitize_terminal(str(_unwrap(node.props.get("code")) or ""))
+            lang = sanitize_terminal(str(_unwrap(node.props.get("language")) or "text"))
+            fname = sanitize_terminal(str(_unwrap(node.props.get("filename")) or ""))
+            syn = Syntax(code, lang or "text", theme="ansi_dark", word_wrap=True)
+            if fname:
+                return Vertical(Static(_plain_text(fname, style="bold dim")), Static(syn), classes="a2ui-card")
+            return Static(syn, classes="a2ui-card")
+
+        if kind == "Chart":
+            title = sanitize_terminal(str(_unwrap(node.props.get("title")) or ""))
+            chart_type = sanitize_terminal(str(_unwrap(node.props.get("chartType")) or "bar"))
+            x_key = str(_unwrap(node.props.get("xKey")) or "x")
+            series_raw = _unwrap(node.props.get("series"))
+            data_raw = _unwrap(node.props.get("data"))
+            first_key = (
+                str(series_raw[0].get("key"))
+                if isinstance(series_raw, list) and series_raw and isinstance(series_raw[0], Mapping)
+                else "value"
+            )
+            lines = [f"{title} ({chart_type})" if title else f"Chart ({chart_type})"]
+            if isinstance(data_raw, list):
+                pts = [
+                    (sanitize_terminal(str(r.get(x_key, ""))), float(r[first_key]))
+                    for r in data_raw[:15]
+                    if isinstance(r, Mapping) and isinstance(r.get(first_key), (int, float))
+                ]
+                hi = max((abs(v) for _, v in pts), default=1.0) or 1.0
+                for lbl, v in pts:
+                    n = max(1 if v > 0 else 0, round((abs(v) / hi) * 20))
+                    lines.append(f"  {lbl:<18.18} {'█' * n} {v:g}")
+            return Static(_plain_text("\n".join(lines)), classes="a2ui-card")
+
+        if kind == "GeoMap":
+            title = sanitize_terminal(str(_unwrap(node.props.get("title")) or ""))
+            scope = sanitize_terminal(str(_unwrap(node.props.get("scope")) or "us-states"))
+            data_raw = _unwrap(node.props.get("data"))
+            lines = [f"{title} ({scope} map)" if title else f"GeoMap ({scope})"]
+            if isinstance(data_raw, list):
+                for item in data_raw[:12]:
+                    if isinstance(item, Mapping):
+                        rid = sanitize_terminal(str(item.get("label") or item.get("id") or ""))
+                        detail = sanitize_terminal(str(item.get("detail") or item.get("value") or item.get("category") or ""))
+                        lines.append(f"  {rid}: {detail}")
+                if len(data_raw) > 12:
+                    lines.append(f"  … and {len(data_raw) - 12} more regions (open Ara Web for interactive map)")
+            return Static(_plain_text("\n".join(lines)), classes="a2ui-card")
+
+        if kind == "Diagram":
+            title = sanitize_terminal(str(_unwrap(node.props.get("title")) or ""))
+            src = sanitize_terminal(str(_unwrap(node.props.get("source")) or ""))
+            caption = sanitize_terminal(str(_unwrap(node.props.get("caption")) or ""))
+            parts: list[Widget] = []
+            if title:
+                parts.append(Static(_plain_text(title, style="bold")))
+            parts.append(Static(Syntax(src, "text", theme="ansi_dark", word_wrap=True)))
+            if caption:
+                parts.append(Static(_plain_text(caption, style="dim")))
+            return Vertical(*parts, classes="a2ui-card")
 
         return Static(
             Syntax(

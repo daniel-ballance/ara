@@ -1,6 +1,17 @@
+<script module lang="ts">
+  const loadA2UIChart = () => import('./a2ui/A2UIChart.svelte');
+  const loadA2UIGeoMap = () => import('./a2ui/A2UIGeoMap.svelte');
+  const loadA2UIDiagram = () => import('./a2ui/A2UIDiagram.svelte');
+</script>
+
 <script lang="ts">
   import Self from './A2UINode.svelte';
   import Icon from './Icon.svelte';
+  import A2UICodeBlock from './a2ui/A2UICodeBlock.svelte';
+  import A2UILazyHost from './a2ui/A2UILazyHost.svelte';
+  import A2UIMetric from './a2ui/A2UIMetric.svelte';
+  import A2UISegmentedBar, { type SegmentItem } from './a2ui/A2UISegmentedBar.svelte';
+  import A2UITable, { type TableColumn } from './a2ui/A2UITable.svelte';
   import type {
     A2UIAccessibility,
     A2UIActionMessage,
@@ -857,6 +868,117 @@
         </div>
       </dialog>
     </div>
+
+  {:else if kind === 'Metric'}
+    {@const rawSpark = resolveDynamicValue(comp.sparkline, surface.dataModel, basePath, itemIndex)}
+    <A2UIMetric
+      label={resolveDynamicString(comp.label, surface.dataModel, basePath, itemIndex)}
+      value={resolveDynamicString(comp.value, surface.dataModel, basePath, itemIndex)}
+      delta={resolveDynamicString(comp.delta, surface.dataModel, basePath, itemIndex)}
+      caption={resolveDynamicString(comp.caption, surface.dataModel, basePath, itemIndex)}
+      tone={typeof comp.tone === 'string' ? comp.tone : 'neutral'}
+      sparkline={Array.isArray(rawSpark) ? (rawSpark as number[]) : []}
+      style={weightStyle}
+      ariaLabel={a11yLabel}
+    />
+
+  {:else if kind === 'SegmentedBar'}
+    {@const rawSegs = resolveDynamicValue(comp.segments, surface.dataModel, basePath, itemIndex)}
+    <A2UISegmentedBar
+      title={resolveDynamicString(comp.title, surface.dataModel, basePath, itemIndex)}
+      segments={Array.isArray(rawSegs) ? (rawSegs as SegmentItem[]) : []}
+      total={typeof comp.total === 'number' ? comp.total : undefined}
+      unit={typeof comp.unit === 'string' ? comp.unit : ''}
+      threshold={typeof comp.threshold === 'number' ? comp.threshold : undefined}
+      thresholdLabel={resolveDynamicString(comp.thresholdLabel, surface.dataModel, basePath, itemIndex)}
+      showLegend={comp.showLegend !== false}
+      style={weightStyle}
+      ariaLabel={a11yLabel}
+    />
+
+  {:else if kind === 'Table'}
+    {@const rawRows = resolveDynamicValue(comp.rows, surface.dataModel, basePath, itemIndex)}
+    <A2UITable
+      title={resolveDynamicString(comp.title, surface.dataModel, basePath, itemIndex)}
+      columns={Array.isArray(comp.columns) ? (comp.columns as TableColumn[]) : []}
+      rows={Array.isArray(rawRows) ? (rawRows as Record<string, unknown>[]) : []}
+      sortable={comp.sortable !== false}
+      defaultSort={comp.defaultSort && typeof comp.defaultSort === 'object'
+        ? (comp.defaultSort as { key: string; dir?: 'asc' | 'desc' })
+        : undefined}
+      searchable={Boolean(comp.searchable)}
+      compact={Boolean(comp.compact)}
+      maxHeight={typeof comp.maxHeight === 'number' ? comp.maxHeight : undefined}
+      style={weightStyle}
+      ariaLabel={a11yLabel}
+    />
+
+  {:else if kind === 'CodeBlock'}
+    <A2UICodeBlock
+      code={resolveDynamicString(comp.code, surface.dataModel, basePath, itemIndex)}
+      language={typeof comp.language === 'string' ? comp.language : ''}
+      filename={resolveDynamicString(comp.filename, surface.dataModel, basePath, itemIndex)}
+      maxHeight={typeof comp.maxHeight === 'number' ? comp.maxHeight : undefined}
+      {onCopied}
+      style={weightStyle}
+    />
+
+  {:else if kind === 'Chart'}
+    {@const rawData = resolveDynamicValue(comp.data, surface.dataModel, basePath, itemIndex)}
+    <A2UILazyHost
+      loader={loadA2UIChart}
+      label="Loading chart…"
+      props={{
+        chartType: typeof comp.chartType === 'string' ? comp.chartType : 'bar',
+        title: resolveDynamicString(comp.title, surface.dataModel, basePath, itemIndex),
+        data: Array.isArray(rawData) ? rawData : [],
+        xKey: typeof comp.xKey === 'string' ? comp.xKey : 'x',
+        series: Array.isArray(comp.series) ? comp.series : [],
+        height: typeof comp.height === 'number' ? comp.height : 240,
+        showLegend: typeof comp.showLegend === 'boolean' ? comp.showLegend : undefined,
+        showGrid: comp.showGrid !== false,
+        valueFormat: typeof comp.valueFormat === 'string' ? comp.valueFormat : 'number',
+        xLabel: typeof comp.xLabel === 'string' ? comp.xLabel : '',
+        yLabel: typeof comp.yLabel === 'string' ? comp.yLabel : '',
+        style: weightStyle,
+        ariaLabel: a11yLabel,
+      }}
+    />
+
+  {:else if kind === 'GeoMap'}
+    {@const rawData = resolveDynamicValue(comp.data, surface.dataModel, basePath, itemIndex)}
+    <A2UILazyHost
+      loader={loadA2UIGeoMap}
+      label="Loading map…"
+      props={{
+        scope: comp.scope === 'world' ? 'world' : 'us-states',
+        title: resolveDynamicString(comp.title, surface.dataModel, basePath, itemIndex),
+        data: Array.isArray(rawData) ? rawData : [],
+        mode: typeof comp.mode === 'string' ? comp.mode : 'sequential',
+        categories: Array.isArray(comp.categories) ? comp.categories : [],
+        colorRange: Array.isArray(comp.colorRange) ? comp.colorRange : undefined,
+        valueLabel: typeof comp.valueLabel === 'string' ? comp.valueLabel : '',
+        valueFormat: typeof comp.valueFormat === 'string' ? comp.valueFormat : 'number',
+        height: typeof comp.height === 'number' ? comp.height : 300,
+        showLegend: comp.showLegend !== false,
+        style: weightStyle,
+        ariaLabel: a11yLabel,
+      }}
+    />
+
+  {:else if kind === 'Diagram'}
+    <A2UILazyHost
+      loader={loadA2UIDiagram}
+      label="Rendering diagram…"
+      props={{
+        source: resolveDynamicString(comp.source, surface.dataModel, basePath, itemIndex),
+        title: resolveDynamicString(comp.title, surface.dataModel, basePath, itemIndex),
+        caption: resolveDynamicString(comp.caption, surface.dataModel, basePath, itemIndex),
+        maxHeight: typeof comp.maxHeight === 'number' ? comp.maxHeight : undefined,
+        style: weightStyle,
+        ariaLabel: a11yLabel,
+      }}
+    />
 
   {:else}
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->

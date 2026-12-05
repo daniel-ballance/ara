@@ -1,0 +1,911 @@
+"""Ara Extended A2UI v1.0 Catalog (`ARA_CATALOG_ID`) and progressive component discovery.
+
+Derives cleanly from Google's official A2UI v1.0 Basic Catalog via
+`BasicCatalog.derive(...)`, adding seven visualization/data components:
+
+- `Metric`       — KPI stat card with optional delta, caption, tone, and inline sparkline
+- `SegmentedBar` — Proportional stacked bar with optional target/threshold marker
+- `Table`        — Declarative sortable/searchable data table with formatted & bar cells
+- `CodeBlock`    — Syntax-highlighted code or unified diff block
+- `Chart`        — Quantitative SVG charts (`LayerChart v2`: bar/line/area/pie/donut/scatter)
+- `GeoMap`       — Interactive US states & World choropleth maps (`LayerChart v2` + TopoJSON)
+- `Diagram`      — Structural diagrams (`Mermaid`: flowchart, sequence, state, ER, Gantt, etc.)
+
+All 25 components (18 Basic + 7 Extended) are indexed for progressive discovery
+via `search_ui_components()` and `describe_ui_components()`, deriving exact prop
+schemas directly from the live `Catalog` so docs can never drift from validation.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from functools import lru_cache
+from typing import Any, Literal
+
+lazy from a2ui.core.catalog.components import ComponentApi
+from pydantic import BaseModel, Field
+
+ARA_CATALOG_ID = "https://ara.dev/specification/v1_0/catalogs/ara/catalog.json"
+
+UIComponentCategory = Literal[
+    "layout",
+    "content",
+    "inputs",
+    "data",
+    "charts",
+    "geo",
+    "diagrams",
+]
+
+EXTENDED_COMPONENT_NAMES: frozenset[str] = frozenset(
+    {
+        "Metric",
+        "SegmentedBar",
+        "Table",
+        "CodeBlock",
+        "Chart",
+        "GeoMap",
+        "Diagram",
+    }
+)
+
+_DYN_STR: dict[str, Any] = {"$ref": "#/$defs/DynamicString"}
+_DATA_BINDING: dict[str, Any] = {"$ref": "#/$defs/DataBinding"}
+_WEIGHT: dict[str, Any] = {"$ref": "#/$defs/Weight"}
+_COMP_ID: dict[str, Any] = {"$ref": "#/$defs/ComponentId"}
+_TONES = ["neutral", "positive", "negative", "warning", "accent"]
+_VALUE_FORMATS = ["number", "percent", "currency", "compact"]
+_CHART_TYPES = [
+    "bar",
+    "horizontalBar",
+    "stackedBar",
+    "line",
+    "area",
+    "pie",
+    "donut",
+    "scatter",
+]
+_GEO_SCOPES = ["us-states", "world"]
+_GEO_MODES = ["sequential", "diverging", "categorical"]
+
+
+def _build_extended_component_apis() -> tuple[Any, ...]:
+    """Construct `ComponentApi` definitions for all 7 Ara extended components."""
+    metric = ComponentApi(
+        name="Metric",
+        schema={
+            "type": "object",
+            "properties": {
+                "id": _COMP_ID,
+                "component": {"const": "Metric"},
+                "label": _DYN_STR,
+                "value": _DYN_STR,
+                "delta": _DYN_STR,
+                "caption": _DYN_STR,
+                "tone": {"type": "string", "enum": _TONES},
+                "sparkline": {
+                    "oneOf": [
+                        {"type": "array", "items": {"type": "number"}, "maxItems": 200},
+                        _DATA_BINDING,
+                    ]
+                },
+                "weight": _WEIGHT,
+            },
+            "required": ["id", "component", "label", "value"],
+            "additionalProperties": False,
+        },
+    )
+
+    segmented_bar = ComponentApi(
+        name="SegmentedBar",
+        schema={
+            "type": "object",
+            "properties": {
+                "id": _COMP_ID,
+                "component": {"const": "SegmentedBar"},
+                "title": _DYN_STR,
+                "segments": {
+                    "oneOf": [
+                        {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 24,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "label": {"type": "string"},
+                                    "value": {"type": "number", "minimum": 0},
+                                    "color": {"type": "string"},
+                                    "tone": {"type": "string", "enum": _TONES},
+                                },
+                                "required": ["label", "value"],
+                                "additionalProperties": False,
+                            },
+                        },
+                        _DATA_BINDING,
+                    ]
+                },
+                "total": {"type": "number", "exclusiveMinimum": 0},
+                "unit": {"type": "string"},
+                "threshold": {"type": "number", "minimum": 0},
+                "thresholdLabel": _DYN_STR,
+                "showLegend": {"type": "boolean"},
+                "weight": _WEIGHT,
+            },
+            "required": ["id", "component", "segments"],
+            "additionalProperties": False,
+        },
+    )
+
+    table = ComponentApi(
+        name="Table",
+        schema={
+            "type": "object",
+            "properties": {
+                "id": _COMP_ID,
+                "component": {"const": "Table"},
+                "title": _DYN_STR,
+                "columns": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 20,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "key": {"type": "string"},
+                            "label": {"type": "string"},
+                            "align": {"type": "string", "enum": ["left", "right", "center"]},
+                            "format": {
+                                "type": "string",
+                                "enum": ["text", "number", "percent", "currency", "compact", "bar"],
+                            },
+                            "max": {"type": "number", "exclusiveMinimum": 0},
+                        },
+                        "required": ["key", "label"],
+                        "additionalProperties": False,
+                    },
+                },
+                "rows": {
+                    "oneOf": [
+                        {"type": "array", "items": {"type": "object"}, "maxItems": 500},
+                        _DATA_BINDING,
+                    ]
+                },
+                "sortable": {"type": "boolean"},
+                "defaultSort": {
+                    "type": "object",
+                    "properties": {
+                        "key": {"type": "string"},
+                        "dir": {"type": "string", "enum": ["asc", "desc"]},
+                    },
+                    "required": ["key"],
+                    "additionalProperties": False,
+                },
+                "searchable": {"type": "boolean"},
+                "compact": {"type": "boolean"},
+                "maxHeight": {"type": "number", "minimum": 120, "maximum": 1200},
+                "weight": _WEIGHT,
+            },
+            "required": ["id", "component", "columns", "rows"],
+            "additionalProperties": False,
+        },
+    )
+
+    code_block = ComponentApi(
+        name="CodeBlock",
+        schema={
+            "type": "object",
+            "properties": {
+                "id": _COMP_ID,
+                "component": {"const": "CodeBlock"},
+                "code": _DYN_STR,
+                "language": {"type": "string"},
+                "filename": _DYN_STR,
+                "maxHeight": {"type": "number", "minimum": 80, "maximum": 1200},
+                "weight": _WEIGHT,
+            },
+            "required": ["id", "component", "code"],
+            "additionalProperties": False,
+        },
+    )
+
+    chart = ComponentApi(
+        name="Chart",
+        schema={
+            "type": "object",
+            "properties": {
+                "id": _COMP_ID,
+                "component": {"const": "Chart"},
+                "chartType": {"type": "string", "enum": _CHART_TYPES},
+                "title": _DYN_STR,
+                "data": {
+                    "oneOf": [
+                        {"type": "array", "items": {"type": "object"}, "maxItems": 500},
+                        _DATA_BINDING,
+                    ]
+                },
+                "xKey": {"type": "string"},
+                "series": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 12,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "key": {"type": "string"},
+                            "label": {"type": "string"},
+                            "color": {"type": "string"},
+                            "tone": {"type": "string", "enum": _TONES},
+                        },
+                        "required": ["key"],
+                        "additionalProperties": False,
+                    },
+                },
+                "height": {"type": "number", "minimum": 140, "maximum": 640},
+                "showLegend": {"type": "boolean"},
+                "showGrid": {"type": "boolean"},
+                "valueFormat": {"type": "string", "enum": _VALUE_FORMATS},
+                "xLabel": {"type": "string"},
+                "yLabel": {"type": "string"},
+                "weight": _WEIGHT,
+            },
+            "required": ["id", "component", "chartType", "data", "xKey", "series"],
+            "additionalProperties": False,
+        },
+    )
+
+    geo_map = ComponentApi(
+        name="GeoMap",
+        schema={
+            "type": "object",
+            "properties": {
+                "id": _COMP_ID,
+                "component": {"const": "GeoMap"},
+                "scope": {"type": "string", "enum": _GEO_SCOPES},
+                "title": _DYN_STR,
+                "data": {
+                    "oneOf": [
+                        {
+                            "type": "array",
+                            "maxItems": 300,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": {"type": "string"},
+                                    "value": {"type": "number"},
+                                    "category": {"type": "string"},
+                                    "label": {"type": "string"},
+                                    "detail": {"type": "string"},
+                                },
+                                "required": ["id"],
+                                "additionalProperties": False,
+                            },
+                        },
+                        _DATA_BINDING,
+                    ]
+                },
+                "mode": {"type": "string", "enum": _GEO_MODES},
+                "categories": {
+                    "type": "array",
+                    "maxItems": 12,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "value": {"type": "string"},
+                            "label": {"type": "string"},
+                            "color": {"type": "string"},
+                        },
+                        "required": ["value", "color"],
+                        "additionalProperties": False,
+                    },
+                },
+                "colorRange": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 2,
+                    "maxItems": 3,
+                },
+                "valueLabel": {"type": "string"},
+                "valueFormat": {"type": "string", "enum": _VALUE_FORMATS},
+                "height": {"type": "number", "minimum": 180, "maximum": 640},
+                "showLegend": {"type": "boolean"},
+                "weight": _WEIGHT,
+            },
+            "required": ["id", "component", "scope", "data"],
+            "additionalProperties": False,
+        },
+    )
+
+    diagram = ComponentApi(
+        name="Diagram",
+        schema={
+            "type": "object",
+            "properties": {
+                "id": _COMP_ID,
+                "component": {"const": "Diagram"},
+                "source": _DYN_STR,
+                "title": _DYN_STR,
+                "caption": _DYN_STR,
+                "maxHeight": {"type": "number", "minimum": 140, "maximum": 1200},
+                "weight": _WEIGHT,
+            },
+            "required": ["id", "component", "source"],
+            "additionalProperties": False,
+        },
+    )
+
+    return (metric, segmented_bar, table, code_block, chart, geo_map, diagram)
+
+
+@lru_cache(maxsize=1)
+def get_ara_catalog() -> Any:
+    """Return the singleton Ara Extended A2UI v1.0 Catalog (`BasicCatalog` + viz components)."""
+    from ara.core.a2ui import get_basic_catalog
+
+    basic = get_basic_catalog()
+    return basic.derive(
+        catalog_id=ARA_CATALOG_ID,
+        components=[*basic.components.keys(), *_build_extended_component_apis()],
+    )
+
+
+def get_supported_catalogs() -> list[Any]:
+    """Return all A2UI v1.0 catalogs accepted by Ara validators and renderers."""
+    from ara.core.a2ui import get_basic_catalog
+
+    return [get_basic_catalog(), get_ara_catalog()]
+
+
+def uses_extended_components(components: Sequence[Mapping[str, Any]] | None) -> bool:
+    """Return True if any component dict uses an Ara extended visualization component."""
+    if not components:
+        return False
+    return any(
+        isinstance(comp, Mapping) and comp.get("component") in EXTENDED_COMPONENT_NAMES
+        for comp in components
+    )
+
+
+def resolve_catalog_id(
+    components: Sequence[Mapping[str, Any]] | None,
+    *,
+    requested: str | None = None,
+) -> str:
+    """Pick `ARA_CATALOG_ID` automatically when extended components are present."""
+    from ara.core.a2ui import BASIC_CATALOG_ID
+
+    if requested and requested != BASIC_CATALOG_ID:
+        return requested
+    if uses_extended_components(components):
+        return ARA_CATALOG_ID
+    return requested or BASIC_CATALOG_ID
+
+
+# ── Progressive Component Discovery Registry ─────────────────────────────────
+
+
+@dataclass(frozen=True, slots=True)
+class _ComponentDoc:
+    name: str
+    category: UIComponentCategory
+    catalog: Literal["basic", "ara"]
+    summary: str
+    keywords: tuple[str, ...]
+    notes: str = ""
+    example: dict[str, Any] | None = None
+
+
+_COMPONENT_DOCS: tuple[_ComponentDoc, ...] = (
+    # --- Extended Data Primitives ---
+    _ComponentDoc(
+        name="Metric",
+        category="data",
+        catalog="ara",
+        summary="KPI stat tile with large tabular value, optional delta pill, caption, tone, and inline sparkline.",
+        keywords=("kpi", "stat", "number", "counter", "score", "delta", "sparkline", "summary"),
+        notes="Great in a Row of 2-4 Metrics at the top of a Canvas dashboard.",
+        example={
+            "id": "m_ev",
+            "component": "Metric",
+            "label": "Electoral Votes",
+            "value": "312",
+            "delta": "+42 over 270",
+            "tone": "positive",
+            "sparkline": [270, 286, 295, 312],
+        },
+    ),
+    _ComponentDoc(
+        name="SegmentedBar",
+        category="data",
+        catalog="ara",
+        summary="Horizontal proportional stacked bar with optional threshold/target marker (e.g. 270 to win, budgets, quotas).",
+        keywords=("progress", "stacked", "proportion", "split", "threshold", "270", "election", "budget", "quota", "breakdown"),
+        notes="Pass `threshold` + `thresholdLabel` to draw a vertical target marker line. Colors can be hex or `tone`.",
+        example={
+            "id": "ev_bar",
+            "component": "SegmentedBar",
+            "title": "Electoral College (538 total)",
+            "segments": [
+                {"label": "Trump (R)", "value": 312, "color": "#d64545"},
+                {"label": "Harris (D)", "value": 226, "color": "#3b7ddd"},
+            ],
+            "total": 538,
+            "threshold": 270,
+            "thresholdLabel": "270 to win",
+            "unit": "EV",
+        },
+    ),
+    _ComponentDoc(
+        name="Table",
+        category="data",
+        catalog="ara",
+        summary="Declarative sortable/searchable data table with numeric formatting and inline bar cells.",
+        keywords=("table", "grid", "rows", "columns", "sort", "filter", "comparison", "ranking", "breakdown", "states"),
+        notes="Column `format: 'bar'` renders an inline horizontal proportion bar (optional `max`). `rows` accepts an array or `{'@path': '/rows'}`.",
+        example={
+            "id": "states_tbl",
+            "component": "Table",
+            "title": "Key Battleground States",
+            "searchable": True,
+            "defaultSort": {"key": "ev", "dir": "desc"},
+            "columns": [
+                {"key": "state", "label": "State"},
+                {"key": "ev", "label": "EV", "align": "right", "format": "number"},
+                {"key": "margin", "label": "Margin", "align": "right", "format": "percent"},
+                {"key": "share", "label": "Vote Share", "format": "bar", "max": 100},
+            ],
+            "rows": [
+                {"state": "Pennsylvania", "ev": 19, "margin": 1.7, "share": 50.4},
+                {"state": "Georgia", "ev": 16, "margin": 2.2, "share": 50.7},
+            ],
+        },
+    ),
+    _ComponentDoc(
+        name="CodeBlock",
+        category="data",
+        catalog="ara",
+        summary="Syntax-highlighted code or unified diff block with optional filename header and copy button.",
+        keywords=("code", "diff", "snippet", "json", "python", "sql", "syntax", "file"),
+        example={
+            "id": "cfg",
+            "component": "CodeBlock",
+            "filename": "config.toml",
+            "language": "toml",
+            "code": "[server]\nport = 8000\n",
+        },
+    ),
+    # --- Extended Charts (LayerChart v2) ---
+    _ComponentDoc(
+        name="Chart",
+        category="charts",
+        catalog="ara",
+        summary="Interactive SVG chart via LayerChart v2: bar, horizontalBar, stackedBar, line, area, pie, donut, or scatter.",
+        keywords=("chart", "graph", "plot", "bar", "line", "area", "pie", "donut", "scatter", "timeseries", "trend", "visualization", "compare"),
+        notes=(
+            "`data` is an array of row dicts (or `{'@path': '/...'}`). `xKey` names the category/x field; "
+            "`series` lists 1+ `{key, label?, color?, tone?}` numeric fields. Keep pie/donut to <=6 slices; "
+            "prefer `horizontalBar` for long labels."
+        ),
+        example={
+            "id": "pop_chart",
+            "component": "Chart",
+            "chartType": "horizontalBar",
+            "title": "Popular Vote (millions)",
+            "xKey": "candidate",
+            "series": [{"key": "votes", "label": "Votes (M)", "color": "#3b7ddd"}],
+            "valueFormat": "number",
+            "data": [
+                {"candidate": "Donald Trump", "votes": 77.3},
+                {"candidate": "Kamala Harris", "votes": 75.0},
+            ],
+        },
+    ),
+    # --- Extended Geo Maps (LayerChart v2 + TopoJSON) ---
+    _ComponentDoc(
+        name="GeoMap",
+        category="geo",
+        catalog="ara",
+        summary="Interactive SVG choropleth map of US states (`us-states`) or world countries (`world`) with hover tooltips and legend.",
+        keywords=("map", "geo", "choropleth", "us", "states", "election", "world", "country", "countries", "geography", "regional"),
+        notes=(
+            "For `scope: 'us-states'`, set each row's `id` to the 2-letter USPS code (`'PA'`, `'CA'`, `'DC'`), full state name, or 2-digit FIPS. "
+            "For `scope: 'world'`, use country name (e.g. `'United States of America'`, `'France'`, `'Japan'`) or ISO 3166-1 numeric ID. "
+            "Use `mode: 'categorical'` with `categories: [{value, label?, color}]` for winner/group maps, or `'sequential'`/`'diverging'` with numeric `value`."
+        ),
+        example={
+            "id": "us_map",
+            "component": "GeoMap",
+            "scope": "us-states",
+            "mode": "categorical",
+            "title": "2024 Electoral College by State",
+            "categories": [
+                {"value": "R", "label": "Trump (R)", "color": "#d64545"},
+                {"value": "D", "label": "Harris (D)", "color": "#3b7ddd"},
+            ],
+            "data": [
+                {"id": "PA", "category": "R", "value": 19, "detail": "19 EV · R+1.7%"},
+                {"id": "CA", "category": "D", "value": 54, "detail": "54 EV · D+20.2%"},
+            ],
+        },
+    ),
+    # --- Extended Diagrams (Mermaid) ---
+    _ComponentDoc(
+        name="Diagram",
+        category="diagrams",
+        catalog="ara",
+        summary="Rendered SVG diagram via Mermaid: flowchart, sequenceDiagram, stateDiagram-v2, erDiagram, gantt, timeline, mindmap.",
+        keywords=("diagram", "mermaid", "flowchart", "sequence", "architecture", "state", "er", "gantt", "timeline", "mindmap", "graph", "workflow"),
+        notes="Quote node labels containing parentheses or brackets (`A[\"Worker (async)\"]`) and avoid raw HTML tags in Mermaid labels.",
+        example={
+            "id": "arch",
+            "component": "Diagram",
+            "title": "Request Lifecycle",
+            "source": "flowchart LR\n  Client[\"ara-web\"] --> Server[\"ara serve\"]\n  Server --> Runtime[\"AraRuntime\"]",
+        },
+    ),
+    # --- Basic Catalog: Layout ---
+    _ComponentDoc(
+        name="Column",
+        category="layout",
+        catalog="basic",
+        summary="Vertical flex container. Use as `root` for almost every surface.",
+        keywords=("column", "vertical", "stack", "root", "layout", "container"),
+        example={"id": "root", "component": "Column", "children": ["summary", "chart"]},
+    ),
+    _ComponentDoc(
+        name="Row",
+        category="layout",
+        catalog="basic",
+        summary="Horizontal flex container for side-by-side Metrics, Cards, or Buttons (`justify`, `align`).",
+        keywords=("row", "horizontal", "grid", "side-by-side", "layout", "buttons"),
+        example={"id": "kpis", "component": "Row", "children": ["m1", "m2"]},
+    ),
+    _ComponentDoc(
+        name="List",
+        category="layout",
+        catalog="basic",
+        summary="Semantic list container supporting static IDs or dynamic template `{componentId, path}` over a data_model array.",
+        keywords=("list", "repeat", "template", "items", "loop", "array"),
+        example={"id": "items", "component": "List", "children": {"componentId": "row_tpl", "path": "/items"}},
+    ),
+    _ComponentDoc(
+        name="Card",
+        category="layout",
+        catalog="basic",
+        summary="Bordered sub-panel for distinct sibling panels inside a Row/Column (NEVER as `root` or nested inside a Card).",
+        keywords=("card", "panel", "box", "group"),
+        example={"id": "panel_a", "component": "Card", "child": "panel_a_body"},
+    ),
+    _ComponentDoc(
+        name="Tabs",
+        category="layout",
+        catalog="basic",
+        summary="Tabbed multi-view container (`tabs: [{title, child}]`) for organizing dense Canvas dashboards.",
+        keywords=("tabs", "views", "sections", "dashboard", "switch"),
+        example={"id": "tabs", "component": "Tabs", "tabs": [{"title": "Overview", "child": "ov"}, {"title": "Details", "child": "det"}]},
+    ),
+    _ComponentDoc(
+        name="Modal",
+        category="layout",
+        catalog="basic",
+        summary="On-demand dialog triggered by a `trigger` component ID (e.g. Button) showing `content` component ID.",
+        keywords=("modal", "dialog", "popup", "explainer", "details"),
+        example={"id": "help_modal", "component": "Modal", "trigger": "open_btn", "content": "help_body"},
+    ),
+    _ComponentDoc(
+        name="Divider",
+        category="layout",
+        catalog="basic",
+        summary="Hairline horizontal or vertical separator (`axis?: 'horizontal'|'vertical'`).",
+        keywords=("divider", "separator", "hr", "line"),
+        example={"id": "div1", "component": "Divider"},
+    ),
+    # --- Basic Catalog: Content ---
+    _ComponentDoc(
+        name="Text",
+        category="content",
+        catalog="basic",
+        summary="Markdown-capable text (`variant?: 'body'|'caption'`); supports bindings and `@call` formatting.",
+        keywords=("text", "markdown", "prose", "heading", "caption", "label"),
+        example={"id": "t1", "component": "Text", "text": "Key takeaway goes here."},
+    ),
+    _ComponentDoc(
+        name="Icon",
+        category="content",
+        catalog="basic",
+        summary="Crisp Lucide SVG icon from the 59 A2UI Basic Catalog icon names (e.g. `check`, `warning`, `search`, `star`, `folder`).",
+        keywords=("icon", "svg", "badge", "glyph"),
+        example={"id": "ic1", "component": "Icon", "name": "check"},
+    ),
+    _ComponentDoc(
+        name="Image",
+        category="content",
+        catalog="basic",
+        summary="Image element (`url`, `description?`, `fit?`, `variant?`).",
+        keywords=("image", "picture", "photo", "avatar", "media"),
+    ),
+    _ComponentDoc(
+        name="Video",
+        category="content",
+        catalog="basic",
+        summary="HTML5 video player (`url`, `posterUrl?`).",
+        keywords=("video", "media", "player"),
+    ),
+    _ComponentDoc(
+        name="AudioPlayer",
+        category="content",
+        catalog="basic",
+        summary="HTML5 audio player (`url`, `description?`).",
+        keywords=("audio", "sound", "media", "player"),
+    ),
+    # --- Basic Catalog: Inputs & Actions ---
+    _ComponentDoc(
+        name="Button",
+        category="inputs",
+        catalog="basic",
+        summary="Action button (`child`, `action`, `variant?: 'default'|'primary'|'borderless'`, `@checks?`).",
+        keywords=("button", "action", "submit", "click", "cta", "link"),
+        example={
+            "id": "btn_refresh",
+            "component": "Button",
+            "child": "btn_lbl",
+            "variant": "primary",
+            "action": {"event": {"name": "refresh", "context": {}, "userMessage": "Refresh the metrics."}},
+        },
+    ),
+    _ComponentDoc(
+        name="TextField",
+        category="inputs",
+        catalog="basic",
+        summary="Two-way bound text/number/password input (`label`, `value: {'@path': ...}`, `variant?`, `@checks?`).",
+        keywords=("input", "text", "form", "field", "number", "edit"),
+    ),
+    _ComponentDoc(
+        name="CheckBox",
+        category="inputs",
+        catalog="basic",
+        summary="Boolean checkbox bound to its own `@path` (`label`, `value`, `@checks?`).",
+        keywords=("checkbox", "toggle", "boolean", "checklist", "todo"),
+    ),
+    _ComponentDoc(
+        name="ChoicePicker",
+        category="inputs",
+        catalog="basic",
+        summary="Single or multi-select options (`options: [{label, value}]`, `value`, `displayStyle?: 'checkbox'|'chips'`, `filterable?`).",
+        keywords=("select", "picker", "radio", "chips", "filter", "options", "choice"),
+    ),
+    _ComponentDoc(
+        name="Slider",
+        category="inputs",
+        catalog="basic",
+        summary="Numeric range slider (`value`, `min?`, `max`, `steps?`, `label?`) for interactive parameters.",
+        keywords=("slider", "range", "what-if", "parameter", "calculator"),
+    ),
+    _ComponentDoc(
+        name="DateTimeInput",
+        category="inputs",
+        catalog="basic",
+        summary="ISO-8601 date/time picker (`value`, `label?`, `enableDate?`, `enableTime?`).",
+        keywords=("date", "time", "calendar", "schedule", "datetime"),
+    ),
+)
+
+_DOCS_BY_NAME: dict[str, _ComponentDoc] = {doc.name: doc for doc in _COMPONENT_DOCS}
+_DOCS_BY_LOWER: dict[str, _ComponentDoc] = {doc.name.lower(): doc for doc in _COMPONENT_DOCS}
+
+
+def _summarize_schema_props(schema: Mapping[str, Any]) -> dict[str, Any]:
+    """Derive a concise, token-efficient prop spec straight from a live `ComponentApi` JSON schema."""
+    props = schema.get("properties")
+    if not isinstance(props, Mapping):
+        return {}
+    required = set(schema.get("required") or [])
+    out: dict[str, Any] = {}
+    for prop_name, raw_spec in props.items():
+        if prop_name in ("id", "component", "weight"):
+            continue
+        if not isinstance(raw_spec, Mapping):
+            continue
+        spec: dict[str, Any] = {}
+        if prop_name in required:
+            spec["required"] = True
+        if "enum" in raw_spec:
+            spec["enum"] = list(raw_spec["enum"])
+        elif "$ref" in raw_spec:
+            spec["type"] = str(raw_spec["$ref"]).rsplit("/", 1)[-1]
+        elif "oneOf" in raw_spec:
+            parts: list[str] = []
+            for branch in raw_spec["oneOf"]:
+                if not isinstance(branch, Mapping):
+                    continue
+                if "$ref" in branch:
+                    parts.append(str(branch["$ref"]).rsplit("/", 1)[-1])
+                elif branch.get("type") == "array":
+                    items = branch.get("items")
+                    if isinstance(items, Mapping) and isinstance(items.get("properties"), Mapping):
+                        item_fields = [
+                            f"{k}{'' if k in set(items.get('required') or []) else '?'}"
+                            for k in items["properties"]
+                        ]
+                        parts.append(f"array<{{{', '.join(item_fields)}}}>")
+                    elif isinstance(items, Mapping) and "type" in items:
+                        parts.append(f"array<{items['type']}>")
+                    else:
+                        parts.append("array")
+                elif "type" in branch:
+                    parts.append(str(branch["type"]))
+            spec["type"] = " | ".join(parts)
+        elif raw_spec.get("type") == "array":
+            items = raw_spec.get("items")
+            if isinstance(items, Mapping) and isinstance(items.get("properties"), Mapping):
+                item_props: dict[str, Any] = {}
+                item_req = set(items.get("required") or [])
+                for ik, iv in items["properties"].items():
+                    if isinstance(iv, Mapping):
+                        if "enum" in iv:
+                            item_props[ik] = f"enum({', '.join(map(str, iv['enum']))})"
+                        elif "$ref" in iv:
+                            item_props[ik] = str(iv["$ref"]).rsplit("/", 1)[-1]
+                        else:
+                            item_props[ik] = str(iv.get("type", "any"))
+                        if ik in item_req:
+                            item_props[ik] = f"{item_props[ik]} (required)"
+                spec["items"] = item_props
+            elif isinstance(items, Mapping) and "type" in items:
+                spec["type"] = f"array<{items['type']}>"
+            else:
+                spec["type"] = "array"
+        elif raw_spec.get("type") == "object" and isinstance(raw_spec.get("properties"), Mapping):
+            sub_req = set(raw_spec.get("required") or [])
+            spec["fields"] = {
+                k: (
+                    f"enum({', '.join(map(str, v['enum']))})"
+                    if isinstance(v, Mapping) and "enum" in v
+                    else str(v.get("type", "any"))
+                )
+                + (" (required)" if k in sub_req else "")
+                for k, v in raw_spec["properties"].items()
+                if isinstance(v, Mapping)
+            }
+        elif "type" in raw_spec:
+            spec["type"] = str(raw_spec["type"])
+        out[prop_name] = spec
+    return out
+
+
+class UIComponentMatch(BaseModel):
+    """Compact summary returned by `search_ui_components`."""
+
+    name: str
+    category: str
+    catalog: str
+    summary: str
+
+
+class UIComponentSearchResult(BaseModel):
+    """Structured return schema for `search_ui_components`."""
+
+    ok: bool = True
+    total: int
+    categories: list[str] = Field(default_factory=list)
+    matches: list[UIComponentMatch] = Field(default_factory=list)
+    hint: str | None = None
+
+
+class UIComponentDetail(BaseModel):
+    """Machine-derived schema + example returned by `describe_ui_components`."""
+
+    name: str
+    category: str
+    catalog: str
+    summary: str
+    props: dict[str, Any] = Field(default_factory=dict)
+    notes: str | None = None
+    example: dict[str, Any] | None = None
+
+
+class UIComponentDescribeResult(BaseModel):
+    """Structured return schema for `describe_ui_components`."""
+
+    ok: bool = True
+    components: list[UIComponentDetail] = Field(default_factory=list)
+    unknown: list[str] = Field(default_factory=list)
+
+
+def search_ui_components(
+    query: str = "",
+    *,
+    category: str | None = None,
+) -> UIComponentSearchResult:
+    """Search available A2UI Basic + Ara extended components by intent or category."""
+    cat_filter = category.strip().lower() if isinstance(category, str) and category.strip() else None
+    tokens = [tok for tok in query.lower().replace(",", " ").replace("-", " ").split() if tok]
+
+    scored: list[tuple[int, int, _ComponentDoc]] = []
+    for idx, doc in enumerate(_COMPONENT_DOCS):
+        if cat_filter and doc.category != cat_filter:
+            continue
+        if not tokens:
+            scored.append((1, idx, doc))
+            continue
+        haystack_name = doc.name.lower()
+        haystack_kw = " ".join(doc.keywords)
+        haystack_sum = doc.summary.lower()
+        score = 0
+        for tok in tokens:
+            if tok == haystack_name or tok == doc.category:
+                score += 6
+            elif tok in haystack_name:
+                score += 4
+            elif tok in doc.keywords:
+                score += 4
+            elif tok in haystack_kw:
+                score += 2
+            elif tok in haystack_sum:
+                score += 1
+        if score > 0:
+            scored.append((score, idx, doc))
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    matches = [
+        UIComponentMatch(
+            name=doc.name,
+            category=doc.category,
+            catalog=doc.catalog,
+            summary=doc.summary,
+        )
+        for _score, _idx, doc in scored
+    ]
+    categories = ["data", "charts", "geo", "diagrams", "layout", "content", "inputs"]
+    hint = (
+        "Call `describe_ui_components(names=[...])` for exact props and a JSON example before rendering."
+        if matches
+        else f"No component matched {query!r}. Try a broader query or pass `category` in {categories}."
+    )
+    return UIComponentSearchResult(
+        ok=True,
+        total=len(matches),
+        categories=categories,
+        matches=matches,
+        hint=hint,
+    )
+
+
+def describe_ui_components(names: Sequence[str]) -> UIComponentDescribeResult:
+    """Return exact machine-derived prop schemas and examples for named A2UI components."""
+    catalog = get_ara_catalog()
+    details: list[UIComponentDetail] = []
+    unknown: list[str] = []
+    seen: set[str] = set()
+
+    for raw_name in names:
+        key = raw_name.strip()
+        if not key:
+            continue
+        doc = _DOCS_BY_NAME.get(key) or _DOCS_BY_LOWER.get(key.lower())
+        if doc is None:
+            unknown.append(key)
+            continue
+        if doc.name in seen:
+            continue
+        seen.add(doc.name)
+        api = catalog.get_component(doc.name)
+        schema = api.schema if api is not None and isinstance(api.schema, Mapping) else {}
+        details.append(
+            UIComponentDetail(
+                name=doc.name,
+                category=doc.category,
+                catalog=doc.catalog,
+                summary=doc.summary,
+                props=_summarize_schema_props(schema),
+                notes=doc.notes or None,
+                example=doc.example,
+            )
+        )
+
+    return UIComponentDescribeResult(
+        ok=len(details) > 0 or not unknown,
+        components=details,
+        unknown=unknown,
+    )

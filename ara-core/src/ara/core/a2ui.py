@@ -45,6 +45,18 @@ from pydantic_ai.messages import CapabilityEvent, InstructionPart
 from pydantic_ai.toolsets import FunctionToolset
 from pydantic_core import to_jsonable_python
 
+from ara.core.a2ui_catalog import (
+    ARA_CATALOG_ID,
+    EXTENDED_COMPONENT_NAMES,
+    UIComponentDescribeResult,
+    UIComponentSearchResult,
+    describe_ui_components,
+    get_ara_catalog,
+    get_supported_catalogs,
+    resolve_catalog_id,
+    search_ui_components,
+)
+
 if TYPE_CHECKING:
     from a2ui.builder.core.base_node import ComponentBuilderNode as _ComponentBuilderNode
     from a2ui.core.basic_catalog.v1_0 import BasicCatalog as _BasicCatalog
@@ -481,9 +493,9 @@ def validate_a2ui_messages(
     *,
     surface_catalog_ids: Mapping[str, str] | None = None,
 ) -> None:
-    """Validate one or more A2UI v1.0 messages against the official Basic Catalog."""
+    """Validate one or more A2UI v1.0 messages against the Basic and Ara Extended catalogs."""
     validate_payload(
-        [get_basic_catalog()],
+        get_supported_catalogs(),
         list(messages),
         surface_catalog_ids=surface_catalog_ids,
     )
@@ -501,11 +513,12 @@ def build_create_surface(
 ) -> dict[str, Any]:
     """Construct and validate a canonical A2UI v1.0 `createSurface` message."""
     flat = _normalize_components(root=root, components=components)
+    resolved_catalog_id = resolve_catalog_id(flat, requested=catalog_id)
     safe_dm = to_jsonable_python(data_model) if data_model is not None else None
     msg = CreateSurfaceMessage(
         create_surface=CreateSurface(
             surface_id=surface_id,
-            catalog_id=catalog_id,
+            catalog_id=resolved_catalog_id,
             components=flat,
             data_model=safe_dm,
             send_data_model=True if send_data_model else None,
@@ -766,7 +779,7 @@ class ThreadSurfaceStore:
         )
         # Apply via official a2ui-core MessageProcessor so JSON Pointer & null-delete
         # semantics match the Google reference implementation identically.
-        proc = MessageProcessor(catalogs=[get_basic_catalog()])
+        proc = MessageProcessor(catalogs=get_supported_catalogs())
         try:
             proc.process_messages([live.to_create_op(), upd_op])
             surf_model = proc.model.get_surface(surface_id)
@@ -865,10 +878,10 @@ _A2UI_DESIGN_AND_CATALOG_RULES = (
     "`ChoicePicker`, `Slider`, `DateTimeInput`) to its own `@path`, keep editable values out of "
     "static titles, and ensure every `Button` label honestly matches its action (never promise "
     "saving or mutating if the button only sends a message back to you).\n"
-    "A2UI v1.0 Basic Catalog rules:\n"
+    "A2UI v1.0 catalog & progressive discovery:\n"
     "- `surface_id` must NOT contain `:` (reserved for read-only core extension tiles).\n"
     "- `components` is a FLAT adjacency list of objects, each with unique string `id` and "
-    "`component` (PascalCase Basic Catalog name). One component MUST have `id: \"root\"`.\n"
+    "`component` (PascalCase name). One component MUST have `id: \"root\"`.\n"
     "- Parent containers reference children by string ID (`child: \"id\"`, `children: [\"id1\", ...]`, "
     "or dynamic template `children: {\"componentId\": \"tpl\", \"path\": \"/items\"}`).\n"
     "- Dynamic data bindings use `{\"@path\": \"/pointer\"}` (or relative path inside templates); "
@@ -876,33 +889,33 @@ _A2UI_DESIGN_AND_CATALOG_RULES = (
     "validation checks use `@checks: [{\"condition\": ..., \"message\": \"...\"}]`.\n"
     "- Buttons require `child` (ID of a `Text`/`Row` label) and `action: {\"event\": {\"name\": \"...\", "
     "\"context\": {...}, \"userMessage\": \"...\"}}` (or `{\"functionCall\": {\"@call\": \"openUrl\", ...}}`).\n"
-    "- Available Basic Catalog v1.0 components: "
-    "`Text`(text, variant?: 'body'|'caption'), `Image`(url, description?, fit?, variant?), "
-    "`Icon`(name), `Video`(url, posterUrl?), `AudioPlayer`(url, description?), "
-    "`Row`(children, justify?, align?), `Column`(children, justify?, align?), "
-    "`List`(children, direction?, align?), "
-    "`Card`(child — for distinct sub-panels inside a Row/Column, never as `root` or nested), "
-    "`Tabs`(tabs: [{title, child}]), `Modal`(trigger, content), `Divider`(axis?), "
-    "`Button`(child, action, variant?: 'default'|'primary'|'borderless', @checks?), "
-    "`TextField`(label, value, placeholder?, variant?: 'shortText'|'longText'|'number'|'obscured', @checks?), "
-    "`CheckBox`(label, value, @checks?), `ChoicePicker`(options: [{label, value}], value, label?, variant?: "
-    "'mutuallyExclusive'|'multipleSelection', displayStyle?: 'checkbox'|'chips', filterable?, @checks?), "
-    "`Slider`(value, max, min?, steps?, label?, @checks?), `DateTimeInput`(value, label?, enableDate?, enableTime?, @checks?).\n"
+    "- Core layout/content/input components: `Column`, `Row`, `List`, "
+    "`Card` (for distinct sub-panels inside a Row/Column, never as `root` or nested), "
+    "`Tabs`, `Modal`, `Divider`, `Text` (Markdown-capable), `Icon`, `Image`, `Video`, "
+    "`AudioPlayer`, `Button`, `TextField`, `CheckBox`, `ChoicePicker`, `Slider`, `DateTimeInput`.\n"
+    "- Extended visualization components (auto-validated via Ara's extended catalog): "
+    "`data` (`Metric`, `SegmentedBar`, `Table`, `CodeBlock`), `charts` (`Chart`: bar/horizontalBar/"
+    "stackedBar/line/area/pie/donut/scatter), `geo` (`GeoMap`: US states & world choropleth), "
+    "`diagrams` (`Diagram`: Mermaid flowcharts/sequence/state/ER/gantt/timeline).\n"
+    "- Progressive discovery: call `search_ui_components(query?, category?)` to find the best "
+    "component(s) for a situation and `describe_ui_components(names=[...])` to fetch exact prop "
+    "schemas and a JSON example before rendering any extended or unfamiliar component.\n"
     "- Standard functions (`@call`): `required`, `regex`, `length`, `numeric`, `email`, "
     "`formatString`, `formatNumber`, `formatCurrency`, `formatDate`, `pluralize`, `openUrl`, "
-    "`and`, `or`, `not`. `Text.text` supports Markdown (headings, tables, lists, bold, code)."
+    "`and`, `or`, `not`."
 )
 
 
 def _build_a2ui_instructions() -> str:
-    """Generate concise, spec-accurate A2UI v1.0 Basic Catalog model instructions."""
+    """Generate concise, spec-accurate A2UI v1.0 model instructions."""
     return (
-        "You have official Google A2UI v1.0 tools (`a2ui_create_surface`, "
-        "`a2ui_update_components`, `a2ui_update_data_model`, `a2ui_delete_surface`) "
-        f"using the Basic Catalog (`{BASIC_CATALOG_ID}`). "
-        "Choose a surface proactively whenever structured UI makes the answer clearer or more "
-        "useful than prose (status summaries, comparisons, forms, checklists, tabs, or next-step "
-        "controls) without waiting for the user to name components.\n"
+        "You have official Google A2UI v1.0 + Ara Extended Visualization tools (`a2ui_create_surface`, "
+        "`a2ui_update_components`, `a2ui_update_data_model`, `a2ui_delete_surface`, "
+        "`search_ui_components`, `describe_ui_components`) "
+        f"backed by Basic Catalog (`{BASIC_CATALOG_ID}`) and Ara Catalog (`{ARA_CATALOG_ID}`). "
+        "Prefer A2UI surfaces over walls of text whenever visual structure, numbers, charts, maps, "
+        "diagrams, or interactive controls make the answer clearer—without waiting for the user to "
+        "name components.\n"
         "- `a2ui_update_data_model` requires explicit `value` (`null` deletes `path`).\n"
         f"{_A2UI_DESIGN_AND_CATALOG_RULES}"
     )
@@ -1161,21 +1174,24 @@ _OUTER_CALL_ORDINAL_VAR: ContextVar[list[int] | None] = ContextVar("ara_outer_ca
 
 def _build_canvas_instructions() -> str:
     return (
-        "You have Dynamic Canvas & Official Google A2UI v1.0 tools (`render_surface`, `update_surface`, "
-        "`promote_surface`, `arrange_canvas`, `remove_surface`, `read_canvas`) using the Basic Catalog "
-        f"(`{BASIC_CATALOG_ID}`). Choose an A2UI surface proactively whenever structured or interactive "
-        "UI makes the answer clearer or more useful than prose—don't wait for the user to ask for "
-        "specific components or ask permission just to pick a layout.\n"
-        "Where to render (inline vs. Canvas):\n"
+        "You have Dynamic Canvas & A2UI v1.0 tools (`render_surface`, `update_surface`, "
+        "`promote_surface`, `arrange_canvas`, `remove_surface`, `read_canvas`, "
+        "`search_ui_components`, `describe_ui_components`). Prefer A2UI surfaces over walls of text "
+        "whenever charts, maps, diagrams, tables, KPIs, or interactive controls make the answer "
+        "clearer—don't wait for the user to ask for specific components or ask permission just to "
+        "choose a layout.\n"
+        "Where to interact and render:\n"
+        "- **Blocking mid-turn questions:** Use `ask_user` (pauses the turn and cleans up once "
+        "answered)—do NOT use inline A2UI for blocking questions.\n"
         "- `target=\"inline\"`: quick, single-glance views or one-shot confirmations/actions anchored "
         "in chat. Frozen once rendered (cannot be updated in place; may only be promoted to Canvas "
-        "or removed).\n"
-        "- `target=\"canvas\"`: multi-view, dense, or living workspaces beside chat—tabbed views, "
-        "large tables/comparisons, multi-step checklists, interactive forms/calculators, or anything "
-        "you will revise across turns or want visible while chat scrolls. Revise existing Canvas "
-        "tiles with `update_surface` instead of spawning duplicates, and pick tile `size` to match "
-        "density (`compact` for KPIs/status, `normal` default, `wide` for tables or side-by-side "
-        "panels). Moving from Canvas back to chat is not allowed.\n"
+        "or removed via `remove_surface` if superseded).\n"
+        "- `target=\"canvas\"`: multi-view, dense, or living workspaces beside chat—dashboards, maps, "
+        "tabbed views, sortable tables, diagrams, multi-step checklists, interactive calculators, or "
+        "anything you will revise across turns or want visible while chat scrolls. Revise existing "
+        "Canvas tiles with `update_surface` instead of spawning duplicates, and pick tile `size` to "
+        "match density (`compact` for KPIs/status, `normal` default, `wide` for charts, maps, tables, "
+        "or side-by-side panels). Moving from Canvas back to chat is not allowed.\n"
         "- In `update_surface`, pass `components` to upsert components by `id`, `remove_component_ids` "
         "to delete non-root components, `data_model` to replace the dataModel, or `data_model_path` "
         "+ `data_model_value` (`null` deletes the path).\n"
@@ -1431,6 +1447,25 @@ class CanvasCapability(AbstractCapability[Any]):
         ) -> CanvasReadResult:
             """Inspect the Canvas inventory or full component details of one surface (read-only)."""
             return await self.on_read(surface_id=surface_id, offset=offset, limit=limit)
+
+        @toolset.tool(name="search_ui_components", metadata={"read_only": True})
+        async def _search_ui_components(
+            ctx: RunContext[Any],
+            query: str = "",
+            category: str | None = None,
+        ) -> UIComponentSearchResult:
+            """Search available A2UI Basic + Ara visualization components by intent or category (read-only)."""
+            del ctx
+            return search_ui_components(query=query, category=category)
+
+        @toolset.tool(name="describe_ui_components", metadata={"read_only": True})
+        async def _describe_ui_components(
+            ctx: RunContext[Any],
+            names: list[str],
+        ) -> UIComponentDescribeResult:
+            """Return exact prop schemas and JSON examples for named A2UI components (read-only)."""
+            del ctx
+            return describe_ui_components(names)
 
         self._toolset = toolset
 

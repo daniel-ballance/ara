@@ -48,16 +48,19 @@ def build_skills_type() -> type[AbstractCapability[Any]]:
             if _SPEC_READ_ONLY_VAR.get():
                 return base
 
-            pkg_dirs = [str(d) for _pkg, d in discover_resource_subdirs("skills")]
-            if not pkg_dirs:
+            extra_dirs = [str(d) for _pkg, d in discover_resource_subdirs("skills")]
+            builtin_skills_dir = Path(__file__).resolve().parents[2] / "skills"
+            if builtin_skills_dir.is_dir():
+                extra_dirs.append(str(builtin_skills_dir))
+            if not extra_dirs:
                 return base
             # Same-layer merge via `Skills.combine()`: preserves `base`'s `read_files`,
-            # `scanner`, and directory precedence while appending package libraries.
-            pkg_skills = harness.Skills(
-                directories=pkg_dirs,
+            # `scanner`, and directory precedence (workspace/user > pkg > bundled built-ins).
+            extra_skills = harness.Skills(
+                directories=extra_dirs,
                 missing_directories="skip",
                 duplicate_names="keep_first",
             )
-            return harness.Skills.combine([base, pkg_skills])  # type: ignore[return-value]
+            return harness.Skills.combine([base, extra_skills])  # type: ignore[return-value]
 
     return _SpecSkills

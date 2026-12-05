@@ -311,7 +311,7 @@ def _apply_v1_data_model_update(
     """Apply an official A2UI v1.0 `updateDataModel` operation transactionally via `MessageProcessor`."""
     from a2ui.core.exceptions import A2uiError
     from a2ui.core.processing import MessageProcessor
-    from ara.core.a2ui import get_basic_catalog
+    from ara.core.a2ui import get_supported_catalogs
 
     try:
         _validate_data_model_keys(value)
@@ -332,7 +332,7 @@ def _apply_v1_data_model_update(
             catalog_id=existing.catalog_id,
             validate=True,
         )
-        proc = MessageProcessor([get_basic_catalog()])
+        proc = MessageProcessor(get_supported_catalogs())
         try:
             proc.process_messages([create_op, upd_op])
             surf = proc.model.get_surface(surface_id)
@@ -407,13 +407,16 @@ def _merge_v1_components(
                 comp_map[cid] = copy.deepcopy(c)
 
     merged = list(comp_map.values())
+    from ara.core.a2ui import resolve_catalog_id
+
+    resolved_catalog_id = resolve_catalog_id(merged, requested=catalog_id)
     try:
         validate_a2ui_messages(
             [
                 build_create_surface(
                     surface_id,
                     components=merged,
-                    catalog_id=catalog_id,
+                    catalog_id=resolved_catalog_id,
                     validate=False,
                 )
             ]
@@ -943,6 +946,8 @@ class ThreadSurfaceState(BaseModel):
         if root is not None and scope_prefix is not None:
             prefix = scope_prefix
         if root is not None or components is not None or remove_component_ids is not None:
+            from ara.core.a2ui import resolve_catalog_id
+
             new_comps = _merge_v1_components(
                 new_comps,
                 root=root,
@@ -952,6 +957,7 @@ class ThreadSurfaceState(BaseModel):
                 catalog_id=rec.payload.catalog_id,
                 scope_prefix=prefix,
             )
+            rec.payload.catalog_id = resolve_catalog_id(new_comps, requested=rec.payload.catalog_id)
 
         if data_model_value is not _UNSET:
             temp_payload = rec.payload.model_copy(update={"components": new_comps, "data_model": new_dm})
