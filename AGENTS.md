@@ -155,7 +155,12 @@ uv sync --extra all
 # Run fast offline test suite (settings, CLI, core/TUI, extensions, MCP, providers, YAML specs, Hypothesis properties)
 uv run pytest
 
-# Run TLA+ formal verification models (ProjectHub worker lifecycle & FastMCPToolBridge handoff)
+# Run the 4-stage automated polish gate: Code Tests -> Formal Verification -> UI Browser Gate -> Performance
+./scripts/polish-gate.sh
+./scripts/polish-gate.sh --compare-t3     # also compare Ara Web vs live T3 Code Web
+
+# Check formal verification sync drift & run TLA+ models (ProjectHub, FastMCPToolBridge, ExtensionReload)
+./verification/check-sync.sh
 ./verification/run-tla.sh
 
 # CLI & provider smoke checks

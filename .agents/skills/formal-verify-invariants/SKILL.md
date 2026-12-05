@@ -1,18 +1,19 @@
 ---
 name: formal-verify-invariants
-description: Run and maintain Ara's Hypothesis and fast-check properties when changing session repair, turn forks, JSONL persistence, AG-UI transcript or wire reducers, JSON patches, Canvas checkpoints, commits, form drafts, or ThreadStore hydration and journal sequencing.
+description: Run and maintain Ara's Hypothesis and fast-check properties when changing session repair, turn forks, JSONL persistence, AG-UI transcript or wire reducers, JSON patches, Canvas checkpoints, commits, form drafts, ThreadStore hydration and journal sequencing, or sidebar thread lifecycle partitioning and triage.
 ---
 
-# Verify session and AG-UI data invariants
+# Verify session, AG-UI, and thread lifecycle invariants
 
 From the repository root, run:
 
 ```sh
+./verification/check-sync.sh
 uv run pytest -q ara-core/tests/test_sessions_properties.py ara-core/tests/test_sessions_and_headless.py ara-core/tests/test_canvas.py
-(cd ara-web && npm test -- src/lib/stores/reducer.property.test.ts)
+(cd ara-web && npm test -- src/lib/stores/reducer.property.test.ts src/lib/threadLifecycle.property.test.ts)
 ```
 
-Ensure dev dependencies are synced (`uv sync --extra all` at repo root; `npm ci` in `ara-web`). `hypothesis` stays in the workspace `dev` dependency group and `fast-check` stays in `ara-web` `devDependencies` (zero runtime or bundle overhead). Last verified: **17 Python properties across 37 tests (5.65 s)** and **26 Web properties across 34 tests (349 ms)**.
+Ensure dev dependencies are synced (`uv sync --extra all` at repo root; `npm ci` in `ara-web`). `hypothesis` stays in the workspace `dev` dependency group and `fast-check` stays in `ara-web` `devDependencies` (zero runtime or bundle overhead). Last verified: **17 Python properties across 37 tests (5.65 s)** and **36 Web properties across 44 tests (`reducer.property.test.ts` + `threadLifecycle.property.test.ts`, <500 ms)**.
 
 ## Properties
 
@@ -21,10 +22,11 @@ Ensure dev dependencies are synced (`uv sync --extra all` at repo root; `npm ci`
 | [test_sessions_properties.py](../../../ara-core/tests/test_sessions_properties.py) | `sanitize_resumed_messages` and `close_user_cancelled_tool_calls` close every unanswered tool call across history without clobbering real results, are idempotent, and label only newly synthesized cancellation returns. `slice_messages_through_turn` preserves exact turn prefixes and boundary tool results. `messages_to_agui_snapshot` preserves prompts and tool links without projecting response-level retries as tool results. `_validate_session_id` accepts only strict ASCII IDs. `SessionStore.save`/`load`/`update_meta` round-trip canonical histories and preserve message bytes verbatim (including `U+2028`). |
 | [test_canvas.py](../../../ara-core/tests/test_canvas.py) | Enforces frozen inline content, layout permutation and one-way promotion, model isolation from extension surfaces, nested JSON safety on render/update, bounded manifests and IDs, and exact historical payloads and membership across nested forks and compaction rebases. |
 | [reducer.property.test.ts](../../../ara-web/src/lib/stores/reducer.property.test.ts) | `applyJsonPatch` never mutates input docs, never pollutes prototypes (`__proto__`, `constructor`, `prototype`), and tolerates malformed ops/pointers. Terminal AG-UI events (`RUN_FINISHED`, `RUN_ERROR`) settle all in-flight items and reset streaming cursors/buffers; `MESSAGES_SNAPSHOT` replaces live buffers. `ara.notice` deduplicates by trimmed non-empty `id` while preserving unkeyed notices. `accumulateUsage` keeps totals finite and non-negative. `ThreadStore` records wire replies, enforces monotonic journal sequence deduplication, resets cleanly on server restart, derives `hasError` from snapshot status, replays post-snapshot buffered hydration events exactly once, and keeps idle-thread `ara.ask_user` prompts non-running (`isRunning === false`, returning to `'idle'` on resolve). Canvas properties cover persistent revision gaps, server precedence over local drafts on changed paths, action prompts containing delimiters and command prefixes, and complete thread reset. |
+| [threadLifecycle.property.test.ts](../../../ara-web/src/lib/threadLifecycle.property.test.ts) | `buildSidebarModel` partitions every qualifying non-archived thread into **exactly one** section across both `inbox` and `folders` layouts with monotonic query/project filtering and duplicate-free `inboxOrder`. Attention-demanding threads (`running`, `needs_approval`, `needs_answer`, unseen `error`) are never hidden in `snoozed` or `settled`. `resolveRowStatus` enforces strict precedence (`approval > input > working > failed > woke > done > null`), visiting at or after completion/wake clears unseen/woke markers, `nextLifecycleDeadline` aligns with snooze expiry, `autoSettleDays` is monotonic and never auto-settles pinned/unseen/disabled threads, `snoozeOptions` yields 3–5 strictly future sorted minute-unique options, `toLocalInputValue`/`parseCustomSnooze` round-trip future times and reject past/malformed inputs, `nextThreadKey` never repeats the removed key, and duration formatters never emit `NaN` or negative outputs. |
 
 ## Coverage and synchronization
 
-Synced to commit `c1bf0596d0e9cad4cd359293703edf9da4a082e2` of [sessions.py](../../../ara-core/src/ara/core/sessions.py), [session.py](../../../ara-core/src/ara/core/session.py), [canvas.py](../../../ara-core/src/ara/core/canvas.py), [reducer.ts](../../../ara-web/src/lib/stores/reducer.ts), and [thread.svelte.ts](../../../ara-web/src/lib/stores/thread.svelte.ts).
+Synced to commit `c1bf0596d0e9cad4cd359293703edf9da4a082e2` of [sessions.py](../../../ara-core/src/ara/core/sessions.py), [session.py](../../../ara-core/src/ara/core/session.py), [canvas.py](../../../ara-core/src/ara/core/canvas.py), [reducer.ts](../../../ara-web/src/lib/stores/reducer.ts), and [thread.svelte.ts](../../../ara-web/src/lib/stores/thread.svelte.ts); [threadLifecycle.ts](../../../ara-web/src/lib/threadLifecycle.ts) verified at commit `1166582` (`4fa8f2c`).
 
 See [verification/README.md](../../../verification/README.md#session-and-ag-ui-property-invariants) for the full record of 11 baseline counterexamples discovered and fixed, plus mutation-check coverage.
 

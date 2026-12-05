@@ -8,12 +8,13 @@ Ara pairs two lightweight formal verification lanes:
 Run from the repository root with Bash:
 
 ```sh
+./verification/check-sync.sh              # flag any covered source files changed since each skill's sync commit
 ./verification/run-tla.sh hub_workers
 ./verification/run-tla.sh mcp_bridge
 ./verification/run-tla.sh extension_reload
 ./verification/run-tla.sh                 # all configs under verification/tla/
 uv run pytest -q ara-core/tests/test_sessions_properties.py ara-core/tests/test_extensions_properties.py
-(cd ara-web && npm test -- src/lib/stores/reducer.property.test.ts)
+(cd ara-web && npm test -- src/lib/stores/reducer.property.test.ts src/lib/threadLifecycle.property.test.ts)
 ```
 
 `run-tla.sh` uses one TLC worker, fingerprint polynomial 0, seed 0, and a temporary working directory. Every config pairs with a same-named TLA+ module, enables built-in deadlock checking alongside safety invariants, and exits nonzero on any finding. It pins [TLA+ tools release v1.7.4](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4) (TLC 2.19, revision `5a47802`), uses Java on `PATH` (or Temurin `21.0.8+9` via `mise`), caches the JAR under `${XDG_CACHE_HOME:-$HOME/.cache}/ara-tla`, and verifies its SHA-256 on every run.
@@ -41,8 +42,8 @@ The reconciled check passes all four safety invariants and TLC deadlock checking
 ## Session and AG-UI property invariants
 
 - **Skill:** [formal-verify-invariants](../.agents/skills/formal-verify-invariants/SKILL.md)
-- **Harnesses:** [test_sessions_properties.py](../ara-core/tests/test_sessions_properties.py) (11 Hypothesis properties) and [test_canvas.py](../ara-core/tests/test_canvas.py) (6 Hypothesis properties), with session acceptance tests (37 Python tests, 5.65 s). [reducer.property.test.ts](../ara-web/src/lib/stores/reducer.property.test.ts) runs 26 `fast-check` properties across 34 tests (349 ms).
-- **Covered code:** [sessions.py](../ara-core/src/ara/core/sessions.py), [session.py](../ara-core/src/ara/core/session.py), [canvas.py](../ara-core/src/ara/core/canvas.py), [reducer.ts](../ara-web/src/lib/stores/reducer.ts), [thread.svelte.ts](../ara-web/src/lib/stores/thread.svelte.ts)
+- **Harnesses:** [test_sessions_properties.py](../ara-core/tests/test_sessions_properties.py) (11 Hypothesis properties) and [test_canvas.py](../ara-core/tests/test_canvas.py) (6 Hypothesis properties), with session acceptance tests (37 Python tests, 5.65 s). [reducer.property.test.ts](../ara-web/src/lib/stores/reducer.property.test.ts) (26 `fast-check` properties across 34 tests) and [threadLifecycle.property.test.ts](../ara-web/src/lib/threadLifecycle.property.test.ts) (10 `fast-check` properties, ~65 ms; 3/3 scratch mutations caught: allowing attention-demanding snooze, allowing pinned auto-settle, and duplicating working rows into inbox).
+- **Covered code:** [sessions.py](../ara-core/src/ara/core/sessions.py), [session.py](../ara-core/src/ara/core/session.py), [canvas.py](../ara-core/src/ara/core/canvas.py), [reducer.ts](../ara-web/src/lib/stores/reducer.ts), [thread.svelte.ts](../ara-web/src/lib/stores/thread.svelte.ts), [threadLifecycle.ts](../ara-web/src/lib/threadLifecycle.ts)
 
 | Canvas coverage | Properties |
 | --- | --- |

@@ -314,6 +314,12 @@ runtime checks still need a physical iPhone (or newer simulator runtime).
   `ara-web/dist/index.html` ONLY — **never** edit `ara-web/src/` or any tracked source file —
   read its text back via `$AD snapshot`, and **immediately remove it** by rebuilding `ara-web`
   (`(cd "$REPO/ara-web" && npm run build)`) before continuing or writing the report.
+- **Safari platform sanity-check oracle (T3 Code Web):** When an iOS Safari quirk looks ambiguous
+  (e.g., `visualViewport` keyboard jump, dynamic bottom toolbar occlusion, pull-to-refresh, or
+  iPhone Duo's side-mounted Safari toolbar), you may open **T3 Code Web** (`http://100.65.51.20:3773/`)
+  in Safari on the *same* simulator to tell an **iOS 27 WebKit limitation** from an **Ara CSS/JS
+  bug**. Never file subjective visual differences from T3 Code as `QA-<n>` defects—use the
+  dedicated `ui-benchmark-t3` skill for comparative UX/craft audits.
 
 ---
 

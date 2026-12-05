@@ -6,9 +6,14 @@
 #   sim-host.sh [--host <ssh-alias>] list [--json] [--all]
 #   sim-host.sh [--host <ssh-alias>] udid <simulator-name|devices.json-id>
 #   sim-host.sh [--host <ssh-alias>] ensure <udid|simulator-name|devices.json-id> [--boot]
+#   sim-host.sh [--host <ssh-alias>] t3-status [<udid|simulator-name|devices.json-id>]
+#   sim-host.sh [--host <ssh-alias>] t3-install <udid|simulator-name|devices.json-id>
+#   sim-host.sh [--host <ssh-alias>] t3-rebuild [--keep-source]
 #
 # Env:
-#   ARA_QA_SIM_HOST   SSH host alias for the macOS simulator host (default: dans-macbook-air)
+#   ARA_QA_SIM_HOST      SSH host alias for the macOS simulator host (default: dans-macbook-air)
+#   ARA_T3_SIM_APP_PATH  Path to T3Code.app on the Mac host (default: ~/t3code-sim-build/T3Code.app)
+#   ARA_T3_SIM_BUNDLE_ID Bundle ID of the local Simulator build (default: com.local.t3code.sim)
 #
 # Notes:
 #   - T3 Code's `device_list` only lists simulators that have been booted at least once
@@ -21,6 +26,8 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 DEVICES_JSON="$HERE/devices.json"
 SIM_HOST="${ARA_QA_SIM_HOST:-dans-macbook-air}"
+T3_APP_PATH="${ARA_T3_SIM_APP_PATH:-\$HOME/t3code-sim-build/T3Code.app}"
+T3_BUNDLE_ID="${ARA_T3_SIM_BUNDLE_ID:-com.local.t3code.sim}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -225,8 +232,117 @@ PY
     fi
     ;;
 
+  t3-status)
+    TARGET="${1:-}"
+    UDID=""
+    if [ -n "$TARGET" ]; then
+      UDID="$("$0" --host "$SIM_HOST" udid "$TARGET")"
+    fi
+    remote_json "zsh -lc '
+      APP=\"${T3_APP_PATH}\"
+      BUNDLE=\"${T3_BUNDLE_ID}\"
+      echo \"=== Host disk ===\"
+      df -h ~ | tail -n 1
+      echo \"=== T3Code.app artifact ===\"
+      if [ -d \"\$APP\" ]; then
+        du -sh \"\$APP\"
+        plutil -extract CFBundleIdentifier raw \"\$APP/Info.plist\" 2>/dev/null || true
+        if otool -s __TEXT __entitlements \"\$APP/T3Code\" 2>/dev/null | grep -q \"Contents of\"; then
+          echo \"entitlements=__TEXT,__entitlements present (Keychain OK)\"
+        else
+          echo \"entitlements=MISSING (Keychain will fail; run t3-rebuild)\"
+        fi
+      else
+        echo \"MISSING: \$APP (run sim-host.sh t3-rebuild)\"
+      fi
+      if [ -n \"${UDID}\" ]; then
+        echo \"=== Target simulator ${UDID} ===\"
+        if xcrun simctl get_app_container \"${UDID}\" \"\$BUNDLE\" app >/dev/null 2>&1; then
+          echo \"installed=yes (\$BUNDLE)\"
+        else
+          echo \"installed=no (\$BUNDLE)\"
+        fi
+      fi
+    '"
+    ;;
+
+  t3-install)
+    TARGET="${1:?usage: sim-host.sh t3-install <udid|simulator-name|devices.json-id>}"
+    UDID="$("$0" --host "$SIM_HOST" udid "$TARGET")"
+    remote_json "zsh -lc '
+      set -euo pipefail
+      APP=\"${T3_APP_PATH}\"
+      if [ ! -d \"\$APP\" ]; then
+        echo \"ERROR: T3Code.app not found at \$APP. Run sim-host.sh t3-rebuild first.\" >&2
+        exit 1
+      fi
+      xcrun simctl install \"${UDID}\" \"\$APP\"
+      echo \"Installed \$APP (${T3_BUNDLE_ID}) onto ${TARGET} (${UDID})\"
+    '"
+    ;;
+
+  t3-rebuild)
+    KEEP_SOURCE=0
+    for arg in "$@"; do
+      case "$arg" in
+        --keep-source) KEEP_SOURCE=1 ;;
+        *) echo "Unknown flag: $arg" >&2; exit 2 ;;
+      esac
+    done
+    remote_json "zsh -lc '
+      set -euo pipefail
+      BUILD_ROOT=\"\$HOME/t3code-sim-build\"
+      APP_OUT=\"${T3_APP_PATH}\"
+      BUNDLE=\"${T3_BUNDLE_ID}\"
+      mkdir -p \"\$BUILD_ROOT\"
+      AVAIL_GB=\$(df -g ~ | awk \"NR==2 {print \\\$4}\")
+      if [ \"\${AVAIL_GB:-0}\" -lt 10 ]; then
+        echo \"ERROR: Only \${AVAIL_GB} GiB free on Mac host; need at least 10 GiB to compile T3Code.app.\" >&2
+        exit 1
+      fi
+      if ! command -v pod >/dev/null 2>&1; then
+        HOMEBREW_NO_AUTO_UPDATE=1 brew install cocoapods
+      fi
+      rm -rf \"\$BUILD_ROOT/t3code\" \"\$BUILD_ROOT/DerivedData\"
+      git clone --depth 1 https://github.com/pingdotgg/t3code.git \"\$BUILD_ROOT/t3code\"
+      cd \"\$BUILD_ROOT/t3code\"
+      pnpm install --filter @t3tools/mobile... --frozen-lockfile
+      cd apps/mobile
+      export APP_VARIANT=production
+      export EXPO_NO_GIT_STATUS=1
+      export T3CODE_IOS_PERSONAL_TEAM=1
+      export T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID=\"\$BUNDLE\"
+      export NODE_ENV=production
+      pnpm exec expo prebuild --clean --platform ios --no-install
+      cd ios
+      pod install --no-repo-update || pod install
+      # Deliberately omit CODE_SIGNING_ALLOWED=NO so Xcode embeds __TEXT,__entitlements for Simulator Keychain.
+      xcrun xcodebuild \
+        -workspace T3Code.xcworkspace \
+        -scheme T3Code \
+        -configuration Release \
+        -destination \"generic/platform=iOS Simulator\" \
+        -derivedDataPath \"\$BUILD_ROOT/DerivedData\" \
+        ARCHS=arm64 \
+        ONLY_ACTIVE_ARCH=NO \
+        build \
+        > \"\$BUILD_ROOT/xcodebuild.log\" 2>&1 || {
+          tail -n 60 \"\$BUILD_ROOT/xcodebuild.log\" >&2
+          exit 1
+        }
+      rm -rf \"\$APP_OUT\"
+      ditto \"\$BUILD_ROOT/DerivedData/Build/Products/Release-iphonesimulator/T3Code.app\" \"\$APP_OUT\"
+      rm -rf \"\$BUILD_ROOT/DerivedData\" \"\$BUILD_ROOT/xcodebuild.log\"
+      if [ \"${KEEP_SOURCE}\" -eq 0 ]; then
+        rm -rf \"\$BUILD_ROOT/t3code\"
+      fi
+      du -sh \"\$APP_OUT\"
+      df -h ~ | tail -n 1
+    '"
+    ;;
+
   *)
-    echo "usage: sim-host.sh [--host <ssh-alias>] check | list [--json] [--all] | udid <target> | ensure <target> [--boot]" >&2
+    echo "usage: sim-host.sh [--host <ssh-alias>] check | list [--json] [--all] | udid <target> | ensure <target> [--boot] | t3-status [<target>] | t3-install <target> | t3-rebuild [--keep-source]" >&2
     exit 2
     ;;
 esac

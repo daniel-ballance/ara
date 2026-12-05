@@ -17,6 +17,7 @@ Use this skill to measure, compare, and diagnose performance across `ara-core`, 
 | See recent turn latency, TTFT, loop lag, worker spawns, or slowest turns (no Phoenix needed) | **Workflow 2: Local & Live `ara perf` / `/debug/perf`** |
 | Trace a full interactive turn (`Browser → Hub → Worker → Turn → LLM/Tools`) or compare models | **Workflow 3: Arize Phoenix & `ara eval`** |
 | Find the exact Python module/function or browser frame behind a slow span | **Workflow 4: Deep Profiling** |
+| Measure real WebKit/Chromium FCP, transfer KB, chrome budget, rAF typing jank, or compare vs. T3 Code Web | **Workflow 5: Real-Browser WebKit/Chromium Perf** |
 
 ---
 
@@ -125,6 +126,30 @@ Once `ara perf`, Phoenix, or `benchmarks/run.py` isolates the slow stage:
      ```bash
      ARA_BENCH_OUT=/tmp/web-bench.json npm --prefix ara-web run bench
      ```
+
+---
+
+## Workflow 5: Real-Browser WebKit/Chromium Render & Comparative Web Perf
+
+Bridges the gap between Vitest jsdom benchmarks (`benchmarks/run.py`) and live simulator QA (`ui-qa-web`) with zero LLM turns. Measures real WebKit (mobile) and Chromium (desktop) FCP, time-to-interactive composer, JS/CSS payload KB, DOM node count, header/composer chrome budget (`Read%`), worst-case typing `requestAnimationFrame` gap, LoAF/long-task jank, CLS, and console/page errors.
+
+```bash
+# Ara Web standalone (against local ara-web.service or any running server)
+node .agents/skills/ui-qa-web/scripts/browser-perf.mjs \
+  --url http://127.0.0.1:8000 \
+  --devices iphone-18-pro,desktop-1440 \
+  --fail-on-errors
+
+# Optional side-by-side comparison against live T3 Code Web (auto-pairs via `t3 pair --base-dir ~/.t3`)
+node .agents/skills/ui-qa-web/scripts/browser-perf.mjs \
+  --url http://127.0.0.1:8000 \
+  --devices iphone-18-pro,desktop-1440 \
+  --compare-t3 \
+  --output /tmp/ara-browser-perf.json \
+  --fail-on-errors
+```
+
+*(Keep `benchmarks/run.py` offline and self-contained; use `--compare-t3` only for interactive polish/benchmark runs when your local T3 Code server is running.)*
 
 ---
 
