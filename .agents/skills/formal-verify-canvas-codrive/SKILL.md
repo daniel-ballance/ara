@@ -31,7 +31,7 @@ TLC checked **2,336,025 generated states**, **1,044,908 distinct states**, and d
 
 ## Coverage and synchronization
 
-Synced to commit `08db93d`.
+Synced to commit `57a1628`.
 
 - **Admission and outcomes:** [codrive/execution.py](../../../ara-core/src/ara/core/codrive/execution.py), [codrive/policy.py](../../../ara-core/src/ara/core/codrive/policy.py), [codrive/args.py](../../../ara-core/src/ara/core/codrive/args.py), [codrive/outcomes.py](../../../ara-core/src/ara/core/codrive/outcomes.py), [codrive/mirroring.py](../../../ara-core/src/ara/core/codrive/mirroring.py).
 - **Read-only Query Recipes:** [recipes/spec.py](../../../ara-core/src/ara/core/recipes/spec.py), [recipes/runtime.py](../../../ara-core/src/ara/core/recipes/runtime.py), [recipes/executor.py](../../../ara-core/src/ara/core/recipes/executor.py).
