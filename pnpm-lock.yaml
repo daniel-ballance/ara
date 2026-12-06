@@ -6,6 +6,8 @@ settings:
 
 importers:
 
+  .: {}
+
   ara-app:
     devDependencies:
       '@ara/ui':
@@ -47,15 +49,6 @@ importers:
 
   ara-ui:
     dependencies:
-      svelte:
-        specifier: ^5.28.6
-        version: 5.60.2
-
-  ara-web:
-    dependencies:
-      '@ara/ui':
-        specifier: workspace:*
-        version: link:../ara-ui
       d3-geo:
         specifier: ^3.1.2
         version: 3.1.2
@@ -71,12 +64,12 @@ importers:
       layerchart:
         specifier: ^2.16.0
         version: 2.16.0(svelte@5.60.2)
-      marked:
-        specifier: ^18.4.0
-        version: 18.4.0
       mermaid:
         specifier: ^12.4.1
         version: 12.4.1
+      svelte:
+        specifier: ^5.28.6
+        version: 5.60.2
       topojson-client:
         specifier: ^3.1.0
         version: 3.1.0
@@ -87,15 +80,34 @@ importers:
         specifier: ^2.0.2
         version: 2.0.2
     devDependencies:
-      '@sveltejs/vite-plugin-svelte':
-        specifier: ^7.3.3
-        version: 7.3.3(svelte@5.60.2)(vite@8.4.1(@types/node@24.19.4)(jiti@2.7.0)(yaml@2.9.1))
+      '@types/d3-geo':
+        specifier: ^3.1.0
+        version: 3.1.1
+      '@types/d3-scale':
+        specifier: ^4.0.0
+        version: 4.0.9
       '@types/topojson-client':
         specifier: ^3.1.5
         version: 3.1.5
       '@types/topojson-specification':
         specifier: ^1.0.5
         version: 1.0.5
+
+  ara-web:
+    dependencies:
+      '@ara/ui':
+        specifier: workspace:*
+        version: link:../ara-ui
+      dompurify:
+        specifier: ^3.2.6
+        version: 3.5.1
+      marked:
+        specifier: ^18.4.0
+        version: 18.4.0
+    devDependencies:
+      '@sveltejs/vite-plugin-svelte':
+        specifier: ^7.3.3
+        version: 7.3.3(svelte@5.60.2)(vite@8.4.1(@types/node@24.19.4)(jiti@2.7.0)(yaml@2.9.1))
       fast-check:
         specifier: ^4.11.0
         version: 4.11.0

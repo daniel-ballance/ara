@@ -24,6 +24,7 @@ from ara.core.http.common import (
 )
 from ara.core.http.models import A2UIActionRequest, AskUserAnswerRequest, CommandRequest
 from ara.core.protocol import WAKEUP_EVENT_NAME
+from ara.core.runtime.codriver import StaleCoDriverPage
 
 
 def build_agui_routes(ctx: ServerContext) -> list[Route]:
@@ -35,13 +36,19 @@ def build_agui_routes(ctx: ServerContext) -> list[Route]:
         run_input = await parse_json_body(request, RunAgentInput)
         with map_errors():
             runtime.owned_session(run_input.thread_id)
+            try:
+                codriver = runtime.codriver.resolve(run_input.forwarded_props)
+            except StaleCoDriverPage as exc:
+                raise ApiError(409, {"ok": False, "code": "stale_page_rev", "pageRev": exc.page_rev}) from exc
             ara_props = run_input.forwarded_props.get("ara") if isinstance(run_input.forwarded_props, dict) else None
             if isinstance(ara_props, dict) and "agent" in ara_props:
                 agent = ara_props["agent"]
                 if not isinstance(agent, str):
                     raise ValueError("Agent must be a name.")
                 runtime.resolve_thread_profile(run_input.thread_id, requested_agent=agent)
-        return stream_events_response(lambda: runtime.stream_run(run_input=run_input), event_encoder(request))
+        return stream_events_response(
+            lambda: runtime.stream_run(run_input=run_input, codriver=codriver), event_encoder(request),
+        )
 
     @api_endpoint
     async def run_command(request: Request) -> Response:
@@ -111,54 +118,7 @@ def build_agui_routes(ctx: ServerContext) -> list[Route]:
         return JSONResponse({"ok": True, "requestId": request_id})
 
     async def background_events_endpoint(request: Request) -> Response:
-        encoder = event_encoder(request)
-        want_thread = (request.query_params.get("thread_id") or "").strip() or None
-        queue: asyncio.Queue[BaseEvent] = asyncio.Queue(maxsize=256)
-
-        def _enqueue(ev: BaseEvent) -> None:
-            # Bounded fan-out: drop the oldest event rather than block the runtime.
-            if queue.full():
-                try:
-                    queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    pass
-            try:
-                queue.put_nowait(ev)
-            except asyncio.QueueFull:
-                pass
-
-        def _push_event(ev: BaseEvent) -> None:
-            if want_thread and isinstance(ev, CustomEvent) and isinstance(ev.value, dict):
-                ev_tid = ev.value.get("threadId") or ev.value.get("thread_id")
-                if isinstance(ev_tid, str) and ev_tid and ev_tid != want_thread:
-                    return
-            _enqueue(ev)
-
-        def _push_wakeup(prompt: str, target_thread_id: str | None = None) -> bool:
-            # Scope wakeups to the subscribed conversation thread when specified.
-            if want_thread and target_thread_id and target_thread_id != want_thread:
-                return False
-            _enqueue(
-                CustomEvent(
-                    name=WAKEUP_EVENT_NAME,
-                    value={"prompt": prompt, "thread_id": target_thread_id},
-                )
-            )
-            return True
-
-        async def _sse() -> AsyncIterator[str]:
-            runtime.add_event_listener(_push_event)
-            runtime.add_wakeup_listener(_push_wakeup)
-            try:
-                yield ": connected\n\n"
-                async with keepalive_stream(queue.get, ctx, request) as ticks:
-                    async for got, ev in ticks:
-                        yield encoder.encode(ev) if got else ": keepalive\n\n"
-            finally:
-                runtime.remove_event_listener(_push_event)
-                runtime.remove_wakeup_listener(_push_wakeup)
-
-        return StreamingResponse(_sse(), media_type=encoder.get_content_type(), headers=SSE_HEADERS)
+        return await _background_events(request, ctx)
 
     return [
         Route("/events", background_events_endpoint, methods=["GET"]),
@@ -167,3 +127,55 @@ def build_agui_routes(ctx: ServerContext) -> list[Route]:
         Route("/ask-user/{request_id}", answer_ask_user_endpoint, methods=["POST"]),
         Route("/commands", run_command, methods=["POST"]),
     ]
+
+
+async def _background_events(request: Request, ctx: ServerContext) -> Response:
+    runtime = ctx.runtime
+    encoder = event_encoder(request)
+    want_thread = (request.query_params.get("thread_id") or "").strip() or None
+    queue: asyncio.Queue[BaseEvent] = asyncio.Queue(maxsize=256)
+
+    def _enqueue(ev: BaseEvent) -> None:
+        # Bounded fan-out: drop the oldest event rather than block the runtime.
+        if queue.full():
+            try:
+                queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            queue.put_nowait(ev)
+        except asyncio.QueueFull:
+            pass
+
+    def _push_event(ev: BaseEvent) -> None:
+        if want_thread and isinstance(ev, CustomEvent) and isinstance(ev.value, dict):
+            ev_tid = ev.value.get("threadId") or ev.value.get("thread_id")
+            if isinstance(ev_tid, str) and ev_tid and ev_tid != want_thread:
+                return
+        _enqueue(ev)
+
+    def _push_wakeup(prompt: str, target_thread_id: str | None = None) -> bool:
+        # Scope wakeups to the subscribed conversation thread when specified.
+        if want_thread and target_thread_id and target_thread_id != want_thread:
+            return False
+        _enqueue(
+            CustomEvent(
+                name=WAKEUP_EVENT_NAME,
+                value={"prompt": prompt, "thread_id": target_thread_id},
+            )
+        )
+        return True
+
+    async def _sse() -> AsyncIterator[str]:
+        runtime.add_event_listener(_push_event)
+        runtime.add_wakeup_listener(_push_wakeup)
+        try:
+            yield ": connected\n\n"
+            async with keepalive_stream(queue.get, ctx, request) as ticks:
+                async for got, ev in ticks:
+                    yield encoder.encode(ev) if got else ": keepalive\n\n"
+        finally:
+            runtime.remove_event_listener(_push_event)
+            runtime.remove_wakeup_listener(_push_wakeup)
+
+    return StreamingResponse(_sse(), media_type=encoder.get_content_type(), headers=SSE_HEADERS)

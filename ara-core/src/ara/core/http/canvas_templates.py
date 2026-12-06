@@ -92,7 +92,7 @@ async def apply_thread_canvas_template(request: Request, *, runtime: AraRuntime)
 
 async def save_thread_canvas_template(request: Request, *, runtime: AraRuntime) -> JSONResponse:
     thread_id = thread_id_param(request, require_json=True)
-    req = await parse_json_body(request, SaveCanvasTemplateRequest)
+    req = await parse_json_body(request, SaveCanvasTemplateRequest, include_context=False)
     with canvas_errors(default=400, codes={"already_exists": 409}):
         saved = await runtime.save_canvas_template(
             thread_id,
@@ -105,6 +105,7 @@ async def save_thread_canvas_template(request: Request, *, runtime: AraRuntime) 
             page_id=req.page_id,
             include_data=req.include_data,
             live_module=req.live_module,
+            snapshot=req.snapshot,
             default_mode=req.default_mode,
             prompt_hint=req.prompt_hint,
             inputs_schema=req.inputs_schema,

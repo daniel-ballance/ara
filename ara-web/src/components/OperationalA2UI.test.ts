@@ -3,6 +3,8 @@ import { describe, expect, it } from 'vitest';
 import A2UIActionForm from '@ara/ui/operational/form';
 import A2UIDataGrid from '@ara/ui/operational/grid';
 import A2UIRecordView from '@ara/ui/operational/record';
+import OperationalSurface from '@ara/ui/operational/surface';
+import type { A2UIComponentDef } from '@ara/ui/protocol/surface';
 import {
   badgeToneForValue,
   formatOperationalValue,
@@ -223,5 +225,77 @@ describe('operationalFormat helpers', () => {
     expect(badgeToneForValue('PAUSED')).toBe('warn');
     expect(badgeToneForValue('SUCCESS')).toBe('ok');
     expect(badgeToneForValue('FAILED')).toBe('err');
+  });
+});
+
+
+function renderConsole(
+  children: A2UIComponentDef[],
+  dataModel: Record<string, unknown> = {},
+  nested: A2UIComponentDef[] = [],
+) {
+  const root: A2UIComponentDef = { id: 'root', component: 'Column', children: children.map((child) => child.id) };
+  const { body } = render(OperationalSurface, {
+    props: {
+      surface: {
+        surfaceId: 'console', catalogId: '', sendDataModel: false, deleted: false, dataModel,
+        components: Object.fromEntries([root, ...children, ...nested].map((child) => [child.id, child])),
+      },
+      onAction: () => {},
+      onDataChange: () => {},
+    },
+  });
+  return body;
+}
+
+describe('shared A2UI visualizers in the operational console', () => {
+  it('renders bound metrics, tables, code, and the active tab child', () => {
+    const body = renderConsole([
+      { id: 'metric', component: 'Metric', label: 'Hosts', value: { '@path': '/count' }, delta: '+2' },
+      { id: 'table', component: 'Table', rows: { '@path': '/rows' }, columns: [{ key: 'name', label: 'Device' }] },
+      { id: 'code', component: 'CodeBlock', code: '<report>', language: 'xml' },
+      { id: 'tabs', component: 'Tabs', tabs: [{ title: 'Summary', child: 'nested' }] },
+    ], { count: 17, rows: [{ name: 'router-01' }] }, [
+      { id: 'nested', component: 'Text', text: 'Tab contents' },
+    ]);
+    expect(body).toContain('a2ui-metric');
+    expect(body).toContain('>17<');
+    expect(body).toContain('+2');
+    expect(body).toContain('<table');
+    expect(body).toContain('router-01');
+    expect(body).toContain('aria-label="Copy code"');
+    expect(body).toMatch(/<code[^>]*>&lt;report(?:>|&gt;)<\/code>/);
+    expect(body).not.toContain('<report>');
+    expect(body).toContain('role="tabpanel"');
+    expect(body).toMatch(/role="tabpanel"[^>]*>[\s\S]*Tab contents/);
+  });
+
+  it('blocks remote sources in the console and keeps local and data URLs', () => {
+    const body = renderConsole([
+      { id: 'remote', component: 'Image', url: 'https://example.test/photo.png' },
+      { id: 'network', component: 'AudioPlayer', url: '//example.test/sound.ogg' },
+      { id: 'relative', component: 'Image', url: './local.png' },
+      { id: 'video', component: 'Video', url: '/assets/local.mp4', posterUrl: 'https://example.test/poster.png' },
+      { id: 'data', component: 'Image', url: 'data:image/png;base64,AAAA' },
+    ]);
+    expect(body.match(/Remote media blocked by console CSP/g)).toHaveLength(2);
+    expect(body).not.toContain('example.test');
+    expect(body).toContain('src="./local.png"');
+    expect(body).toContain('src="/assets/local.mp4"');
+    expect(body).toContain('src="data:image/png;base64,AAAA"');
+  });
+
+  it('uses a labeled native select for large single-choice sets and exposes switches', () => {
+    const options = Array.from({ length: 7 }, (_, i) => ({ value: String(i), label: 'Option ' + i }));
+    const body = renderConsole([
+      { id: 'many', component: 'ChoicePicker', label: 'Target', options, value: { '@path': '/selected' } },
+      { id: 'few', component: 'ChoicePicker', options: options.slice(0, 6) },
+      { id: 'toggle', component: 'CheckBox', variant: 'switch', label: 'Follow', value: true },
+    ], { selected: ['4'] });
+    expect(body.match(/<select/g)).toHaveLength(1);
+    expect(body).toMatch(/<label[^>]+for="([^"]+)"[^>]*>Target<\/label>[\s\S]*<select[^>]+id="\1"/);
+    expect(body).toMatch(/<option(?=[^>]*value="4")(?=[^>]*selected)[^>]*>Option 4/);
+    expect(body.match(/type="radio"/g)).toHaveLength(6);
+    expect(body).toMatch(/<input[^>]+type="checkbox"[^>]+role="switch"[^>]+checked/);
   });
 });

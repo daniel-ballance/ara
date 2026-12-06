@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -28,6 +29,16 @@ def module_scope_id(module_id: str) -> str:
 
 def is_module_scope(scope_id: str) -> bool:
     return isinstance(scope_id, str) and scope_id.startswith(MODULE_SCOPE_PREFIX)
+
+
+def module_surface_path(sessions_dir: Path, scope_id: str) -> Path | None:
+    """Resolve a canonical module sidecar in a namespace disjoint from session files."""
+    if not is_module_scope(scope_id):
+        return None
+    module_id = scope_id.removeprefix(MODULE_SCOPE_PREFIX)
+    if scope_id != module_scope_id(module_id):
+        raise ValueError("Module surface scope must use its canonical ID.")
+    return sessions_dir / "modules" / f"{module_id}.surfaces.json"
 
 
 class ModuleDescriptor(BaseModel):

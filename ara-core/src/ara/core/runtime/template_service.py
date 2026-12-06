@@ -287,6 +287,7 @@ class CanvasTemplateService:
         page_id: str | None = None,
         include_data: bool = True,
         live_module: bool = False,
+        snapshot: bool = False,
         default_mode: Literal["replace", "append", "new_page"] = "replace",
         prompt_hint: str | None = None,
         inputs_schema: dict[str, Any] | None = None,
@@ -317,6 +318,7 @@ class CanvasTemplateService:
             page_id=page_id,
             include_data=include_data,
             live_module=live_module,
+            snapshot=snapshot,
             inputs_schema=inputs_schema,
         )
         saved_path = await asyncio.to_thread(
@@ -558,6 +560,7 @@ class ThreadTemplateTools:
         page_id: str | None = None,
         include_data: bool = True,
         live_module: bool = False,
+        snapshot: bool = False,
         default_mode: Literal["replace", "append", "new_page"] = "replace",
         prompt_hint: str | None = None,
         inputs_schema: dict[str, Any] | None = None,
@@ -578,6 +581,7 @@ class ThreadTemplateTools:
                 page_id=page_id,
                 include_data=include_data,
                 live_module=live_module,
+                snapshot=snapshot,
                 default_mode=default_mode,
                 prompt_hint=prompt_hint,
                 inputs_schema=inputs_schema,

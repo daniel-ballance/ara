@@ -53,21 +53,32 @@ class BindingMirrors:
 
     async def on_agent_tool_start(
         self, *, thread_id: str, server_name: str, raw_tool_name: str,
-        exposed_name: str, args: Mapping[str, Any], call_id: str,
+        exposed_name: str, args: Mapping[str, Any], call_id: str, activity_scope_id: str | None = None,
     ) -> None:
         key = (thread_id, server_name, raw_tool_name, call_id)
-        async with self._outcomes.lock(thread_id):
+        tool = ResolvedMCPToolInfo(server_name, raw_tool_name, exposed_name)
+        await self._start_mirrors_for_scope(key, thread_id, tool, args)
+        if activity_scope_id is not None and activity_scope_id != thread_id:
+            await self._start_mirrors_for_scope(key, activity_scope_id, tool, args, modules_only=True)
+
+    async def _start_mirrors_for_scope(
+        self, key: _CallKey, scope_id: str, tool: ResolvedMCPToolInfo,
+        args: Mapping[str, Any], *, modules_only: bool = False,
+    ) -> None:
+        owner_kinds = ("module",) if modules_only else ("model", "module")
+        async with self._outcomes.lock(scope_id):
             if not self._outcomes.is_open():
                 return
-            for record in self._outcomes.state(thread_id).active_canvas_records():
+            for record in self._outcomes.state(scope_id).active_canvas_records():
                 payload = record.payload
-                if record.owner_kind not in ("model", "module") or record.stale or not isinstance(payload, A2UIPayload):
+                if record.owner_kind not in owner_kinds or record.stale or not isinstance(payload, A2UIPayload):
                     continue
                 for action, binding in payload.tool_bindings.items():
                     if binding.mirror != "off" and tool_name_matches(
-                        binding.tool, server_name=server_name, raw_tool_name=raw_tool_name, exposed_name=exposed_name,
+                        binding.tool, server_name=tool.server_name, raw_tool_name=tool.raw_tool_name,
+                        exposed_name=tool.exposed_name,
                     ):
-                        call = BindingCall(thread_id, record, action, binding, dict(args), "model", exposed_name)
+                        call = BindingCall(scope_id, record, action, binding, dict(args), "model", tool.exposed_name)
                         await self._start_mirror(key, call, payload)
                         break
 
@@ -128,7 +139,7 @@ class BindingMirrors:
                             await apply_binding_outcome(self._outcomes, call, result=normalized, error=error)
                     except Exception:
                         logger.debug("Canvas mirror outcome failed", exc_info=True)
-                self._publish(thread_id, activity.model_copy(
+                self._publish(call.thread_id, activity.model_copy(
                     update={"phase": terminal, "summary": summary, "duration_ms": duration_ms},
                 ))
                 mirrored.popleft()
@@ -136,9 +147,9 @@ class BindingMirrors:
                     self._outcomes.release(call)
         except asyncio.CancelledError:
             for call, activity in mirrored:
-                if not call.committed:
+                if call.record.owner_kind != "module" and not call.committed:
                     await settle_cancelled(self._outcomes, call)
-                self._publish(thread_id, activity.model_copy(update={
+                self._publish(call.thread_id, activity.model_copy(update={
                     "phase": terminal if call.committed else "cancelled",
                     "summary": summary if call.committed else "cancelled",
                     "duration_ms": duration_ms,
@@ -146,7 +157,8 @@ class BindingMirrors:
             raise
         finally:
             for call, _ in mirrored:
-                self._outcomes.release(call)
+                if call.record.owner_kind != "module":
+                    self._outcomes.release(call)
         if terminal == "completed":
             self.schedule_refresh(thread_id, ResolvedMCPToolInfo(server_name, raw_tool_name, exposed_name))
 

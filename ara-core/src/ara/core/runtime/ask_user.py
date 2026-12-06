@@ -87,7 +87,8 @@ class AskUserBroker:
             return AskUserResponse(cancelled=True)
         fut: asyncio.Future[AskUserResponse] = asyncio.get_running_loop().create_future()
         rt._pending_ask_futures[prompt.request_id] = (thread_id, fut)
-        prompt_payload = prompt.model_dump(mode="json", exclude_unset=True)
+        thread_payload = {"threadId": thread_id} if thread_id is not None else {}
+        prompt_payload = prompt.model_dump(mode="json", exclude_unset=True) | thread_payload
         turn = rt._perf.turn_for_thread(thread_id) if thread_id is not None else None
         end_wait = turn.begin_human_wait() if turn is not None else None
 
@@ -117,7 +118,7 @@ class AskUserBroker:
                 end_wait()
             rt._pending_ask_futures.pop(prompt.request_id, None)
             resolved = CustomEvent(
-                name=ASK_USER_RESOLVED_EVENT_NAME, value={"request_id": prompt.request_id}
+                name=ASK_USER_RESOLVED_EVENT_NAME, value={"request_id": prompt.request_id, **thread_payload}
             )
             if thread_id is not None:
                 if rt._thread_pending_ask.get(thread_id) is prompt_payload:

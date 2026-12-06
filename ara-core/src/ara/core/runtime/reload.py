@@ -21,6 +21,7 @@ from ara.core.protocol import PLUGINS_RELOADED_EVENT_NAME
 from ara.core.runtime.host import RuntimeHost
 lazy from ara.core.mcp_plugin import (
     AraMCPPlugin,
+    MCPServerConfig,
     has_untrusted_project_mcp,
     load_mcp_server_configs,
 )
@@ -47,17 +48,26 @@ class ExtensionLifecycle:
     def __init__(self, rt: AraRuntime) -> None:
         self._rt = rt
 
+    def configured_mcp_servers(self, *, include_disabled: bool = False) -> list[MCPServerConfig]:
+        rt = self._rt
+        if rt._explicit_mcp_servers is not None:
+            return list(rt._explicit_mcp_servers)
+        return load_mcp_server_configs(rt.workspace_dir, include_disabled=include_disabled)
+
     def build_managed_builtins(self) -> list[Extension[Any]]:
         rt = self._rt
         builtins: list[Extension[Any]] = [rt._core_extension]
-        if rt._explicit_mcp_servers is not None:
-            resolved_mcp = list(rt._explicit_mcp_servers)
-            untrusted = False
-        else:
-            resolved_mcp = load_mcp_server_configs(rt.workspace_dir)
-            untrusted = has_untrusted_project_mcp(rt.workspace_dir)
+        credentials = rt.mcp_credentials
+        resolved_mcp = [
+            cfg.model_copy(update={"credential_override": credentials.matching(cfg)})
+            if cfg.managed_secrets else cfg
+            for cfg in self.configured_mcp_servers()
+        ]
+        untrusted = rt._explicit_mcp_servers is None and has_untrusted_project_mcp(rt.workspace_dir)
         if resolved_mcp or untrusted:
-            builtins.append(AraMCPPlugin(resolved_mcp, untrusted_project_file=untrusted))
+            builtins.append(AraMCPPlugin(
+                resolved_mcp, untrusted_project_file=untrusted, credential_revision=credentials.revision,
+            ))
         return builtins
 
     def bind_generation_hosts(

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from ag_ui.core import InputContent, ResumeEntry
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ara.client_perf import canonical_run_id
 
@@ -220,6 +220,7 @@ class SaveCanvasTemplateRequest(BaseModel):
     page_id: str | None = Field(default=None, alias="pageId")
     include_data: bool = Field(default=True, alias="includeData")
     live_module: bool = Field(default=False, alias="liveModule")
+    snapshot: bool = Field(default=False)
     default_mode: Literal["replace", "append", "new_page"] = Field(default="replace", alias="defaultMode")
     prompt_hint: str | None = Field(default=None, alias="promptHint")
     inputs_schema: dict[str, Any] | None = Field(default=None, alias="inputsSchema")
@@ -227,6 +228,12 @@ class SaveCanvasTemplateRequest(BaseModel):
     operator_reviewed: bool = Field(default=False, alias="operatorReviewed", strict=True)
 
     model_config = {"populate_by_name": True}
+
+    @model_validator(mode="after")
+    def check_export_kind(self) -> SaveCanvasTemplateRequest:
+        if self.live_module and self.snapshot:
+            raise ValueError("A live module cannot also be a frozen snapshot.")
+        return self
 
 
 class RunRecipeRequest(BaseModel):

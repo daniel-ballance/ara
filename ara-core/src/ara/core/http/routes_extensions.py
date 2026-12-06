@@ -20,10 +20,12 @@ from ara.core.http.common import (
     parse_json_body,
     reload_payload,
 )
+from ara.core.http.mcp_admin import build_mcp_admin_routes
 from ara.core.http.models import ToggleMcpServerRequest, TogglePluginRequest, TrustWorkspaceRequest
 from ara.git_utils import resolve_git_metadata
 
 if TYPE_CHECKING:
+    from ara.core.mcp_credentials import McpCredentialOverlayStore
     from ara.core.plugins import PluginGeneration, PluginRegistry
     from ara.core.session import AraRuntime
 
@@ -99,6 +101,7 @@ def _describe_extensions_snapshot(runtime: AraRuntime) -> dict[str, Any]:
             allow_extensions=allow_extensions,
             trusted=mcp_trusted,
             plugin_enabled=is_plugin_enabled("mcp", configs),
+            credentials=runtime.mcp_credentials,
         ),
     }
 
@@ -213,12 +216,14 @@ def _describe_mcp(
     allow_extensions: bool,
     trusted: bool,
     plugin_enabled: bool,
+    credentials: McpCredentialOverlayStore,
 ) -> dict[str, Any]:
+    from ara.core.mcp_config import mcp_credential_metadata
     from ara.core.mcp_plugin import get_mcp_runtime, has_untrusted_project_mcp, list_mcp_server_entries
 
     mcp_entries: dict[str, dict[str, Any]] = {}
     if allow_extensions:
-        for entry in list_mcp_server_entries(workspace_dir, trust_project=trusted):
+        for entry in list_mcp_server_entries(workspace_dir, trust_project=trusted, credentials=credentials):
             mcp_entries[entry["name"]] = {
                 **entry,
                 "state": "disabled" if not entry["enabled"] else "lazy",
@@ -230,6 +235,9 @@ def _describe_mcp(
     state = get_mcp_runtime(ext.host if ext is not None else None)
     if state is not None:
         state.describe_connections(mcp_entries)
+        for name, connection in state.connections.items():
+            if "targetDigest" not in mcp_entries[name]:
+                mcp_entries[name].update(mcp_credential_metadata(connection.config, credentials))
     return {
         "pluginEnabled": plugin_enabled,
         "untrustedProjectFile": (
@@ -401,6 +409,7 @@ def build_extension_routes(ctx: ServerContext) -> list[Route]:
         Route("/plugins/{name}", patch_plugin_endpoint, methods=["PATCH"]),
         Route("/mcp/reconnect", reconnect_all_mcp_endpoint, methods=["POST"]),
         Route("/mcp/{name}", patch_mcp_server_endpoint, methods=["PATCH"]),
+        *build_mcp_admin_routes(runtime, _describe_extensions_snapshot, _extension_name_param),
         Route("/mcp/{name}/connect", connect_mcp_server_endpoint, methods=["POST"]),
         Route("/mcp/{name}/reconnect", reconnect_mcp_server_endpoint, methods=["POST"]),
         Route("/trust", get_trust_endpoint, methods=["GET"]),

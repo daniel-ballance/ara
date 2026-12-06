@@ -6,36 +6,36 @@ Zero eager `fastmcp` imports.
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic.alias_generators import to_camel
 from pydantic_core import from_json, to_json
 
-from ara.fs_utils import atomic_write_text
+from ara.core.mcp_credentials import (
+    McpCredentialOverlayStore,
+    McpCredentialOverride,
+    McpCredentialsRequired,
+    compute_mcp_target_digest,
+)
+from ara.fs_utils import atomic_write_text, file_lock
 from ara.settings import user_config_dir
 from ara.trust import is_project_mcp_trusted
 
 
-class MCPServerConfig(BaseModel):
-    """Configuration for one MCP 2.0 server (`.mcp.json` or programmatic)."""
-
-    model_config = ConfigDict(arbitrary_types_allowed=True)
-
-    name: str
-    # Stdio transport
+class _McpPublicSettings(BaseModel):
     command: str | None = None
     args: list[str] = Field(default_factory=list)
-    env: dict[str, str] | None = None
     cwd: str | None = None
-    # Streamable HTTP transport
     url: str | None = None
-    headers: dict[str, str] = Field(default_factory=dict)
-    # In-memory FastMCP server instance (for tests / embedded servers)
-    server: Any | None = None
-    # MCP 2.0 extensions
+    public_env: dict[str, str] = Field(default_factory=dict)
+    managed_secrets: bool = False
+    header_names: list[str] = Field(default_factory=list)
+    env_names: list[str] = Field(default_factory=list)
     events: list[str] = Field(default_factory=list)
     task_tools: list[str] = Field(default_factory=list)
     task_mode: Literal["wait", "fire_and_wake"] = "fire_and_wake"
@@ -45,12 +45,94 @@ class MCPServerConfig(BaseModel):
     enable_elicitation: bool = True
     legacy_mode: bool = False
 
+
+class MCPServerConfig(_McpPublicSettings):
+    """Configuration for one MCP 2.0 server (`.mcp.json` or programmatic)."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    name: str
+    env: dict[str, str] | None = Field(default=None, repr=False)
+    headers: dict[str, str] = Field(default_factory=dict, repr=False)
+    server: Any | None = None
+    credential_override: McpCredentialOverride | None = Field(default=None, exclude=True, repr=False)
+
+    def connection_credentials(self) -> tuple[dict[str, str] | None, dict[str, str]]:
+        if not self.managed_secrets:
+            env = (self.env or {}) | self.public_env
+            return env or None, self.headers
+        if not (self.env_names or self.header_names):
+            return self.public_env or None, {}
+        override = self.credential_override
+        if override is None or not override.satisfies(self):
+            raise McpCredentialsRequired()
+        env = self.public_env | override.env_secrets
+        return env or None, dict(override.header_secrets)
+
     def config_fingerprint(self) -> str:
         """Stable fingerprint over all config fields (headers, env, cwd, flags, in-memory server id)."""
         payload = self.model_dump(mode="json", exclude={"server"})
         if self.server is not None:
             payload["_server_id"] = id(self.server)
         return hashlib.sha256(to_json(payload)).hexdigest()[:16]
+
+
+class McpServerUpsert(_McpPublicSettings):
+    """Editable public configuration. Legacy literal credentials remain a file-only option."""
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="forbid", strict=True)
+
+    transport: Literal["http", "stdio"] | None = None
+    enabled: bool = True
+
+    @model_validator(mode="after")
+    def validate_target(self) -> McpServerUpsert:
+        if bool(self.url) == bool(self.command):
+            raise ValueError("Specify exactly one MCP URL or command.")
+        if self.transport and self.transport != ("http" if self.url else "stdio"):
+            raise ValueError("MCP transport does not match the target.")
+        if self.url:
+            parts = urlsplit(self.url)
+            if (parts.scheme not in ("http", "https") or not parts.hostname or parts.username is not None
+                or parts.query or parts.fragment or parts.port == 0
+                or any(ch.isspace() or ord(ch) < 32 for ch in self.url)):
+                raise ValueError("Use an HTTP(S) MCP URL without user information, query parameters, or a fragment.")
+            if self.args or self.cwd or self.public_env or self.env_names:
+                raise ValueError("HTTP MCP servers cannot use stdio settings.")
+        elif not self.command or not self.command.strip() or self.header_names:
+            raise ValueError("Stdio MCP servers require a command and cannot use headers.")
+        if (self.env_names or self.header_names) and not self.managed_secrets:
+            raise ValueError("Declaring credential names requires managed secrets.")
+        if any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) for name in (*self.public_env, *self.env_names)):
+            raise ValueError("Invalid MCP environment variable name.")
+        if any(not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name) for name in self.header_names):
+            raise ValueError("Invalid MCP header name.")
+        if set(self.env_names).intersection(self.public_env):
+            raise ValueError("A managed variable cannot also be configured as public environment.")
+        return self
+
+
+def _config_from_entry(name: str, entry: dict[str, Any]) -> MCPServerConfig | None:
+    payload = {**entry, "name": name, "server": None, "credential_override": None}
+    try:
+        return MCPServerConfig.model_validate(payload)
+    except ValidationError:
+        return None
+
+
+def mcp_credential_metadata(
+    cfg: MCPServerConfig, credentials: McpCredentialOverlayStore | None = None,
+) -> dict[str, Any]:
+    return {
+        "headerNames": sorted(set(cfg.header_names), key=str.lower),
+        "envNames": sorted(set(cfg.env_names)),
+        "managedSecrets": cfg.managed_secrets,
+        "targetDigest": compute_mcp_target_digest(cfg),
+        "hasCredentials": (
+            credentials is not None and credentials.matching(cfg) is not None
+            if cfg.managed_secrets else bool(cfg.env or cfg.headers)
+        ),
+    }
 
 
 def has_untrusted_project_mcp(workspace_dir: Path) -> bool:
@@ -72,6 +154,7 @@ def load_mcp_server_configs(
     workspace_dir: Path,
     *,
     trust_project: bool | None = None,
+    include_disabled: bool = False,
 ) -> list[MCPServerConfig]:
     """Load merged MCP server configs from `~/.config/ara/mcp.json` and trusted `<workspace>/.mcp.json`."""
     allow_project = (
@@ -97,14 +180,12 @@ def load_mcp_server_configs(
         for name, entry in servers_map.items():
             if not isinstance(name, str) or not isinstance(entry, dict):
                 continue
-            if entry.get("disabled") is True:
+            if entry.get("disabled") is True and not include_disabled:
                 merged.pop(name, None)
                 continue
-            payload = {"name": name, **entry}
-            try:
-                merged[name] = MCPServerConfig.model_validate(payload)
-            except Exception:
-                continue
+            cfg = _config_from_entry(name, entry)
+            if cfg is not None:
+                merged[name] = cfg
     return list(merged.values())
 
 
@@ -125,9 +206,9 @@ def _sanitize_mcp_target(
             if ":" in host and not host.startswith("["):
                 host = f"[{host}]"
             netloc = f"{host}:{parts.port}" if parts.port else host
-            safe_url = urlunsplit((parts.scheme, netloc, parts.path, "", "")) if netloc else str(url)
+            safe_url = urlunsplit((parts.scheme, netloc, parts.path, "", "")) if netloc else "Invalid URL"
         except Exception:
-            safe_url = str(url).split("?", 1)[0]
+            safe_url = "Invalid URL"
         return "http", safe_url
     if command:
         pieces = [str(command), *(str(a) for a in args)]
@@ -142,6 +223,7 @@ def list_mcp_server_entries(
     workspace_dir: Path,
     *,
     trust_project: bool | None = None,
+    credentials: McpCredentialOverlayStore | None = None,
 ) -> list[dict[str, Any]]:
     """Return configured MCP server entries (including `disabled: true`) from user and trusted workspace JSON."""
     allow_project = (
@@ -180,7 +262,12 @@ def list_mcp_server_entries(
             raw_events = entry.get("events")
             events_list = [str(e) for e in raw_events] if isinstance(raw_events, list) else []
             task_mode = entry.get("task_mode")
+            cfg = _config_from_entry(name, entry)
             merged[name] = {
+                **(mcp_credential_metadata(cfg, credentials) if cfg is not None else {
+                    "headerNames": [], "envNames": [], "managedSecrets": False,
+                    "targetDigest": None, "hasCredentials": False,
+                }),
                 "name": name,
                 "scope": scope,
                 "transport": transport,
@@ -240,36 +327,75 @@ def set_mcp_server_enabled(
 
     if doc is None or target_path is None:
         raise KeyError(f"MCP server {name!r} is not configured in an editable mcp.json file.")
-    servers_map = doc.get("mcpServers")
-    if not isinstance(servers_map, dict) or name not in servers_map or not isinstance(servers_map[name], dict):
-        raise KeyError(f"MCP server {name!r} not found in {target_path}.")
-
-    entry = dict(servers_map[name])
-    if enabled:
-        entry.pop("disabled", None)
-    else:
-        entry["disabled"] = True
-    updated_servers = dict(servers_map)
-    updated_servers[name] = entry
-    updated_doc = dict(doc)
-    updated_doc["mcpServers"] = updated_servers
-
-    rendered = to_json(updated_doc, indent=2).decode("utf-8") + "\n"
-    existing_mode = (target_path.stat().st_mode & 0o777) if target_path.exists() else 0o600
-    atomic_write_text(
-        target_path,
-        rendered,
-        mode=existing_mode if target_path == proj_path else 0o600,
-        fsync=True,
-    )
+    with file_lock(_config_lock_path(target_path)):
+        doc = _read_doc(target_path)
+        servers_map = doc.get("mcpServers") if doc is not None else None
+        if not isinstance(servers_map, dict) or not isinstance(servers_map.get(name), dict):
+            raise KeyError(f"MCP server {name!r} not found in {target_path}.")
+        entry = dict(servers_map[name])
+        if enabled:
+            entry.pop("disabled", None)
+        else:
+            entry["disabled"] = True
+        servers_map[name] = entry
+        existing_mode = (target_path.stat().st_mode & 0o777) if target_path == proj_path else 0o600
+        _write_mcp_doc(target_path, doc, mode=existing_mode)
     return target_path
 
 
+def _config_lock_path(path: Path) -> Path:
+    return path.with_name(f"{path.name}.lock")
+
+
+def _write_mcp_doc(path: Path, doc: dict[str, Any], *, mode: int = 0o600) -> None:
+    atomic_write_text(path, to_json(doc, indent=2).decode("utf-8") + "\n", mode=mode, fsync=True)
+
+
+def _read_user_mcp_doc(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    try:
+        doc = from_json(path.read_bytes())
+    except FileNotFoundError:
+        doc = {}
+    except ValueError:
+        raise ValueError("User MCP config is invalid JSON.") from None
+    if not isinstance(doc, dict):
+        raise ValueError("User MCP config must be a JSON object.")
+    servers = doc.setdefault("mcpServers", {})
+    if not isinstance(servers, dict):
+        raise ValueError("User MCP config must contain a server mapping.")
+    return doc, servers
+
+
+def upsert_mcp_server_config(name: str, settings: McpServerUpsert, *, workspace_dir: Path) -> Path:
+    """Replace one user-scope server with its public configuration."""
+    path = user_config_dir() / "mcp.json"
+    with file_lock(_config_lock_path(path)):
+        doc, servers = _read_user_mcp_doc(path)
+        entry = settings.model_dump(mode="json", exclude={"enabled", "transport"}, exclude_defaults=True)
+        if not settings.enabled:
+            entry["disabled"] = True
+        servers[name] = entry
+        _write_mcp_doc(path, doc)
+    return path
+
+
+def delete_mcp_server_config(name: str, *, workspace_dir: Path) -> Path:
+    """Remove one user-scope server, leaving any workspace definition intact."""
+    path = user_config_dir() / "mcp.json"
+    with file_lock(_config_lock_path(path)):
+        doc, servers = _read_user_mcp_doc(path)
+        if name not in servers:
+            raise KeyError(f"MCP server {name!r} is not configured in user mcp.json.")
+        del servers[name]
+        _write_mcp_doc(path, doc)
+    return path
+
+
 def servers_fingerprint(
-    servers: Sequence[MCPServerConfig], *, untrusted_project_file: bool
+    servers: Sequence[MCPServerConfig], *, untrusted_project_file: bool, credential_revision: int = 0
 ) -> str:
     """Compute a full config fingerprint across all configured MCP servers + trust flag."""
-    parts = [f"untrusted={int(untrusted_project_file)}"]
+    parts = [f"untrusted={int(untrusted_project_file)}", f"credentials={credential_revision}"]
     for cfg in sorted(servers, key=lambda c: c.name):
         parts.append(f"{cfg.name}:{cfg.config_fingerprint()}")
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]

@@ -32,6 +32,7 @@ from ara.core.runtime.types import InterruptDecision, monotonic
 from ara.telemetry import root_trace_context
 
 if TYPE_CHECKING:
+    from ara.core.runtime.codriver import CoDriverContext
     from ara.core.session import AraRuntime
 
 
@@ -223,6 +224,7 @@ class ThreadRuns:
         resume: list[InterruptDecision] | None = None,
         run_input: RunAgentInput | None = None,
         forwarded_props: dict[str, Any] | None = None,
+        codriver: CoDriverContext | None = None,
     ) -> AsyncIterator[BaseEvent]:
         """Run one turn through `AraAGUIAdapter` and yield AG-UI 1.0 `BaseEvent`s.
 
@@ -252,7 +254,7 @@ class ThreadRuns:
                 producer_task = asyncio.create_task(
                     rt._produce_turn(
                         thread_id=thread_id, run_id=run_id, prompt=prompt, resume=resume,
-                        run_input=run_input, forwarded_props=forwarded_props,
+                        run_input=run_input, forwarded_props=forwarded_props, codriver=codriver,
                         token=token, queue=queue, lock_wait_ms=lock_wait_ms,
                     ),
                     name=f"ara-core-run-{run_id[:8]}",

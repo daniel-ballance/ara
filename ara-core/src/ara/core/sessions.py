@@ -37,6 +37,7 @@ from ara.core.session_transforms import (
     sanitize_resumed_messages,
     slice_messages_through_turn,
 )
+lazy from ara.core.modules.state import module_surface_path
 from ara.fs_utils import atomic_write_bytes, atomic_write_text
 from ara.perf import current_turn, measure_operation
 from ara.settings import get_settings
@@ -165,8 +166,8 @@ class SessionStore:
     _path_for = session_path
 
     def _surfaces_path_for(self, session_id: str) -> Path:
-        safe_id = validate_session_id(session_id)
-        return self.sessions_dir / f"{safe_id}.surfaces.json"
+        directory = self.sessions_dir
+        return module_surface_path(directory, session_id) or directory / f"{validate_session_id(session_id)}.surfaces.json"
 
     def save_surfaces(self, state: ThreadSurfaceState) -> bool:
         """Atomically persist `ThreadSurfaceState` sidecar (`<id>.surfaces.json`, mode 0600)."""
@@ -191,21 +192,20 @@ class SessionStore:
         """Load `<session_id>.surfaces.json` if present, else return an empty state."""
         from ara.core.canvas import ThreadSurfaceState
 
-        safe_id = validate_session_id(session_id)
-        target = self.sessions_dir / f"{safe_id}.surfaces.json"
+        target = self._surfaces_path_for(session_id)
         if not target.is_file():
-            return ThreadSurfaceState(thread_id=safe_id)
+            return ThreadSurfaceState(thread_id=session_id)
         try:
             raw = target.read_bytes()
             if not raw.strip():
-                return ThreadSurfaceState(thread_id=safe_id)
+                return ThreadSurfaceState(thread_id=session_id)
             loaded = ThreadSurfaceState.model_validate_json(raw)
-            if loaded.thread_id != safe_id:
-                loaded = loaded.model_copy(update={"thread_id": safe_id})
+            if loaded.thread_id != session_id:
+                loaded = loaded.model_copy(update={"thread_id": session_id})
             return loaded
         except Exception:
             logger.warning("Corrupt or unreadable surfaces sidecar %s; starting empty", target, exc_info=True)
-            return ThreadSurfaceState(thread_id=safe_id)
+            return ThreadSurfaceState(thread_id=session_id)
 
     def delete_surfaces(self, session_id: str) -> bool:
         """Delete `<session_id>.surfaces.json` if it exists."""

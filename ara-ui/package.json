@@ -61,9 +61,51 @@
       "svelte": "./src/operational/A2UILogStream.svelte",
       "default": "./src/operational/A2UILogStream.svelte"
     },
-    "./tokens.css": "./src/tokens.css"
+    "./tokens.css": "./src/tokens.css",
+    "./visualizers/leaf": {
+      "svelte": "./src/visualizers/A2UIVisualLeaf.svelte",
+      "default": "./src/visualizers/A2UIVisualLeaf.svelte"
+    },
+    "./visualizers/form-controls": {
+      "svelte": "./src/visualizers/A2UIFormControls.svelte",
+      "default": "./src/visualizers/A2UIFormControls.svelte"
+    },
+    "./visualizers/tabs-modal": {
+      "svelte": "./src/visualizers/A2UITabsModal.svelte",
+      "default": "./src/visualizers/A2UITabsModal.svelte"
+    },
+    "./visualizers/lazy-host": {
+      "svelte": "./src/visualizers/A2UILazyHost.svelte",
+      "default": "./src/visualizers/A2UILazyHost.svelte"
+    },
+    "./visualizers/format": {
+      "types": "./src/visualizers/format.ts",
+      "default": "./src/visualizers/format.ts"
+    },
+    "./visualizers/highlight": {
+      "types": "./src/visualizers/highlight.ts",
+      "default": "./src/visualizers/highlight.ts"
+    },
+    "./controls.css": "./src/controls.css"
   },
   "peerDependencies": {
     "svelte": "^5.28.6"
+  },
+  "dependencies": {
+    "d3-geo": "^3.1.2",
+    "d3-scale": "^4.0.3",
+    "dompurify": "^3.2.6",
+    "highlight.js": "^11.12.0",
+    "layerchart": "^2.16.0",
+    "mermaid": "^12.4.1",
+    "topojson-client": "^3.1.0",
+    "us-atlas": "^3.0.1",
+    "world-atlas": "^2.0.2"
+  },
+  "devDependencies": {
+    "@types/d3-geo": "^3.1.0",
+    "@types/d3-scale": "^4.0.0",
+    "@types/topojson-client": "^3.1.5",
+    "@types/topojson-specification": "^1.0.5"
   }
 }

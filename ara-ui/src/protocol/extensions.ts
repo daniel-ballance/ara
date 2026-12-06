@@ -88,6 +88,11 @@ export interface McpServerItem {
   state: 'connected' | 'lazy' | 'error' | 'disabled';
   lastError: string | null;
   pendingTasks: number;
+  headerNames: string[];
+  envNames: string[];
+  managedSecrets: boolean;
+  targetDigest: string | null;
+  hasCredentials: boolean;
 }
 
 export interface McpRecentEvent {

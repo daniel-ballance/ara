@@ -6,7 +6,7 @@ import asyncio
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from ag_ui.core import (
@@ -33,6 +33,10 @@ from ara.core.sessions import RunOutcome
 from ara.telemetry import content_enabled, log_event, record_span_error
 
 
+if TYPE_CHECKING:
+    from ara.core.runtime.codriver import CoDriverContext
+
+
 logger = logging.getLogger("ara.core.session")
 
 
@@ -51,6 +55,7 @@ class TurnState:
     started_at: float
     agent_name: str
     run_model_label: str
+    codriver: CoDriverContext | None = None
     span: Any = None
     timing: Any = None
     output_chunks: list[str] | None = None

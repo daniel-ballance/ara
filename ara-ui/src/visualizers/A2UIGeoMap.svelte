@@ -342,10 +342,6 @@
     color: var(--text);
   }
 
-  .a2ui-geo-tip .muted {
-    color: var(--text-muted);
-  }
-
   .a2ui-geo-readout {
     display: flex;
     gap: var(--sp-2);

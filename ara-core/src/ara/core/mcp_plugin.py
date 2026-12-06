@@ -369,7 +369,7 @@ def get_mcp_runtime(host: Host[Any] | None) -> _MCPState | None:
 def create_mcp_extension(
     servers: Sequence[MCPServerConfig],
     *,
-    untrusted_project_file: bool = False,
+    untrusted_project_file: bool = False, credential_revision: int = 0,
 ) -> Extension[Any]:
     """Build the built-in MCP 2.0 `Extension` on top of the public `Extension` + `Host` API."""
     server_list = list(servers)
@@ -378,7 +378,7 @@ def create_mcp_extension(
         description="MCP 2.0 servers (tools, SEP-3415 push events, AskUser elicitation, skills)",
     )
     ext._config_fingerprint_fn = lambda: servers_fingerprint(
-        server_list, untrusted_project_file=untrusted_project_file
+        server_list, untrusted_project_file=untrusted_project_file, credential_revision=credential_revision,
     )
 
     @ext.lifespan

@@ -91,9 +91,11 @@ def _export_tile_from_record(
     *,
     include_data: bool,
     live_module: bool,
+    snapshot: bool,
 ) -> tuple[CanvasTemplateTile, bool]:
     assert isinstance(rec.payload, A2UIPayload)
-    rb = rec.payload.recipe_binding.model_copy(deep=True) if rec.payload.recipe_binding is not None else None
+    rb = rec.payload.recipe_binding
+    rb = rb.model_copy(deep=True) if rb is not None and not snapshot else None
     if live_module:
         if rb is not None:
             tile_dm = strip_live_recipe_tile_data(rec.payload.data_model, rb)
@@ -102,7 +104,7 @@ def _export_tile_from_record(
         else:
             tile_dm = copy.deepcopy(rec.payload.data_model) if include_data else {}
     else:
-        tile_dm = copy.deepcopy(rec.payload.data_model) if include_data else {}
+        tile_dm = copy.deepcopy(rec.payload.data_model) if include_data or snapshot else {}
     tpl_tile = CanvasTemplateTile(
         id=tid,
         title=rec.payload.title,
@@ -114,8 +116,8 @@ def _export_tile_from_record(
         ),
         components=copy.deepcopy(rec.payload.components),
         data_model=tile_dm,
-        handler_code=rec.payload.handler_code,
-        tool_bindings=copy.deepcopy(rec.payload.tool_bindings),
+        handler_code=None if snapshot else rec.payload.handler_code,
+        tool_bindings={} if snapshot else copy.deepcopy(rec.payload.tool_bindings),
         recipe_binding=rb,
         send_data_model=rec.payload.send_data_model,
     )
@@ -131,6 +133,7 @@ def _collect_export_tiles(
     operator_reviewed: bool,
     include_data: bool,
     live_module: bool,
+    snapshot: bool,
 ) -> tuple[
     list[CanvasTemplateTile],
     dict[str, list[CanvasTemplateTile]],
@@ -163,7 +166,7 @@ def _collect_export_tiles(
             tid = f"{tid}-{idx}"
         used_ids.add(tid)
         tpl_tile, is_live_tile = _export_tile_from_record(
-            rec, tid, include_data=include_data, live_module=live_module,
+            rec, tid, include_data=include_data, live_module=live_module, snapshot=snapshot,
         )
         if is_live_tile:
             live_tile_count += 1
@@ -212,9 +215,12 @@ def export_canvas_state_to_template(
     page_id: str | None = None,
     include_data: bool = True,
     live_module: bool = False,
+    snapshot: bool = False,
     inputs_schema: dict[str, Any] | None = None,
 ) -> ExportedCanvasTemplate:
     """Export active model-owned A2UI Canvas tiles (single- or multi-page) into a `CanvasTemplateSpec`."""
+    if live_module and snapshot:
+        raise CanvasTemplateError("invalid_export_kind", "A live module cannot also be a frozen snapshot.")
     norm_name = normalize_template_name(name)
     selected, filter_page_id = _select_export_records(state, page_id, tile_ids)
     (
@@ -232,6 +238,7 @@ def export_canvas_state_to_template(
         operator_reviewed=operator_reviewed,
         include_data=include_data,
         live_module=live_module,
+        snapshot=snapshot,
     )
 
     if not flat_tiles:
@@ -273,7 +280,7 @@ def export_canvas_state_to_template(
     spec = CanvasTemplateSpec(
         version=TEMPLATE_SCHEMA_VERSION,
         name=norm_name,
-        kind="live_module" if live_module else "template",
+        kind="snapshot" if snapshot else "live_module" if live_module else "template",
         authored_by=authored_by,
         title=title.strip() if isinstance(title, str) and title.strip() else None,
         description=description.strip(),

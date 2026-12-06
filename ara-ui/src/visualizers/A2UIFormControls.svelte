@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { isDataBinding, resolveDynamicString, resolveDynamicValue, setJsonPointer, type A2UIComponentDef, type A2UISurfaceState } from '../../lib/a2ui';
+  import { isDataBinding, resolveDynamicString, resolveDynamicValue, setJsonPointer, type A2UIComponentDef, type A2UISurfaceState } from '../a2ui';
 
   interface Props {
     comp: A2UIComponentDef;
@@ -81,6 +81,7 @@
 {:else if kind === 'CheckBox'}
   {@const label = resolveDynamicString(comp.label, surface.dataModel, basePath, itemIndex)}
   {@const checked = Boolean(resolveDynamicValue(comp.value, surface.dataModel, basePath, itemIndex))}
+  {@const isSwitch = resolveDynamicString(comp.variant, surface.dataModel, basePath, itemIndex) === 'switch'}
   {@const cbId = `${uid}-cb`}
   <div class="a2ui-checkbox-row" style={weightStyle}>
     <input
@@ -88,6 +89,7 @@
       aria-invalid={visibleErrors.length > 0 ? 'true' : undefined}
       aria-describedby={visibleErrors.length > 0 ? errId : undefined}
       type="checkbox"
+      role={isSwitch ? 'switch' : undefined}
       class="a2ui-checkbox"
       {checked}
       {disabled}
@@ -115,70 +117,99 @@
   {@const rawSelected = resolveDynamicValue(comp.value, surface.dataModel, basePath, itemIndex)}
   {@const selected = Array.isArray(rawSelected) ? rawSelected.map(String) : []}
   {@const needle = pickerFilter.trim().toLowerCase()}
-  {@const filteredOpts = rawOpts
+  {@const options = rawOpts
     .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === 'object'))
     .map((o) => ({
       label: resolveDynamicString(o.label, surface.dataModel, basePath, itemIndex) || String(o.value ?? ''),
       value: String(o.value ?? ''),
-    }))
-    .filter((o) => !needle || o.label.toLowerCase().includes(needle) || o.value.toLowerCase().includes(needle))}
-  <fieldset
-    class="a2ui-fieldset"
-    style={weightStyle}
-    aria-describedby={visibleErrors.length > 0 ? errId : undefined}
-  >
-    {#if label}
-      <legend class="a2ui-legend">{label}</legend>
-    {/if}
-    {#if filterable}
-      <input
-        type="search"
-        class="a2ui-input a2ui-picker-search"
-        placeholder="Filter options…"
-        bind:value={pickerFilter}
-        aria-label={label ? `Filter ${label}` : 'Filter options'}
-      />
-    {/if}
-    <div class={displayStyle === 'chips' ? 'a2ui-row' : 'a2ui-choice-list'}>
-      {#each filteredOpts as opt, idx (`${opt.value}-${idx}`)}
-        {@const isSelected = selected.includes(opt.value)}
-        {@const optId = `${uid}-opt-${idx}`}
-        <label
-          class={displayStyle === 'chips'
-            ? `a2ui-choice-chip btn btn-sm ${isSelected ? 'btn-primary' : 'btn-secondary'}`
-            : 'a2ui-choice-option'}
-          data-selected={isSelected ? 'true' : undefined}
-          data-disabled={disabled ? 'true' : undefined}
-          for={optId}
-        >
-          <input
-            id={optId}
-            type={variant === 'mutuallyExclusive' ? 'radio' : 'checkbox'}
-            name={variant === 'mutuallyExclusive' ? `${uid}-radio` : undefined}
-            class={displayStyle === 'chips' ? 'sr-only' : 'a2ui-checkbox'}
-            aria-invalid={visibleErrors.length > 0 ? 'true' : undefined}
-            aria-describedby={visibleErrors.length > 0 ? errId : undefined}
-            checked={isSelected}
-            {disabled}
-            onchange={() => {
-              touched = true;
-              const next =
-                variant === 'mutuallyExclusive'
-                  ? [opt.value]
-                  : isSelected
-                    ? selected.filter((v) => v !== opt.value)
-                    : [...selected, opt.value];
-              writeBoundValue(comp.value, next);
-            }}
-          />
-          <span class="a2ui-checkbox-label">{opt.label}</span>
-        </label>
-      {/each}
+    }))}
+  {@const filteredOpts = options.filter((o) => !needle || o.label.toLowerCase().includes(needle) || o.value.toLowerCase().includes(needle))}
+  {#if variant === 'mutuallyExclusive' && options.length > 6}
+    <div class="a2ui-field" style={weightStyle}>
+      {#if label}<label class="a2ui-field-label" for={uid + '-select'}>{label}</label>{/if}
+      <select
+        id={uid + '-select'}
+        class="a2ui-input"
+        value={selected[0] ?? ''}
+        aria-label={a11yLabel ?? (label ? undefined : 'Choose an option')}
+        aria-invalid={visibleErrors.length > 0 ? 'true' : undefined}
+        aria-describedby={visibleErrors.length > 0 ? errId : undefined}
+        {disabled}
+        onchange={(e) => {
+          touched = true;
+          writeBoundValue(comp.value, [e.currentTarget.value]);
+        }}
+      >
+        {#if !options.some((option) => option.value === selected[0])}
+          <option value="" disabled>Choose an option</option>
+        {/if}
+        {#each options as opt, idx (`${opt.value}-${idx}`)}
+          <option value={opt.value}>{opt.label}</option>
+        {/each}
+      </select>
+      {#if visibleErrors.length > 0}
+        <p id={errId} class="a2ui-validation-err" role="alert">{visibleErrors[0]}</p>
+      {/if}
     </div>
-    {#if visibleErrors.length > 0}
-      <p id={errId} class="a2ui-validation-err" role="alert">{visibleErrors[0]}</p>
-    {/if}
-  </fieldset>
+  {:else}
+    <fieldset
+      class="a2ui-fieldset"
+      style={weightStyle}
+      aria-describedby={visibleErrors.length > 0 ? errId : undefined}
+    >
+      {#if label}
+        <legend class="a2ui-legend">{label}</legend>
+      {/if}
+      {#if filterable}
+        <input
+          type="search"
+          class="a2ui-input a2ui-picker-search"
+          placeholder="Filter options…"
+          bind:value={pickerFilter}
+          aria-label={label ? `Filter ${label}` : 'Filter options'}
+        />
+      {/if}
+      <div class={displayStyle === 'chips' ? 'a2ui-row' : 'a2ui-choice-list'}>
+        {#each filteredOpts as opt, idx (`${opt.value}-${idx}`)}
+          {@const isSelected = selected.includes(opt.value)}
+          {@const optId = `${uid}-opt-${idx}`}
+          <label
+            class={displayStyle === 'chips'
+              ? `a2ui-choice-chip btn btn-sm ${isSelected ? 'btn-primary' : 'btn-secondary'}`
+              : 'a2ui-choice-option'}
+            data-selected={isSelected ? 'true' : undefined}
+            data-disabled={disabled ? 'true' : undefined}
+            for={optId}
+          >
+            <input
+              id={optId}
+              type={variant === 'mutuallyExclusive' ? 'radio' : 'checkbox'}
+              name={variant === 'mutuallyExclusive' ? `${uid}-radio` : undefined}
+              class={displayStyle === 'chips' ? 'sr-only' : 'a2ui-checkbox'}
+              aria-invalid={visibleErrors.length > 0 ? 'true' : undefined}
+              aria-describedby={visibleErrors.length > 0 ? errId : undefined}
+              checked={isSelected}
+              {disabled}
+              onchange={() => {
+                touched = true;
+                const next =
+                  variant === 'mutuallyExclusive'
+                    ? [opt.value]
+                    : isSelected
+                      ? selected.filter((v) => v !== opt.value)
+                      : [...selected, opt.value];
+                writeBoundValue(comp.value, next);
+              }}
+            />
+            <span class="a2ui-checkbox-label">{opt.label}</span>
+          </label>
+        {/each}
+      </div>
+      {#if visibleErrors.length > 0}
+        <p id={errId} class="a2ui-validation-err" role="alert">{visibleErrors[0]}</p>
+      {/if}
+    </fieldset>
+  {/if}
 
 {:else if kind === 'Slider'}
   {@const label = resolveDynamicString(comp.label, surface.dataModel, basePath, itemIndex)}
@@ -412,17 +443,6 @@
     outline-offset: 2px;
   }
 
-  .sr-only {
-    position: absolute;
-    inline-size: 1px;
-    block-size: 1px;
-    padding: 0;
-    margin: -1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-    border: 0;
-  }
 
   .a2ui-choice-list {
     display: flex;

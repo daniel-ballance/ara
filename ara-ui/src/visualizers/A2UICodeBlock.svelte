@@ -1,8 +1,5 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
-  import { copyTextToClipboard } from '../../lib/format';
-  import { highlightCodeElement } from '../../lib/highlight';
-  import Icon from '../Icon.svelte';
 
   interface Props {
     code: string;
@@ -11,9 +8,10 @@
     maxHeight?: number;
     onCopied?: (msg: string) => void;
     style?: string;
+    highlight?: (el: HTMLElement, lang?: string) => Promise<void>;
   }
 
-  let { code, language = '', filename = '', maxHeight, onCopied, style }: Props = $props();
+  let { code, language = '', filename = '', maxHeight, onCopied, style, highlight }: Props = $props();
   let codeEl: HTMLElement | undefined = $state();
   let copied = $state(false);
   let copyTimer: number | undefined;
@@ -29,14 +27,19 @@
   $effect(() => {
     void code;
     void safeLang;
-    if (codeEl && safeLang) {
-      void highlightCodeElement(codeEl, safeLang);
+    if (codeEl && safeLang && highlight) {
+      void highlight(codeEl, safeLang);
     }
   });
 
   async function handleCopy() {
     const request = ++copyRequest;
-    if (await copyTextToClipboard(code) && request === copyRequest) {
+    try {
+      await navigator.clipboard.writeText(code);
+    } catch {
+      return;
+    }
+    if (request === copyRequest) {
       if (copyTimer !== undefined) window.clearTimeout(copyTimer);
       copied = true;
       onCopied?.('Copied code');
@@ -59,7 +62,6 @@
       {/if}
     </span>
     <button type="button" class="a2ui-codeblock-copy" onclick={handleCopy} aria-label="Copy code">
-      <Icon name={copied ? 'check' : 'copy'} size={13} />
       <span>{copied ? 'Copied' : 'Copy'}</span>
     </button>
   </div>

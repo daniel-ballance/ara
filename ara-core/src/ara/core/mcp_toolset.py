@@ -140,8 +140,8 @@ class PersistentMCPToolset(AbstractToolset[Any]):
             tools = await self._conn.toolset.get_tools(ctx)
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
-            self._conn.last_error = f"{type(exc).__name__}: {exc}"
+        except Exception:
+            self._conn.last_error = "MCP tool discovery failed."
             await self._conn.disconnect()
             self._state.schedule_status_refresh()
             return {}

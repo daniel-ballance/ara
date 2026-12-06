@@ -4,7 +4,7 @@ import {
   normalizeUsStateId,
   normalizeWorldCountryKey,
   resolveVizColor,
-} from './format';
+} from '@ara/ui/visualizers/format';
 
 describe('A2UI visualization helpers', () => {
   it('normalizes US state postal codes, names, and FIPS ids', () => {

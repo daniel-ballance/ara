@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
-  import { resolveDynamicString, type A2UIComponentDef, type A2UISurfaceState } from '../../lib/a2ui';
+  import { resolveDynamicString, type A2UIComponentDef, type A2UISurfaceState } from '../a2ui';
 
   interface Props {
     comp: A2UIComponentDef;

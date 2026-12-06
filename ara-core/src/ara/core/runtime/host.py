@@ -15,6 +15,7 @@ lazy from a2ui.builder.core.base_node import ComponentBuilderNode
 from ara.core.canvas import ExtensionBinding, RevealHint, TileSize
 from ara.core.plugins import LoadedExtension, ReloadResult
 from ara.core.protocol import NOTICE_EVENT_NAME
+from ara.core.runtime.codriver import codriver_activity_target
 from ara.core.runtime.types import _ACTIVE_STREAM_VAR
 
 if TYPE_CHECKING:
@@ -291,7 +292,9 @@ class _CanvasMCPToolObserver:
         self._executor = executor
 
     async def on_start(self, **kwargs: Any) -> None:
-        await self._executor.on_agent_tool_start(**kwargs)
+        await self._executor.on_agent_tool_start(
+            activity_scope_id=codriver_activity_target(kwargs["thread_id"]), **kwargs,
+        )
 
     async def on_finish(self, **kwargs: Any) -> None:
         await self._executor.on_agent_tool_finish(**kwargs)

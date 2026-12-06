@@ -39,6 +39,7 @@ from pydantic_ai_harness.permissions import PermissionMode, Permissions
 
 from ara.core.a2ui import ThreadSurfaceStore
 from ara.core.canvas import ThreadSurfaceState
+from ara.core.mcp_credentials import McpCredentialOverlayStore
 from ara.core.plugins import PluginGeneration, PluginRegistry, ReloadResult
 from ara.core.protocol import (
     ASK_USER_EVENT_NAME,
@@ -70,6 +71,7 @@ from ara.core.runtime.builtin_extension import BuiltinExtension
 from ara.core.runtime.canvas_service import CanvasService
 from ara.core.runtime.capabilities import RunCapabilities
 from ara.core.runtime.canvas_tools import CanvasTools
+from ara.core.runtime.codriver import CoDriver
 from ara.core.runtime.commands import Commands
 from ara.core.runtime.delegate import delegate
 from ara.core.runtime.host import RuntimeHost, _CanvasMCPToolObserver, _RuntimeHost  # noqa: F401
@@ -291,6 +293,7 @@ class AraRuntime:
         self._started = False
         self._closed = False
         self._runtime_id = uuid4().hex[:16]
+        self.mcp_credentials = McpCredentialOverlayStore()
         self._retired_generations: dict[int, PluginGeneration] = {}
         self._inflight_generations: dict[int, PluginGeneration] = {}
         self._inflight_lifecycle_tasks: set[asyncio.Task[Any]] = set()
@@ -304,6 +307,7 @@ class AraRuntime:
             self._recipes,
             self._modules,
         ) = create_canvas_codrive(self)
+        self.codriver = CoDriver(self._modules.mounted, self._modules.page_states)
         self._mcp_tool_observer = _CanvasMCPToolObserver(self._canvas_bindings)
         self._deprecated_inline_replace_warned: set[str] = set()
         self._surface_issue_seq: int = 0
@@ -472,6 +476,7 @@ class AraRuntime:
         5. Drop Canvas caches and close stateful subprocess-backed models.
         """
         self._closed = True
+        self.mcp_credentials.close()
         self.cancel()
         current_task = asyncio.current_task()
         await self._canvas_bindings.drain()
@@ -527,6 +532,7 @@ class AraRuntime:
     _start_generation = delegate("_extensions", ExtensionLifecycle.start_generation)
     start = delegate("_extensions", ExtensionLifecycle.start)
     request_reload = delegate("_extensions", ExtensionLifecycle.request_reload)
+    configured_mcp_servers = delegate("_extensions", ExtensionLifecycle.configured_mcp_servers)
     _active_mcp_state = delegate("_extensions", ExtensionLifecycle.active_mcp_state)
 
     # CanvasService (`canvas_service.py`)

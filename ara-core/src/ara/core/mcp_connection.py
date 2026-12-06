@@ -8,19 +8,48 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import logging
+import os
 from contextlib import AsyncExitStack
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset
 
 from ara.core.mcp_config import MCPServerConfig
+from ara.core.mcp_credentials import McpCredentialsRequired
 from ara.perf import measure_startup
 from ara.telemetry import current_thread_id, log_event
 
 if TYPE_CHECKING:
+    import httpx2
+
     from ara.core.mcp_plugin import _MCPState
 
 logger = logging.getLogger("ara.mcp.plugin")
+
+
+class _ConnectionSetupError(RuntimeError):
+    """An MCP setup error whose text is safe for projection and telemetry."""
+
+
+def _credential_http_client(
+    *, headers: dict[str, str] | None = None, auth: httpx2.Auth | None = None,
+    timeout: httpx2.Timeout | None = None, **_options: Any,
+) -> httpx2.AsyncClient:
+    import httpx2
+
+    from ara.providers._http import create_async_http_client
+
+    client = create_async_http_client(headers=headers, auth=auth, timeout=timeout or httpx2.Timeout(30, read=300))
+    client.follow_redirects = False
+
+    async def reject_redirect(response: httpx2.Response) -> None:
+        # The MCP SDK also follows same-origin redirects independently of the HTTP client.
+        if response.has_redirect_location:
+            raise _ConnectionSetupError("MCP HTTP redirects are disabled for credential-bearing servers.")
+
+    client.event_hooks.setdefault("response", []).append(reject_redirect)
+    return client
 
 
 class _ServerConnection:
@@ -121,16 +150,21 @@ class _ServerConnection:
                     attributes={"ara.mcp.transport": transport},
                     transport=transport,
                 ):
-                    await self._start_owner_task()
+                    try:
+                        await self._start_owner_task()
+                    except (McpCredentialsRequired, _ConnectionSetupError):
+                        raise
+                    except Exception:
+                        raise _ConnectionSetupError("MCP server connection failed.") from None
                 return True
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
-                self.last_error = f"{type(exc).__name__}: {exc}"
+            except (McpCredentialsRequired, _ConnectionSetupError) as exc:
+                self.last_error = str(exc)
                 log_event(
                     logger,
                     logging.WARNING,
-                    f"MCP server connection failed: {exc}",
+                    self.last_error,
                     event="mcp.connect_error",
                     server=self.config.name,
                     error_type=type(exc).__name__,
@@ -185,38 +219,41 @@ class _ServerConnection:
             await self._stop_owner_task()
             raise err
 
-    async def _enter_stack(self, stack: AsyncExitStack) -> Any:
-        try:
-            from fastmcp import Client
-            from fastmcp.client.transports import StdioTransport, StreamableHttpTransport
-            from pydantic_ai.mcp import MCPToolset
-        except ImportError as exc:
-            self.last_error = (
-                "MCP 2.0 support requires the `mcp` extra (`uv sync --extra mcp`)."
-            )
-            raise RuntimeError(self.last_error) from exc
-
+    def _build_transport(self) -> Any:
         cfg = self.config
+        env, headers = cfg.connection_credentials()
+        from fastmcp.client.transports import StdioTransport, StreamableHttpTransport
+
         if cfg.server is not None:
-            transport: Any = cfg.server
-        elif cfg.url:
-            transport = StreamableHttpTransport(
+            return cfg.server
+        if cfg.url:
+            return StreamableHttpTransport(
                 url=cfg.url,
-                headers=cfg.headers or None,
+                headers=headers or None,
+                httpx_client_factory=_credential_http_client if headers else None,
             )
-        elif cfg.command:
-            transport = StdioTransport(
+        if cfg.command:
+            return StdioTransport(
                 command=cfg.command,
                 args=list(cfg.args),
-                env=cfg.env,
+                env=env,
                 cwd=cfg.cwd,
                 keep_alive=False,
+                log_file=Path(os.devnull) if cfg.managed_secrets else None,
             )
-        else:
-            raise ValueError(
-                f"MCP server {cfg.name!r} must configure `command`, `url`, or `server`."
-            )
+        raise _ConnectionSetupError("MCP server must configure `command`, `url`, or `server`.")
 
+    async def _enter_stack(self, stack: AsyncExitStack) -> Any:
+        cfg = self.config
+        try:
+            from fastmcp import Client
+            from pydantic_ai.mcp import MCPToolset
+        except ImportError:
+            raise _ConnectionSetupError(
+                "MCP 2.0 support requires the `mcp` extra (`uv sync --extra mcp`)."
+            ) from None
+
+        transport = self._build_transport()
         extensions: list[Any] = []
         if cfg.events:
             try:
@@ -294,6 +331,33 @@ class _ServerConnection:
 
         toolsets_to_combine: list[AbstractToolset[Any]] = [active_toolset]
 
+        skills_cap, res_prompts_cap = await self._add_remote_capabilities(client, toolsets_to_combine)
+
+        combined: AbstractToolset[Any] = (
+            toolsets_to_combine[0]
+            if len(toolsets_to_combine) == 1
+            else CombinedToolset(toolsets_to_combine)
+        )
+        if self._prefix_tools:
+            combined = combined.prefixed(cfg.name)
+
+        await stack.enter_async_context(combined)
+
+        self.client = client
+        self.subscribers = subscribers
+        self.task_bridge = task_bridge
+        self.skills_cap = skills_cap
+        self.res_prompts_cap = res_prompts_cap
+        self.toolset = combined
+        self.connected = True
+        self.last_error = None
+        self._state.schedule_status_refresh()
+        return client
+
+    async def _add_remote_capabilities(
+        self, client: Any, toolsets_to_combine: list[AbstractToolset[Any]],
+    ) -> tuple[Any, Any]:
+        cfg = self.config
         skills_cap = None
         if cfg.enable_skills:
             try:
@@ -321,26 +385,7 @@ class _ServerConnection:
             except Exception:
                 res_prompts_cap = None
 
-        combined: AbstractToolset[Any] = (
-            toolsets_to_combine[0]
-            if len(toolsets_to_combine) == 1
-            else CombinedToolset(toolsets_to_combine)
-        )
-        if self._prefix_tools:
-            combined = combined.prefixed(cfg.name)
-
-        await stack.enter_async_context(combined)
-
-        self.client = client
-        self.subscribers = subscribers
-        self.task_bridge = task_bridge
-        self.skills_cap = skills_cap
-        self.res_prompts_cap = res_prompts_cap
-        self.toolset = combined
-        self.connected = True
-        self.last_error = None
-        self._state.schedule_status_refresh()
-        return client
+        return skills_cap, res_prompts_cap
 
     async def disconnect(self) -> None:
         """Stop the connection owner task so the next call re-establishes lazily."""

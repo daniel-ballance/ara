@@ -255,6 +255,7 @@ def test_mcp_core_plugin_elicitation_routes_to_runtime_ask_user(tmp_path: Path) 
                 collected.append(ev)
                 if isinstance(ev, CustomEvent) and ev.name == ASK_USER_EVENT_NAME:
                     saw_ask_user = True
+                    assert ev.value["threadId"] == runtime.thread_id
                     req_id = ev.value["request_id"]
                     header = ev.value["questions"][0]["header"]
                     runtime.answer_ask_user(req_id, {header: ["Yes"]})
@@ -262,6 +263,8 @@ def test_mcp_core_plugin_elicitation_routes_to_runtime_ask_user(tmp_path: Path) 
             await runtime.aclose()
 
         assert saw_ask_user is True
+        assert [ev.value["threadId"] for ev in collected
+                if isinstance(ev, CustomEvent) and ev.name == "ara.ask_user_resolved"] == [runtime.thread_id]
         text_out = "".join(
             getattr(ev, "delta", "") for ev in collected if hasattr(ev, "delta")
         )

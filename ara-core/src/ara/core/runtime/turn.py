@@ -47,6 +47,7 @@ from ara.core.runtime.agui import (
     build_resume_entries,
     cancelled_run_history,
 )
+from ara.core.runtime.codriver import CoDriverContext, codriver_activity
 from ara.core.runtime.turn_state import (
     TurnState,
     inject_a2ui_action,
@@ -96,6 +97,7 @@ class TurnRunner:
         self, *, thread_id: str, run_id: str, prompt: UserMessageContent | None,
         resume: list[InterruptDecision] | None, run_input: RunAgentInput | None,
         forwarded_props: dict[str, Any] | None = None,
+        codriver: CoDriverContext | None = None,
         token: CancellationToken, queue: asyncio.Queue[BaseEvent | None], lock_wait_ms: float,
     ) -> None:
         rt = self._rt
@@ -105,7 +107,7 @@ class TurnRunner:
             t = TurnState(
                 thread_id=thread_id, run_id=run_id, prompt=prompt, resume=resume,
                 run_input=run_input, forwarded_props=forwarded_props, token=token, queue=queue,
-                started_at=monotonic(), agent_name=rt._default_profile.name,
+                codriver=codriver, started_at=monotonic(), agent_name=rt._default_profile.name,
                 run_model_label=rt._model_label,
             )
             t.span = contexts.enter_context(start_active_span(
@@ -166,6 +168,9 @@ class TurnRunner:
             generation=t.active_gen,
             allow_extensions=t.profile.allow_extensions and rt._allow_extensions,
         )
+        if t.codriver is not None:
+            capabilities.append(t.codriver)
+            contexts.enter_context(codriver_activity(t.thread_id, t.codriver.scope_id))
         run_workspace_dir = rt.workspace_for(t.thread_id)
         if rt.project_mode == "chat":
             from ara.core.context_store import sync_uploads_mirror
@@ -235,6 +240,8 @@ class TurnRunner:
             raise RuntimeError("Worker is draining.")
         await rt._recovery.reconcile_thread_locked(t.thread_id)
         props = t.run_input.forwarded_props if t.run_input is not None else t.forwarded_props
+        if t.codriver is None:
+            t.codriver = rt.codriver.resolve(props)
         ara_props = props.get("ara", {}) if isinstance(props, dict) else {}
         ara_props = ara_props if isinstance(ara_props, dict) else {}
         requested_agent = ara_props.get("agent")
