@@ -41,6 +41,7 @@ export class ThreadStore implements ReducerState, CanvasSliceState {
   canvasRev = $state(0);
   canvasNeedsResync = $state(false);
   canvasDraftBaselines = $state<CanvasSliceState["canvasDraftBaselines"]>({});
+  canvasDraftDirty = $state<CanvasSliceState["canvasDraftDirty"]>({});
   canvasLayout = $state<CanvasLayout>({
     order: [],
     pages: [{ id: 'main', title: 'Main', order: [] }],

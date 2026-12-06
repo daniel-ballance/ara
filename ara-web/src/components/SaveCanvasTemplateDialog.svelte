@@ -1,6 +1,12 @@
 <script lang="ts">
-  import { captureOpener, isCoarsePointer, restoreOpener } from '../lib/sheet';
-  import { attachBackdropLightDismiss } from '../lib/sheet';
+  import {
+    COARSE_POINTER_MEDIA_QUERY,
+    attachBackdropLightDismiss,
+    captureOpener,
+    isCoarsePointer,
+    restoreOpener,
+    watchMedia,
+  } from '../lib/sheet';
   import type { CanvasPage, CanvasTemplateSummary, SaveCanvasTemplateInput } from '../lib/types';
   import Icon from './Icon.svelte';
 
@@ -36,7 +42,24 @@
   let overwrite = $state(false);
   let submitting = $state(false);
   let errorText = $state<string | null>(null);
+  let coarsePointer = $state(isCoarsePointer());
   let openerEl: HTMLElement | null = null;
+
+  $effect(() => watchMedia(COARSE_POINTER_MEDIA_QUERY, (matches) => {
+    coarsePointer = matches;
+  }));
+
+  function resetForm() {
+    nameInput = '';
+    titleInput = '';
+    descriptionInput = '';
+    scope = 'workspace';
+    includeData = true;
+    saveScopePages = 'all';
+    overwrite = false;
+    submitting = false;
+    errorText = null;
+  }
 
   const activePage = $derived(pages.find((p) => p.id === activePageId) ?? pages[0]);
   const hasMultiplePages = $derived(pages.length > 1);
@@ -49,6 +72,12 @@
       .replace(/^-+|-+$/g, ''),
   );
   const slugValid = $derived(/^[a-z0-9][a-z0-9_-]{0,63}$/.test(normalizedSlug));
+  // Punctuation-only (e.g. "!!!") or over-long names normalize to an invalid slug: say so inline.
+  const slugError = $derived(
+    nameInput.trim() && !slugValid
+      ? 'Use 1–64 letters, numbers, “-” or “_”, starting with a letter or number.'
+      : null,
+  );
   const existsInScope = $derived(
     slugValid && existingTemplates.some((t) => t.name === normalizedSlug && t.source === scope),
   );
@@ -64,8 +93,7 @@
     if (open) {
       if (!dialogEl.open) {
         openerEl = captureOpener();
-        errorText = null;
-        overwrite = false;
+        resetForm();
         dialogEl.showModal();
         if (!isCoarsePointer()) {
           queueMicrotask(() => nameInputEl?.focus());
@@ -80,6 +108,7 @@
     if (dialogEl) dialogEl.returnValue = '';
     const opener = openerEl;
     openerEl = null;
+    resetForm();
     if (open) onClose();
     queueMicrotask(() => restoreOpener(opener, dialogEl));
   }
@@ -100,11 +129,9 @@
         overwrite,
       });
       if (ok) {
-        nameInput = '';
-        titleInput = '';
-        descriptionInput = '';
-        overwrite = false;
         dialogEl?.close();
+      } else {
+        errorText = 'The template wasn’t saved. Check your connection or sign-in, then try again.';
       }
     } catch (err) {
       errorText = err instanceof Error ? err.message : String(err);
@@ -116,27 +143,33 @@
 
 <dialog
   bind:this={dialogEl}
-  class="save-template-dialog"
+  class="modal-dialog mobile-sheet save-template-dialog"
   closedby="any"
   aria-labelledby="save-canvas-template-title"
   onclose={handleDialogClose}
 >
-  <form class="dlg-form" onsubmit={handleSubmit}>
-    <header class="dlg-head">
-      <div class="dlg-head-title">
-        <Icon name="layout-dashboard" size={16} />
-        <h1 id="save-canvas-template-title">Save Canvas as Template</h1>
-      </div>
-      <button
-        type="button"
-        class="icon-btn"
-        onclick={() => dialogEl?.close()}
-        aria-label="Close dialog"
-      >
-        <Icon name="x" size={16} />
-      </button>
-    </header>
+  <!-- svelte-ignore a11y_autofocus -->
+  <header
+    class="dlg-head"
+    tabindex="-1"
+    data-sheet-focus-root=""
+    autofocus={coarsePointer ? true : undefined}
+  >
+    <div class="dlg-head-title">
+      <Icon name="layout-dashboard" size={16} />
+      <h1 id="save-canvas-template-title">Save Canvas as Template</h1>
+    </div>
+    <button
+      type="button"
+      class="icon-btn"
+      onclick={() => dialogEl?.close()}
+      aria-label="Close dialog"
+    >
+      <Icon name="x" size={16} />
+    </button>
+  </header>
 
+  <form class="dlg-form" onsubmit={handleSubmit}>
     <div class="dlg-body">
       <p class="dlg-intro">
         Export {tileCount === 1 ? 'this Canvas tile' : `these ${tileCount} Canvas tiles`} as a reusable
@@ -145,7 +178,6 @@
 
       <div class="field-row">
         <label class="field-label" for="tpl-slug-input">Template name (slug)</label>
-        <!-- svelte-ignore a11y_autofocus -->
         <input
           bind:this={nameInputEl}
           id="tpl-slug-input"
@@ -154,10 +186,13 @@
           bind:value={nameInput}
           placeholder="e.g. pr-review-board"
           autocomplete="off"
-          autofocus
+          aria-invalid={slugError ? 'true' : undefined}
+          aria-describedby={slugError ? 'tpl-slug-error' : undefined}
           required
         />
-        {#if nameInput.trim() && normalizedSlug && normalizedSlug !== nameInput.trim()}
+        {#if slugError}
+          <span id="tpl-slug-error" class="field-error">{slugError}</span>
+        {:else if nameInput.trim() && normalizedSlug && normalizedSlug !== nameInput.trim()}
           <span class="field-hint">Saved as <code>{normalizedSlug}.yaml</code></span>
         {/if}
       </div>
@@ -282,39 +317,19 @@
 </dialog>
 
 <style>
-  .save-template-dialog {
-    margin: auto;
-    padding: 0;
-    inline-size: min(30rem, calc(100vw - 2rem));
-    max-block-size: min(86dvh, 42rem);
-    border: 1px solid var(--border);
-    border-radius: var(--r-xl);
-    background: var(--surface-overlay);
-    color: var(--text);
-    box-shadow: var(--shadow-modal);
-    overflow: hidden;
-  }
-
-  .save-template-dialog[open] {
-    display: flex;
-    flex-direction: column;
-  }
-
-  .save-template-dialog:modal {
-    overscroll-behavior: contain;
-  }
-
-  .save-template-dialog::backdrop {
-    background: var(--scrim, rgb(0 0 0 / 0.55));
-    overflow: hidden;
-    overscroll-behavior: contain;
+  /* Surface, backdrop, open/close motion and the phone bottom sheet come from
+   * `dialog.modal-dialog.mobile-sheet` (@layer overlays + sheet.css); only desktop width is set here. */
+  @media (width > 34rem) {
+    .save-template-dialog {
+      inline-size: min(92vw, 30rem);
+    }
   }
 
   .dlg-form {
     display: flex;
     flex-direction: column;
+    flex: 1 1 auto;
     min-block-size: 0;
-    max-block-size: inherit;
   }
 
   .dlg-head {
@@ -323,7 +338,7 @@
     justify-content: space-between;
     gap: var(--sp-2);
     padding: var(--sp-3) var(--sp-4);
-    border-bottom: 1px solid var(--border-subtle);
+    border-bottom: 1px solid var(--border-faint);
   }
 
   .dlg-head-title {
@@ -341,6 +356,8 @@
   .dlg-body {
     display: flex;
     flex-direction: column;
+    flex: 1 1 auto;
+    min-block-size: 0;
     gap: var(--sp-3);
     padding: var(--sp-4);
     overflow-y: auto;
@@ -370,13 +387,22 @@
     color: var(--text-muted);
   }
 
+  .field-error {
+    font-size: var(--text-xs);
+    color: var(--err-text);
+  }
+
+  .text-input[aria-invalid='true'] {
+    border-color: var(--err);
+  }
+
   .text-input {
     inline-size: 100%;
     min-block-size: 2.25rem;
-    padding: 0 var(--sp-2-5, 0.625rem);
+    padding: 0 var(--sp-2h);
     border: 1px solid var(--border);
     border-radius: var(--r-md);
-    background: var(--surface-input, var(--surface));
+    background: var(--surface);
     color: var(--text);
     font: inherit;
     font-size: var(--text-sm);
@@ -393,7 +419,7 @@
     border: 0;
     display: flex;
     flex-direction: column;
-    gap: var(--sp-1-5, 0.375rem);
+    gap: var(--sp-1h);
   }
 
   .segmented-row {
@@ -407,7 +433,7 @@
     flex-direction: column;
     align-items: flex-start;
     gap: 2px;
-    padding: var(--sp-2) var(--sp-2-5, 0.625rem);
+    padding: var(--sp-2) var(--sp-2h);
     border: 1px solid var(--border);
     border-radius: var(--r-md);
     background: var(--surface);
@@ -438,24 +464,25 @@
   }
 
   .warn-check {
-    color: var(--warning, var(--text));
+    color: var(--warning);
   }
 
   .dlg-error {
     margin: 0;
     padding: var(--sp-2) var(--sp-3);
     border-radius: var(--r-md);
-    background: color-mix(in srgb, var(--danger, #e5484d) 14%, transparent);
-    color: var(--danger, #e5484d);
+    background: var(--error-surface);
+    color: var(--err-text);
     font-size: var(--text-sm);
   }
 
   .dlg-foot {
     display: flex;
+    flex-wrap: wrap;
     justify-content: flex-end;
     gap: var(--sp-2);
     padding: var(--sp-3) var(--sp-4);
-    border-top: 1px solid var(--border-subtle);
+    border-top: 1px solid var(--border-faint);
   }
 
   .ghost-btn,
@@ -478,7 +505,7 @@
   .primary-btn {
     border: 1px solid transparent;
     background: var(--accent);
-    color: var(--accent-ink, #fff);
+    color: var(--accent-ink);
   }
 
   .primary-btn:disabled {

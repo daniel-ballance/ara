@@ -236,7 +236,7 @@ export async function sendPrompt(this: WorkbenchStore,
 
   const projectId = this.activeProjectId;
   const thread = this.activeThread;
-  await this[workbenchInternals].draftSyncQueue.flush();
+  await this[workbenchInternals].draftSyncQueue.flushAll();
   const opts = reqOptsFor(this, projectId);
   const health = this.projectHealth[projectId];
 

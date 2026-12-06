@@ -23,7 +23,7 @@ from ara.core.a2ui import (
     validate_surface_topology,
 )
 from ara.core.canvas.models import (
-    _UNSET,
+    UNSET,
     DEFAULT_PAGE_ID,
     MAX_CANVAS_TILES,
     MAX_INLINE_SURFACES,
@@ -43,17 +43,17 @@ from ara.core.canvas.models import (
     TranscriptAnchor,
 )
 from ara.core.canvas.payloads import (
-    _apply_v1_data_model_update,
-    _build_validated_a2ui_payload,
-    _check_payload_size,
-    _insert_into_order,
-    _merge_v1_components,
-    _new_instance_id,
-    _validate_data_model_keys,
+    apply_v1_data_model_update,
+    build_validated_a2ui_payload,
+    check_payload_size,
+    insert_into_order,
+    merge_v1_components,
+    new_instance_id,
+    validate_data_model_keys,
     collect_component_ids,
 )
-from ara.core.canvas_bindings import validate_tool_bindings
-from ara.core.canvas_presence import apply_data_model_patch
+from ara.core.canvas.binding_spec import binding_inputs_changed, validate_tool_bindings
+from ara.core.canvas.data_patch import apply_data_model_patch
 
 if TYPE_CHECKING:
     from ara.core.canvas.state import ThreadSurfaceState
@@ -123,7 +123,7 @@ def render_surface(
                 "Executable MCP App tiles can only be rendered on Canvas.",
             )
     else:
-        payload, button_actions = _build_validated_a2ui_payload(
+        payload, button_actions = build_validated_a2ui_payload(
             cleaned_id,
             root=root,
             components=components,
@@ -136,7 +136,7 @@ def render_surface(
             tool_bindings=tool_bindings,
             trusted_template=trusted_template,
         )
-    _check_payload_size(payload)
+    check_payload_size(payload)
     resolved_binding = (
         extension_binding.model_copy(update={"button_actions": dict(button_actions), "component_scope_prefix": scope_prefix or ""})
         if extension_binding is not None
@@ -145,91 +145,116 @@ def render_surface(
 
     existing_iid = state.active_by_name.get(cleaned_id)
     if existing_iid is not None:
-        existing_rec = state.surfaces[existing_iid]
-        if owner_kind == "model":
-            raise CanvasError(
-                "already_exists",
-                f"Surface {cleaned_id!r} already exists ({existing_rec.placement}, rev={existing_rec.content_rev}).",
-                hint=(
-                    "Use `update_surface` to modify a Canvas tile, or `promote_surface` then `update_surface` if inline."
-                    if existing_rec.placement == "canvas"
-                    else "Inline cards are immutable. Choose a new surface_id or call `promote_surface` first."
-                ),
-                details={
-                    "instance_id": existing_rec.instance_id,
-                    "placement": existing_rec.placement,
-                    "content_rev": existing_rec.content_rev,
-                },
-            )
-        # Extension surface with existing active name
-        if not replace:
-            raise CanvasError(
-                "already_exists",
-                f"Extension surface {cleaned_id!r} already exists.",
-                details={"instance_id": existing_rec.instance_id},
-            )
-        if (
-            existing_rec.extension_binding is not None
-            and extension_binding is not None
-            and existing_rec.extension_binding.extension_name != extension_binding.extension_name
-        ):
-            raise CanvasError(
-                "not_owner",
-                f"Extension {extension_binding.extension_name!r} does not own {cleaned_id!r}.",
-            )
-
-        nxt = state.model_copy(deep=True)
-        rec = nxt.surfaces[existing_iid]
-        auto_promoted = False
-        if rec.placement == "inline":
-            # Preserve universal inline immutability: auto-promote legacy replace=True to Canvas.
-            if len(nxt.layout.order) >= MAX_CANVAS_TILES:
-                raise CanvasError(
-                    "tile_limit_reached",
-                    f"Canvas already has {MAX_CANVAS_TILES} active tiles.",
-                    hint="Remove an unused Canvas tile before adding another.",
-                )
-            target_page = nxt._ensure_page(page_id, page_title=page_title)
-            rec.placement = "canvas"
-            rec.size = size
-            rec.page_id = target_page.id
-            target_page.order = _insert_into_order(
-                target_page.order,
-                rec.instance_id,
-                after_id=after_id,
-                before_id=before_id,
-                active_by_name=nxt.active_by_name,
-            )
-            nxt.layout.sync_order()
-            nxt.layout.layout_rev += 1
-            op: CommitOp = "promote"
-            auto_promoted = target == "inline"
-        else:
-            op = "update"
-            if size != rec.size and target == "canvas":
-                rec.size = size
-
-        rec.payload = payload
-        rec.content_rev += 1
-        rec.stale = False
-        if resolved_binding is not None:
-            rec.extension_binding = resolved_binding.model_copy(deep=True)
-        rec.updated_at = ts
-        nxt._archive_payload(rec.instance_id, rec.content_rev, payload)
-        nxt.canvas_rev += 1
-        hint: RevealHint = reveal_hint if reveal_hint is not None else ("auto" if op == "promote" else "none")
-        commit = CanvasCommit(
-            thread_id=nxt.thread_id,
-            canvas_rev=nxt.canvas_rev,
-            op=op,
-            actor=actor,
-            reveal_hint=hint,
-            reveal_page_id=rec.page_id if op == "promote" else None,
-            surface=rec.model_copy(deep=True),
-            layout=nxt.layout.model_copy(deep=True),
+        return _replace_surface(
+            state, existing_iid, cleaned_id, owner_kind, actor, target, replace, extension_binding,
+            resolved_binding, payload, size, page_id, page_title, after_id, before_id, reveal_hint, ts,
         )
-        return nxt, commit, rec, auto_promoted
+    return _create_surface(
+        state, cleaned_id, owner_kind, actor, target, payload, size, page_id, page_title,
+        after_id, before_id, anchor, resolved_binding, op_id, reveal_hint, ts,
+    )
 
+
+def _replace_surface(
+    state: ThreadSurfaceState, existing_iid: str, cleaned_id: str, owner_kind: OwnerKind,
+    actor: CommitActor, target: Literal["inline", "canvas"], replace: bool,
+    extension_binding: ExtensionBinding | None, resolved_binding: ExtensionBinding | None,
+    payload: SurfacePayload, size: TileSize, page_id: str | None, page_title: str | None,
+    after_id: str | None, before_id: str | None, reveal_hint: RevealHint | None, ts: datetime,
+) -> tuple[ThreadSurfaceState, CanvasCommit, SurfaceRecord, bool]:
+    existing_rec = state.surfaces[existing_iid]
+    if owner_kind == "model":
+        raise CanvasError(
+            "already_exists",
+            f"Surface {cleaned_id!r} already exists ({existing_rec.placement}, rev={existing_rec.content_rev}).",
+            hint=(
+                "Use `update_surface` to modify a Canvas tile, or `promote_surface` then `update_surface` if inline."
+                if existing_rec.placement == "canvas"
+                else "Inline cards are immutable. Choose a new surface_id or call `promote_surface` first."
+            ),
+            details={
+                "instance_id": existing_rec.instance_id,
+                "placement": existing_rec.placement,
+                "content_rev": existing_rec.content_rev,
+            },
+        )
+    # Extension surface with existing active name
+    if not replace:
+        raise CanvasError(
+            "already_exists",
+            f"Extension surface {cleaned_id!r} already exists.",
+            details={"instance_id": existing_rec.instance_id},
+        )
+    if (
+        existing_rec.extension_binding is not None
+        and extension_binding is not None
+        and existing_rec.extension_binding.extension_name != extension_binding.extension_name
+    ):
+        raise CanvasError(
+            "not_owner",
+            f"Extension {extension_binding.extension_name!r} does not own {cleaned_id!r}.",
+        )
+
+    nxt = state.model_copy(deep=True)
+    rec = nxt.surfaces[existing_iid]
+    auto_promoted = False
+    if rec.placement == "inline":
+        # Preserve universal inline immutability: auto-promote legacy replace=True to Canvas.
+        if len(nxt.layout.order) >= MAX_CANVAS_TILES:
+            raise CanvasError(
+                "tile_limit_reached",
+                f"Canvas already has {MAX_CANVAS_TILES} active tiles.",
+                hint="Remove an unused Canvas tile before adding another.",
+            )
+        target_page = nxt._ensure_page(page_id, page_title=page_title)
+        rec.placement = "canvas"
+        rec.size = size
+        rec.page_id = target_page.id
+        target_page.order = insert_into_order(
+            target_page.order,
+            rec.instance_id,
+            after_id=after_id,
+            before_id=before_id,
+            active_by_name=nxt.active_by_name,
+        )
+        nxt.layout.sync_order()
+        nxt.layout.layout_rev += 1
+        op: CommitOp = "promote"
+        auto_promoted = target == "inline"
+    else:
+        op = "update"
+        if size != rec.size and target == "canvas":
+            rec.size = size
+
+    rec.payload = payload
+    rec.content_rev += 1
+    rec.stale = False
+    if resolved_binding is not None:
+        rec.extension_binding = resolved_binding.model_copy(deep=True)
+    rec.updated_at = ts
+    nxt._archive_payload(rec.instance_id, rec.content_rev, payload)
+    nxt.canvas_rev += 1
+    hint: RevealHint = reveal_hint if reveal_hint is not None else ("auto" if op == "promote" else "none")
+    commit = CanvasCommit(
+        thread_id=nxt.thread_id,
+        canvas_rev=nxt.canvas_rev,
+        op=op,
+        actor=actor,
+        reveal_hint=hint,
+        reveal_page_id=rec.page_id if op == "promote" else None,
+        surface=rec.model_copy(deep=True),
+        layout=nxt.layout.model_copy(deep=True),
+    )
+    return nxt, commit, rec, auto_promoted
+
+
+def _create_surface(
+    state: ThreadSurfaceState, cleaned_id: str, owner_kind: OwnerKind, actor: CommitActor,
+    target: Literal["inline", "canvas"], payload: SurfacePayload, size: TileSize,
+    page_id: str | None, page_title: str | None, after_id: str | None, before_id: str | None,
+    anchor: TranscriptAnchor | None, resolved_binding: ExtensionBinding | None, op_id: str | None,
+    reveal_hint: RevealHint | None, ts: datetime,
+) -> tuple[ThreadSurfaceState, CanvasCommit, SurfaceRecord, bool]:
     # Fresh creation
     if target == "inline" and len(state.active_inline_records()) >= MAX_INLINE_SURFACES:
         raise CanvasError("inline_limit_reached", f"Already at {MAX_INLINE_SURFACES} active inline surfaces.")
@@ -247,7 +272,7 @@ def render_surface(
     if target == "canvas":
         target_page = nxt._ensure_page(page_id, page_title=page_title)
         resolved_page_id = target_page.id
-    iid = _new_instance_id()
+    iid = new_instance_id()
     rec = SurfaceRecord(
         instance_id=iid,
         surface_id=cleaned_id,
@@ -269,7 +294,7 @@ def render_surface(
     if op_id:
         nxt._record_op_id(op_id, iid)
     if target == "canvas" and target_page is not None:
-        target_page.order = _insert_into_order(
+        target_page.order = insert_into_order(
             target_page.order,
             iid,
             after_id=after_id,
@@ -310,17 +335,60 @@ def update_surface(
     remove_component_ids: Sequence[str] | None = None,
     data_model: dict[str, Any] | None = None,
     data_model_path: str | None = None,
-    data_model_value: Any = _UNSET,
-    handler_code: Any = _UNSET,
-    tool_bindings: Any = _UNSET,
+    data_model_value: Any = UNSET,
+    handler_code: Any = UNSET,
+    tool_bindings: Any = UNSET,
     extension_binding: ExtensionBinding | None = None,
     scope_prefix: str | None = None,
     reveal_hint: RevealHint = "none",
     now: datetime | None = None,
 ) -> tuple[ThreadSurfaceState, CanvasCommit, SurfaceRecord]:
     """Update an existing Canvas tile's A2UI v1.0 components or dataModel (forbidden on inline cards)."""
-    from a2ui.core.exceptions import A2uiError
+    instance_id = _require_updatable_surface(
+        state, surface_ref, actor, extension_name, expected_content_rev,
+    )
+    nxt = state.model_copy(deep=True)
+    rec = nxt.surfaces[instance_id]
+    new_payload, prefix = _updated_payload(
+        rec, actor, title, root, components, remove_component_ids, data_model, data_model_path,
+        data_model_value, handler_code, tool_bindings, scope_prefix,
+    )
+    check_payload_size(new_payload)
+    ts = now or datetime.now(UTC)
+    rec.payload = new_payload
+    rec.content_rev += 1
+    rec.updated_at = ts
+    if actor == "extension":
+        rec.stale = False
+        btn_actions = extract_button_actions(new_payload.components)
+        if extension_binding is not None:
+            rec.extension_binding = extension_binding.model_copy(
+                deep=True,
+                update={"button_actions": btn_actions, "component_scope_prefix": prefix},
+            )
+        elif rec.extension_binding is not None:
+            rec.extension_binding = rec.extension_binding.model_copy(
+                update={"button_actions": btn_actions, "component_scope_prefix": prefix}
+            )
+    nxt._archive_payload(rec.instance_id, rec.content_rev, new_payload)
+    nxt.canvas_rev += 1
+    commit = CanvasCommit(
+        thread_id=nxt.thread_id,
+        canvas_rev=nxt.canvas_rev,
+        op="update",
+        actor=actor,
+        reveal_hint=reveal_hint,
+        surface=rec.model_copy(deep=True),
+        layout=nxt.layout.model_copy(deep=True),
+    )
+    return nxt, commit, rec
 
+
+
+def _require_updatable_surface(
+    state: ThreadSurfaceState, surface_ref: str, actor: CommitActor, extension_name: str | None,
+    expected_content_rev: int | None,
+) -> str:
     iid = state.resolve_instance_id(surface_ref)
     if iid is None or iid not in state.surfaces:
         raise CanvasError(
@@ -370,16 +438,24 @@ def update_surface(
             f"Surface {cur.surface_id!r} is a {cur.payload.kind!r} tile and does not support A2UI updates.",
         )
 
-    nxt = state.model_copy(deep=True)
-    rec = nxt.surfaces[iid]
-    assert isinstance(rec.payload, A2UIPayload)
+    return iid
 
+
+def _updated_payload(
+    rec: SurfaceRecord, actor: CommitActor, title: str | None, root: Any | None,
+    components: Sequence[Any] | None, remove_component_ids: Sequence[str] | None,
+    data_model: dict[str, Any] | None, data_model_path: str | None, data_model_value: Any,
+    handler_code: Any, tool_bindings: Any, scope_prefix: str | None,
+) -> tuple[A2UIPayload, str]:
+    from a2ui.core.exceptions import A2uiError
+
+    assert isinstance(rec.payload, A2UIPayload)
     new_title = title.strip() if isinstance(title, str) and title.strip() else rec.payload.title
     new_comps = copy.deepcopy(rec.payload.components)
     new_dm = copy.deepcopy(rec.payload.data_model)
 
-    prefix = cur.extension_binding.component_scope_prefix if cur.extension_binding else ""
-    if cur.extension_binding and not prefix:
+    prefix = rec.extension_binding.component_scope_prefix if rec.extension_binding else ""
+    if rec.extension_binding and not prefix:
         # Older sidecars stored scoped component IDs without a separate prefix.
         ids = [cid for cid in collect_component_ids(new_comps) if cid != "root"]
         match = re.match(r"g\d+_n\d+_", ids[0]) if ids else None
@@ -390,7 +466,7 @@ def update_surface(
     if root is not None or components is not None or remove_component_ids is not None:
         from ara.core.a2ui import resolve_catalog_id
 
-        new_comps = _merge_v1_components(
+        new_comps = merge_v1_components(
             new_comps,
             root=root,
             upsert_components=components,
@@ -401,20 +477,20 @@ def update_surface(
         )
         rec.payload.catalog_id = resolve_catalog_id(new_comps, requested=rec.payload.catalog_id)
 
-    if data_model_value is not _UNSET:
+    if data_model_value is not UNSET:
         temp_payload = rec.payload.model_copy(update={"components": new_comps, "data_model": new_dm})
-        new_dm = _apply_v1_data_model_update(
+        new_dm = apply_v1_data_model_update(
             rec.surface_id,
             temp_payload,
             path=data_model_path,
             value=data_model_value,
         )
     try:
-        if data_model is not None and data_model_value is _UNSET:
-            _validate_data_model_keys(data_model)
+        if data_model is not None and data_model_value is UNSET:
+            validate_data_model_keys(data_model)
             new_dm = to_jsonable_python(data_model)
-        _validate_data_model_keys(new_dm)
-        if data_model is not None and data_model_value is _UNSET:
+        validate_data_model_keys(new_dm)
+        if data_model is not None and data_model_value is UNSET:
             build_create_surface(rec.surface_id, components=new_comps, data_model=new_dm,
                                  catalog_id=rec.payload.catalog_id, validate=True)
         else:
@@ -426,7 +502,7 @@ def update_surface(
         ) from exc
 
     new_handler_code = rec.payload.handler_code
-    if handler_code is not _UNSET:
+    if handler_code is not UNSET:
         if handler_code is None or (isinstance(handler_code, str) and not handler_code.strip()):
             new_handler_code = None
         else:
@@ -443,7 +519,7 @@ def update_surface(
 
     new_tool_bindings = copy.deepcopy(rec.payload.tool_bindings)
     new_trusted_template = rec.payload.trusted_template
-    if tool_bindings is not _UNSET:
+    if tool_bindings is not UNSET:
         try:
             new_tool_bindings = validate_tool_bindings(tool_bindings)
         except (ValidationError, ValueError, TypeError) as exc:
@@ -455,15 +531,13 @@ def update_surface(
             # Security: model edits to tool_bindings revoke template trust so
             # mutating bindings always confirm with exact tool + args.
             new_trusted_template = False
-    if (
-        actor == "model"
-        and new_trusted_template
-        and new_tool_bindings
-        and (root is not None or components is not None or remove_component_ids is not None)
-    ):
-        # Security: model component mutations on bound tiles also revoke template trust
-        # so button labels cannot be altered without explicit tool confirmation.
-        new_trusted_template = False
+    if actor == "model" and new_trusted_template:
+        changed_structure = any(item is not None for item in (root, components, remove_component_ids))
+        new_trusted_template = not (
+            changed_structure
+            or new_handler_code != rec.payload.handler_code
+            or binding_inputs_changed(new_tool_bindings, rec.payload.data_model, new_dm)
+        )
 
     new_payload = A2UIPayload(
         catalog_id=rec.payload.catalog_id,
@@ -479,35 +553,7 @@ def update_surface(
         send_data_model=rec.payload.send_data_model,
     )
 
-    _check_payload_size(new_payload)
-    ts = now or datetime.now(UTC)
-    rec.payload = new_payload
-    rec.content_rev += 1
-    rec.updated_at = ts
-    if actor == "extension":
-        rec.stale = False
-        btn_actions = extract_button_actions(new_comps)
-        if extension_binding is not None:
-            rec.extension_binding = extension_binding.model_copy(
-                deep=True,
-                update={"button_actions": btn_actions, "component_scope_prefix": prefix},
-            )
-        elif rec.extension_binding is not None:
-            rec.extension_binding = rec.extension_binding.model_copy(
-                update={"button_actions": btn_actions, "component_scope_prefix": prefix}
-            )
-    nxt._archive_payload(rec.instance_id, rec.content_rev, new_payload)
-    nxt.canvas_rev += 1
-    commit = CanvasCommit(
-        thread_id=nxt.thread_id,
-        canvas_rev=nxt.canvas_rev,
-        op="update",
-        actor=actor,
-        reveal_hint=reveal_hint,
-        surface=rec.model_copy(deep=True),
-        layout=nxt.layout.model_copy(deep=True),
-    )
-    return nxt, commit, rec
+    return new_payload, prefix
 
 
 def patch_surface_data(
@@ -515,6 +561,7 @@ def patch_surface_data(
     *,
     surface_ref: str,
     patch: Mapping[str, Any],
+    deletes: Sequence[str] = (),
     actor: CommitActor = "user",
     now: datetime | None = None,
 ) -> tuple[ThreadSurfaceState, CanvasCommit, SurfaceRecord, list[str]]:
@@ -533,7 +580,7 @@ def patch_surface_data(
             f"Surface {cur.surface_id!r} does not accept live Canvas data patches.",
         )
     try:
-        next_dm, changed_paths = apply_data_model_patch(cur.payload.data_model, patch)
+        next_dm, changed_paths = apply_data_model_patch(cur.payload.data_model, patch, deletes)
     except ValueError as exc:
         raise CanvasError("invalid_patch", str(exc)) from exc
 

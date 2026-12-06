@@ -20,7 +20,7 @@ from ara.core.a2ui import (
     SurfaceToolResult,
 )
 from ara.core.canvas import (
-    _UNSET as _CANVAS_UNSET,
+    UNSET as _CANVAS_UNSET,
     A2UIPayload,
     CanvasCommit,
     CanvasError,

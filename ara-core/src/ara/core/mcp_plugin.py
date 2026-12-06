@@ -20,7 +20,6 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.toolsets import ToolsetTool
 from pydantic_core import to_json
 
 from ara.core.a2ui import ActionEvent, StatusChip, ui
@@ -35,14 +34,13 @@ from ara.core.mcp_config import (
 )
 from ara.core.mcp_connection import _ServerConnection
 from ara.core.mcp_toolset import (
-    _DIRECT_CANVAS_MCP_CALL,
-    _make_direct_run_ctx,
+    DIRECT_CANVAS_MCP_CALL as _DIRECT_CANVAS_MCP_CALL,
+    make_direct_run_ctx as _make_direct_run_ctx,
     _match_task_tool_name,
     _MCPCapability,
     _PersistentMCPToolset,
 )
 from ara.core.plugins import Extension, Host
-from ara.telemetry import reset_thread_id_context, set_thread_id_context
 from ara.trust import trust_project_mcp
 
 logger = logging.getLogger("ara.mcp.plugin")
@@ -121,65 +119,10 @@ class _MCPState:
             )
         return rows
 
-    async def resolve_tool(
-        self, tool_spec: str
-    ) -> tuple[_ServerConnection, str, ToolsetTool[Any], Any] | None:
-        """Resolve a Canvas binding tool spec across connected MCP servers."""
-        from ara.core.canvas_bindings import ResolvedMCPToolInfo, tool_name_matches
+    async def resolve_tool(self, tool_spec: str) -> Any:
+        from ara.core.mcp_direct import resolve_direct_tool
 
-        ctx = _make_direct_run_ctx()
-        for srv_name, conn in self.connections.items():
-            if not await conn.ensure_connected() or conn.toolset is None:
-                continue
-            try:
-                tools = await conn.toolset.get_tools(ctx)
-            except Exception:
-                continue
-            for exposed_name, tool in tools.items():
-                raw_name = conn.raw_tool_name(exposed_name)
-                if tool_name_matches(
-                    tool_spec,
-                    server_name=srv_name,
-                    raw_tool_name=raw_name,
-                    exposed_name=exposed_name,
-                ):
-                    meta = tool.tool_def.metadata or {}
-                    annotations = meta.get("annotations") if isinstance(meta, dict) else None
-                    ann_dict = dict(annotations) if isinstance(annotations, dict) else {}
-                    info = ResolvedMCPToolInfo(
-                        server_name=srv_name,
-                        raw_tool_name=raw_name,
-                        exposed_name=exposed_name,
-                        title=str(ann_dict["title"]) if ann_dict.get("title") else None,
-                        read_only=bool(ann_dict.get("readOnlyHint") is True),
-                        destructive=bool(ann_dict.get("destructiveHint") is True),
-                        annotations=ann_dict,
-                    )
-                    return conn, exposed_name, tool, info
-        return None
-
-    async def invoke_tool_direct(
-        self,
-        tool_spec: str,
-        args: dict[str, Any],
-        *,
-        thread_id: str,
-    ) -> Any:
-        """Invoke a connected MCP tool directly (0 LLM tokens) through `_PersistentMCPToolset`."""
-        resolved = await self.resolve_tool(tool_spec)
-        if resolved is None:
-            raise LookupError(f"MCP tool {tool_spec!r} is not connected.")
-        conn, exposed_name, tool, _info = resolved
-        ctx = _make_direct_run_ctx()
-        tok_tid = set_thread_id_context(thread_id)
-        tok_direct = _DIRECT_CANVAS_MCP_CALL.set(True)
-        try:
-            return await _PersistentMCPToolset(conn, self).call_tool(
-                exposed_name, dict(args), ctx, tool
-            )
-        finally:
-            _DIRECT_CANVAS_MCP_CALL.reset(tok_direct)
-            reset_thread_id_context(tok_tid)
+        return await resolve_direct_tool(self, tool_spec)
 
     def has_pending_work(self) -> bool:
         """Return True while background MCP `fire_and_wake` jobs or state tasks are active."""
@@ -398,231 +341,232 @@ def create_mcp_extension(
         finally:
             await state.aclose()
 
-    def _cap_factory(host: Host[Any]) -> AbstractCapability[Any] | None:
-        state: _MCPState | None = host.state
-        return state.capability if state is not None else None
-
     ext.use(_cap_factory)
+    ext.status(_status_chips)
+    ext.command("/mcp", "Inspect MCP 2.0 servers, active tasks, and recent push events")(_cmd_mcp)
+    ext.command("/mcp-prompt", "Fetch and run an MCP prompt (/mcp-prompt <server> <name> [k=v])")(_cmd_mcp_prompt)
+    if untrusted_project_file:
+        ext.command("/mcp-trust", "Approve this workspace's `.mcp.json` MCP servers")(_cmd_mcp_trust)
+    ext.action("trust-mcp")(_act_trust_mcp)
+    ext.action("reconnect")(_act_reconnect)
+    return ext
 
-    @ext.status
-    def _status_chips(host: Host[Any]) -> list[StatusChip]:
-        state: _MCPState | None = host.state
-        if state is None:
-            return []
-        chips: list[StatusChip] = []
-        if state.untrusted_project_file:
-            chips.append(
-                StatusChip(
-                    id="mcp-untrusted",
-                    label="mcp:untrusted (.mcp.json)",
-                    tone="warning",
-                )
+
+def _cap_factory(host: Host[Any]) -> AbstractCapability[Any] | None:
+    state: _MCPState | None = host.state
+    return state.capability if state is not None else None
+
+
+def _status_chips(host: Host[Any]) -> list[StatusChip]:
+    state: _MCPState | None = host.state
+    if state is None:
+        return []
+    chips: list[StatusChip] = []
+    if state.untrusted_project_file:
+        chips.append(
+            StatusChip(
+                id="mcp-untrusted",
+                label="mcp:untrusted (.mcp.json)",
+                tone="warning",
             )
-        if not state.connections:
-            return chips
-        total = len(state.connections)
-        connected = sum(1 for c in state.connections.values() if c.connected)
-        errored = sum(
-            1 for c in state.connections.values() if c.last_error and not c.connected
         )
-        pending = sum(c.pending_count for c in state.connections.values())
-        if errored > 0:
-            tone: Literal["muted", "info", "accent", "success", "warning", "error"] = "error"
-            label = f"mcp:{connected}/{total} ({errored} err)"
-        else:
-            tone = "success" if connected == total else "muted"
-            label = f"mcp:{connected}/{total}"
-        chips.append(StatusChip(id="mcp-servers", label=label, tone=tone))
-        if pending > 0:
-            chips.append(StatusChip(id="mcp-tasks", label=f"jobs:{pending}", tone="accent"))
+    if not state.connections:
         return chips
+    total = len(state.connections)
+    connected = sum(1 for c in state.connections.values() if c.connected)
+    errored = sum(
+        1 for c in state.connections.values() if c.last_error and not c.connected
+    )
+    pending = sum(c.pending_count for c in state.connections.values())
+    if errored > 0:
+        tone: Literal["muted", "info", "accent", "success", "warning", "error"] = "error"
+        label = f"mcp:{connected}/{total} ({errored} err)"
+    else:
+        tone = "success" if connected == total else "muted"
+        label = f"mcp:{connected}/{total}"
+    chips.append(StatusChip(id="mcp-servers", label=label, tone=tone))
+    if pending > 0:
+        chips.append(StatusChip(id="mcp-tasks", label=f"jobs:{pending}", tone="accent"))
+    return chips
 
-    async def _render_mcp_status(host: Host[Any]) -> None:
-        state: _MCPState | None = host.state
-        if state is None:
-            await host.notify("MCP extension is not active.", level="warning")
-            return
-        if state.untrusted_project_file and not state.connections:
-            await host.surface(
-                "status",
-                root=ui.Card(
-                    child=ui.Column(
-                        children=[
-                            ui.Text(text="### MCP 2.0 Servers"),
-                            ui.Text(
-                                text=(
-                                    "> **Untrusted `.mcp.json`:** Approve MCP servers only via "
-                                    "`/mcp-trust`, or approve all project extensions via `/trust`."
-                                )
-                            ),
-                            ui.Row(
-                                children=[
-                                    ui.Button(
-                                        child=ui.Text(text="Trust .mcp.json"),
-                                        variant="primary",
-                                        action=ui.Action(
-                                            event=ui.ActionEvent(
-                                                name="trust-mcp",
-                                                user_message="Trust .mcp.json",
-                                            )
-                                        ),
-                                    )
-                                ]
-                            ),
-                        ]
-                    )
-                ),
-                title="MCP 2.0 Servers",
-                target="canvas",
-                size="wide",
-                replace=True,
-                reveal_hint="user",
-            )
-            return
-
-        rows = [
-            [
-                entry["name"],
-                entry["state"],
-                str(entry["pending_count"]),
-                ", ".join(entry["events"]) or "—",
-            ]
-            for entry in state.status_snapshot()
-        ]
-
-        children: list[Any] = [ui.Text(text="### MCP 2.0 Servers")]
-        if rows:
-            header = "| Server | State | Active Jobs | Push Events |\n| --- | --- | --- | --- |"
-            body_lines = [
-                "| " + " | ".join(_md_escape_inline(cell) for cell in row) + " |"
-                for row in rows
-            ]
-            children.append(ui.Text(text="\n".join([header, *body_lines])))
-        else:
-            children.append(ui.Text(text="No MCP servers configured."))
-
-        if state.untrusted_project_file:
-            children.append(
-                ui.Text(
-                    text="> Project `.mcp.json` is not trusted yet — run `/mcp-trust` to approve MCP servers."
-                )
-            )
-        if state.recent_events:
-            recent_lines = [
-                f"{_md_escape_inline(ev.server)}/{_md_escape_inline(ev.event_name)}: {_md_escape_inline(str(ev.data))}"
-                for ev in list(state.recent_events)[-5:]
-            ]
-            children.append(
-                ui.Text(text="**Recent events:** " + " | ".join(recent_lines), variant="caption")
-            )
-
-        buttons: list[Any] = []
-        if state.connections:
-            buttons.append(
-                ui.Button(
-                    child=ui.Text(text="Reconnect"),
-                    action=ui.Action(
-                        event=ui.ActionEvent(name="reconnect", user_message="Reconnect MCP servers")
-                    ),
-                )
-            )
-        if state.untrusted_project_file:
-            buttons.append(
-                ui.Button(
-                    child=ui.Text(text="Trust .mcp.json"),
-                    variant="primary",
-                    action=ui.Action(
-                        event=ui.ActionEvent(name="trust-mcp", user_message="Trust .mcp.json")
-                    ),
-                )
-            )
-        if buttons:
-            children.append(ui.Divider())
-            children.append(ui.Row(children=buttons))
-
+async def _render_mcp_status(host: Host[Any]) -> None:
+    state: _MCPState | None = host.state
+    if state is None:
+        await host.notify("MCP extension is not active.", level="warning")
+        return
+    if state.untrusted_project_file and not state.connections:
         await host.surface(
             "status",
+            root=ui.Card(
+                child=ui.Column(
+                    children=[
+                        ui.Text(text="### MCP 2.0 Servers"),
+                        ui.Text(
+                            text=(
+                                "> **Untrusted `.mcp.json`:** Approve MCP servers only via "
+                                "`/mcp-trust`, or approve all project extensions via `/trust`."
+                            )
+                        ),
+                        ui.Row(
+                            children=[
+                                ui.Button(
+                                    child=ui.Text(text="Trust .mcp.json"),
+                                    variant="primary",
+                                    action=ui.Action(
+                                        event=ui.ActionEvent(
+                                            name="trust-mcp",
+                                            user_message="Trust .mcp.json",
+                                        )
+                                    ),
+                                )
+                            ]
+                        ),
+                    ]
+                )
+            ),
             title="MCP 2.0 Servers",
-            root=ui.Card(child=ui.Column(children=children)),
             target="canvas",
             size="wide",
             replace=True,
             reveal_hint="user",
         )
+        return
 
-    @ext.command("/mcp", "Inspect MCP 2.0 servers, active tasks, and recent push events")
-    async def _cmd_mcp(host: Host[Any], _arg: str) -> None:
-        await _render_mcp_status(host)
+    rows = [
+        [
+            entry["name"],
+            entry["state"],
+            str(entry["pending_count"]),
+            ", ".join(entry["events"]) or "—",
+        ]
+        for entry in state.status_snapshot()
+    ]
 
-    @ext.command("/mcp-prompt", "Fetch and run an MCP prompt (/mcp-prompt <server> <name> [k=v])")
-    async def _cmd_mcp_prompt(host: Host[Any], arg: str) -> None:
-        state: _MCPState | None = host.state
-        parts = arg.strip().split()
-        if state is None or len(parts) < 2:
-            await host.notify("Usage: /mcp-prompt <server> <prompt_name> [key=value ...]", level="warning")
-            return
-        server_name, prompt_name = parts[0], parts[1]
-        conn = state.connections.get(server_name)
-        if conn is None:
-            await host.notify(f"Unknown MCP server {server_name!r}.", level="error")
-            return
-        if not await conn.ensure_connected() or conn.client is None:
-            await host.notify(
-                f"Failed to connect to MCP server {server_name!r}: {conn.last_error}",
-                level="error",
+    children: list[Any] = [ui.Text(text="### MCP 2.0 Servers")]
+    if rows:
+        header = "| Server | State | Active Jobs | Push Events |\n| --- | --- | --- | --- |"
+        body_lines = [
+            "| " + " | ".join(_md_escape_inline(cell) for cell in row) + " |"
+            for row in rows
+        ]
+        children.append(ui.Text(text="\n".join([header, *body_lines])))
+    else:
+        children.append(ui.Text(text="No MCP servers configured."))
+
+    if state.untrusted_project_file:
+        children.append(
+            ui.Text(
+                text="> Project `.mcp.json` is not trusted yet — run `/mcp-trust` to approve MCP servers."
             )
-            return
-        prompt_args: dict[str, Any] = {}
-        for token in parts[2:]:
-            if "=" in token:
-                k, v = token.split("=", 1)
-                prompt_args[k] = v
-        try:
-            res = await conn.client.get_prompt(prompt_name, prompt_args or None)
-        except Exception as exc:
-            await host.notify(f"MCP prompt {prompt_name!r} failed: {exc}", level="error")
-            return
-        rendered_parts: list[str] = []
-        for msg in getattr(res, "messages", []) or []:
-            content = getattr(msg, "content", None)
-            text = getattr(content, "text", None) if content is not None else None
-            if text:
-                rendered_parts.append(str(text))
-        rendered = "\n\n".join(rendered_parts).strip()
-        if not rendered:
-            await host.notify(f"MCP prompt {prompt_name!r} returned empty content.", level="warning")
-            return
-        await host.send_prompt(rendered)
-
-    async def _trust_mcp(host: Host[Any]) -> None:
-        # Strictly MCP-only approval against the runtime project root (never a temporary worktree).
-        trust_project_mcp(host.project_dir)
-        await host.request_reload()
-        await host.notify(
-            f"Approved `.mcp.json` for {host.project_dir}.", level="info"
         )
-        await _render_mcp_status(host)
+    if state.recent_events:
+        recent_lines = [
+            f"{_md_escape_inline(ev.server)}/{_md_escape_inline(ev.event_name)}: {_md_escape_inline(str(ev.data))}"
+            for ev in list(state.recent_events)[-5:]
+        ]
+        children.append(
+            ui.Text(text="**Recent events:** " + " | ".join(recent_lines), variant="caption")
+        )
 
-    if untrusted_project_file:
-        @ext.command("/mcp-trust", "Approve this workspace's `.mcp.json` MCP servers")
-        async def _cmd_mcp_trust(host: Host[Any], _arg: str) -> None:
-            await _trust_mcp(host)
+    buttons: list[Any] = []
+    if state.connections:
+        buttons.append(
+            ui.Button(
+                child=ui.Text(text="Reconnect"),
+                action=ui.Action(
+                    event=ui.ActionEvent(name="reconnect", user_message="Reconnect MCP servers")
+                ),
+            )
+        )
+    if state.untrusted_project_file:
+        buttons.append(
+            ui.Button(
+                child=ui.Text(text="Trust .mcp.json"),
+                variant="primary",
+                action=ui.Action(
+                    event=ui.ActionEvent(name="trust-mcp", user_message="Trust .mcp.json")
+                ),
+            )
+        )
+    if buttons:
+        children.append(ui.Divider())
+        children.append(ui.Row(children=buttons))
 
-    @ext.action("trust-mcp")
-    async def _act_trust_mcp(host: Host[Any], _event: ActionEvent) -> None:
-        await _trust_mcp(host)
+    await host.surface(
+        "status",
+        title="MCP 2.0 Servers",
+        root=ui.Card(child=ui.Column(children=children)),
+        target="canvas",
+        size="wide",
+        replace=True,
+        reveal_hint="user",
+    )
 
-    @ext.action("reconnect")
-    async def _act_reconnect(host: Host[Any], _event: ActionEvent) -> None:
-        state: _MCPState | None = host.state
-        if state is None:
-            return
-        for conn in state.connections.values():
-            await conn.reconnect()
-        await host.refresh_status()
-        await _render_mcp_status(host)
+async def _cmd_mcp(host: Host[Any], _arg: str) -> None:
+    await _render_mcp_status(host)
 
-    return ext
+async def _cmd_mcp_prompt(host: Host[Any], arg: str) -> None:
+    state: _MCPState | None = host.state
+    parts = arg.strip().split()
+    if state is None or len(parts) < 2:
+        await host.notify("Usage: /mcp-prompt <server> <prompt_name> [key=value ...]", level="warning")
+        return
+    server_name, prompt_name = parts[0], parts[1]
+    conn = state.connections.get(server_name)
+    if conn is None:
+        await host.notify(f"Unknown MCP server {server_name!r}.", level="error")
+        return
+    if not await conn.ensure_connected() or conn.client is None:
+        await host.notify(
+            f"Failed to connect to MCP server {server_name!r}: {conn.last_error}",
+            level="error",
+        )
+        return
+    prompt_args: dict[str, Any] = {}
+    for token in parts[2:]:
+        if "=" in token:
+            k, v = token.split("=", 1)
+            prompt_args[k] = v
+    try:
+        res = await conn.client.get_prompt(prompt_name, prompt_args or None)
+    except Exception as exc:
+        await host.notify(f"MCP prompt {prompt_name!r} failed: {exc}", level="error")
+        return
+    rendered_parts: list[str] = []
+    for msg in getattr(res, "messages", []) or []:
+        content = getattr(msg, "content", None)
+        text = getattr(content, "text", None) if content is not None else None
+        if text:
+            rendered_parts.append(str(text))
+    rendered = "\n\n".join(rendered_parts).strip()
+    if not rendered:
+        await host.notify(f"MCP prompt {prompt_name!r} returned empty content.", level="warning")
+        return
+    await host.send_prompt(rendered)
+
+async def _trust_mcp(host: Host[Any]) -> None:
+    # Strictly MCP-only approval against the runtime project root (never a temporary worktree).
+    trust_project_mcp(host.project_dir)
+    await host.request_reload()
+    await host.notify(
+        f"Approved `.mcp.json` for {host.project_dir}.", level="info"
+    )
+    await _render_mcp_status(host)
+
+async def _cmd_mcp_trust(host: Host[Any], _arg: str) -> None:
+    await _trust_mcp(host)
+
+async def _act_trust_mcp(host: Host[Any], _event: ActionEvent) -> None:
+    await _trust_mcp(host)
+
+async def _act_reconnect(host: Host[Any], _event: ActionEvent) -> None:
+    state: _MCPState | None = host.state
+    if state is None:
+        return
+    for conn in state.connections.values():
+        await conn.reconnect()
+    await host.refresh_status()
+    await _render_mcp_status(host)
 
 
 # Convenience factory alias matching the original constructor call signature.

@@ -46,8 +46,8 @@ from ara.core.canvas.models import (
     SurfaceRecord,
     TurnSurfaceCheckpoint,
     UndoEntry,
-    _layout_to_wire,
-    _surface_to_wire,
+    layout_to_wire,
+    surface_to_wire,
     default_page_title,
     normalize_page_id,
     slugify_page_title,
@@ -204,7 +204,7 @@ class ThreadSurfaceState(BaseModel):
     def to_client_projection(self) -> dict[str, Any]:
         """Serialize compact client-facing surface projection (for snapshots & resync)."""
         visible = [
-            _surface_to_wire(rec)
+            surface_to_wire(rec)
             for rec in self.surfaces.values()
             if rec.placement != "removed" or rec.anchor is not None
         ]
@@ -212,7 +212,7 @@ class ThreadSurfaceState(BaseModel):
             "schemaVersion": self.schema_version,
             "threadId": self.thread_id,
             "canvasRev": self.canvas_rev,
-            "layout": _layout_to_wire(self.layout),
+            "layout": layout_to_wire(self.layout),
             "surfaces": visible,
         }
 

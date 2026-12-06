@@ -395,7 +395,7 @@
     padding: 0 0.45rem;
     border: 1px solid var(--border);
     border-radius: var(--r-sm, 0.35rem);
-    background: var(--surface-input, var(--surface));
+    background: var(--surface);
     color: var(--text);
     font: inherit;
     font-size: var(--text-xs);
@@ -418,7 +418,7 @@
 
   @media (hover: hover) {
     .tile-icon-btn:hover:not(:disabled) {
-      background: var(--surface-hover, var(--border-faint));
+      background: var(--surface-raised);
       color: var(--text);
     }
   }

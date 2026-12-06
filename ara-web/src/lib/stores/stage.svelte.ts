@@ -1,7 +1,9 @@
-import { postCanvasPresence, type AGUIRequestOptions } from '../agui';
+import type { AGUIRequestOptions } from '../agui';
 import { CANVAS_SPLIT_MAX, CANVAS_SPLIT_MIN } from '../canvasSplit';
-import type { CanvasActivityEvent, CanvasCommitValue } from '../types';
+import type { CanvasActivityEvent, CanvasCommitValue, CanvasPresenceEvent } from '../types';
 import type { CanvasActivityEntry } from './canvasCoDrive';
+import { CanvasConfirmationState } from './canvasConfirmation.svelte';
+import { CanvasPresenceState } from './canvasPresence.svelte';
 import { readStoredStageSplitRatio, STAGE_SPLIT_STORAGE_KEY, writeLocalPreference } from './preferences';
 import type { ThreadStore } from './thread.svelte';
 
@@ -13,7 +15,36 @@ interface CanvasStagePort {
   requestOptions(projectId: string): AGUIRequestOptions;
   resyncThreadSurfaces(projectId: string, threadId: string): Promise<void>;
   refreshCanvasTemplates(): Promise<void>;
-  applyCanvasTemplate(name: string): Promise<void>;
+  applyCanvasTemplate(name: string, opts?: { onlyIfPristine?: boolean }): Promise<void>;
+  onConfirmationExpired?(): void;
+}
+
+const ACTIVITY_LINGER_MS = 2600;
+/** Same breakpoint as App.svelte's side-by-side split (`>= 58rem` / 928px workspace width). */
+const COMPACT_CANVAS_MAX_PX = 928;
+
+type CallActivity = Record<string, CanvasActivityEntry>;
+/** Tool activity per thread → instance → `callId`, so concurrent threads/forks/calls never collide. */
+type ActivityIndex = Record<string, Record<string, CallActivity>>;
+
+function threadActivityKey(projectId: string, threadId: string): string {
+  return JSON.stringify([projectId, threadId]);
+}
+
+function representativeActivity(calls: CallActivity): CanvasActivityEntry | undefined {
+  let best: CanvasActivityEntry | undefined;
+  for (const entry of Object.values(calls)) {
+    const running = entry.phase === 'running';
+    const bestRunning = best?.phase === 'running';
+    if (!best || (running && !bestRunning) || (running === bestRunning && entry.updatedAtMs >= best.updatedAtMs)) {
+      best = entry;
+    }
+  }
+  return best;
+}
+
+function isCompactCanvasViewport(): boolean {
+  return typeof window !== 'undefined' && window.innerWidth < COMPACT_CANVAS_MAX_PX;
 }
 
 export class CanvasStageState {
@@ -27,12 +58,41 @@ export class CanvasStageState {
   defaultCanvasTemplate = $state<string | null>(null);
   followAgent = $state(true);
   copilotOpen = $state(true);
-  canvasActivityByInstance = $state<Record<string, CanvasActivityEntry>>({});
+  canvasActivity = $state.raw<ActivityIndex>({});
+  readonly presence = new CanvasPresenceState();
+  readonly confirmations: CanvasConfirmationState;
   webLayoutUserSet = false;
   private highlightTimer: number | null = null;
   private canvasActivityTimers = new Map<string, number>();
 
-  constructor(private readonly port: CanvasStagePort) {}
+  constructor(private readonly port: CanvasStagePort) {
+    this.confirmations = new CanvasConfirmationState(() => port.onConfirmationExpired?.());
+  }
+
+  /** Foreground thread's tool activity per tile (a running call wins over finished ones). */
+  get canvasActivityByInstance(): Record<string, CanvasActivityEntry> {
+    const thread = this.port.activeThread();
+    const byInstance = this.canvasActivity[threadActivityKey(thread.projectId, thread.id)] ?? {};
+    const out: Record<string, CanvasActivityEntry> = {};
+    for (const [instanceId, calls] of Object.entries(byInstance)) {
+      const entry = representativeActivity(calls);
+      if (entry) out[instanceId] = entry;
+    }
+    return out;
+  }
+
+  private setActivity(tkey: string, instanceId: string, callId: string, entry: CanvasActivityEntry | null) {
+    const byInstance = { ...this.canvasActivity[tkey] };
+    const calls = { ...byInstance[instanceId] };
+    if (entry) calls[callId] = entry;
+    else delete calls[callId];
+    if (Object.keys(calls).length > 0) byInstance[instanceId] = calls;
+    else delete byInstance[instanceId];
+    const next = { ...this.canvasActivity };
+    if (Object.keys(byInstance).length > 0) next[tkey] = byInstance;
+    else delete next[tkey];
+    this.canvasActivity = next;
+  }
 
   handleCanvasCommit(
     projectId: string,
@@ -45,6 +105,7 @@ export class CanvasStageState {
     }
     const isActive = this.port.isForeground(projectId, threadId);
     const thread = this.port.ensureThread(projectId, threadId);
+    this.confirmations.clearIfSurfaceGone(projectId, threadId, thread.surfacesById);
 
     // Keep active page synchronized with explicit revealPageId or valid page list.
     const validPageIds = new Set(thread.canvasPages.map((p) => p.id));
@@ -123,10 +184,12 @@ export class CanvasStageState {
     if (focusInstanceId) {
       this.highlightCanvasTile(focusInstanceId);
     }
+    this.reportCanvasPresence();
     void this.port.refreshCanvasTemplates();
   }
 
   closeStage() {
+    this.reportCanvasPresence({ leaving: true });
     this.stageOpen = false;
     this.stageUserCollapsed = true;
     this.stageFocusedId = null;
@@ -160,14 +223,23 @@ export class CanvasStageState {
     this.reportCanvasPresence();
   }
 
-  private reportCanvasPresence() {
+  private reportCanvasPresence(opts: { leaving?: boolean; thread?: ThreadStore } = {}) {
     if (!this.port.isConnected()) return;
-    const thread = this.port.activeThread();
+    const thread = opts.thread ?? this.port.activeThread();
     if (!thread?.id) return;
-    void postCanvasPresence(this.port.requestOptions(thread.projectId), thread.id, {
+    void this.presence.report(this.port.requestOptions(thread.projectId), thread.id, {
       activePageId: thread.activeCanvasPageId || 'main',
-      focusedInstanceId: this.stageFocusedId,
-    }).catch(() => {});
+      focusedInstanceId: opts.leaving ? null : this.stageFocusedId,
+      leaving: opts.leaving,
+    });
+  }
+
+  /** Foreground thread is changing: leave the old thread's presence and drop its confirmation. */
+  onThreadSwitch(previous: ThreadStore | null | undefined, nextProjectId: string, nextThreadId: string) {
+    if (previous && (previous.projectId !== nextProjectId || previous.id !== nextThreadId)) {
+      this.reportCanvasPresence({ leaving: true, thread: previous });
+    }
+    this.confirmations.clearUnlessThread(nextProjectId, nextThreadId);
   }
 
   toggleFollowAgent() {
@@ -178,12 +250,14 @@ export class CanvasStageState {
     this.copilotOpen = !this.copilotOpen;
   }
 
-  toggleWebLayout() {
+  toggleWebLayout(opts: { compactViewport?: boolean } = {}) {
     this.webLayoutUserSet = true;
     this.webLayout = this.webLayout === 'canvas-first' ? 'chat-first' : 'canvas-first';
     if (this.webLayout === 'canvas-first') {
       this.stageOpen = true;
       this.stageUserCollapsed = false;
+      // On compact viewports the copilot is a modal sheet; never let it cover the Canvas on entry.
+      if (opts.compactViewport ?? isCompactCanvasViewport()) this.copilotOpen = false;
       void this.ensureDefaultCanvasApplied();
     }
   }
@@ -194,7 +268,8 @@ export class CanvasStageState {
     const thread = this.port.activeThread();
     if (thread.canvasTiles.length > 0) return;
     try {
-      await this.port.applyCanvasTemplate(tpl);
+      // The server re-checks pristineness atomically so a racing tab/agent render is never replaced.
+      await this.port.applyCanvasTemplate(tpl, { onlyIfPristine: true });
     } catch {
       // Template may not exist in this workspace; leave Canvas empty cleanly.
     }
@@ -205,27 +280,26 @@ export class CanvasStageState {
     threadId: string,
     act: CanvasActivityEvent,
   ) {
+    if (!act || typeof act.instanceId !== 'string' || typeof act.callId !== 'string') return;
     const isActive = this.port.isForeground(projectId, threadId);
-    const entry: CanvasActivityEntry = { ...act, updatedAtMs: Date.now() };
-    this.canvasActivityByInstance = {
-      ...this.canvasActivityByInstance,
-      [act.instanceId]: entry,
-    };
-    const prevTimer = this.canvasActivityTimers.get(act.instanceId);
+    const tkey = threadActivityKey(projectId, threadId);
+    const entry: CanvasActivityEntry = { ...act, threadId, updatedAtMs: Date.now() };
+    this.setActivity(tkey, act.instanceId, act.callId, entry);
+    const timerKey = JSON.stringify([projectId, threadId, act.instanceId, act.callId]);
+    const prevTimer = this.canvasActivityTimers.get(timerKey);
     if (prevTimer !== undefined) {
       window.clearTimeout(prevTimer);
-      this.canvasActivityTimers.delete(act.instanceId);
+      this.canvasActivityTimers.delete(timerKey);
     }
+    // `completed` / `failed` / `cancelled` all end the running indicator, then linger briefly.
     if (act.phase !== 'running') {
       const timer = window.setTimeout(() => {
-        const next = { ...this.canvasActivityByInstance };
-        if (next[act.instanceId]?.callId === act.callId) {
-          delete next[act.instanceId];
-          this.canvasActivityByInstance = next;
+        this.canvasActivityTimers.delete(timerKey);
+        if (this.canvasActivity[tkey]?.[act.instanceId]?.[act.callId] === entry) {
+          this.setActivity(tkey, act.instanceId, act.callId, null);
         }
-        this.canvasActivityTimers.delete(act.instanceId);
-      }, 2600);
-      this.canvasActivityTimers.set(act.instanceId, timer);
+      }, ACTIVITY_LINGER_MS);
+      this.canvasActivityTimers.set(timerKey, timer);
     }
     if (isActive && act.actor === 'model' && act.phase === 'running') {
       if (this.followAgent && act.pageId) {
@@ -236,6 +310,10 @@ export class CanvasStageState {
       }
       this.highlightCanvasTile(act.instanceId);
     }
+  }
+
+  handleCanvasPresence(projectId: string, threadId: string, ev: CanvasPresenceEvent) {
+    this.presence.handleEvent(projectId, threadId, ev);
   }
 
   highlightCanvasTile(instanceId: string) {
@@ -274,9 +352,12 @@ export class CanvasStageState {
   }
 
   dispose() {
+    if (this.stageOpen) this.reportCanvasPresence({ leaving: true });
     for (const timer of this.canvasActivityTimers.values()) window.clearTimeout(timer);
     this.canvasActivityTimers.clear();
-    this.canvasActivityByInstance = {};
+    this.canvasActivity = {};
+    this.confirmations.clear();
+    this.presence.clear();
     if (this.highlightTimer !== null) window.clearTimeout(this.highlightTimer);
     this.highlightTimer = null;
     this.stageHighlightedId = null;

@@ -49,6 +49,15 @@
   const stageHasTiles = $derived(store.canvasTiles.length > 0);
   const splitStageActive = $derived(stageMode === 'split' && store.stageOpen && stageHasTiles);
   const tabStageActive = $derived(stageMode === 'tabs' && store.stageMobileTab === 'canvas' && (stageHasTiles || store.stageOpen));
+  const skipToCanvas = $derived(store.webLayout === 'canvas-first' && !store.copilotOpen);
+  // Entering Canvas-first on a compact workspace (server/URL default or toggle): keep the modal
+  // copilot sheet closed so it never immediately covers the Canvas.
+  let lastWebLayout: string | null = null;
+  $effect(() => {
+    const layout = store.webLayout;
+    if (layout === 'canvas-first' && lastWebLayout !== layout && stageMode === 'tabs') store.copilotOpen = false;
+    lastWebLayout = layout;
+  });
 
   // Smart follow-bottom scroll state owned strictly by .timeline-viewport
   let isFollowingBottom = $state(true);
@@ -370,7 +379,7 @@
   onblur={events.resetWorkspaceDrag}
 />
 
-<a href="#main-content" class="skip-link">Skip to conversation</a>
+<a href="#main-content" class="skip-link">{skipToCanvas ? 'Skip to Canvas' : 'Skip to conversation'}</a>
 
 <div
   class="app-shell"

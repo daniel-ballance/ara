@@ -113,6 +113,11 @@ export async function fetchCanvasTemplates(
   };
 }
 
+/** `skipped: true` (`reason: 'not_pristine'`) when `onlyIfPristine` found an already-populated Canvas. */
+type ApplyCanvasTemplateResult =
+  | { ok: boolean; skipped?: false; templateName: string; tileCount: number; commit: CanvasCommitValue }
+  | { ok: boolean; skipped: true; reason?: string; commit?: null };
+
 export async function applyThreadCanvasTemplate(
   opts: AGUIRequestOptions,
   threadId: string,
@@ -123,8 +128,9 @@ export async function applyThreadCanvasTemplate(
     tileIds?: string[] | null;
     pageId?: string | null;
     pageTitle?: string | null;
+    onlyIfPristine?: boolean;
   },
-): Promise<{ ok: boolean; templateName: string; tileCount: number; commit: CanvasCommitValue }> {
+): Promise<ApplyCanvasTemplateResult> {
   const resp = await request(opts, `/threads/${encodeURIComponent(threadId)}/surfaces/apply-template`, {
     method: 'POST',
     headers: {
@@ -135,12 +141,7 @@ export async function applyThreadCanvasTemplate(
   });
   requireAuthorization(resp);
   await requireSuccess(resp, true);
-  return (await resp.json()) as {
-    ok: boolean;
-    templateName: string;
-    tileCount: number;
-    commit: CanvasCommitValue;
-  };
+  return (await resp.json()) as ApplyCanvasTemplateResult;
 }
 
 export async function saveThreadCanvasTemplate(
@@ -324,6 +325,8 @@ export async function triggerThreadSurfaceAction(
     payload?: Record<string, unknown>;
     dataModel?: Record<string, unknown>;
     confirmed?: boolean;
+    /** Server-issued token for the exact challenge the user confirmed (never re-derived client-side). */
+    confirmationToken?: string;
     action?: {
       name: string;
       surfaceId: string;
@@ -374,7 +377,13 @@ export async function triggerThreadSurfaceAction(
 export async function postCanvasPresence(
   opts: AGUIRequestOptions,
   threadId: string,
-  body: { activePageId?: string | null; focusedInstanceId?: string | null },
+  body: {
+    activePageId?: string | null;
+    focusedInstanceId?: string | null;
+    clientId: string;
+    clientKind: 'web' | 'tui' | 'other';
+    leaving?: boolean;
+  },
 ): Promise<void> {
   const resp = await request(opts, `/threads/${encodeURIComponent(threadId)}/canvas/presence`, {
     method: 'POST',
@@ -391,7 +400,7 @@ export async function patchThreadSurfaceData(
   opts: AGUIRequestOptions,
   threadId: string,
   instanceId: string,
-  patch: Record<string, unknown>,
+  body: { patch: Record<string, unknown>; deletes: string[]; clientMutationId: string },
 ): Promise<{ ok: boolean; instanceId: string; contentRev: number; commit?: CanvasCommitValue }> {
   const resp = await request(opts, `/threads/${encodeURIComponent(threadId)}/surfaces/${encodeURIComponent(instanceId)}/data`, {
     method: 'PATCH',
@@ -399,7 +408,7 @@ export async function patchThreadSurfaceData(
       'Content-Type': 'application/json',
       Accept: 'application/json',
     },
-    body: JSON.stringify({ patch }),
+    body: JSON.stringify(body),
   });
   requireAuthorization(resp);
   await requireSuccess(resp, true);

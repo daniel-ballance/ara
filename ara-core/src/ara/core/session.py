@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
-from ag_ui.core import BaseEvent, CustomEvent
+from ag_ui.core import BaseEvent
 from pydantic_ai import Agent, CancellationToken
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models import Model
@@ -244,75 +244,7 @@ class AraRuntime:
             default_agent_name or agent.name or "ara", default_agent_spec_path, agent,
             allow_extensions=self._allow_extensions,
         )
-        self._core_extension = self._builtin.build_core_extension()
-        self._explicit_mcp_servers: list[MCPServerConfig] | None = (
-            list(mcp_servers) if mcp_servers is not None else None
-        )
-        self._owns_registry = plugins is None
-        self._reload_lock = asyncio.Lock()
-        self._start_lock = asyncio.Lock()
-        self._started = False
-        self._closed = False
-        self._runtime_id = uuid4().hex[:16]
-        self._retired_generations: dict[int, PluginGeneration] = {}
-        self._inflight_generations: dict[int, PluginGeneration] = {}
-        self._inflight_lifecycle_tasks: set[asyncio.Task[Any]] = set()
-        self._thread_surfaces: dict[str, ThreadSurfaceState] = {}
-        from ara.core.canvas_bindings import CanvasActivityEvent, CanvasToolBindingExecutor
-        from ara.core.canvas_presence import CanvasPresenceStore
-        from ara.core.surface_runtime import SurfaceHandlerRunner
-
-        self._surface_handler_runner = SurfaceHandlerRunner()
-        self._canvas_presence = CanvasPresenceStore()
-
-        def _publish_canvas_activity(tid: str, act_ev: CanvasActivityEvent) -> None:
-            ev = CustomEvent(name=CANVAS_ACTIVITY_EVENT_NAME, value=act_ev.to_wire_value())
-            self._record_journal_event(tid, ev)
-            self.publish_event(ev, thread_id=tid)
-
-        self._canvas_bindings = CanvasToolBindingExecutor(
-            get_surface_lock=self._canvas.surface_lock,
-            get_surface_state=self.get_surface_state,
-            commit_surface_state=self._commit_surface_state,
-            publish_activity=_publish_canvas_activity,
-            resolve_mcp_tool=self._extensions.resolve_mcp_tool_for_canvas,
-            invoke_mcp_tool=self._extensions.invoke_mcp_tool_for_canvas,
-            run_monty_handler=self._surface_handler_runner.execute,
-            record_user_event=self._canvas_presence.record_event,
-            spawn_bg_task=self._spawn_bg_task,
-        )
-        self._mcp_tool_observer = _CanvasMCPToolObserver(self._canvas_bindings)
-        self._deprecated_inline_replace_warned: set[str] = set()
-        self._surface_issue_seq: int = 0
-        self._a2ui_stores: dict[str, ThreadSurfaceStore] = {}
-        self._extension_help_cap: Any | None = (
-            self._builtin.build_extension_help_capability()
-            if (self._allow_extensions and self._enable_ask_user)
-            else None
-        )
-
-        if plugins is not None:
-            self.plugins = plugins
-            # Always ensure core `ara` extension (`/perf`, `/plugins`, `/trust`) is present.
-            existing_builtins = list(self.plugins.builtins)
-            if not any(b.name == "ara" for b in existing_builtins):
-                self.plugins.set_builtins([self._core_extension, *existing_builtins])
-        elif not self._allow_extensions:
-            # Hard read-only specs (e.g. `review.yaml`) stay strictly isolated from
-            # workspace/user/package plugins and MCP servers (even if `mcp_servers=[]`).
-            self.plugins = PluginRegistry(
-                workspace_dir=self.workspace_dir,
-                builtins=[self._core_extension],
-                load_entry_points=False,
-                allow_project_code=False,
-            )
-        else:
-            builtins = self._extensions.build_managed_builtins()
-            self.plugins = PluginRegistry.for_workspace(
-                self.workspace_dir, builtins=builtins
-            )
-        self.plugins.reload(base_tool_names=self._base_agent_tool_names)
-        self._extensions.bind_generation_hosts(self.plugins.current)
+        self._init_extensions(plugins, mcp_servers)
 
         self._model_override: Model | None = None
         self._model_label: str = "default"
@@ -345,6 +277,59 @@ class AraRuntime:
         self._thread_worktrees: dict[str, tuple[Path, str]] = {}
         self._detached_run_tasks: dict[str, asyncio.Task[Any]] = {}
         self._model_cache: dict[str, Model] = {}
+
+    def _init_extensions(
+        self, plugins: PluginRegistry | None, mcp_servers: Sequence[MCPServerConfig] | None,
+    ) -> None:
+        self._core_extension = self._builtin.build_core_extension()
+        self._explicit_mcp_servers: list[MCPServerConfig] | None = (
+            list(mcp_servers) if mcp_servers is not None else None
+        )
+        self._owns_registry = plugins is None
+        self._reload_lock = asyncio.Lock()
+        self._start_lock = asyncio.Lock()
+        self._started = False
+        self._closed = False
+        self._runtime_id = uuid4().hex[:16]
+        self._retired_generations: dict[int, PluginGeneration] = {}
+        self._inflight_generations: dict[int, PluginGeneration] = {}
+        self._inflight_lifecycle_tasks: set[asyncio.Task[Any]] = set()
+        self._thread_surfaces: dict[str, ThreadSurfaceState] = {}
+        from ara.core.runtime.canvas_codrive import create_canvas_codrive
+
+        self._surface_handler_runner, self._canvas_presence, self._canvas_bindings = create_canvas_codrive(self)
+        self._mcp_tool_observer = _CanvasMCPToolObserver(self._canvas_bindings)
+        self._deprecated_inline_replace_warned: set[str] = set()
+        self._surface_issue_seq: int = 0
+        self._a2ui_stores: dict[str, ThreadSurfaceStore] = {}
+        self._extension_help_cap: Any | None = (
+            self._builtin.build_extension_help_capability()
+            if (self._allow_extensions and self._enable_ask_user)
+            else None
+        )
+
+        if plugins is not None:
+            self.plugins = plugins
+            # Always ensure core `ara` extension (`/perf`, `/plugins`, `/trust`) is present.
+            existing_builtins = list(self.plugins.builtins)
+            if not any(b.name == "ara" for b in existing_builtins):
+                self.plugins.set_builtins([self._core_extension, *existing_builtins])
+        elif not self._allow_extensions:
+            # Hard read-only specs (e.g. `review.yaml`) stay strictly isolated from
+            # workspace/user/package plugins and MCP servers (even if `mcp_servers=[]`).
+            self.plugins = PluginRegistry(
+                workspace_dir=self.workspace_dir,
+                builtins=[self._core_extension],
+                load_entry_points=False,
+                allow_project_code=False,
+            )
+        else:
+            builtins = self._extensions.build_managed_builtins()
+            self.plugins = PluginRegistry.for_workspace(
+                self.workspace_dir, builtins=builtins
+            )
+        self.plugins.reload(base_tool_names=self._base_agent_tool_names)
+        self._extensions.bind_generation_hosts(self.plugins.current)
 
     @property
     def perf(self) -> RuntimePerf:

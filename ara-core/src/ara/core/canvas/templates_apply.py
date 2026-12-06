@@ -26,13 +26,18 @@ from ara.core.canvas.models import (
     normalize_page_id,
 )
 from ara.core.canvas.payloads import (
-    _build_validated_a2ui_payload,
-    _check_payload_size,
-    _new_instance_id,
+    build_validated_a2ui_payload,
+    check_payload_size,
+    new_instance_id,
 )
 
 if TYPE_CHECKING:
     from ara.core.canvas.state import ThreadSurfaceState
+
+
+_PreparedTile = tuple[str, TileSize, A2UIPayload, ExtensionBinding | None]
+_PreparedGroup = tuple[str | None, str | None, list[_PreparedTile]]
+_PageGroup = tuple[CanvasPage, list[_PreparedTile]]
 
 
 def apply_template(
@@ -61,6 +66,67 @@ def apply_template(
     - `append`: appends tiles onto the target/named page(s).
     - `new_page`: allocates fresh page(s) without touching existing pages or tiles.
     """
+    prepared = _prepare_tiles(
+        tiles, pages_spec, target_page_id, target_page_title, owner_kind, extension_binding, scope_prefix,
+    )
+    ts = now or datetime.now(UTC)
+    nxt = state.model_copy(deep=True)
+    changed_surfaces: list[SurfaceRecord] = []
+    multipage = pages_spec is not None and (len(prepared) > 1 or prepared[0][0] is not None)
+    if mode == "replace":
+        _retire_replaced_tiles(
+            nxt, changed_surfaces, owner_kind, extension_binding, target_page_id, multipage, ts,
+        )
+    groups = _allocate_template_pages(nxt, prepared, mode, target_page_id, target_page_title)
+    planned = _plan_template_tiles(nxt, groups, changed_surfaces, owner_kind, extension_binding, on_conflict, ts)
+
+    created_records: list[SurfaceRecord] = []
+    for page_obj, final_id, tile_size, payload, resolved_binding in planned:
+        iid = new_instance_id()
+        rec = SurfaceRecord(
+            instance_id=iid,
+            surface_id=final_id,
+            owner_kind=owner_kind,
+            placement="canvas",
+            content_rev=1,
+            size=tile_size,
+            page_id=page_obj.id,
+            payload=payload,
+            extension_binding=resolved_binding.model_copy(deep=True) if resolved_binding is not None else None,
+            stale=False,
+            created_at=ts,
+            updated_at=ts,
+        )
+        nxt.surfaces[iid] = rec
+        nxt.active_by_name[final_id] = iid
+        nxt._archive_payload(iid, 1, payload)
+        page_obj.order.append(iid)
+        rec_copy = rec.model_copy(deep=True)
+        changed_surfaces.append(rec_copy)
+        created_records.append(rec_copy)
+
+    nxt.layout.sync_order()
+    nxt.layout.layout_rev += 1
+    nxt.canvas_rev += 1
+    first_page_id = groups[0][0].id
+    commit = CanvasCommit(
+        thread_id=nxt.thread_id,
+        canvas_rev=nxt.canvas_rev,
+        op="apply_template",
+        actor=actor,
+        reveal_hint=reveal_hint,
+        reveal_page_id=first_page_id,
+        surfaces=changed_surfaces,
+        layout=nxt.layout.model_copy(deep=True),
+    )
+    return nxt, commit, created_records
+
+
+def _prepare_tiles(
+    tiles: Sequence[Mapping[str, Any]], pages_spec: Sequence[Mapping[str, Any]] | None,
+    target_page_id: str | None, target_page_title: str | None, owner_kind: OwnerKind,
+    extension_binding: ExtensionBinding | None, scope_prefix: str | None,
+) -> list[_PreparedGroup]:
     # Normalize inputs into an ordered list of `(page_id_hint, page_title_hint, raw_tile)` entries.
     grouped_pages: list[tuple[str | None, str | None, list[Mapping[str, Any]]]] = []
     if pages_spec is not None:
@@ -81,11 +147,8 @@ def apply_template(
     if not grouped_pages:
         raise CanvasError("empty_template", "Canvas template contains no tiles to apply.")
 
-    ts = now or datetime.now(UTC)
     # Validate every tile payload upfront before mutating anything.
-    prepared_groups: list[
-        tuple[str | None, str | None, list[tuple[str, TileSize, A2UIPayload, ExtensionBinding | None]]]
-    ] = []
+    prepared_groups: list[_PreparedGroup] = []
     seen_in_batch: set[str] = set()
     pattern = r"[A-Za-z0-9_.-]{1,64}"
     if owner_kind == "extension":
@@ -94,7 +157,7 @@ def apply_template(
     for p_id_hint, p_title_hint, raw_tiles in grouped_pages:
         if p_id_hint is not None:
             normalize_page_id(p_id_hint)
-        prepared_tiles: list[tuple[str, TileSize, A2UIPayload, ExtensionBinding | None]] = []
+        prepared_tiles: list[_PreparedTile] = []
         for raw in raw_tiles:
             cleaned_id = str(raw.get("surface_id") or raw.get("id") or "").strip()
             if owner_kind == "model" and ":" in cleaned_id:
@@ -112,7 +175,7 @@ def apply_template(
                 raise CanvasError("invalid_size", f"Invalid tile size {raw_size!r}.")
             tile_size: TileSize = raw_size  # type: ignore[assignment]
 
-            payload, button_actions = _build_validated_a2ui_payload(
+            payload, button_actions = build_validated_a2ui_payload(
                 cleaned_id,
                 root=raw.get("root"),
                 components=raw.get("components"),
@@ -125,7 +188,7 @@ def apply_template(
                 tool_bindings=raw.get("tool_bindings"),
                 trusted_template=bool(raw.get("trusted_template", False)),
             )
-            _check_payload_size(payload)
+            check_payload_size(payload)
             resolved_binding = (
                 extension_binding.model_copy(
                     update={
@@ -139,55 +202,60 @@ def apply_template(
             prepared_tiles.append((cleaned_id, tile_size, payload, resolved_binding))
         prepared_groups.append((p_id_hint, p_title_hint, prepared_tiles))
 
-    nxt = state.model_copy(deep=True)
-    changed_surfaces: list[SurfaceRecord] = []
-    is_multipage_apply = pages_spec is not None and (
-        len(prepared_groups) > 1 or prepared_groups[0][0] is not None
+    return prepared_groups
+
+
+def _retire_replaced_tiles(
+    nxt: ThreadSurfaceState, changed_surfaces: list[SurfaceRecord], owner_kind: OwnerKind,
+    extension_binding: ExtensionBinding | None, target_page_id: str | None,
+    is_multipage_apply: bool, ts: datetime,
+) -> None:
+    scope_page = (
+        normalize_page_id(target_page_id)
+        if (target_page_id and not is_multipage_apply)
+        else None
     )
-
-    if mode == "replace":
-        scope_page = (
-            normalize_page_id(target_page_id)
-            if (target_page_id and not is_multipage_apply)
-            else None
-        )
-        retire_ids: list[str] = []
-        for p in nxt.layout.pages:
-            if scope_page is not None and p.id != scope_page:
+    retire_ids: list[str] = []
+    for p in nxt.layout.pages:
+        if scope_page is not None and p.id != scope_page:
+            continue
+        for iid in list(p.order):
+            existing = nxt.surfaces.get(iid)
+            if existing is None or existing.placement != "canvas":
                 continue
-            for iid in list(p.order):
-                existing = nxt.surfaces.get(iid)
-                if existing is None or existing.placement != "canvas":
-                    continue
-                if owner_kind == "model" and existing.owner_kind == "model" or (
-                    owner_kind == "extension"
-                    and existing.owner_kind == "extension"
-                    and extension_binding is not None
-                    and existing.surface_id.split(":", 1)[0] == extension_binding.extension_name
-                ):
-                    retire_ids.append(iid)
-        retire_set = set(retire_ids)
-        for iid in retire_ids:
-            rec = nxt.surfaces[iid]
-            rec.placement = "removed"
-            rec.removed_at = ts
-            rec.updated_at = ts
-            if nxt.active_by_name.get(rec.surface_id) == iid:
-                nxt.active_by_name.pop(rec.surface_id, None)
-            changed_surfaces.append(rec.model_copy(deep=True))
-        for p in nxt.layout.pages:
-            p.order = [x for x in p.order if x not in retire_set]
-        # For whole-canvas replace with a multi-page template, drop emptied non-extension pages
-        # so old pages don't linger empty beside the new template's pages.
-        if scope_page is None and is_multipage_apply:
-            non_empty_pages = [p for p in nxt.layout.pages if p.order]
-            nxt.layout.pages = non_empty_pages
-        nxt.layout.sync_order()
+            if owner_kind == "model" and existing.owner_kind == "model" or (
+                owner_kind == "extension"
+                and existing.owner_kind == "extension"
+                and extension_binding is not None
+                and existing.surface_id.split(":", 1)[0] == extension_binding.extension_name
+            ):
+                retire_ids.append(iid)
+    retire_set = set(retire_ids)
+    for iid in retire_ids:
+        rec = nxt.surfaces[iid]
+        rec.placement = "removed"
+        rec.removed_at = ts
+        rec.updated_at = ts
+        if nxt.active_by_name.get(rec.surface_id) == iid:
+            nxt.active_by_name.pop(rec.surface_id, None)
+        changed_surfaces.append(rec.model_copy(deep=True))
+    for p in nxt.layout.pages:
+        p.order = [x for x in p.order if x not in retire_set]
+    # For whole-canvas replace with a multi-page template, drop emptied non-extension pages
+    # so old pages don't linger empty beside the new template's pages.
+    if scope_page is None and is_multipage_apply:
+        non_empty_pages = [p for p in nxt.layout.pages if p.order]
+        nxt.layout.pages = non_empty_pages
+    nxt.layout.sync_order()
 
+
+def _allocate_template_pages(
+    nxt: ThreadSurfaceState, prepared_groups: list[_PreparedGroup],
+    mode: Literal["replace", "append", "new_page"], target_page_id: str | None,
+    target_page_title: str | None,
+) -> list[_PageGroup]:
     # Resolve target CanvasPage for each group
-    resolved_group_pages: list[
-        tuple[CanvasPage, list[tuple[str, TileSize, A2UIPayload, ExtensionBinding | None]]]
-    ] = []
+    resolved_group_pages: list[_PageGroup] = []
     for idx_g, (p_id_hint, p_title_hint, prepared_tiles) in enumerate(prepared_groups):
         if mode == "new_page":
             base_slug = p_id_hint or (p_title_hint or f"page-{len(nxt.layout.pages) + 1}")
@@ -219,6 +287,15 @@ def apply_template(
                 page_obj = nxt._ensure_page(effective_pid, page_title=effective_title)
         resolved_group_pages.append((page_obj, prepared_tiles))
 
+    return resolved_group_pages
+
+
+def _plan_template_tiles(
+    nxt: ThreadSurfaceState, resolved_group_pages: list[_PageGroup],
+    changed_surfaces: list[SurfaceRecord], owner_kind: OwnerKind,
+    extension_binding: ExtensionBinding | None, on_conflict: Literal["replace", "suffix", "error"],
+    ts: datetime,
+) -> list[tuple[CanvasPage, str, TileSize, A2UIPayload, ExtensionBinding | None]]:
     reserved_names = set(nxt.active_by_name.keys())
 
     def _pick_suffixed_id(base_id: str) -> str:
@@ -294,43 +371,4 @@ def apply_template(
             details={"active_tile_count": len(nxt.layout.order), "max_tiles": MAX_CANVAS_TILES},
         )
 
-    created_records: list[SurfaceRecord] = []
-    for page_obj, final_id, tile_size, payload, resolved_binding in planned:
-        iid = _new_instance_id()
-        rec = SurfaceRecord(
-            instance_id=iid,
-            surface_id=final_id,
-            owner_kind=owner_kind,
-            placement="canvas",
-            content_rev=1,
-            size=tile_size,
-            page_id=page_obj.id,
-            payload=payload,
-            extension_binding=resolved_binding.model_copy(deep=True) if resolved_binding is not None else None,
-            stale=False,
-            created_at=ts,
-            updated_at=ts,
-        )
-        nxt.surfaces[iid] = rec
-        nxt.active_by_name[final_id] = iid
-        nxt._archive_payload(iid, 1, payload)
-        page_obj.order.append(iid)
-        rec_copy = rec.model_copy(deep=True)
-        changed_surfaces.append(rec_copy)
-        created_records.append(rec_copy)
-
-    nxt.layout.sync_order()
-    nxt.layout.layout_rev += 1
-    nxt.canvas_rev += 1
-    first_page_id = resolved_group_pages[0][0].id if resolved_group_pages else nxt.layout.default_page().id
-    commit = CanvasCommit(
-        thread_id=nxt.thread_id,
-        canvas_rev=nxt.canvas_rev,
-        op="apply_template",
-        actor=actor,
-        reveal_hint=reveal_hint,
-        reveal_page_id=first_page_id,
-        surfaces=changed_surfaces,
-        layout=nxt.layout.model_copy(deep=True),
-    )
-    return nxt, commit, created_records
+    return planned

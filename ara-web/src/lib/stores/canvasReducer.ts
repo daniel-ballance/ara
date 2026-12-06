@@ -1,10 +1,15 @@
 import { SURFACE_ACTION_PREFIX, SURFACE_ACTION_SUFFIX } from '../protocol';
 import type { CanvasCommitValue, CanvasLayout, CanvasPage, SurfaceRecord, ThreadSurfacesProjection } from '../types';
+import { diffDataModelPaths, diffPaths, overlayDirtyPaths, type DataModelDiff } from './canvasCoDrive';
+
+/** Locally edited JSON pointers → `clientMutationId` carrying them (`null` = not yet sent/acknowledged). */
+type DirtyPaths = Record<string, string | null>;
 
 export interface CanvasSliceState {
   canvasRev: number;
   canvasNeedsResync: boolean;
   canvasDraftBaselines: Record<string, Record<string, unknown>>;
+  canvasDraftDirty: Record<string, DirtyPaths>;
   canvasLayout: CanvasLayout;
   surfacesById: Record<string, SurfaceRecord>;
 }
@@ -44,6 +49,7 @@ export function createEmptyCanvasSlice(): CanvasSliceState {
     canvasRev: 0,
     canvasNeedsResync: false,
     canvasDraftBaselines: {},
+    canvasDraftDirty: {},
     canvasLayout: normalizeCanvasLayout(null),
     surfacesById: {},
   };
@@ -57,6 +63,7 @@ export function hydrateCanvasProjection(
     slice.canvasRev = 0;
     slice.canvasNeedsResync = false;
     slice.canvasDraftBaselines = {};
+    slice.canvasDraftDirty = {};
     slice.canvasLayout = normalizeCanvasLayout(null);
     slice.surfacesById = {};
     return;
@@ -64,15 +71,17 @@ export function hydrateCanvasProjection(
   if (!Number.isSafeInteger(proj.canvasRev) || proj.canvasRev < slice.canvasRev) return;
   const map: Record<string, SurfaceRecord> = {};
   const baselines: CanvasSliceState["canvasDraftBaselines"] = {};
+  const dirty: CanvasSliceState['canvasDraftDirty'] = {};
   for (const rec of proj.surfaces ?? []) {
     if (rec && typeof rec.instanceId === 'string') {
-      map[rec.instanceId] = mergeCanvasRecord(slice, rec, baselines);
+      map[rec.instanceId] = mergeCanvasRecord(slice, rec, { baselines, dirty });
     }
   }
   slice.canvasRev = typeof proj.canvasRev === 'number' ? proj.canvasRev : 0;
   slice.canvasLayout = normalizeCanvasLayout(proj.layout);
   slice.surfacesById = map;
   slice.canvasDraftBaselines = baselines;
+  slice.canvasDraftDirty = dirty;
   slice.canvasNeedsResync = false;
 }
 
@@ -115,15 +124,94 @@ export function parseSurfaceActionPrompt(content: string): ParsedSurfaceActionPr
   }
 }
 
+/**
+ * Apply a local user edit as a draft: records a server baseline, marks every changed JSON pointer
+ * dirty (unsent), and returns the `{ patch, deletes }` diff to enqueue for draft sync.
+ */
 export function updateCanvasDraft(
   slice: CanvasSliceState, instanceId: string, dataModel: Record<string, unknown>,
-): void {
+): DataModelDiff {
   const rec = slice.surfacesById[instanceId];
-  if (!rec || rec.placement === 'removed' || rec.payload.kind !== 'a2ui') return;
+  if (!rec || rec.placement === 'removed' || rec.payload.kind !== 'a2ui') return { patch: {}, deletes: [] };
+  const diff = diffDataModelPaths(rec.payload.dataModel ?? {}, dataModel);
   if (!Object.hasOwn(slice.canvasDraftBaselines, instanceId)) {
     slice.canvasDraftBaselines[instanceId] = rec.payload.dataModel ?? {};
   }
+  const paths = diffPaths(diff);
+  if (paths.length > 0) {
+    const dirty = (slice.canvasDraftDirty[instanceId] ??= {});
+    for (const ptr of paths) dirty[ptr] = null;
+  }
   slice.surfacesById[instanceId] = { ...rec, payload: { ...rec.payload, dataModel } };
+  return diff;
+}
+
+/** Tag unsent dirty pointers covered by a draft batch with its `clientMutationId`. */
+export function markCanvasDraftSent(
+  slice: CanvasSliceState, instanceId: string, clientMutationId: string, sentPaths: string[],
+): void {
+  const dirty = slice.canvasDraftDirty[instanceId];
+  if (!dirty) return;
+  for (const ptr of Object.keys(dirty)) {
+    if (dirty[ptr] !== null) continue;
+    if (sentPaths.some((sent) => ptr === sent || ptr.startsWith(`${sent}/`))) dirty[ptr] = clientMutationId;
+  }
+}
+
+/** Server acknowledged `clientMutationId`: only the pointers it carried stop being locally dirty. */
+export function acknowledgeCanvasDraftMutation(
+  slice: CanvasSliceState, instanceId: string, clientMutationId: string,
+): void {
+  const dirty = slice.canvasDraftDirty[instanceId];
+  if (!dirty) return;
+  for (const ptr of Object.keys(dirty)) {
+    if (dirty[ptr] === clientMutationId) delete dirty[ptr];
+  }
+  if (Object.keys(dirty).length === 0) delete slice.canvasDraftDirty[instanceId];
+}
+
+/** A draft batch failed: keep its pointers dirty (unsent) so local edits are never silently dropped. */
+export function releaseCanvasDraftMutation(
+  slice: CanvasSliceState, instanceId: string, clientMutationId: string,
+): void {
+  const dirty = slice.canvasDraftDirty[instanceId];
+  if (!dirty) return;
+  for (const ptr of Object.keys(dirty)) {
+    if (dirty[ptr] === clientMutationId) dirty[ptr] = null;
+  }
+}
+
+/** An explicit surface action carried the full local data model: every current edit is submitted. */
+export function markCanvasDraftSubmitted(slice: CanvasSliceState, instanceId: string): void {
+  delete slice.canvasDraftDirty[instanceId];
+}
+
+function rebaseDraft(
+  local: Record<string, unknown>,
+  incoming: Record<string, unknown>,
+  dirty: DirtyPaths | undefined,
+): Record<string, unknown> | null {
+  const ptrs = dirty ? Object.keys(dirty) : [];
+  return ptrs.length > 0 ? overlayDirtyPaths(incoming, local, ptrs) : null;
+}
+
+/**
+ * Adopt an authoritative server data model (e.g. a surface-action handler result) while re-applying
+ * only still-dirty local pointers on top, so newer unacknowledged edits survive.
+ */
+export function rebaseCanvasDraft(
+  slice: CanvasSliceState, instanceId: string, incoming: Record<string, unknown>,
+): void {
+  const rec = slice.surfacesById[instanceId];
+  if (!rec || rec.placement === 'removed' || rec.payload.kind !== 'a2ui') return;
+  const merged = rebaseDraft(rec.payload.dataModel ?? {}, incoming, slice.canvasDraftDirty[instanceId]);
+  if (merged) {
+    slice.canvasDraftBaselines[instanceId] = incoming;
+  } else {
+    delete slice.canvasDraftBaselines[instanceId];
+    delete slice.canvasDraftDirty[instanceId];
+  }
+  slice.surfacesById[instanceId] = { ...rec, payload: { ...rec.payload, dataModel: merged ?? incoming } };
 }
 
 function isJsonRecord(value: unknown): value is Record<string, unknown> {
@@ -160,31 +248,52 @@ function mergeDraft(baseline: unknown, local: unknown, incoming: unknown): unkno
   return incoming;
 }
 
+interface DraftBookkeeping {
+  baselines: CanvasSliceState['canvasDraftBaselines'];
+  dirty: CanvasSliceState['canvasDraftDirty'];
+}
+
 function mergeCanvasRecord(
   slice: CanvasSliceState,
   rec: SurfaceRecord,
-  baselines: CanvasSliceState['canvasDraftBaselines'],
-  replaceDraft = false,
+  out: DraftBookkeeping,
+  authoritativeUserUpdate = false,
 ): SurfaceRecord {
   const next = structuredClone(rec);
   const id = rec.instanceId;
   const previous = slice.surfacesById[id];
   const baseline = slice.canvasDraftBaselines[id];
+  const dirty = slice.canvasDraftDirty[id];
+  const dropDraft = () => {
+    delete out.baselines[id];
+    delete out.dirty[id];
+    return next;
+  };
   if (
-    replaceDraft
-    || !baseline
+    !baseline
     || previous?.payload.kind !== 'a2ui'
     || next.placement === 'removed'
     || next.payload.kind !== 'a2ui'
   ) {
-    delete baselines[id];
-    return next;
+    return dropDraft();
   }
   const incoming = next.payload.dataModel ?? {};
-  baselines[id] = incoming;
+  const local = previous.payload.dataModel ?? {};
+  if (authoritativeUserUpdate) {
+    // User-triggered updates (handlers, other clients, our acknowledged patches) are authoritative
+    // except for pointers still dirty locally (unsent or unacknowledged edits).
+    const rebased = rebaseDraft(local, incoming, dirty);
+    if (!rebased) return dropDraft();
+    out.baselines[id] = incoming;
+    out.dirty[id] = { ...dirty };
+    next.payload.dataModel = rebased;
+    return next;
+  }
+  out.baselines[id] = incoming;
+  if (dirty) out.dirty[id] = { ...dirty };
   next.payload.dataModel = previous.contentRev === next.contentRev
-    ? previous.payload.dataModel ?? {}
-    : mergeDraft(baseline, previous.payload.dataModel ?? {}, incoming) as Record<string, unknown>;
+    ? local
+    : mergeDraft(baseline, local, incoming) as Record<string, unknown>;
   return next;
 }
 
@@ -196,17 +305,18 @@ export function applyCanvasCommit(
   if (commit.canvasRev <= slice.canvasRev) return 'duplicate';
   slice.canvasNeedsResync ||= commit.canvasRev > slice.canvasRev + 1;
   const nextMap = { ...slice.surfacesById };
-  const baselines = { ...slice.canvasDraftBaselines };
-  const replaceDraft = commit.op === 'update' && commit.actor === 'user';
+  const out: DraftBookkeeping = { baselines: { ...slice.canvasDraftBaselines }, dirty: { ...slice.canvasDraftDirty } };
+  const userUpdate = commit.op === 'update' && commit.actor === 'user';
   const changed = Array.isArray(commit.surfaces) ? [...commit.surfaces] : [];
   if (commit.surface) changed.unshift(commit.surface);
   for (const rec of changed) {
     if (rec && typeof rec.instanceId === 'string') {
-      nextMap[rec.instanceId] = mergeCanvasRecord(slice, rec, baselines, replaceDraft);
+      nextMap[rec.instanceId] = mergeCanvasRecord(slice, rec, out, userUpdate);
     }
   }
   slice.surfacesById = nextMap;
-  slice.canvasDraftBaselines = baselines;
+  slice.canvasDraftBaselines = out.baselines;
+  slice.canvasDraftDirty = out.dirty;
   if (commit.layout) {
     slice.canvasLayout = normalizeCanvasLayout(commit.layout);
   }

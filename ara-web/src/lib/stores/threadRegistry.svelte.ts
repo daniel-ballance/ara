@@ -209,6 +209,7 @@ export function resetToBlankThread(store: WorkbenchStore, projectId: string): st
   }
   clearHydrationRetryTimer(store);
   const newId = makeId('thread');
+  store[workbenchInternals].stage.onThreadSwitch(store.activeThread, projectId, newId);
   store.activeProjectId = projectId;
   store.activeThreadId = newId;
   clientPerf.setForeground(reqOptsFor(store, projectId).baseUrl ?? '', newId);
@@ -234,6 +235,8 @@ export async function selectThread(this: WorkbenchStore, projectId: string, thre
   if (this.hubEnabled && (!this.projectHealth[projectId] || this.projectHealth[projectId]?.workerStatus === 'stopped')) {
     await this.connectProject(projectId, { wake: true });
   }
+  // Leave the old thread's Canvas presence and drop any confirmation challenge bound to it.
+  this[workbenchInternals].stage.onThreadSwitch(this.activeThread, projectId, threadId);
   this.activeProjectId = projectId;
   this.activeThreadId = threadId;
   void this.refreshWorkspaceFiles();

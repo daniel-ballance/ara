@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from ag_ui.core import BaseEvent
 from pydantic_ai_harness.permissions import PermissionMode
@@ -141,6 +141,7 @@ class SurfaceActions:
         timestamp: str | None = None,
         surface_id: str | None = None,
         confirmed: bool = False,
+        confirmation_token: str | None = None,
         model: str | None = None,
         reasoning_effort: str | None = None,
         permission_mode: PermissionMode | None = None,
@@ -183,9 +184,6 @@ class SurfaceActions:
                 rec_data_model = dict(rec.payload.data_model)
                 has_tool_binding = action_id in rec.payload.tool_bindings
             rec_instance_id = rec.instance_id
-            rec_surface_id = rec.surface_id
-            rec_title = rec.payload.title or rec.surface_id
-            rec_placement = rec.placement
 
         effective_label = label or action_id
         if has_tool_binding:
@@ -198,87 +196,97 @@ class SurfaceActions:
                 event_context=payload,
                 client_data_model=data_model,
                 confirmed=confirmed,
+                confirmation_token=confirmation_token,
             )
-        handler_prompt: str | None = None
-        handler_message: str | None = None
-        inline_data_model: dict[str, Any] | None = None
-        handler_mutated = False
+        handler = await self._run_model_handler(
+            thread_id, rec, action_id, effective_label, rec_handler_code,
+            data_model if data_model is not None else rec_data_model, payload,
+        )
+        handler_prompt, handler_message, inline_data_model, handler_mutated = handler
+        if handler_prompt is None and handler_mutated is not None:
+            result: dict[str, Any] = {"ok": True, "mode": "code", "instanceId": rec_instance_id}
+            if handler_message:
+                result["message"] = handler_message
+            if inline_data_model is not None:
+                result["dataModel"] = inline_data_model
+            return result
 
-        if rec_handler_code:
-            from ara.core.surface_runtime import SurfaceHandlerError
+        return await self._send_model_action_prompt(
+            thread_id, rec, action_id, effective_label, payload, source_component_id,
+            timestamp, start_run, model, reasoning_effort, permission_mode, handler,
+        )
 
-            handler_state = data_model if isinstance(data_model, dict) else rec_data_model
-            try:
-                outcome = await rt._surface_handler_runner.execute(
-                    rec_handler_code,
-                    action=action_id,
-                    state=handler_state,
-                    context=dict(payload or {}),
-                )
-            except SurfaceHandlerError as exc:
+    async def _run_model_handler(
+        self, thread_id: str, record: SurfaceRecord, action_id: str, label: str,
+        code: str | None, data_model: dict[str, Any], payload: dict[str, Any] | None,
+    ) -> tuple[str | None, str | None, dict[str, Any] | None, bool | None]:
+        from ara.core.surface_runtime import SurfaceHandlerError
+
+        if not code:
+            return None, None, None, None
+        rt = self._rt
+        try:
+            outcome = await rt._surface_handler_runner.execute(
+                code, action=action_id, state=data_model, context=dict(payload or {}),
+            )
+        except SurfaceHandlerError as exc:
+            await self._record_model_interaction(thread_id, record.instance_id, action_id, label, "failed")
+            raise ValueError(str(exc)) from exc
+        if not outcome.handled:
+            return None, None, None, None
+
+        inline_data = None
+        mutated = False
+        if outcome.has_state_mutation:
+            if record.placement == "canvas":
                 async with rt._canvas.surface_lock(thread_id):
-                    cur_state = rt.get_surface_state(thread_id)
-                    next_state, commit = cur_state.record_interaction(
-                        instance_id=rec_instance_id,
-                        action_id=action_id,
-                        label=effective_label,
-                        status="failed",
-                    )
-                    if commit is not None and next_state is not cur_state:
-                        await rt._commit_surface_state(thread_id, next_state, commit, via_active_stream=False)
-                raise ValueError(str(exc)) from exc
+                    state = rt.get_surface_state(thread_id)
+                    active = state.get_active(record.instance_id)
+                    if active is None or active.placement != "canvas":
+                        raise LookupError(f"Surface {record.instance_id!r} is no longer on Canvas.")
+                    try:
+                        next_state, commit, _ = state.update_surface(
+                            surface_ref=record.instance_id, actor="user",
+                            expected_content_rev=record.content_rev,
+                            components=outcome.components, remove_component_ids=outcome.remove_component_ids,
+                            data_model=outcome.data_model, title=outcome.title,
+                        )
+                    except CanvasError as exc:
+                        raise ValueError(exc.message) from exc
+                    await rt._commit_surface_state(thread_id, next_state, commit, via_active_stream=False)
+                    mutated = True
+            else:
+                inline_data = outcome.data_model
+        if outcome.prompt is None and not mutated:
+            await self._record_model_interaction(thread_id, record.instance_id, action_id, label, "completed")
+        return outcome.prompt, outcome.message, inline_data, mutated
 
-            if outcome.handled:
-                handler_message = outcome.message
-                if outcome.has_state_mutation:
-                    if rec_placement == "canvas":
-                        async with rt._canvas.surface_lock(thread_id):
-                            cur_state = rt.get_surface_state(thread_id)
-                            active_rec = cur_state.get_active(rec_instance_id)
-                            if active_rec is None or active_rec.placement != "canvas":
-                                raise LookupError(f"Surface {rec_instance_id!r} is no longer on Canvas.")
-                            try:
-                                next_state, commit, _ = cur_state.update_surface(
-                                    surface_ref=rec_instance_id,
-                                    actor="user",
-                                    components=outcome.components,
-                                    remove_component_ids=outcome.remove_component_ids,
-                                    data_model=outcome.data_model,
-                                    title=outcome.title,
-                                )
-                            except CanvasError as exc:
-                                raise ValueError(exc.message) from exc
-                            await rt._commit_surface_state(thread_id, next_state, commit, via_active_stream=False)
-                            handler_mutated = True
-                    elif outcome.data_model is not None:
-                        # Preserve strict server-side inline immutability; return local update to client.
-                        inline_data_model = outcome.data_model
+    async def _record_model_interaction(
+        self, thread_id: str, instance_id: str, action_id: str, label: str,
+        status: Literal["completed", "failed", "queued", "sent"],
+    ) -> None:
+        rt = self._rt
+        async with rt._canvas.surface_lock(thread_id):
+            state = rt.get_surface_state(thread_id)
+            next_state, commit = state.record_interaction(
+                instance_id=instance_id, action_id=action_id, label=label, status=status,
+            )
+            if commit is not None and next_state is not state:
+                await rt._commit_surface_state(thread_id, next_state, commit, via_active_stream=False)
 
-                if outcome.prompt is None:
-                    if not handler_mutated:
-                        async with rt._canvas.surface_lock(thread_id):
-                            cur_state = rt.get_surface_state(thread_id)
-                            next_state, commit = cur_state.record_interaction(
-                                instance_id=rec_instance_id,
-                                action_id=action_id,
-                                label=effective_label,
-                                status="completed",
-                            )
-                            if commit is not None and next_state is not cur_state:
-                                await rt._commit_surface_state(thread_id, next_state, commit, via_active_stream=False)
-                    code_result: dict[str, Any] = {
-                        "ok": True,
-                        "mode": "code",
-                        "instanceId": rec_instance_id,
-                    }
-                    if handler_message:
-                        code_result["message"] = handler_message
-                    if inline_data_model is not None:
-                        code_result["dataModel"] = inline_data_model
-                    return code_result
-
-                handler_prompt = outcome.prompt
-
+    async def _send_model_action_prompt(
+        self, thread_id: str, record: SurfaceRecord, action_id: str, effective_label: str,
+        payload: dict[str, Any] | None, source_component_id: str, timestamp: str | None,
+        start_run: bool, model: str | None, reasoning_effort: str | None,
+        permission_mode: PermissionMode | None,
+        handler: tuple[str | None, str | None, dict[str, Any] | None, bool | None],
+    ) -> dict[str, Any]:
+        rt = self._rt
+        handler_prompt, handler_message, inline_data_model, handler_mutated = handler
+        rec_instance_id = record.instance_id
+        rec_surface_id = record.surface_id
+        rec_title = record.payload.title or record.surface_id
+        rec_placement = record.placement
         currently_running = rt._runs.is_thread_running(thread_id) or (
             thread_id in rt._detached_run_tasks
             and not rt._detached_run_tasks[thread_id].done()
@@ -298,10 +306,9 @@ class SurfaceActions:
             metadata,
             details={**metadata, "placement": rec_placement, "payload": payload},
             handler_prompt=handler_prompt,
-            handler_mutated=handler_mutated,
+            handler_mutated=bool(handler_mutated),
         )
 
-        result: dict[str, Any]
         if start_run:
             started = rt.start_thread_run(
                 thread_id, prompt=prompt_text, queue_mode="steer",
@@ -348,15 +355,8 @@ class SurfaceActions:
         if inline_data_model is not None:
             result["dataModel"] = inline_data_model
 
-        async with rt._canvas.surface_lock(thread_id):
-            state = rt.get_surface_state(thread_id)
-            next_state, commit = state.record_interaction(
-                instance_id=rec_instance_id,
-                action_id=action_id,
-                label=effective_label,
-                status="queued" if currently_running else "sent",
-            )
-            if commit is not None and next_state is not state:
-                await rt._commit_surface_state(thread_id, next_state, commit, via_active_stream=False)
-
+        await self._record_model_interaction(
+            thread_id, rec_instance_id, action_id, effective_label,
+            "queued" if currently_running else "sent",
+        )
         return result

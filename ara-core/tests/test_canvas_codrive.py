@@ -17,6 +17,7 @@ from ara.core.canvas_bindings import CANVAS_ACTIVITY_EVENT_NAME, ToolBinding
 from ara.core.canvas_presence import CanvasPresenceStore, apply_data_model_patch
 from ara.core.mcp_plugin import MCPServerConfig, create_mcp_extension
 from ara.core.plugins import PluginRegistry
+from ara.core.protocol import CANVAS_PRESENCE_EVENT_NAME
 from ara.core.server import create_agui_app
 from ara.core.session import AraRuntime
 from ara.mcp.workbench import WorkbenchSettings, build_workbench_server
@@ -264,14 +265,18 @@ async def test_human_mcp_bindings_on_load_refresh_and_destructive_confirm(
         assert confirm_res["confirmation"]["destructive"] is True
         assert confirm_res["confirmation"]["tool"] == "delete_note"
 
-        # 3. Re-submitting with confirmed=True executes the delete and refreshes notes_list!
+        # Legacy approvals without a server-issued token must still prompt.
+        approval = {
+            "source_component_id": "del_btn",
+            "data_model": {"form": {"note_id": "n1"}},
+            "confirmed": True,
+        }
+        legacy = await runtime.dispatch_model_surface_action(tid, editor.instance_id, "remove_note", **approval)
+        assert legacy["code"] == "confirmation_required"
+        assert legacy["confirmation"]["confirmationToken"] != confirm_res["confirmation"]["confirmationToken"]
         del_res = await runtime.dispatch_model_surface_action(
-            tid,
-            editor.instance_id,
-            "remove_note",
-            source_component_id="del_btn",
-            data_model={"form": {"note_id": "n1"}},
-            confirmed=True,
+            tid, editor.instance_id, "remove_note", **approval,
+            confirmation_token=legacy["confirmation"]["confirmationToken"],
         )
         assert del_res["ok"] is True
         await asyncio.sleep(0.15)
@@ -424,17 +429,36 @@ def test_http_presence_draft_patch_and_web_settings_health(
         )
         assert p_resp.status_code == 200
         assert p_resp.json()["presence"]["focusedSurfaceId"] == "note_editor"
+        presence_url = f"/threads/{tid}/canvas/presence"
+        second_client = {"clientId": "tui", "clientKind": "tui", "activePageId": "notes"}
+        assert len(client.post(presence_url, json=second_client).json()["peers"]) == 2
+        seq = runtime.last_seq
+        assert client.post(presence_url, json=second_client).status_code == 200
+        heartbeat_records, _ = runtime.journal_since(after_seq=seq, thread_id=tid)
+        assert not any(record.event.get("name") == CANVAS_PRESENCE_EVENT_NAME for record in heartbeat_records)
+        assert client.post(presence_url, json={**second_client, "leaving": True}).json()["peers"][0]["clientId"] == "legacy"
+        assert client.post(presence_url, json={"activePageId": "unknown"}).status_code == 404
+        records, _ = runtime.journal_since(after_seq=seq, thread_id=tid)
+        changes = [record for record in records if record.event.get("name") == CANVAS_PRESENCE_EVENT_NAME]
+        assert len(changes) == 1
+        assert [peer["clientId"] for peer in changes[0].event["value"]["peers"]] == ["legacy"]
 
         # Path-level draft patch preserves sibling `/stats/count`
         patch_resp = client.patch(
             f"/threads/{tid}/surfaces/{editor['instanceId']}/data",
-            json={"patch": {"/form/title": "Typed by human"}},
+            json={
+                "patch": {"/form/title": "Typed by human", "/nullValue": None},
+                "deletes": ["/form/body"], "clientMutationId": "draft-ex1",
+            },
         )
         assert patch_resp.status_code == 200
+        assert patch_resp.json()["clientMutationId"] == "draft-ex1"
         updated_surfaces = client.get(f"/threads/{tid}/surfaces").json()["surfaces"]
         updated_editor = next(s for s in updated_surfaces if s["surfaceId"] == "note_editor")
         assert updated_editor["payload"]["dataModel"]["form"]["title"] == "Typed by human"
         assert updated_editor["payload"]["dataModel"]["stats"]["count"] == 7
+        assert "body" not in updated_editor["payload"]["dataModel"]["form"]
+        assert updated_editor["payload"]["dataModel"]["nullValue"] is None
 
         # Manifest reflects both viewport presence and user draft edit
         manifest = runtime._canvas_presence.format_presence_manifest(tid)

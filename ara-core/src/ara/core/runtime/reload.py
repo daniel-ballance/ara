@@ -376,23 +376,41 @@ class ExtensionLifecycle:
         return None
 
     async def resolve_mcp_tool_for_canvas(self, tool_spec: str) -> Any | None:
+        from contextlib import contextmanager
+        from dataclasses import replace
+
         rt = self._rt
         await rt.start()
+        generation = rt.plugins.current
         mcp_state = self.active_mcp_state()
         if mcp_state is None:
             return None
-        resolved = await mcp_state.resolve_tool(tool_spec)
-        return resolved[3] if resolved is not None else None
+        generation.acquire()
+        try:
+            resolved = await mcp_state.resolve_tool(tool_spec)
+        finally:
+            generation.release()
+        if resolved is None:
+            return None
+        info = resolved[3]
 
-    async def invoke_mcp_tool_for_canvas(
-        self, tool_spec: str, args: dict[str, Any], thread_id: str
-    ) -> Any:
-        rt = self._rt
-        await rt.start()
-        mcp_state = self.active_mcp_state()
-        if mcp_state is None:
-            raise LookupError("MCP extension is not active.")
-        return await mcp_state.invoke_tool_direct(tool_spec, args, thread_id=thread_id)
+        def is_current() -> bool:
+            return not rt._closed and rt.plugins.current is generation and info.is_current()
+
+        @contextmanager
+        def lease():
+            if not is_current():
+                raise LookupError("The resolved MCP tool generation has retired. Retry the action.")
+            generation.acquire()
+            try:
+                yield
+            finally:
+                generation.release()
+
+        return replace(
+            info, generation=(generation.generation_id, *info.generation[1:]),
+            is_current=is_current, lease=lease,
+        )
 
     async def cancel_inflight_lifecycles(self, current_task: asyncio.Task[Any] | None) -> None:
         """Cancel & drain in-flight `start()` / `request_reload()` tasks so none can commit or leak after close."""

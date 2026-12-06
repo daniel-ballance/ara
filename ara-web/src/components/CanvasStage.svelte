@@ -353,7 +353,7 @@
     min-inline-size: 0;
     min-block-size: 0;
     block-size: 100%;
-    background: var(--stage-bg, color-mix(in srgb, var(--canvas) 94%, var(--surface)));
+    background: color-mix(in srgb, var(--canvas) 94%, var(--surface));
     container: stage / inline-size;
     contain: layout style;
   }
@@ -368,7 +368,7 @@
 
   @media (prefers-reduced-motion: no-preference) {
     .stage-pane[data-stage-mode='split'] {
-      animation: stage-enter var(--dur-2, 180ms) var(--ease-out, ease-out) both;
+      animation: stage-enter var(--dur-2) var(--ease-out) both;
     }
   }
 
@@ -388,7 +388,7 @@
     align-items: center;
     justify-content: space-between;
     gap: var(--sp-2);
-    min-block-size: var(--h-topbar, 3rem);
+    min-block-size: var(--h-topbar);
     padding-inline: max(var(--sp-3), env(safe-area-inset-left, 0px))
       max(var(--sp-3), env(safe-area-inset-right, 0px));
     border-block-end: 1px solid var(--border-faint);
@@ -415,15 +415,17 @@
     font-weight: 600;
     padding: 0.08rem 0.42rem;
     border-radius: var(--r-full);
-    background: var(--surface-raised, var(--surface));
+    background: var(--surface-raised);
     border: 1px solid var(--border-faint);
     color: var(--text-muted);
   }
 
   .stage-chip-btn {
     display: inline-flex;
+    flex-shrink: 0;
     align-items: center;
     gap: 0.3rem;
+    white-space: nowrap;
     padding: 0.2rem 0.5rem;
     border-radius: var(--r-md);
     border: 1px solid var(--border-faint);
@@ -453,9 +455,9 @@
     overscroll-behavior: contain;
     scrollbar-gutter: stable;
     scroll-padding-bottom: 1.5rem;
-    padding-block: var(--stage-gap, var(--sp-4));
-    padding-inline: max(var(--stage-gap, var(--sp-4)), env(safe-area-inset-left, 0px))
-      max(var(--stage-gap, var(--sp-4)), env(safe-area-inset-right, 0px));
+    padding-block: var(--sp-4);
+    padding-inline: max(var(--sp-4), env(safe-area-inset-left, 0px))
+      max(var(--sp-4), env(safe-area-inset-right, 0px));
     min-block-size: 0;
   }
 
@@ -485,7 +487,7 @@
   .stage-grid {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
-    gap: var(--stage-gap, var(--sp-3));
+    gap: var(--sp-3);
     align-items: start;
   }
   @container stage (inline-size >= 36rem) {
@@ -508,8 +510,26 @@
   }
 
   @container stage (inline-size < 34rem) {
+    /* Narrow (phone / coarse-pointer) stages: title and controls wrap onto separate rows when
+     * needed, and the control row scrolls horizontally instead of overflowing the pane. */
     .stage-header {
       min-block-size: 2.35rem;
+      flex-wrap: wrap;
+      row-gap: var(--sp-1);
+      padding-block: var(--sp-1);
+    }
+
+    .stage-header-right {
+      flex: 1 1 auto;
+      justify-content: safe flex-end;
+      overflow-x: auto;
+      overscroll-behavior-inline: contain;
+      scrollbar-width: none;
+      max-inline-size: 100%;
+    }
+
+    .stage-header-right::-webkit-scrollbar {
+      display: none;
     }
 
     .stage-scroll {
@@ -554,28 +574,5 @@
   .follow-dot[data-active='true'] {
     background: var(--accent);
     opacity: 1;
-  }
-
-  @media (prefers-reduced-motion: no-preference) {
-
-    @keyframes stage-activity-pulse {
-      0%, 100% {
-        opacity: 1;
-      }
-      50% {
-        opacity: 0.62;
-      }
-    }
-  }
-
-  @keyframes stage-enter {
-    from {
-      opacity: 0;
-      transform: translateX(-14px);
-    }
-    to {
-      opacity: 1;
-      transform: translateX(0);
-    }
   }
 </style>

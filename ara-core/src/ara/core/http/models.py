@@ -203,6 +203,7 @@ class ApplyCanvasTemplateRequest(BaseModel):
     tile_ids: list[str] | None = Field(default=None, alias="tileIds")
     page_id: str | None = Field(default=None, alias="pageId")
     page_title: str | None = Field(default=None, alias="pageTitle")
+    only_if_pristine: bool = Field(default=False, alias="onlyIfPristine")
 
     model_config = {"populate_by_name": True}
 
@@ -234,6 +235,7 @@ class SurfaceActionRequest(BaseModel):
     data_model: dict[str, Any] | None = Field(default=None, alias="dataModel")
     action: dict[str, Any] | None = None
     confirmed: bool = False
+    confirmation_token: str | None = Field(default=None, alias="confirmationToken")
     start_run: bool = Field(default=True, alias="startRun")
     model: str | None = None
     reasoning_effort: str | None = Field(default=None, alias="reasoningEffort")
@@ -249,11 +251,16 @@ class CanvasPresenceRequest(BaseModel):
 
     active_page_id: str | None = Field(default=None, alias="activePageId")
     focused_instance_id: str | None = Field(default=None, alias="focusedInstanceId")
+    client_id: str | None = Field(default=None, alias="clientId")
+    client_kind: Literal["web", "tui", "other"] = Field(default="web", alias="clientKind")
+    leaving: bool = False
 
 
 class SurfaceDataPatchRequest(BaseModel):
-    """Path-level JSON-pointer leaf patch `{ "/path": value }` for user draft edits."""
+    """Path-level JSON-pointer leaf patch `{ "/path": value }` + explicit deletes for user draft edits."""
 
     model_config = ConfigDict(populate_by_name=True)
 
     patch: dict[str, Any] = Field(default_factory=dict)
+    deletes: list[str] = Field(default_factory=list)
+    client_mutation_id: str | None = Field(default=None, alias="clientMutationId")

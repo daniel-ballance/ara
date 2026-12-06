@@ -110,7 +110,7 @@
   }
 
   .template-new-page-btn:hover {
-    background: var(--surface-hover, color-mix(in srgb, var(--text) 7%, transparent));
+    background: var(--surface-raised);
     color: var(--text);
   }
 
@@ -172,7 +172,7 @@
     align-items: center;
     justify-content: space-between;
     padding: var(--sp-2) var(--sp-3);
-    border-bottom: 1px solid var(--border-subtle);
+    border-bottom: 1px solid var(--border-faint);
     font-size: var(--text-xs);
     font-weight: 600;
     color: var(--text-muted);
@@ -207,7 +207,7 @@
 
   .template-popover-item:hover:not(:disabled),
   .template-popover-item:focus-visible:not(:disabled) {
-    background: var(--surface-hover, color-mix(in srgb, var(--text) 7%, transparent));
+    background: var(--surface-raised);
   }
 
   .template-popover-item:disabled {

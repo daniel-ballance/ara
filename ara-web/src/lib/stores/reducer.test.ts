@@ -7,6 +7,7 @@ import {
   createEmptyCanvasSlice,
   createReducerState,
   recordWireEvent,
+  markCanvasDraftSubmitted,
   updateCanvasDraft,
 } from './reducer';
 
@@ -186,7 +187,7 @@ describe('AG-UI transcript reducer', () => {
     expect(state.items.find((i) => i.id === 'surf-1')).toBeUndefined();
   });
 
-  it('replaces client drafts on user-triggered code handler commits (even when resetting to baseline)', () => {
+  it('replaces submitted client drafts on user-triggered code handler commits (even when resetting to baseline)', () => {
     const slice = createEmptyCanvasSlice();
     const baselineModel = { answers: { q1: [] as string[] }, scored: false };
     applyCanvasCommit(slice, {
@@ -215,6 +216,9 @@ describe('AG-UI transcript reducer', () => {
       scored: false,
     });
 
+    // The surface action carried the full local data model, so the draft is submitted; an
+    // unsubmitted/unacknowledged edit would instead survive the user commit (see canvasCoDrive tests).
+    markCanvasDraftSubmitted(slice, 'sf_1');
     // Server user-triggered handler resets dataModel back to exact baseline values
     applyCanvasCommit(slice, {
       version: 1,

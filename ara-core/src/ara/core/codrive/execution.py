@@ -1,0 +1,283 @@
+"""Human admission and pinned MCP execution for declarative Canvas bindings."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import AbstractAsyncContextManager, ExitStack
+from dataclasses import dataclass
+from typing import Any, Literal
+from uuid import uuid4
+
+from ara.core.a2ui import extract_button_actions
+from ara.core.canvas import A2UIPayload, SurfaceRecord, ThreadSurfaceState
+from ara.core.canvas.binding_spec import ToolBinding
+from ara.core.codrive.activity import CanvasActivityEvent
+from ara.core.codrive.args import (
+    compact_args_preview,
+    normalize_mcp_result,
+    resolve_binding_args,
+    summarize_tool_result,
+)
+from ara.core.codrive.mirroring import BindingMirrors
+from ara.core.codrive.outcomes import (
+    BindingCall,
+    BindingOutcomes,
+    active_binding,
+    apply_binding_outcome,
+    settle_cancelled,
+)
+from ara.core.codrive.policy import (
+    ConfirmationScope,
+    ConfirmationStore,
+    ResolvedMCPToolInfo,
+    allows_automatic_binding,
+    canonical_args_json,
+    should_require_confirmation,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _HumanClick:
+    thread_id: str
+    instance_id: str
+    action_id: str
+    component_id: str
+    label: str
+    event_context: Mapping[str, Any] | None
+    client_data_model: Mapping[str, Any] | None
+    confirmed: bool
+    token: str | None
+
+
+class CanvasToolBindingExecutor:
+    def __init__(
+        self, *,
+        runtime_id: str,
+        get_surface_lock: Callable[[str], AbstractAsyncContextManager[Any]],
+        get_surface_state: Callable[[str], ThreadSurfaceState],
+        commit_surface_state: Callable[..., Awaitable[Any]],
+        publish_activity: Callable[[str, CanvasActivityEvent], None],
+        resolve_mcp_tool: Callable[[str], Awaitable[ResolvedMCPToolInfo | None]],
+        is_workspace_trusted: Callable[[], bool],
+        is_open: Callable[[], bool],
+        run_monty_handler: Callable[..., Awaitable[Any]] | None = None,
+        record_user_event: Callable[[str, str, str], None] | None = None,
+        spawn_bg_task: Callable[[Awaitable[Any]], None] | None = None,
+        confirmations: ConfirmationStore | None = None,
+    ) -> None:
+        self._runtime_id = runtime_id
+        self._is_workspace_trusted = is_workspace_trusted
+        self._resolve = resolve_mcp_tool
+        self._publish = publish_activity
+        self._record_user_event = record_user_event
+        self._confirmations = confirmations if confirmations is not None else ConfirmationStore()
+        self._outcomes = BindingOutcomes(
+            get_surface_lock=get_surface_lock, get_surface_state=get_surface_state,
+            commit_surface_state=commit_surface_state, run_handler=run_monty_handler, is_open=is_open,
+        )
+        self._mirrors = BindingMirrors(
+            self._outcomes, publish_activity, spawn_bg_task, self._execute_automatic,
+        )
+
+    def clear(self, thread_id: str | None = None) -> None:
+        self._confirmations.clear(thread_id)
+        self._mirrors.clear(thread_id)
+        self._outcomes.clear(thread_id)
+
+    async def hydrate_on_load(self, thread_id: str, instance_ids: list[str] | None = None) -> None:
+        await self._mirrors.hydrate_on_load(thread_id, instance_ids)
+
+    async def on_agent_tool_start(self, **kwargs: Any) -> None:
+        await self._mirrors.on_agent_tool_start(**kwargs)
+
+    async def on_agent_tool_finish(self, **kwargs: Any) -> None:
+        await self._mirrors.on_agent_tool_finish(**kwargs)
+
+    def _find_click(self, click: _HumanClick) -> tuple[SurfaceRecord, ToolBinding]:
+        if not self._outcomes.is_open():
+            raise LookupError("The runtime has closed.")
+        live = active_binding(self._outcomes.state(click.thread_id), click.instance_id, click.action_id)
+        if live is None:
+            raise LookupError(f"Surface {click.instance_id!r} or its action is no longer active.")
+        record, binding = live
+        assert isinstance(record.payload, A2UIPayload)
+        component = click.component_id.split(":", 1)[0]
+        if extract_button_actions(record.payload.components).get(component) != click.action_id:
+            raise ValueError("Surface action does not match a rendered button.")
+        return record, binding
+
+    def _admit_args(
+        self, click: _HumanClick, record: SurfaceRecord, binding: ToolBinding, tool: ResolvedMCPToolInfo,
+        workspace_trusted: bool,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        assert isinstance(record.payload, A2UIPayload)
+        template_trusted = record.payload.trusted_template and workspace_trusted
+
+        def resolve_args() -> dict[str, Any]:
+            return resolve_binding_args(
+                binding, event_context=click.event_context,
+                data_model=record.payload.data_model if click.client_data_model is None else click.client_data_model,
+            )
+
+        needs_confirmation, reason = should_require_confirmation(
+            binding, tool_info=tool, trusted_template=template_trusted,
+        )
+        if not (needs_confirmation or click.confirmed or click.token is not None):
+            return resolve_args(), None
+        scope = ConfirmationScope(
+            self._runtime_id, click.thread_id, click.instance_id, click.component_id,
+            click.action_id, tool.server_name, tool.raw_tool_name, tool.generation,
+            record.content_rev, (workspace_trusted, record.payload.trusted_template),
+        )
+        args = resolve_args() if click.event_context or click.client_data_model is not None else None
+        submitted_args = canonical_args_json(args) if args is not None else None
+        approved = self._confirmations.consume(click.token, scope, submitted_args)
+        if approved is not None:
+            return approved, None
+        if args is None:
+            args = resolve_args()
+        token, expiry = self._confirmations.issue(scope, submitted_args or canonical_args_json(args))
+        return args, {
+            "ok": False, "code": "confirmation_required", "mode": "mcp_tool", "instanceId": click.instance_id,
+            "confirmation": {
+                "tool": tool.exposed_name, "server": tool.server_name, "title": tool.title or tool.exposed_name,
+                "args": args, "destructive": tool.destructive, "trustedTemplate": template_trusted,
+                "reason": reason or f"Run {tool.title or tool.exposed_name}?",
+                "confirmationToken": token, "expiresAt": expiry,
+            },
+        }
+
+    async def execute_human_binding(
+        self, *, thread_id: str, instance_id: str, action_id: str,
+        source_component_id: str, label: str, event_context: Mapping[str, Any] | None,
+        client_data_model: Mapping[str, Any] | None, confirmed: bool = False,
+        confirmation_token: str | None = None,
+    ) -> dict[str, Any]:
+        click = _HumanClick(
+            thread_id, instance_id, action_id, source_component_id, label, event_context,
+            client_data_model, confirmed, confirmation_token,
+        )
+        async with self._outcomes.lock(thread_id):
+            _, original = self._find_click(click)
+        tool = await self._resolve(original.tool)
+        if tool is None:
+            raise ValueError(f"MCP tool {original.tool!r} is not connected.")
+        call: BindingCall | None = None
+        try:
+            with ExitStack() as lease:
+                async with self._outcomes.lock(thread_id):
+                    record, binding = self._find_click(click)
+                    if binding != original or not tool.is_current():
+                        raise LookupError("The Canvas binding or MCP generation changed. Retry the action.")
+                    workspace_trusted = self._is_workspace_trusted()
+                    args, challenge = self._admit_args(click, record, binding, tool, workspace_trusted)
+                    if challenge is not None:
+                        return challenge
+                    lease.enter_context(tool.lease())
+                    call = BindingCall(thread_id, record, action_id, binding, args, "user", label)
+                    self._outcomes.reserve(call, {})
+                    await self._outcomes.write_loading(call, {})
+                    self._find_click(click)
+                    if self._is_workspace_trusted() != workspace_trusted:
+                        raise LookupError("Workspace trust changed. Retry the Canvas action.")
+                return await self._run_human(call, tool, source_component_id)
+        except (asyncio.CancelledError, Exception):
+            if call is not None:
+                await settle_cancelled(self._outcomes, call)
+            raise
+        finally:
+            if call is not None:
+                self._outcomes.release(call)
+
+    async def _tool_result(
+        self, call: BindingCall, tool: ResolvedMCPToolInfo,
+    ) -> tuple[Any, str | None]:
+        try:
+            if tool.handle is None:
+                raise LookupError("The resolved MCP tool has no callable handle.")
+            return normalize_mcp_result(await tool.handle(call.args, call.thread_id)), None
+        except Exception as exc:
+            return None, str(exc).strip() or type(exc).__name__
+
+    async def _run_human(
+        self, call: BindingCall, tool: ResolvedMCPToolInfo, component_id: str,
+    ) -> dict[str, Any]:
+        started = time.monotonic()
+        activity = CanvasActivityEvent(
+            call_id=f"u_{uuid4().hex[:10]}", thread_id=call.thread_id, instance_id=call.instance_id,
+            surface_id=call.record.surface_id, page_id=call.record.page_id, action_id=call.action_id,
+            component_id=component_id, actor="user", tool=tool.exposed_name,
+            phase="running", args_preview=compact_args_preview(call.args),
+        )
+        self._publish(call.thread_id, activity)
+        try:
+            result, error = await self._tool_result(call, tool)
+            data_model, message = await apply_binding_outcome(self._outcomes, call, result=result, error=error)
+        except asyncio.CancelledError:
+            self._publish(call.thread_id, activity.model_copy(update={"phase": "cancelled", "summary": "cancelled"}))
+            raise
+        except Exception as exc:
+            self._publish(call.thread_id, activity.model_copy(update={"phase": "failed", "summary": str(exc)}))
+            raise
+        summary = error or summarize_tool_result(result)
+        duration = int((time.monotonic() - started) * 1000)
+        phase: Literal["completed", "failed"] = "failed" if error else "completed"
+        self._publish(call.thread_id, activity.model_copy(
+            update={"phase": phase, "summary": summary, "duration_ms": duration},
+        ))
+        if call.binding.notify_agent == "context" and self._record_user_event is not None:
+            args_preview = ", ".join(f"{key}={value!r}" for key, value in list(activity.args_preview.items())[:4])
+            self._record_user_event(
+                call.thread_id, "mcp_tool",
+                f"user ran {tool.exposed_name}({args_preview}) on tile {call.record.surface_id!r} -> {summary[:80]}",
+            )
+        if error is None:
+            self._mirrors.schedule_refresh(call.thread_id, tool, exclude=(call.instance_id, call.action_id))
+        response = {
+            "ok": error is None, "mode": "mcp_tool", "tool": tool.exposed_name,
+            "instanceId": call.instance_id, "durationMs": duration,
+        }
+        if error:
+            response["detail"] = error
+        if message or error is None:
+            response["message"] = message or f"{tool.title or tool.exposed_name}: {summary}"
+        if call.record.placement == "inline" and data_model is not None:
+            response["dataModel"] = data_model
+        return response
+
+    async def _execute_automatic(
+        self, thread_id: str, instance_id: str, action_id: str, expected: ToolBinding,
+    ) -> None:
+        tool = await self._resolve(expected.tool)
+        if tool is None or not allows_automatic_binding(expected, tool):
+            return
+        call: BindingCall | None = None
+        try:
+            with ExitStack() as lease:
+                async with self._outcomes.lock(thread_id):
+                    state = self._outcomes.state(thread_id)
+                    live = active_binding(state, instance_id, action_id)
+                    if not self._outcomes.is_open() or live is None or not tool.is_current():
+                        return
+                    record, binding = live
+                    if record.placement != "canvas" or binding != expected:
+                        return
+                    assert isinstance(record.payload, A2UIPayload)
+                    args = resolve_binding_args(binding, event_context=None, data_model=record.payload.data_model)
+                    lease.enter_context(tool.lease())
+                    call = BindingCall(thread_id, record, action_id, binding, args, "user", action_id)
+                    self._outcomes.reserve(call, {})
+                    await self._outcomes.write_loading(call, {})
+                    if not self._outcomes.is_open() or active_binding(self._outcomes.state(thread_id), instance_id, action_id) is None:
+                        raise LookupError("The Canvas surface is no longer active.")
+                result, error = await self._tool_result(call, tool)
+                await apply_binding_outcome(self._outcomes, call, result=result, error=error)
+        except (asyncio.CancelledError, Exception):
+            if call is not None:
+                await settle_cancelled(self._outcomes, call)
+            raise
+        finally:
+            if call is not None:
+                self._outcomes.release(call)

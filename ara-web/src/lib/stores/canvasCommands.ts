@@ -63,6 +63,7 @@ export interface CanvasTemplateOptions {
   tileIds?: string[] | null;
   pageId?: string | null;
   pageTitle?: string | null;
+  onlyIfPristine?: boolean;
 }
 
 export interface DismissedSurface {
@@ -245,6 +246,7 @@ export class CanvasCommands {
     await runCanvasMutation(this.capture(),
       (requestOptions, thread) => applyThreadCanvasTemplate(requestOptions, thread.id, { name, ...opts }),
       { afterCommit: (result, foreground) => {
+        if (result.skipped) return;
         if (foreground) this.port.openStage();
         this.port.showToast(
           `Opened Canvas template “${result.templateName}” (${result.tileCount} tile${result.tileCount === 1 ? '' : 's'}).`,

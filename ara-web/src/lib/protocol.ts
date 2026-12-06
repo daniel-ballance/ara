@@ -20,6 +20,7 @@ export const RUNTIME_SETTINGS_EVENT_NAME = 'ara.runtime.settings';
 export const USER_SUBMITTED_EVENT_NAME = 'ara.user.submitted';
 export const CANVAS_COMMIT_EVENT_NAME = 'ara.canvas.commit';
 export const CANVAS_ACTIVITY_EVENT_NAME = 'ara.canvas.activity';
+export const CANVAS_PRESENCE_EVENT_NAME = 'ara.canvas.presence';
 
 export const A2UI_PROTOCOL_VERSION = '1.0' as const;
 export const A2UI_ACTIVITY_TYPE = 'a2ui-surface';

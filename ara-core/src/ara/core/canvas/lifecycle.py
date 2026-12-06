@@ -31,7 +31,7 @@ from ara.core.canvas.models import (
     TurnSurfaceCheckpoint,
     UndoEntry,
 )
-from ara.core.canvas.payloads import _manifest_token
+from ara.core.canvas.payloads import manifest_token
 
 if TYPE_CHECKING:
     from ara.core.canvas.state import ThreadSurfaceState
@@ -436,7 +436,7 @@ def format_agent_manifest(state: ThreadSurfaceState) -> str:
         pages_bit = ""
         if has_custom_pages:
             p_list = ", ".join(
-                f"{_manifest_token(p.id, 48)}:{_manifest_token(p.title, 40)!r}({len(p.order)})"
+                f"{manifest_token(p.id, 48)}:{manifest_token(p.title, 40)!r}({len(p.order)})"
                 for p in state.layout.pages
             )
             pages_bit = f" pages=[{p_list}]"
@@ -444,48 +444,48 @@ def format_agent_manifest(state: ThreadSurfaceState) -> str:
             f"[Canvas layout_rev={state.layout.layout_rev} arrangement={owner_tag} count={len(canvas_tiles)}/{MAX_CANVAS_TILES}{pages_bit}]"
         )
         for idx, rec in enumerate(canvas_tiles[:MAX_CANVAS_TILES]):
-            title = _manifest_token(rec.payload.title or rec.surface_id, 80)
+            title = manifest_token(rec.payload.title or rec.surface_id, 80)
             flags: list[str] = [
                 "extension:readonly" if rec.owner_kind == "extension" else "model",
                 f"rev={rec.content_rev}",
                 f"size={rec.size}",
             ]
             if has_custom_pages:
-                flags.append(f"page={_manifest_token(rec.page_id, 48)}")
+                flags.append(f"page={manifest_token(rec.page_id, 48)}")
             if rec.stale:
                 flags.append("stale")
             if isinstance(rec.payload, A2UIPayload) and rec.payload.handler_code:
                 flags.append("handlers")
             if isinstance(rec.payload, A2UIPayload) and rec.payload.tool_bindings:
                 bound = ",".join(
-                    _manifest_token(b.tool, 32)
+                    manifest_token(b.tool, 32)
                     for b in list(rec.payload.tool_bindings.values())[:4]
                 )
                 flags.append(f"tools=[{bound}]")
             comp_summary = ""
             if isinstance(rec.payload, A2UIPayload) and rec.payload.components:
                 preview = [
-                    f"{_manifest_token(c.get('id', '?'), 32)}:{_manifest_token(c.get('component', '?'), 32)}"
+                    f"{manifest_token(c.get('id', '?'), 32)}:{manifest_token(c.get('component', '?'), 32)}"
                     for c in rec.payload.components[:8]
                 ]
                 if len(rec.payload.components) > 8:
                     preview.append(f"+{len(rec.payload.components) - 8}")
                 dm_keys = (
-                    f" dataModel={[_manifest_token(key, 32) for key in list(rec.payload.data_model)[:6]]}"
+                    f" dataModel={[manifest_token(key, 32) for key in list(rec.payload.data_model)[:6]]}"
                     if rec.payload.data_model
                     else ""
                 )
                 comp_summary = f" [{', '.join(preview)}]{dm_keys}"
             lines.append(
-                f"- canvas[{idx}] id={_manifest_token(rec.surface_id, 161)} ({', '.join(flags)}) {title!r}{comp_summary}"
+                f"- canvas[{idx}] id={manifest_token(rec.surface_id, 161)} ({', '.join(flags)}) {title!r}{comp_summary}"
             )
 
     if inline_cards:
         lines.append("[Recent inline cards (frozen; call promote_surface to edit on Canvas)]")
         for rec in inline_cards:
-            title = _manifest_token(rec.payload.title or rec.surface_id, 80)
+            title = manifest_token(rec.payload.title or rec.surface_id, 80)
             owner = "extension:readonly" if rec.owner_kind == "extension" else "model"
-            lines.append(f"- inline id={_manifest_token(rec.surface_id, 161)} ({owner}) {title!r}")
+            lines.append(f"- inline id={manifest_token(rec.surface_id, 161)} ({owner}) {title!r}")
 
     lines.append("Call read_canvas(surface_id) for full component details.")
     return "\n".join(lines)

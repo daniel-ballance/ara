@@ -1,4 +1,4 @@
-"""Persistent MCP toolset adapter and capability wrapper (`_PersistentMCPToolset`, `_MCPCapability`).
+"""Persistent MCP toolset adapter and capability wrapper (`PersistentMCPToolset`, `_MCPCapability`).
 
 Zero eager `fastmcp` imports.
 """
@@ -26,12 +26,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger("ara.mcp.plugin")
 
 # Suppresses agent-call mirroring when a Canvas binding invokes an MCP tool directly for a human click.
-_DIRECT_CANVAS_MCP_CALL: contextvars.ContextVar[bool] = contextvars.ContextVar(
+DIRECT_CANVAS_MCP_CALL: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "ara_direct_canvas_mcp_call", default=False
 )
 
 
-def _make_direct_run_ctx() -> Any:
+def make_direct_run_ctx() -> Any:
     """Create a minimal lazy `RunContext` for zero-LLM direct MCP tool calls."""
     from pydantic_ai import RunContext
     from pydantic_ai.models.test import TestModel
@@ -49,7 +49,7 @@ def _match_task_tool_name(name: str, task_tools: Sequence[str]) -> str | None:
     return None
 
 
-class _PersistentMCPToolset(AbstractToolset[Any]):
+class PersistentMCPToolset(AbstractToolset[Any]):
     """Delegates to a warm `_ServerConnection` without crashing turns on broken servers."""
 
     def __init__(self, conn: _ServerConnection, state: _MCPState) -> None:
@@ -60,7 +60,7 @@ class _PersistentMCPToolset(AbstractToolset[Any]):
     def id(self) -> str:
         return f"ara_mcp_{self._conn.config.name}"
 
-    async def __aenter__(self) -> _PersistentMCPToolset:
+    async def __aenter__(self) -> PersistentMCPToolset:
         await self._conn.ensure_connected()
         return self
 
@@ -91,6 +91,13 @@ class _PersistentMCPToolset(AbstractToolset[Any]):
             raise RuntimeError(
                 f"MCP server {self._conn.config.name!r} unavailable: {self._conn.last_error}"
             )
+        return await self.call_pinned_tool(self._conn.toolset, name, tool_args, ctx, tool)
+
+    async def call_pinned_tool(
+        self, toolset: AbstractToolset[Any], name: str, tool_args: dict[str, Any],
+        ctx: Any, tool: ToolsetTool[Any],
+    ) -> Any:
+        """Dispatch the captured tool definition through its original connection toolset."""
         matched_task_tool = _match_task_tool_name(name, self._conn.config.task_tools)
         if otel_active():
             set_current_span_attributes(
@@ -118,28 +125,32 @@ class _PersistentMCPToolset(AbstractToolset[Any]):
             self._conn.push_active_call_thread(origin_thread_id)
 
         raw_tool_name = self._conn.raw_tool_name(name)
-        observer = None if _DIRECT_CANVAS_MCP_CALL.get() else self._state.tool_call_observer
+        observer = None if DIRECT_CANVAS_MCP_CALL.get() else self._state.tool_call_observer
         call_id = str(getattr(ctx, "tool_call_id", None) or f"m_{uuid4().hex[:10]}")
         started = time.monotonic()
-        if observer is not None and origin_thread_id:
-            try:
-                await observer.on_start(
-                    thread_id=origin_thread_id,
-                    server_name=self._conn.config.name,
-                    raw_tool_name=raw_tool_name,
-                    exposed_name=name,
-                    args=dict(tool_args) if isinstance(tool_args, dict) else {},
-                    call_id=call_id,
-                )
-            except Exception:
-                logger.debug("MCP tool start observer failed for %s", name, exc_info=True)
-
+        observation = {
+            "thread_id": origin_thread_id,
+            "server_name": self._conn.config.name,
+            "raw_tool_name": raw_tool_name,
+            "exposed_name": name,
+            "args": dict(tool_args) if isinstance(tool_args, dict) else {},
+            "call_id": call_id,
+        }
         call_err: str | None = None
+        phase = "completed"
         result: Any = None
         try:
-            result = await self._conn.toolset.call_tool(name, tool_args, ctx, tool)
+            if observer is not None and origin_thread_id:
+                try:
+                    await observer.on_start(**observation)
+                except Exception:
+                    logger.debug("MCP tool start observer failed for %s", name, exc_info=True)
+            result = await toolset.call_tool(name, tool_args, ctx, tool)
+        except asyncio.CancelledError:
+            call_err, phase = "cancelled", "cancelled"
+            raise
         except Exception as exc:
-            call_err = str(exc).strip() or type(exc).__name__
+            call_err, phase = str(exc).strip() or type(exc).__name__, "failed"
             raise
         finally:
             if origin_thread_id:
@@ -148,15 +159,8 @@ class _PersistentMCPToolset(AbstractToolset[Any]):
                 duration_ms = int((time.monotonic() - started) * 1000)
                 try:
                     await observer.on_finish(
-                        thread_id=origin_thread_id,
-                        server_name=self._conn.config.name,
-                        raw_tool_name=raw_tool_name,
-                        exposed_name=name,
-                        args=dict(tool_args) if isinstance(tool_args, dict) else {},
-                        call_id=call_id,
-                        result=result,
-                        error=call_err,
-                        duration_ms=duration_ms,
+                        **observation, result=result, error=call_err,
+                        phase=phase, duration_ms=duration_ms,
                     )
                 except Exception:
                     logger.debug("MCP tool finish observer failed for %s", name, exc_info=True)
@@ -193,7 +197,7 @@ class _MCPCapability(AbstractCapability[Any]):
 
     def __post_init__(self) -> None:
         per_server: list[AbstractToolset[Any]] = [
-            _PersistentMCPToolset(conn, self.state)
+            PersistentMCPToolset(conn, self.state)
             for conn in self.state.connections.values()
         ]
         self._toolset = (
@@ -215,3 +219,9 @@ class _MCPCapability(AbstractCapability[Any]):
             return "\n\n".join(blocks) if blocks else None
 
         return _build
+
+
+# Compatibility exports for callers of the original MCP adapter.
+_PersistentMCPToolset = PersistentMCPToolset
+_DIRECT_CANVAS_MCP_CALL = DIRECT_CANVAS_MCP_CALL
+_make_direct_run_ctx = make_direct_run_ctx

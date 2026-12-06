@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from ara.core.protocol import CANVAS_COMMIT_EVENT_NAME
 from ara.core.canvas.models import (
-    _UNSET as _UNSET,
+    UNSET,
     DEFAULT_PAGE_ID,
     DEFAULT_PAGE_TITLE,
     MAX_CANVAS_PAGES,
@@ -54,11 +54,11 @@ from ara.core.canvas.models import (
     UndoEntry,
 )
 from ara.core.canvas.payloads import (
-    _apply_v1_data_model_update,
-    _build_validated_a2ui_payload,
-    _check_payload_size as _check_payload_size,
-    _merge_v1_components,
-    _validate_data_model_keys as _validate_data_model_keys,
+    apply_v1_data_model_update,
+    build_validated_a2ui_payload,
+    check_payload_size,
+    merge_v1_components,
+    validate_data_model_keys,
     collect_component_ids,
 )
 from ara.core.canvas.state import (
@@ -99,9 +99,21 @@ __all__ = [
     "TranscriptAnchor",
     "TurnSurfaceCheckpoint",
     "UndoEntry",
-    "_apply_v1_data_model_update",
-    "_build_validated_a2ui_payload",
-    "_merge_v1_components",
+    "apply_v1_data_model_update",
+    "build_validated_a2ui_payload",
+    "merge_v1_components",
     "collect_component_ids",
+    "UNSET",
+    "check_payload_size",
+    "validate_data_model_keys",
     "ThreadSurfaceState",
 ]
+
+
+# Legacy imports kept at the Canvas package boundary.
+_UNSET = UNSET
+_apply_v1_data_model_update = apply_v1_data_model_update
+_build_validated_a2ui_payload = build_validated_a2ui_payload
+_check_payload_size = check_payload_size
+_merge_v1_components = merge_v1_components
+_validate_data_model_keys = validate_data_model_keys

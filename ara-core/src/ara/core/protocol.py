@@ -26,6 +26,7 @@ RUNTIME_SETTINGS_EVENT_NAME = "ara.runtime.settings"
 USER_SUBMITTED_EVENT_NAME = "ara.user.submitted"
 CANVAS_COMMIT_EVENT_NAME = "ara.canvas.commit"
 CANVAS_ACTIVITY_EVENT_NAME = "ara.canvas.activity"
+CANVAS_PRESENCE_EVENT_NAME = "ara.canvas.presence"
 
 # ── AG-UI activity & A2UI catalog identifiers ────────────────────────────────
 A2UI_PROTOCOL_VERSION: Literal["1.0"] = "1.0"

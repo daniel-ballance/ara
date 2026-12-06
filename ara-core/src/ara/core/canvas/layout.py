@@ -21,7 +21,7 @@ from ara.core.canvas.models import (
     TileSize,
     normalize_page_id,
 )
-from ara.core.canvas.payloads import _insert_into_order
+from ara.core.canvas.payloads import insert_into_order
 
 if TYPE_CHECKING:
     from ara.core.canvas.state import ThreadSurfaceState
@@ -88,7 +88,7 @@ def promote_surface(
     if size is not None:
         rec.size = size
     rec.updated_at = ts
-    target_page.order = _insert_into_order(
+    target_page.order = insert_into_order(
         target_page.order,
         iid,
         after_id=after_id,
@@ -171,46 +171,7 @@ def arrange_canvas(
         nxt.layout.sync_order()
 
     if order is not None:
-        resolved_prefix: list[str] = []
-        seen: set[str] = set()
-        for ref in order:
-            iid = state.resolve_instance_id(ref)
-            if iid is None or iid not in active_set:
-                raise CanvasError(
-                    "not_found",
-                    f"Tile {ref!r} is not an active Canvas tile.",
-                    hint="Pass active Canvas tile surface_ids or instance_ids.",
-                )
-            if iid not in seen:
-                seen.add(iid)
-                resolved_prefix.append(iid)
-        if page_id is not None:
-            norm_pid = normalize_page_id(page_id)
-            target_page = nxt.layout.get_page(norm_pid)
-            if target_page is None:
-                raise CanvasError("not_found", f"Canvas page {norm_pid!r} not found.")
-            page_set = set(target_page.order)
-            page_prefix = [iid for iid in resolved_prefix if iid in page_set]
-            remainder = [iid for iid in target_page.order if iid not in set(page_prefix)]
-            target_page.order = page_prefix + remainder
-        elif len(nxt.layout.pages) == 1:
-            only_page = nxt.layout.pages[0]
-            remainder = [iid for iid in only_page.order if iid not in seen]
-            only_page.order = resolved_prefix + remainder
-        else:
-            # Reorder within each page while preserving page membership.
-            by_page: dict[str, list[str]] = {}
-            for iid in resolved_prefix:
-                pid = nxt.surfaces[iid].page_id
-                by_page.setdefault(pid, []).append(iid)
-            for p in nxt.layout.pages:
-                prefix = by_page.get(p.id)
-                if prefix:
-                    p_set = set(p.order)
-                    clean_prefix = [iid for iid in prefix if iid in p_set]
-                    rem = [iid for iid in p.order if iid not in set(clean_prefix)]
-                    p.order = clean_prefix + rem
-        nxt.layout.sync_order()
+        _apply_canvas_order(nxt, order, page_id, active_set)
 
     if sizes:
         for ref, new_size in sizes.items():
@@ -252,6 +213,51 @@ def arrange_canvas(
         layout=nxt.layout.model_copy(deep=True),
     )
     return nxt, commit
+
+
+def _apply_canvas_order(
+    nxt: ThreadSurfaceState, order: Sequence[str], page_id: str | None, active_set: set[str],
+) -> None:
+    resolved_prefix: list[str] = []
+    seen: set[str] = set()
+    for ref in order:
+        iid = nxt.resolve_instance_id(ref)
+        if iid is None or iid not in active_set:
+            raise CanvasError(
+                "not_found",
+                f"Tile {ref!r} is not an active Canvas tile.",
+                hint="Pass active Canvas tile surface_ids or instance_ids.",
+            )
+        if iid not in seen:
+            seen.add(iid)
+            resolved_prefix.append(iid)
+    if page_id is not None:
+        norm_pid = normalize_page_id(page_id)
+        target_page = nxt.layout.get_page(norm_pid)
+        if target_page is None:
+            raise CanvasError("not_found", f"Canvas page {norm_pid!r} not found.")
+        page_set = set(target_page.order)
+        page_prefix = [iid for iid in resolved_prefix if iid in page_set]
+        remainder = [iid for iid in target_page.order if iid not in set(page_prefix)]
+        target_page.order = page_prefix + remainder
+    elif len(nxt.layout.pages) == 1:
+        only_page = nxt.layout.pages[0]
+        remainder = [iid for iid in only_page.order if iid not in seen]
+        only_page.order = resolved_prefix + remainder
+    else:
+        # Reorder within each page while preserving page membership.
+        by_page: dict[str, list[str]] = {}
+        for iid in resolved_prefix:
+            pid = nxt.surfaces[iid].page_id
+            by_page.setdefault(pid, []).append(iid)
+        for p in nxt.layout.pages:
+            prefix = by_page.get(p.id)
+            if prefix:
+                p_set = set(p.order)
+                clean_prefix = [iid for iid in prefix if iid in p_set]
+                rem = [iid for iid in p.order if iid not in set(clean_prefix)]
+                p.order = clean_prefix + rem
+    nxt.layout.sync_order()
 
 
 def create_page(

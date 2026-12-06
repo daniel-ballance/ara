@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from weakref import WeakValueDictionary
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -13,7 +14,7 @@ from pydantic_ai.messages import ModelMessage
 
 from ara.core.a2ui import ThreadSurfaceStore
 from ara.core.canvas import (
-    _UNSET as _CANVAS_UNSET,
+    UNSET as _CANVAS_UNSET,
     CANVAS_COMMIT_EVENT_NAME,
     CanvasCommit,
     CanvasError,
@@ -39,7 +40,7 @@ class CanvasService:
 
     def __init__(self, rt: AraRuntime) -> None:
         self._rt = rt
-        self._locks: dict[str, asyncio.Lock] = {}
+        self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     def surface_lock(self, thread_id: str) -> asyncio.Lock:
         lock = self._locks.get(thread_id)
@@ -95,6 +96,10 @@ class CanvasService:
         event = None
         if write.result() and rt._thread_surfaces.get(thread_id) is previous:
             rt._thread_surfaces[thread_id] = state
+            rt._canvas_presence.reconcile(
+                thread_id, page_ids={page.id for page in state.layout.pages},
+                focused_pages={record.instance_id: record.page_id for record in state.active_canvas_records()},
+            )
             for commit in commits:
                 if commit is not None:
                     event = self.emit_canvas_commit(
@@ -487,26 +492,51 @@ class CanvasService:
         return commit, rec
 
     def update_canvas_presence(
-        self,
-        thread_id: str,
-        *,
-        active_page_id: str | None = None,
-        focused_instance_id: str | None = None,
+        self, thread_id: str, *, active_page_id: str | None = None,
+        focused_instance_id: str | None = None, client_id: str | None = None,
+        client_kind: Literal["web", "tui", "other"] = "web", leaving: bool = False,
     ) -> dict[str, Any]:
-        """Record ephemeral client Canvas viewport state (active page & focused tile)."""
-        rt = self._rt
-        focused_sid: str | None = None
-        if focused_instance_id:
-            rec = rt.get_surface_state(thread_id, create_cache=False).get_active(focused_instance_id)
-            if rec is not None:
-                focused_sid = rec.surface_id
-        presence = rt._canvas_presence.update_presence(
-            thread_id,
-            active_page_id=active_page_id,
-            focused_instance_id=focused_instance_id,
-            focused_surface_id=focused_sid,
-        )
-        return presence.model_dump(mode="json", by_alias=True, exclude_none=True)
+        """Record one client lease after checking its page and tile references."""
+        if self._rt._closed:
+            raise CanvasError("closed", "The runtime has closed.")
+        focused_surface_id = None
+        if not leaving:
+            state = self.get_surface_state(thread_id, create_cache=False)
+            rt = self._rt
+            if thread_id != rt.thread_id and thread_id not in rt._thread_surfaces:
+                try:
+                    session = rt.owned_session(thread_id)
+                except FileNotFoundError as exc:
+                    raise CanvasError("not_found", "The Canvas thread no longer exists.") from exc
+                if session is None:
+                    raise CanvasError("not_found", "The Canvas thread no longer exists.")
+            if active_page_id is not None and state.layout.get_page(active_page_id) is None:
+                raise CanvasError("not_found", "The active Canvas page no longer exists.")
+            if focused_instance_id is not None:
+                record = state.get_active(focused_instance_id)
+                if (
+                    record is None or record.instance_id != focused_instance_id or record.placement != "canvas"
+                    or (active_page_id is not None and record.page_id != active_page_id)
+                ):
+                    raise CanvasError("not_found", "The focused tile is no longer on the reported Canvas page.")
+                focused_surface_id = record.surface_id
+        store = self._rt._canvas_presence
+        try:
+            presence = store.update_presence(
+                thread_id, client_id=client_id, client_kind=client_kind, leaving=leaving,
+                active_page_id=active_page_id, focused_instance_id=focused_instance_id,
+                focused_surface_id=focused_surface_id,
+            )
+        except ValueError as exc:
+            raise CanvasError("invalid_presence", str(exc)) from exc
+        return {
+            "presence": presence.to_wire() if presence is not None else None,
+            "peers": [peer.to_wire() for peer in store.peers(thread_id)],
+        }
+
+    def clear_thread_presence(self, thread_id: str) -> None:
+        self._rt._canvas_presence.clear(thread_id)
+        self._rt._canvas_bindings.clear(thread_id)
 
     async def user_patch_surface_data(
         self,
@@ -514,6 +544,7 @@ class CanvasService:
         instance_id: str,
         *,
         patch: Mapping[str, Any],
+        deletes: Sequence[str] = (),
     ) -> tuple[CanvasCommit, SurfaceRecord]:
         """Commit a path-level user draft `dataModel` patch onto a live Canvas tile."""
         from ara.core.canvas_presence import format_patch_summary
@@ -524,13 +555,14 @@ class CanvasService:
             next_state, commit, rec, _changed = state.patch_surface_data(
                 surface_ref=instance_id,
                 patch=patch,
+                deletes=deletes,
                 actor="user",
             )
             await rt._commit_surface_state(
                 thread_id, next_state, commit, via_active_stream=False
             )
             rt._canvas_presence.record_event(
-                thread_id, "draft", format_patch_summary(rec.surface_id, patch)
+                thread_id, "draft", format_patch_summary(rec.surface_id, patch, deletes)
             )
             return commit, rec
 
@@ -577,7 +609,8 @@ class CanvasService:
         """Drop cached surface state/locks and stop the sandboxed surface handler runner."""
         rt = self._rt
         rt._thread_surfaces.clear()
-        self._locks.clear()
+        rt._canvas_presence.clear()
+        rt._canvas_bindings.clear()
         await rt._surface_handler_runner.aclose()
 
 

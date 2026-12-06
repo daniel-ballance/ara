@@ -43,6 +43,21 @@ export interface ToolConfirmationPayload {
   destructive: boolean;
   trustedTemplate: boolean;
   reason?: string | null;
+  confirmationToken: string;
+  expiresAt?: string | null;
+}
+
+export interface CanvasPresencePeer {
+  clientId: string;
+  clientKind: 'web' | 'tui' | 'other';
+  activePageId?: string | null;
+  focusedInstanceId?: string | null;
+  updatedAt: string;
+}
+
+export interface CanvasPresenceEvent {
+  threadId: string;
+  peers: CanvasPresencePeer[];
 }
 
 export interface CanvasActivityEvent {
@@ -55,7 +70,7 @@ export interface CanvasActivityEvent {
   componentId?: string | null;
   actor: 'model' | 'user';
   tool: string;
-  phase: 'running' | 'completed' | 'failed';
+  phase: 'running' | 'completed' | 'failed' | 'cancelled';
   argsPreview?: Record<string, unknown>;
   summary?: string | null;
   durationMs?: number | null;

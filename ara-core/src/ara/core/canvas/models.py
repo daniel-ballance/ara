@@ -13,10 +13,10 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ara.core.a2ui import BASIC_CATALOG_ID
-from ara.core.canvas_bindings import ToolBinding
+from ara.core.canvas.binding_spec import ToolBinding
 
 
-_UNSET: Any = object()
+UNSET: Any = object()
 
 MAX_CANVAS_TILES = 48
 
@@ -62,7 +62,6 @@ CommitOp = Literal[
 
 CommitActor = Literal["model", "extension", "user", "system"]
 
-_FORBIDDEN_DATA_MODEL_KEYS = frozenset({"__proto__", "constructor", "prototype"})
 
 
 class CanvasError(Exception):
@@ -308,18 +307,18 @@ class CanvasCommit(BaseModel):
             "op": self.op,
             "actor": self.actor,
             "revealHint": self.reveal_hint,
-            "layout": _layout_to_wire(self.layout),
+            "layout": layout_to_wire(self.layout),
         }
         if self.reveal_page_id is not None:
             out["revealPageId"] = self.reveal_page_id
         if self.surface is not None:
-            out["surface"] = _surface_to_wire(self.surface)
+            out["surface"] = surface_to_wire(self.surface)
         if self.surfaces is not None:
-            out["surfaces"] = [_surface_to_wire(s) for s in self.surfaces]
+            out["surfaces"] = [surface_to_wire(s) for s in self.surfaces]
         return out
 
 
-def _layout_to_wire(layout: CanvasLayout) -> dict[str, Any]:
+def layout_to_wire(layout: CanvasLayout) -> dict[str, Any]:
     return {
         "order": list(layout.order),
         "pages": [
@@ -331,7 +330,7 @@ def _layout_to_wire(layout: CanvasLayout) -> dict[str, Any]:
     }
 
 
-def _surface_to_wire(rec: SurfaceRecord) -> dict[str, Any]:
+def surface_to_wire(rec: SurfaceRecord) -> dict[str, Any]:
     removed_a2ui = rec.placement == "removed" and isinstance(rec.payload, A2UIPayload)
     exclude_fields: set[str] | None = None
     if isinstance(rec.payload, A2UIPayload):

@@ -23,27 +23,27 @@ from ara.core.a2ui import (
     validate_surface_topology,
 )
 from ara.core.canvas.models import (
-    _FORBIDDEN_DATA_MODEL_KEYS,
     MAX_SURFACE_PAYLOAD_BYTES,
     A2UIPayload,
     CanvasError,
     SurfacePayload,
 )
-from ara.core.canvas_bindings import validate_tool_bindings
+from ara.core.canvas.binding_spec import validate_tool_bindings
+from ara.core.canvas.pointers import FORBIDDEN_DATA_MODEL_KEYS
 
 
-def _validate_data_model_keys(value: Any) -> None:
+def validate_data_model_keys(value: Any) -> None:
     if isinstance(value, dict):
         for key, child in value.items():
-            if key in _FORBIDDEN_DATA_MODEL_KEYS:
+            if key in FORBIDDEN_DATA_MODEL_KEYS:
                 raise ValueError(f"Forbidden dataModel key {key!r}")
-            _validate_data_model_keys(child)
+            validate_data_model_keys(child)
     elif isinstance(value, (list, tuple)):
         for child in value:
-            _validate_data_model_keys(child)
+            validate_data_model_keys(child)
 
 
-def _build_validated_a2ui_payload(
+def build_validated_a2ui_payload(
     surface_id: str,
     *,
     root: Any | None = None,
@@ -82,7 +82,7 @@ def _build_validated_a2ui_payload(
         ) from exc
 
     try:
-        _validate_data_model_keys(data_model)
+        validate_data_model_keys(data_model)
         create_op = build_create_surface(
             surface_id,
             root=root,
@@ -92,7 +92,7 @@ def _build_validated_a2ui_payload(
             catalog_id=catalog_id,
             validate=True,
         )
-        _validate_data_model_keys(create_op["createSurface"].get("dataModel"))
+        validate_data_model_keys(create_op["createSurface"].get("dataModel"))
     except (A2uiError, ValidationError, ValueError, TypeError) as exc:
         raise CanvasError(
             "invalid_payload",
@@ -133,7 +133,7 @@ def _build_validated_a2ui_payload(
     return payload, button_actions
 
 
-def _apply_v1_data_model_update(
+def apply_v1_data_model_update(
     surface_id: str,
     existing: A2UIPayload,
     *,
@@ -146,8 +146,8 @@ def _apply_v1_data_model_update(
     from ara.core.a2ui import get_supported_catalogs
 
     try:
-        _validate_data_model_keys(value)
-        if path and any(part in _FORBIDDEN_DATA_MODEL_KEYS for part in path.split("/")):
+        validate_data_model_keys(value)
+        if path and any(part in FORBIDDEN_DATA_MODEL_KEYS for part in path.split("/")):
             raise ValueError("Forbidden dataModel path segment")
         create_op = build_create_surface(
             surface_id,
@@ -172,7 +172,7 @@ def _apply_v1_data_model_update(
             next_dm = copy.deepcopy(raw_dm) if isinstance(raw_dm, dict) else {}
         finally:
             proc.dispose()
-        _validate_data_model_keys(next_dm)
+        validate_data_model_keys(next_dm)
         validate_surface_topology(existing.components, next_dm)
         return next_dm
     except (A2uiError, ValidationError, ValueError, TypeError) as exc:
@@ -182,7 +182,7 @@ def _apply_v1_data_model_update(
         ) from exc
 
 
-def _merge_v1_components(
+def merge_v1_components(
     existing_components: Sequence[dict[str, Any]],
     *,
     root: Any | None = None,
@@ -261,7 +261,7 @@ def _merge_v1_components(
     return merged
 
 
-def _check_payload_size(payload: SurfacePayload) -> None:
+def check_payload_size(payload: SurfacePayload) -> None:
     raw = to_json(payload.model_dump(mode="json", by_alias=True, exclude_none=True))
     if len(raw) > MAX_SURFACE_PAYLOAD_BYTES:
         raise CanvasError(
@@ -275,17 +275,17 @@ def collect_component_ids(components: Sequence[dict[str, Any]]) -> list[str]:
     return [component["id"] for component in components if isinstance(component.get("id"), str)]
 
 
-def _manifest_token(value: Any, limit: int) -> str:
+def manifest_token(value: Any, limit: int) -> str:
     text = re.sub(r"[\r\n\t]+", " ", str(value))
     escaped = "".join(ascii(ch)[1:-1] if category(ch)[0] == "C" or category(ch) in {"Zl", "Zp"} else ch for ch in text)
     return escaped[:limit]
 
 
-def _new_instance_id() -> str:
+def new_instance_id() -> str:
     return f"sf_{uuid4().hex[:16]}"
 
 
-def _insert_into_order(
+def insert_into_order(
     order: list[str],
     instance_id: str,
     *,

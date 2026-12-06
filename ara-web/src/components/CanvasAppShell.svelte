@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
+  import { attachBackdropLightDismiss, captureOpener, restoreOpener } from '../lib/sheet';
 
   interface Props {
     copilotOpen: boolean;
@@ -18,35 +19,45 @@
   }: Props = $props();
 
   let copilotDialogEl: HTMLDialogElement | undefined = $state();
+  let openerEl: HTMLElement | null = null;
+  const sheetOpen = $derived(compactViewport && copilotOpen);
+  // The transcript (`#main-content`) is only mounted while the copilot is visible; otherwise the
+  // Canvas itself is the skip-link target so `<a href="#main-content">` never dangles.
+  const canvasIsMainContent = $derived(!copilotOpen);
 
   $effect(() => {
     const el = copilotDialogEl;
     if (!el) return;
-    const shouldShowModal = compactViewport && copilotOpen;
-    if (shouldShowModal && !el.open) {
+    return attachBackdropLightDismiss(el);
+  });
+
+  $effect(() => {
+    const el = copilotDialogEl;
+    if (!el) return;
+    if (sheetOpen && !el.open) {
+      openerEl = captureOpener();
       el.showModal();
-    } else if (!shouldShowModal && el.open) {
+    } else if (!sheetOpen && el.open) {
       el.close();
     }
   });
 
   function handleDialogClose() {
+    const opener = openerEl;
+    openerEl = null;
     if (compactViewport && copilotOpen) {
       onCloseCopilot();
     }
-  }
-
-  function handleDialogClick(event: MouseEvent) {
-    const el = copilotDialogEl;
-    if (!el) return;
-    if (event.target === el) {
-      el.close();
-    }
+    queueMicrotask(() => restoreOpener(opener, copilotDialogEl));
   }
 </script>
 
 <div class="canvas-app-shell" data-copilot-open={copilotOpen && !compactViewport ? 'true' : 'false'}>
-  <main class="canvas-app-primary" aria-label="Canvas application">
+  <main
+    class="canvas-app-primary"
+    id={canvasIsMainContent ? 'main-content' : undefined}
+    aria-label="Canvas application"
+  >
     {@render canvas()}
   </main>
 
@@ -61,12 +72,14 @@
   <dialog
     bind:this={copilotDialogEl}
     class="canvas-app-copilot-sheet"
+    {...{ closedby: 'any' } as Record<string, string>}
     aria-label="Ara copilot"
     onclose={handleDialogClose}
-    onclick={handleDialogClick}
   >
     <div class="canvas-app-copilot-sheet-inner">
-      {@render copilot()}
+      {#if copilotOpen}
+        {@render copilot()}
+      {/if}
     </div>
   </dialog>
 {/if}
@@ -116,12 +129,21 @@
     color: var(--text);
   }
 
+  /* iOS keyboard: pin the sheet inside the visual viewport like `.drawer-dialog` (mobile.css). */
+  :global(:root[data-vv-pinned='true']) .canvas-app-copilot-sheet {
+    position: fixed;
+    inset-block-start: var(--vv-top, 0px);
+    inset-block-end: auto;
+    height: var(--vv-height, 100dvh);
+    max-height: var(--vv-height, 100dvh);
+  }
+
   .canvas-app-copilot-sheet:modal {
     overscroll-behavior: contain;
   }
 
   .canvas-app-copilot-sheet::backdrop {
-    background: rgb(0 0 0 / 0.45);
+    background: var(--backdrop);
     overflow: hidden;
     overscroll-behavior: contain;
   }

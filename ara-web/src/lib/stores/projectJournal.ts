@@ -20,6 +20,7 @@ import { abortableDelay } from './browserLifecycle';
 import type { WorkbenchStore } from './workbench.svelte';
 import {
   CANVAS_ACTIVITY_EVENT_NAME,
+  CANVAS_PRESENCE_EVENT_NAME,
   JOURNAL_GAP_EVENT_NAME,
   PLUGINS_RELOADED_EVENT_NAME,
   QUEUE_UPDATED_EVENT_NAME,
@@ -262,6 +263,10 @@ export function handleProjectEvent(store: WorkbenchStore, projectId: string, ev:
     typeof ev.value === 'object'
   ) {
     store[workbenchInternals].stage.handleCanvasActivity(projectId, tid, ev.value as import('../types').CanvasActivityEvent);
+    return;
+  }
+  if (type === 'CUSTOM' && String(ev.name || '') === CANVAS_PRESENCE_EVENT_NAME && ev.value && typeof ev.value === 'object') {
+    store[workbenchInternals].stage.handleCanvasPresence(projectId, tid, ev.value as import('../types').CanvasPresenceEvent);
     return;
   }
   const thread = store.ensureThread(projectId, tid);

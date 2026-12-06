@@ -1,109 +1,119 @@
 import { workbenchInternals } from './workbenchInternals';
 import { startMultiplexedStream } from './projectStream';
 import { activeRequestOptions, reqOptsFor } from './connection.svelte';
-import { syncThreadStatus } from './threadRegistry.svelte';
+import { syncThreadStatus, threadKey } from './threadRegistry.svelte';
 import { ensureProjectExpanded, ensureThreadInProjectSessions } from './projectSessions';
 import type { WorkbenchStore } from './workbench.svelte';
+import type { ThreadStore } from './thread.svelte';
+import type { A2UIActionMessage } from '../a2ui';
 import { HttpStatusError, UnauthorizedError, dispatchA2UIAction, triggerThreadSurfaceAction } from '../agui';
-import { diffDataModelPaths } from './canvasCoDrive';
-import { updateCanvasDraft } from './reducer';
+import { markCanvasDraftSubmitted, rebaseCanvasDraft, updateCanvasDraft } from './reducer';
 
 export function updateManagedSurfaceDataModel(this: WorkbenchStore, instanceId: string, nextDataModel: Record<string, unknown>) {
   const thread = this.activeThread;
   const prevRec = thread.surfacesById[instanceId];
-  const prevModel =
-    prevRec && prevRec.payload.kind === 'a2ui' ? prevRec.payload.dataModel : undefined;
-  updateCanvasDraft(thread, instanceId, nextDataModel);
+  const diff = updateCanvasDraft(thread, instanceId, nextDataModel);
   if (prevRec && prevRec.placement === 'canvas' && this.connected) {
-    const patch = diffDataModelPaths(prevModel, nextDataModel);
-    if (Object.keys(patch).length > 0) {
-      this[workbenchInternals].draftSyncQueue.enqueue(thread.projectId, thread.id, instanceId, patch);
-    }
+    this[workbenchInternals].draftSyncQueue.enqueue(
+      { threadKey: threadKey(thread.projectId, thread.id), projectId: thread.projectId, threadId: thread.id, instanceId },
+      diff,
+    );
   }
 }
 
+/** Submit ONLY the captured server challenge token; never re-read (possibly mutated) local form state. */
 export async function confirmPendingToolAction(this: WorkbenchStore) {
-  const pending = this.pendingToolConfirmation;
-  this.pendingToolConfirmation = null;
+  const confirmations = this[workbenchInternals].stage.confirmations;
+  const pending = confirmations.take();
   if (!pending) return;
   const thread = this.ensureThread(pending.projectId, pending.threadId);
-  await this.triggerSurfaceAction(pending.instanceId, pending.actionMsg, { confirmed: true }, thread);
+  const requestGen = confirmations.begin();
+  await sendSurfaceAction(this, thread, pending.instanceId, { action: pending.action }, requestGen, {
+    confirmed: true,
+    confirmationToken: pending.confirmation.confirmationToken,
+  });
 }
 
 export function cancelPendingToolAction(this: WorkbenchStore) {
-  this.pendingToolConfirmation = null;
+  this[workbenchInternals].stage.confirmations.clear();
 }
 
 export async function triggerSurfaceAction(this: WorkbenchStore,
   instanceId: string | null,
-  actionMsg: {
-    version: '1.0';
-    action: {
-      name: string;
-      surfaceId: string;
-      sourceComponentId: string;
-      timestamp: string;
-      context: Record<string, unknown>;
-      userMessage?: string;
-    };
-  },
-  opts?: { confirmed?: boolean },
+  actionMsg: A2UIActionMessage,
   thread = this.activeThread,
 ) {
   if (!instanceId) {
     await this.triggerA2UIAction(actionMsg);
     return;
   }
-  const target = this[workbenchInternals].canvasCommands.capture(thread);
-  await this[workbenchInternals].draftSyncQueue.flush(instanceId);
-  const { action } = actionMsg;
-  const projectId = thread.projectId;
+  const requestGen = this[workbenchInternals].stage.confirmations.begin();
+  await this[workbenchInternals].draftSyncQueue.flush(threadKey(thread.projectId, thread.id), instanceId);
   const currentRec = thread.surfacesById[instanceId];
   const currentDataModel =
     currentRec?.payload.kind === 'a2ui' ? currentRec.payload.dataModel : undefined;
-  if (target.isForeground()) startMultiplexedStream(this, projectId);
+  // The action carries the full local data model, so every current local edit is now submitted.
+  markCanvasDraftSubmitted(thread, instanceId);
+  await sendSurfaceAction(this, thread, instanceId, { action: actionMsg.action, dataModel: currentDataModel }, requestGen);
+}
+
+async function sendSurfaceAction(
+  store: WorkbenchStore,
+  thread: ThreadStore,
+  instanceId: string,
+  payload: { action: A2UIActionMessage['action']; dataModel?: Record<string, unknown> },
+  requestGen: number,
+  confirm?: { confirmed: true; confirmationToken: string },
+) {
+  const target = store[workbenchInternals].canvasCommands.capture(thread);
+  const { action, dataModel } = payload;
+  const projectId = thread.projectId;
+  if (target.isForeground()) startMultiplexedStream(store, projectId);
   try {
     const res = await triggerThreadSurfaceAction(target.requestOptions, thread.id, {
       instanceId,
       surfaceId: action.surfaceId,
       action,
-      ...(currentDataModel ? { dataModel: currentDataModel } : {}),
-      ...(opts?.confirmed ? { confirmed: true } : {}),
+      ...(dataModel ? { dataModel } : {}),
+      ...confirm,
       model: thread.modelLabel ?? undefined,
       reasoningEffort: thread.reasoningEffort ?? undefined,
       permissionMode: thread.permissionMode ?? undefined,
     });
     if (!res.ok && res.code === 'confirmation_required' && res.confirmation) {
       if (!target.isForeground()) return;
-      this.pendingToolConfirmation = {
+      store[workbenchInternals].stage.confirmations.offer(requestGen, {
+        confirmation: res.confirmation,
         projectId,
         threadId: thread.id,
         instanceId,
-        actionMsg,
-        confirmation: res.confirmation,
-      };
+        surfaceId: action.surfaceId,
+        actionId: action.name,
+        sourceComponentId: action.sourceComponentId,
+        action,
+      });
       return;
     }
     if (!res.ok && res.detail) {
-      this.showToast(res.detail, 'error');
+      store.showToast(res.detail, 'error');
       return;
     }
     if (res.dataModel && typeof res.dataModel === 'object') {
-      updateCanvasDraft(thread, instanceId, res.dataModel);
+      rebaseCanvasDraft(thread, instanceId, res.dataModel);
     }
     if (res.message) {
-      this.showToast(res.message, 'info');
+      store.showToast(res.message, 'info');
     }
   } catch (err) {
     if (err instanceof UnauthorizedError) {
-      this.authRequired = true;
+      store.authRequired = true;
       return;
     }
     if (err instanceof HttpStatusError && err.status === 409) {
-      this.showToast(err.message || 'Surface expired after reload; re-run command.', 'warning');
+      store.showToast(err.message || 'Surface expired after reload; re-run command.', 'warning');
       return;
     }
-    this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    store.showToast(err instanceof Error ? err.message : String(err), 'error');
   }
 }
 

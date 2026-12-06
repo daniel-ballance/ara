@@ -12,6 +12,7 @@ Run from the repository root with Bash:
 ./verification/run-tla.sh hub_workers
 ./verification/run-tla.sh mcp_bridge
 ./verification/run-tla.sh extension_reload
+./verification/run-tla.sh canvas_codrive
 ./verification/run-tla.sh                 # all configs under verification/tla/
 uv run pytest -q ara-core/tests/test_sessions_properties.py ara-core/tests/test_extensions_properties.py
 (cd ara-web && npm test -- src/lib/stores/reducer.property.test.ts src/lib/threadLifecycle.property.test.ts)
@@ -42,7 +43,7 @@ The idle-drain model passes eight safety invariants and TLC deadlock checking wi
 ## Session and AG-UI property invariants
 
 - **Skill:** [formal-verify-invariants](../.agents/skills/formal-verify-invariants/SKILL.md)
-- **Harnesses:** [test_sessions_properties.py](../ara-core/tests/test_sessions_properties.py) (11 Hypothesis properties) and [test_canvas.py](../ara-core/tests/test_canvas.py) (6 Hypothesis properties), with session acceptance tests (40 Python tests, ~5.8 s). [reducer.property.test.ts](../ara-web/src/lib/stores/reducer.property.test.ts) (26 `fast-check` properties across 35 tests) and [threadLifecycle.property.test.ts](../ara-web/src/lib/threadLifecycle.property.test.ts) (10 `fast-check` properties, ~70 ms; 3/3 scratch mutations caught: allowing attention-demanding snooze, allowing pinned auto-settle, and duplicating working rows into inbox).
+- **Harnesses:** [test_sessions_properties.py](../ara-core/tests/test_sessions_properties.py) (11 Hypothesis properties) and [test_canvas.py](../ara-core/tests/test_canvas.py) (6 Hypothesis properties), with [Canvas persistence acceptance tests](../ara-core/tests/test_canvas_persistence.py). [reducer.property.test.ts](../ara-web/src/lib/stores/reducer.property.test.ts) (26 `fast-check` properties across 35 tests) and [threadLifecycle.property.test.ts](../ara-web/src/lib/threadLifecycle.property.test.ts) (10 `fast-check` properties, ~70 ms; 3/3 scratch mutations caught: allowing attention-demanding snooze, allowing pinned auto-settle, and duplicating working rows into inbox).
 - **Covered code:** [sessions.py](../ara-core/src/ara/core/sessions.py), [session_transforms.py](../ara-core/src/ara/core/session_transforms.py), [runtime/session_ops.py](../ara-core/src/ara/core/runtime/session_ops.py), [runtime/surface_actions.py](../ara-core/src/ara/core/runtime/surface_actions.py), [canvas/](../ara-core/src/ara/core/canvas/) (`state.py`, `surfaces.py`, `layout.py`, `lifecycle.py`), [reducer.ts](../ara-web/src/lib/stores/reducer.ts), [canvasReducer.ts](../ara-web/src/lib/stores/canvasReducer.ts), [wireHistory.ts](../ara-web/src/lib/stores/wireHistory.ts), [thread.svelte.ts](../ara-web/src/lib/stores/thread.svelte.ts), [threadLifecycle.ts](../ara-web/src/lib/threadLifecycle.ts)
 
 | Canvas coverage | Properties |
@@ -123,6 +124,27 @@ The Canvas replay uses an `asyncio.Event` gate after commit. It confirms immedia
 | Require the current generation stamp during warm action admission | `ValidActionDispatch` | 758 | 12 |
 | Accept actions from a replaced but still-running extension | `ValidActionDispatch` | 1,627 | 12 |
 | Disable shutdown completion | Deadlock | 16 | 11 |
+
+## Canvas co-driving and templates
+
+The Canvas model checks six safety invariants and deadlock detection. TLC generated **2,001,353 states**, found **906,912 distinct states** at depth **17**, and finished in **7 seconds**. The model covers two clients and two admissions on one shared path. It carries content revision, trust, generation, arguments, and expiry through confirmation admission. A newer invocation owns its output and loading paths even if an older invocation completes or cancels first. [CanvasCoDrive.tla](tla/canvas_codrive/CanvasCoDrive.tla), [CanvasCoDrive.cfg](tla/canvas_codrive/CanvasCoDrive.cfg), [view.mjs](tla/canvas_codrive/view.mjs)
+
+| Isolated mutation | Check that failed | Distinct states |
+| --- | --- | ---: |
+| Leave the admitted token pending | `SingleUse` | 171 |
+| Bypass expiry, revision, trust, generation, or submitted argument checks | `ScopedApproval` | 192, 178, 183, 640, 46 |
+| Execute an argument other than the stored value | `ScopedApproval` | 45 |
+| Admit a dismissed tile or invoke the replacement generation | `PinnedLiveAdmission` | 194, 609 |
+| Publish success and refresh after cancellation | `NoCancelledEffects` | 177 |
+| Let a stale completion overwrite the latest result | `NoStaleOutcome` | 4,809 |
+| Clear a newer call's loading flag during cancellation | `LoadingOwnedByLatest` | 4,810 |
+| Remove the terminal stutter | TLC deadlock check | 43 |
+
+TLC returned 12 for each safety mutation and 11 for the deadlock mutation. Eleven additional isolated Python mutations failed their targeted checks. The gated replays use real in-process FastMCP and pause lookup, admitted invocation, and overlapping tool calls at their await boundaries. The property suites exercise private confirmation state via its public store operations, viewport lease eviction, array path assignment and deletion, provenance, scope-safe storage, and transactional template application. [test_canvas_codrive_replay.py](../ara-core/tests/test_canvas_codrive_replay.py), [test_canvas_codrive_properties.py](../ara-core/tests/test_canvas_codrive_properties.py), [test_canvas_template_properties.py](../ara-core/tests/test_canvas_template_properties.py), [test_canvas_template_storage.py](../ara-core/tests/test_canvas_template_storage.py)
+
+## Coverage and synchronization
+
+Track Canvas admission and outcomes in [codrive/execution.py](../ara-core/src/ara/core/codrive/execution.py), [codrive/outcomes.py](../ara-core/src/ara/core/codrive/outcomes.py), and [codrive/mirroring.py](../ara-core/src/ara/core/codrive/mirroring.py). The generation lease and observer termination paths live in [runtime/reload.py](../ara-core/src/ara/core/runtime/reload.py), [mcp_direct.py](../ara-core/src/ara/core/mcp_direct.py), and [mcp_toolset.py](../ara-core/src/ara/core/mcp_toolset.py). [formal-verify-canvas-codrive](../.agents/skills/formal-verify-canvas-codrive/SKILL.md) lists the covered files and the commands for reconciliation.
 
 ## Lessons learned
 

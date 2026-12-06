@@ -20,6 +20,7 @@ from ara.core.canvas import (
     RevealHint,
     SurfaceRecord,
 )
+from ara.core.canvas.binding_spec import binding_inputs_changed
 from ara.trust import is_workspace_trusted
 
 if TYPE_CHECKING:
@@ -81,50 +82,53 @@ class CanvasTemplateService:
         reveal_hint: RevealHint = "auto",
         via_active_stream: bool = True,
         publish_live: bool = True,
-    ) -> tuple[CanvasCommit, list[SurfaceRecord], Any]:
+        only_if_pristine: bool = False,
+    ) -> tuple[CanvasCommit | None, list[SurfaceRecord], Any]:
         from ara.core.canvas_templates import resolve_template_pages_and_data
-        from ara.trust import is_project_mcp_trusted
 
         rt = self._rt
-        loaded = rt.get_canvas_template(name)
-        template_trusted = loaded.source in ("user", "package") or (
-            is_workspace_trusted(rt.workspace_dir)
-            or is_project_mcp_trusted(rt.workspace_dir)
-        )
-        resolved_groups = resolve_template_pages_and_data(
-            loaded.spec,
-            data=data,
-            tile_ids=tile_ids,
-        )
-        effective_mode = mode or loaded.spec.default_mode
-        pages_spec, tile_inputs = _template_tile_inputs(
-            loaded,
-            resolved_groups,
-            lambda tile, merged_data: {
-                "surface_id": tile.id,
-                "title": tile.title,
-                "size": tile.size,
-                "catalog_id": tile.catalog_id,
-                "components": tile.components,
-                "data_model": merged_data,
-                "handler_code": tile.handler_code,
-                "tool_bindings": tile.tool_bindings,
-                "trusted_template": template_trusted,
-                "send_data_model": tile.send_data_model,
-            },
-        )
-        default_new_page_title = (
-            page_title or loaded.spec.title or loaded.spec.name.replace("-", " ").replace("_", " ").title()
-            if effective_mode == "new_page" and not loaded.spec.is_multipage
-            else page_title
-        )
-        default_new_page_id = (
-            page_id or loaded.spec.name
-            if effective_mode == "new_page" and not loaded.spec.is_multipage
-            else page_id
-        )
         async with rt._canvas.surface_lock(thread_id):
+            if rt._closed:
+                raise CanvasError("closed", "The runtime has closed.")
             state = rt.get_surface_state(thread_id)
+            if only_if_pristine and (state.layout.order or state.layout.layout_rev or state.layout.user_arranged):
+                return None, [], None
+            loaded = rt.get_canvas_template(name)
+            template_trusted = loaded.spec.authored_by == "user" and is_workspace_trusted(rt.workspace_dir)
+            resolved_groups = resolve_template_pages_and_data(
+                loaded.spec,
+                data=data,
+                tile_ids=tile_ids,
+            )
+            effective_mode = mode or loaded.spec.default_mode
+            pages_spec, tile_inputs = _template_tile_inputs(
+                loaded,
+                resolved_groups,
+                lambda tile, merged_data: {
+                    "surface_id": tile.id,
+                    "title": tile.title,
+                    "size": tile.size,
+                    "catalog_id": tile.catalog_id,
+                    "components": tile.components,
+                    "data_model": merged_data,
+                    "handler_code": tile.handler_code,
+                    "tool_bindings": tile.tool_bindings,
+                    "trusted_template": template_trusted and (
+                        actor == "user" or not binding_inputs_changed(tile.tool_bindings, tile.data_model, merged_data)
+                    ),
+                    "send_data_model": tile.send_data_model,
+                },
+            )
+            default_new_page_title = (
+                page_title or loaded.spec.title or loaded.spec.name.replace("-", " ").replace("_", " ").title()
+                if effective_mode == "new_page" and not loaded.spec.is_multipage
+                else page_title
+            )
+            default_new_page_id = (
+                page_id or loaded.spec.name
+                if effective_mode == "new_page" and not loaded.spec.is_multipage
+                else page_id
+            )
             next_state, commit, created = state.apply_template(
                 tiles=tile_inputs,
                 pages_spec=pages_spec,
@@ -241,6 +245,7 @@ class CanvasTemplateService:
         prompt_hint: str | None = None,
         inputs_schema: dict[str, Any] | None = None,
         overwrite: bool = False,
+        authored_by: Literal["user", "model"] = "user",
     ) -> dict[str, Any]:
         from ara.core.canvas_templates import (
             export_canvas_state_to_template,
@@ -252,6 +257,7 @@ class CanvasTemplateService:
         exported = export_canvas_state_to_template(
             state,
             name=name,
+            authored_by=authored_by,
             title=title,
             description=description,
             tags=tags,
@@ -436,6 +442,7 @@ class ThreadTemplateTools:
             saved = rt.save_canvas_template(
                 thread_id,
                 name=name,
+                authored_by="model",
                 title=title,
                 description=description,
                 tags=tags or (),

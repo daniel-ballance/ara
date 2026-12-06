@@ -46,6 +46,7 @@
     const who = act.actor === 'model' ? 'Agent' : 'You';
     if (act.phase === 'running') return `${who} running ${act.tool}…`;
     if (act.phase === 'failed') return `${act.tool} failed`;
+    if (act.phase === 'cancelled') return `${act.tool} cancelled`;
     return act.durationMs != null ? `${who} ran ${act.tool} (${act.durationMs}ms)` : `${who} ran ${act.tool}`;
   }
 
@@ -281,11 +282,14 @@
 <style>
 
   .tile-page-select {
+    flex: 0 1 auto;
+    min-inline-size: 0;
     max-inline-size: 6.5rem;
     block-size: 1.5rem;
     padding: 0 0.35rem;
     border: 1px solid var(--border-faint);
-    border-radius: var(--r-sm, 0.35rem);
+    border-radius: var(--r-sm);
+    text-overflow: ellipsis;
     background: var(--surface);
     color: var(--text-muted);
     font: inherit;
@@ -334,7 +338,7 @@
     min-block-size: 2.2rem;
     padding-inline: var(--sp-2) var(--sp-2);
     border-block-end: 1px solid var(--border-faint);
-    background: color-mix(in srgb, var(--surface-raised, var(--surface)) 55%, transparent);
+    background: color-mix(in srgb, var(--surface-raised) 55%, transparent);
   }
 
   .stage-drag-handle {
@@ -380,6 +384,7 @@
     align-items: center;
     gap: 0.15rem;
     flex-shrink: 0;
+    max-inline-size: 100%;
   }
 
   .tile-icon-btn,
@@ -401,7 +406,7 @@
   @media (hover: hover) {
     .tile-icon-btn:hover:not(:disabled),
     .tile-size-btn:hover:not(:disabled) {
-      background: var(--surface-hover, var(--border-faint));
+      background: var(--surface-raised);
       color: var(--text);
     }
   }
@@ -444,8 +449,24 @@
       display: none;
     }
 
+    /* 44px targets + 16px (no-zoom) select text can't fit beside the title on narrow tiles:
+     * wrap the controls onto their own row and let the page select shrink/ellipsize. */
+    .stage-tile-header {
+      flex-wrap: wrap;
+      row-gap: 0.15rem;
+      padding-block: 0.15rem;
+    }
+
     .stage-tile-controls {
       gap: 0.25rem;
+      flex-shrink: 1;
+      min-inline-size: 0;
+    }
+
+    .tile-page-select {
+      block-size: auto;
+      min-block-size: var(--target-size);
+      max-inline-size: min(9rem, 40cqi);
     }
   }
 
@@ -455,11 +476,11 @@
   }
 
   .stage-tile[data-activity-phase='completed'][data-activity-actor='model'] {
-    border-color: color-mix(in srgb, var(--success, #22c55e) 55%, var(--border));
+    border-color: color-mix(in srgb, var(--ok) 55%, var(--border));
   }
 
   .stage-tile[data-activity-phase='failed'] {
-    border-color: color-mix(in srgb, var(--error, #ef4444) 60%, var(--border));
+    border-color: color-mix(in srgb, var(--err) 60%, var(--border));
   }
 
   .stage-activity-pill {
@@ -479,18 +500,33 @@
   }
 
   .stage-activity-pill[data-phase='completed'] {
-    background: color-mix(in srgb, var(--success, #22c55e) 14%, transparent);
-    color: var(--success, #22c55e);
+    background: var(--ok-surface);
+    color: var(--ok-text);
   }
 
   .stage-activity-pill[data-phase='failed'] {
-    background: color-mix(in srgb, var(--error, #ef4444) 14%, transparent);
-    color: var(--error, #ef4444);
+    background: var(--error-surface);
+    color: var(--err-text);
+  }
+
+  .stage-activity-pill[data-phase='cancelled'] {
+    background: color-mix(in srgb, var(--text-muted) 14%, transparent);
+    color: var(--text-muted);
   }
 
   @media (prefers-reduced-motion: no-preference) {
     .stage-activity-pill[data-phase='running'] {
       animation: stage-activity-pulse 1.6s ease-in-out infinite;
+    }
+  }
+
+  /* Scoped with the pill that uses it (Svelte scopes keyframe names per component). */
+  @keyframes stage-activity-pulse {
+    0%, 100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.62;
     }
   }
 </style>

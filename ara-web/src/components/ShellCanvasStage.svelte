@@ -50,7 +50,7 @@
   }}
   onRefreshTemplates={() => void store.refreshCanvasTemplates()}
   onToggleFollowAgent={() => store.toggleFollowAgent()}
-  onToggleAppLayout={() => store.toggleWebLayout()}
+  onToggleAppLayout={() => store.toggleWebLayout({ compactViewport: stageRenderMode === 'tabs' })}
   onToggleCopilot={() => store.toggleCopilot()}
   onCopied={(msg) => store.announce(msg)}
 />

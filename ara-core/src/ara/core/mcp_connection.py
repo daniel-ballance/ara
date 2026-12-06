@@ -47,6 +47,7 @@ class _ServerConnection:
         self._closing: bool = False
         self.client: Any | None = None
         self.toolset: AbstractToolset[Any] | None = None
+        self.tool_generation = 0
         self.subscribers: dict[str, Any] = {}
         self.task_bridge: Any | None = None
         self.skills_cap: Any | None = None
@@ -147,6 +148,7 @@ class _ServerConnection:
             client: Any | None = None
             try:
                 client = await self._enter_stack(stack)
+                self.tool_generation += 1
                 ready.set()
                 await stop_event.wait()
             except BaseException as exc:

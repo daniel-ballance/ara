@@ -353,6 +353,7 @@ class SessionOps:
         deleted = store.delete(cleaned, exact=True)
         rt._thread_histories.pop(cleaned, None)
         rt._thread_surfaces.pop(cleaned, None)
+        rt._canvas.clear_thread_presence(cleaned)
         rt._queue.drop_thread(cleaned)
         rt._thread_status.pop(cleaned, None)
         rt._thread_live_events.pop(cleaned, None)

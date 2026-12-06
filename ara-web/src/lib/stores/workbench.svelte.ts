@@ -112,9 +112,9 @@ import {
   updateA2UIDataModel,
   triggerA2UIAction,
 } from './surfaceActions';
-import { patchThreadSurfaceData, type AGUIRequestOptions } from '../agui';
+import type { AGUIRequestOptions } from '../agui';
 import { CustomizationManager } from '../customizations.svelte';
-import { DraftSyncQueue, type PendingToolConfirmation } from './canvasCoDrive';
+import { createDraftSyncQueue } from './canvasDraftSync';
 import type { DrawerActivity, SidebarLayout } from '../threadLifecycle';
 import type {
   ProjectMode,
@@ -179,7 +179,7 @@ export class WorkbenchStore {
     notifications: NotificationState;
     stage: CanvasStageState;
     drafts: DraftPersistence;
-    draftSyncQueue: DraftSyncQueue;
+    draftSyncQueue: ReturnType<typeof createDraftSyncQueue>;
     runCommands: RunCommands;
     threadTriage: ThreadTriage;
     canvasCommands: CanvasCommands;
@@ -351,8 +351,6 @@ export class WorkbenchStore {
 
   get canvasActivityByInstance() { return this[workbenchInternals].stage.canvasActivityByInstance; }
 
-  set canvasActivityByInstance(value: CanvasStageState['canvasActivityByInstance']) { this[workbenchInternals].stage.canvasActivityByInstance = value; }
-
   private canvasTemplatesState = $state<CanvasTemplatesState>({ byProject: {}, loading: false });
 
   get projectCanvasTemplates() { return this.canvasTemplatesState.byProject; }
@@ -361,7 +359,7 @@ export class WorkbenchStore {
 
   saveCanvasTemplateDialogOpen = $state(false);
 
-  pendingToolConfirmation = $state<PendingToolConfirmation | null>(null);
+  get pendingToolConfirmation() { return this[workbenchInternals].stage.confirmations.pending; }
 
   readonly customizations: CustomizationManager;
 
@@ -398,7 +396,8 @@ export class WorkbenchStore {
         requestOptions: (id) => reqOptsFor(this, id),
         resyncThreadSurfaces: (id, threadId) => this.resyncThreadSurfaces(id, threadId),
         refreshCanvasTemplates: () => this.refreshCanvasTemplates(),
-        applyCanvasTemplate: (name) => this.applyCanvasTemplate(name),
+        applyCanvasTemplate: (name, opts) => this.applyCanvasTemplate(name, opts),
+        onConfirmationExpired: () => this.showToast('Tool confirmation expired. Trigger the action again.', 'warning'),
       }),
       canvasCommands: new CanvasCommands(this.canvasTemplatesState, {
         activeThread: () => this.activeThread,
@@ -420,12 +419,7 @@ export class WorkbenchStore {
         dismissUndo: () => this.dismissUndo(),
         announce: (text) => this.announce(text),
       }),
-      draftSyncQueue: new DraftSyncQueue(
-        async (projectId, threadId, instanceId, patch) => {
-          await patchThreadSurfaceData(reqOptsFor(this, projectId), threadId, instanceId, patch);
-        },
-        400,
-      ),
+      draftSyncQueue: createDraftSyncQueue(this),
       drafts: new DraftPersistence(opts?.draftDebounceMs),
       runCommands: new RunCommands({
         workerStopped: (id) => this.hubEnabled && this.projectHealth[id]?.workerStatus === 'stopped',
@@ -734,7 +728,7 @@ export class WorkbenchStore {
   focusCanvasTile(instanceId: string | null) { return this[workbenchInternals].stage.focusCanvasTile(instanceId); }
   toggleFollowAgent() { return this[workbenchInternals].stage.toggleFollowAgent(); }
   toggleCopilot() { return this[workbenchInternals].stage.toggleCopilot(); }
-  toggleWebLayout() { return this[workbenchInternals].stage.toggleWebLayout(); }
+  toggleWebLayout(opts?: { compactViewport?: boolean }) { return this[workbenchInternals].stage.toggleWebLayout(opts); }
   ensureDefaultCanvasApplied() { return this[workbenchInternals].stage.ensureDefaultCanvasApplied(); }
   highlightCanvasTile(instanceId: string) { return this[workbenchInternals].stage.highlightCanvasTile(instanceId); }
   jumpToCanvasTile(instanceId: string) { return this[workbenchInternals].stage.jumpToCanvasTile(instanceId); }
