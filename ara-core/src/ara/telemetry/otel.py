@@ -509,18 +509,16 @@ def configure_telemetry(
 
     if logs:
         try:
-            from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+            from ara.telemetry.log_bridge import build_otel_log_handler
 
-            _STATE.logger_provider = logger_provider = LoggerProvider(resource=resource)
-            if log_record_processor is None:
-                from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
-                from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
-
-                log_record_processor = BatchLogRecordProcessor(
-                    OTLPLogExporter(endpoint=cfg.resolved_logs_endpoint, headers=headers, timeout=2)
-                )
-            logger_provider.add_log_record_processor(log_record_processor)
-            otel_handler = LoggingHandler(level=ara_logger.level, logger_provider=logger_provider)
+            logger_provider, otel_handler = build_otel_log_handler(
+                resource=resource,
+                level=ara_logger.level,
+                endpoint=cfg.resolved_logs_endpoint,
+                headers=headers,
+                log_record_processor=log_record_processor,
+            )
+            _STATE.logger_provider = logger_provider
             otel_handler.addFilter(sanitizing_filter)
             ara_logger.addHandler(otel_handler)
             _STATE.otel_log_handler = otel_handler

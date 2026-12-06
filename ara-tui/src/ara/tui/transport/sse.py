@@ -41,13 +41,23 @@ from ara.telemetry import (
 )
 
 _AGUI_EVENT_ADAPTER: TypeAdapter[Event] = TypeAdapter(Event)
+# Large multimodal MESSAGES_SNAPSHOT SSE lines can exceed httpx2 2.18's 1 MiB default.
+_MAX_SSE_LINE_LENGTH = 32 * 1024 * 1024
 logger = logging.getLogger("ara.tui.transport")
+
+
+def _iter_response_lines(response: Any) -> AsyncIterator[str]:
+    """Iterate SSE response lines with a generous line ceiling (fallback for test doubles)."""
+    try:
+        return response.aiter_lines(max_line_length=_MAX_SSE_LINE_LENGTH)
+    except TypeError:
+        return response.aiter_lines()
 
 
 async def iter_sse_events(response: Any) -> AsyncIterator[BaseEvent]:
     """Parse an `httpx2` streaming SSE response into validated AG-UI `BaseEvent` objects."""
     data_lines: list[str] = []
-    async for raw_line in response.aiter_lines():
+    async for raw_line in _iter_response_lines(response):
         line = raw_line.rstrip("\r")
         if not line:
             if data_lines:

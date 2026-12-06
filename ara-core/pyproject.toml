@@ -50,8 +50,8 @@ mcp = [
     "fastmcp[tasks,events]>=4.0.0",
 ]
 telemetry = [
-    "opentelemetry-exporter-otlp-proto-http>=1.38.0",
-    "opentelemetry-sdk>=1.38.0",
+    "opentelemetry-exporter-otlp-proto-http>=1.46.0",
+    "opentelemetry-sdk>=1.46.0",
 ]
 all = [
     "ara-core[chatgpt,x,claude,google-ai,mcp,telemetry]",
