@@ -1,18 +1,28 @@
 <script lang="ts">
   import { captureOpener, isCoarsePointer, restoreOpener } from '../lib/sheet';
   import { attachBackdropLightDismiss } from '../lib/timeline';
-  import type { CanvasTemplateSummary, SaveCanvasTemplateInput } from '../lib/types';
+  import type { CanvasPage, CanvasTemplateSummary, SaveCanvasTemplateInput } from '../lib/types';
   import Icon from './Icon.svelte';
 
   interface Props {
     open: boolean;
     tileCount: number;
+    pages?: CanvasPage[];
+    activePageId?: string;
     existingTemplates: CanvasTemplateSummary[];
     onClose: () => void;
     onSave: (input: SaveCanvasTemplateInput) => Promise<boolean>;
   }
 
-  let { open, tileCount, existingTemplates, onClose, onSave }: Props = $props();
+  let {
+    open,
+    tileCount,
+    pages = [],
+    activePageId = 'main',
+    existingTemplates,
+    onClose,
+    onSave,
+  }: Props = $props();
 
   let dialogEl: HTMLDialogElement | undefined = $state();
   let nameInputEl: HTMLInputElement | undefined = $state();
@@ -22,10 +32,14 @@
   let descriptionInput = $state('');
   let scope = $state<'workspace' | 'user'>('workspace');
   let includeData = $state(true);
+  let saveScopePages = $state<'all' | 'current'>('all');
   let overwrite = $state(false);
   let submitting = $state(false);
   let errorText = $state<string | null>(null);
   let openerEl: HTMLElement | null = null;
+
+  const activePage = $derived(pages.find((p) => p.id === activePageId) ?? pages[0]);
+  const hasMultiplePages = $derived(pages.length > 1);
 
   const normalizedSlug = $derived(
     nameInput
@@ -81,6 +95,7 @@
         title: titleInput.trim() || undefined,
         description: descriptionInput.trim(),
         scope,
+        pageId: hasMultiplePages && saveScopePages === 'current' ? activePage?.id : undefined,
         includeData,
         overwrite,
       });
@@ -194,6 +209,32 @@
           </button>
         </div>
       </fieldset>
+
+      {#if hasMultiplePages}
+        <fieldset class="choice-fieldset">
+          <legend class="field-label">Pages to export</legend>
+          <div class="segmented-row">
+            <button
+              type="button"
+              class="seg-btn"
+              aria-pressed={saveScopePages === 'all'}
+              onclick={() => (saveScopePages = 'all')}
+            >
+              <span>All pages</span>
+              <span class="seg-sub">{pages.length} pages · {tileCount} tiles</span>
+            </button>
+            <button
+              type="button"
+              class="seg-btn"
+              aria-pressed={saveScopePages === 'current'}
+              onclick={() => (saveScopePages = 'current')}
+            >
+              <span>Current page</span>
+              <span class="seg-sub">{activePage?.title ?? 'Main'}</span>
+            </button>
+          </div>
+        </fieldset>
+      {/if}
 
       <fieldset class="choice-fieldset">
         <legend class="field-label">Data mode</legend>

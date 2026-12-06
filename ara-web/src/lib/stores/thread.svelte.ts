@@ -15,6 +15,7 @@ import type {
   AskUserPrompt,
   CanvasCommitValue,
   CanvasLayout,
+  CanvasPage,
   InterruptPrompt,
   PermissionMode,
   QueuedPrompt,
@@ -39,9 +40,16 @@ export class ThreadStore implements ReducerState, CanvasSliceState {
   canvasRev = $state(0);
   canvasNeedsResync = $state(false);
   canvasDraftBaselines = $state<CanvasSliceState["canvasDraftBaselines"]>({});
-  canvasLayout = $state<CanvasLayout>({ order: [], layoutRev: 0, userArranged: false });
+  canvasLayout = $state<CanvasLayout>({
+    order: [],
+    pages: [{ id: 'main', title: 'Main', order: [] }],
+    layoutRev: 0,
+    userArranged: false,
+  });
   surfacesById = $state<Record<string, SurfaceRecord>>({});
   canvasUnreadCount = $state(0);
+  activeCanvasPageId = $state<string>('main');
+  canvasUnreadByPage = $state<Record<string, number>>({});
   isRunning = $state(false);
   hasError = $state(false);
   status = $state<ThreadStatus>('idle');
@@ -93,9 +101,35 @@ export class ThreadStore implements ReducerState, CanvasSliceState {
     this.id = threadId;
   }
 
+  get canvasPages(): CanvasPage[] {
+    const pages = this.canvasLayout.pages;
+    if (Array.isArray(pages) && pages.length > 0) return pages;
+    return [{ id: 'main', title: 'Main', order: [...this.canvasLayout.order] }];
+  }
+
+  get resolvedActiveCanvasPageId(): string {
+    const pages = this.canvasPages;
+    if (pages.some((p) => p.id === this.activeCanvasPageId)) {
+      return this.activeCanvasPageId;
+    }
+    return pages[0]?.id ?? 'main';
+  }
+
   get canvasTiles(): SurfaceRecord[] {
     const out: SurfaceRecord[] = [];
     for (const iid of this.canvasLayout.order) {
+      const rec = this.surfacesById[iid];
+      if (rec && rec.placement === 'canvas') out.push(rec);
+    }
+    return out;
+  }
+
+  get activePageCanvasTiles(): SurfaceRecord[] {
+    const activeId = this.resolvedActiveCanvasPageId;
+    const page = this.canvasPages.find((p) => p.id === activeId);
+    if (!page) return this.canvasTiles;
+    const out: SurfaceRecord[] = [];
+    for (const iid of page.order) {
       const rec = this.surfacesById[iid];
       if (rec && rec.placement === 'canvas') out.push(rec);
     }

@@ -1,13 +1,22 @@
 <script lang="ts">
   import { surfaceRecordToA2UIState, type A2UIActionMessage } from '../lib/a2ui';
   import type { CustomA2UIRenderer } from '../lib/customizations.svelte';
-  import type { CanvasLayout, CanvasTemplateSummary, SurfaceRecord, TileSize } from '../lib/types';
+  import type {
+    CanvasLayout,
+    CanvasPage,
+    CanvasTemplateSummary,
+    SurfaceRecord,
+    TileSize,
+  } from '../lib/types';
   import A2UISurface from './A2UISurface.svelte';
   import Icon from './Icon.svelte';
 
   interface Props {
     tiles: SurfaceRecord[];
     layout: CanvasLayout;
+    pages?: CanvasPage[];
+    activePageId?: string;
+    unreadByPage?: Record<string, number>;
     focusedId: string | null;
     highlightedId: string | null;
     mode: 'split' | 'tabs';
@@ -23,7 +32,13 @@
     onDismissTile: (instanceId: string) => void;
     onAction: (instanceId: string, msg: A2UIActionMessage) => void;
     onDataChange: (instanceId: string, nextDataModel: Record<string, unknown>) => void;
-    onApplyTemplate?: (name: string) => void;
+    onSelectPage?: (pageId: string) => void;
+    onCreatePage?: (title: string, afterPageId?: string) => void;
+    onRenamePage?: (pageId: string, title: string) => void;
+    onReorderPages?: (pageOrder: string[]) => void;
+    onRemovePage?: (pageId: string) => void;
+    onMoveTileToPage?: (instanceId: string, targetPageId: string) => void;
+    onApplyTemplate?: (name: string, mode?: 'replace' | 'append' | 'new_page') => void;
     onOpenSaveTemplate?: () => void;
     onRefreshTemplates?: () => void;
     onCopied?: (msg: string) => void;
@@ -32,6 +47,9 @@
   let {
     tiles,
     layout,
+    pages = [],
+    activePageId = 'main',
+    unreadByPage = {},
     focusedId,
     highlightedId,
     mode,
@@ -47,6 +65,12 @@
     onDismissTile,
     onAction,
     onDataChange,
+    onSelectPage,
+    onCreatePage,
+    onRenamePage,
+    onReorderPages,
+    onRemovePage,
+    onMoveTileToPage,
     onApplyTemplate,
     onOpenSaveTemplate,
     onRefreshTemplates,
@@ -55,11 +79,36 @@
 
   let draggingId = $state<string | null>(null);
   let dragOverId = $state<string | null>(null);
+  let draggingPageId = $state<string | null>(null);
+  let dragOverPageId = $state<string | null>(null);
   let templatePopoverEl: HTMLDivElement | undefined = $state();
+  let pageTablistEl: HTMLDivElement | undefined = $state();
+  let creatingPage = $state(false);
+  let newPageTitle = $state('');
+  let newPageInputEl: HTMLInputElement | undefined = $state();
+  let renamingPageId = $state<string | null>(null);
+  let renameTitle = $state('');
+  let renameInputEl: HTMLInputElement | undefined = $state();
   const templatePopoverId = $derived(`canvas-templates-popover-${mode}`);
 
   const SIZE_CYCLE: TileSize[] = ['compact', 'normal', 'wide'];
 
+  const effectivePages = $derived<CanvasPage[]>(
+    pages.length > 0 ? pages : [{ id: 'main', title: 'Main', order: tiles.map((t) => t.instanceId) }],
+  );
+  const activePage = $derived(
+    effectivePages.find((p) => p.id === activePageId) ?? effectivePages[0],
+  );
+  const showPageBar = $derived(
+    creatingPage ||
+      renamingPageId !== null ||
+      effectivePages.length > 1 ||
+      (effectivePages.length === 1 &&
+        (effectivePages[0].id !== 'main' || effectivePages[0].title !== 'Main')),
+  );
+  const totalTileCount = $derived(
+    effectivePages.reduce((sum, p) => sum + p.order.length, 0) || tiles.length,
+  );
   const focusedTile = $derived(
     focusedId ? (tiles.find((t) => t.instanceId === focusedId) ?? null) : null,
   );
@@ -69,12 +118,122 @@
       focusedTile !== null ||
       layout.userArranged ||
       hasSaveableTiles ||
-      templates.length > 0,
+      templates.length > 0 ||
+      Boolean(onCreatePage) ||
+      showPageBar,
   );
 
-  function pickTemplate(name: string) {
+  $effect(() => {
+    const curId = activePage?.id;
+    if (!curId || !pageTablistEl) return;
+    const btn = pageTablistEl.querySelector<HTMLElement>(`[data-page-tab="${CSS.escape(curId)}"]`);
+    btn?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  });
+
+  function pickTemplate(name: string, applyMode?: 'replace' | 'append' | 'new_page') {
     templatePopoverEl?.hidePopover?.();
-    onApplyTemplate?.(name);
+    onApplyTemplate?.(name, applyMode);
+  }
+
+  function startCreatePage() {
+    renamingPageId = null;
+    creatingPage = true;
+    newPageTitle = '';
+    queueMicrotask(() => newPageInputEl?.focus());
+  }
+
+  function submitCreatePage(event?: Event) {
+    event?.preventDefault();
+    const trimmed = newPageTitle.trim();
+    creatingPage = false;
+    newPageTitle = '';
+    if (trimmed) {
+      onCreatePage?.(trimmed, activePage?.id);
+    }
+  }
+
+  function startRenamePage(page: CanvasPage) {
+    creatingPage = false;
+    renamingPageId = page.id;
+    renameTitle = page.title;
+    queueMicrotask(() => {
+      renameInputEl?.focus();
+      renameInputEl?.select();
+    });
+  }
+
+  function submitRenamePage(event?: Event) {
+    event?.preventDefault();
+    const pid = renamingPageId;
+    const trimmed = renameTitle.trim();
+    renamingPageId = null;
+    if (pid && trimmed) {
+      onRenamePage?.(pid, trimmed);
+    }
+  }
+
+  function movePageBy(pageId: string, delta: -1 | 1) {
+    const ids = effectivePages.map((p) => p.id);
+    const idx = ids.indexOf(pageId);
+    const nextIdx = idx + delta;
+    if (idx < 0 || nextIdx < 0 || nextIdx >= ids.length) return;
+    const reordered = [...ids];
+    const [moved] = reordered.splice(idx, 1);
+    reordered.splice(nextIdx, 0, moved);
+    onReorderPages?.(reordered);
+  }
+
+  function handlePageKeydown(event: KeyboardEvent, idx: number) {
+    if (effectivePages.length <= 1) return;
+    let nextIdx = idx;
+    if (event.key === 'ArrowRight') nextIdx = (idx + 1) % effectivePages.length;
+    else if (event.key === 'ArrowLeft') nextIdx = (idx - 1 + effectivePages.length) % effectivePages.length;
+    else if (event.key === 'Home') nextIdx = 0;
+    else if (event.key === 'End') nextIdx = effectivePages.length - 1;
+    else return;
+    event.preventDefault();
+    const target = effectivePages[nextIdx];
+    if (!target) return;
+    onSelectPage?.(target.id);
+    const btn = pageTablistEl?.querySelector<HTMLElement>(
+      `[data-page-tab="${CSS.escape(target.id)}"]`,
+    );
+    btn?.focus();
+  }
+
+  function handlePageDragStart(pageId: string, event: DragEvent) {
+    draggingPageId = pageId;
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = 'move';
+      event.dataTransfer.setData('application/x-ara-canvas-page', pageId);
+    }
+  }
+
+  function handlePageDragOver(pageId: string, event: DragEvent) {
+    if (!draggingPageId || draggingPageId === pageId) return;
+    event.preventDefault();
+    dragOverPageId = pageId;
+  }
+
+  function handlePageDrop(targetPageId: string, event: DragEvent) {
+    event.preventDefault();
+    const src = draggingPageId;
+    draggingPageId = null;
+    dragOverPageId = null;
+    if (!src || src === targetPageId) return;
+    const ids = effectivePages.map((p) => p.id);
+    const fromIdx = ids.indexOf(src);
+    const toIdx = ids.indexOf(targetPageId);
+    if (fromIdx < 0 || toIdx < 0) return;
+    const reordered = [...ids];
+    const [moved] = reordered.splice(fromIdx, 1);
+    reordered.splice(toIdx, 0, moved);
+    onReorderPages?.(reordered);
+  }
+
+  function handlePageDragEnd() {
+    draggingPageId = null;
+    dragOverPageId = null;
   }
 
   function nextSize(cur: TileSize): TileSize {
@@ -140,6 +299,7 @@
   class="stage-pane"
   data-stage-mode={mode}
   data-has-header={showStageHeader}
+  data-has-page-bar={showPageBar}
   aria-label="Canvas workspace"
 >
   {#if showStageHeader}
@@ -147,7 +307,7 @@
     <div class="stage-header-left">
       <Icon name="layout-dashboard" size={14} />
       <h2 class="stage-title">Canvas</h2>
-      <span class="stage-count">{tiles.length}</span>
+      <span class="stage-count">{totalTileCount}</span>
       {#if layout.userArranged}
         <button
           type="button"
@@ -162,6 +322,17 @@
     </div>
 
     <div class="stage-header-right">
+      {#if !showPageBar && onCreatePage}
+        <button
+          type="button"
+          class="stage-chip-btn"
+          onclick={startCreatePage}
+          title="Add another page to this Canvas"
+        >
+          <Icon name="plus" size={12} />
+          <span>Page</span>
+        </button>
+      {/if}
       {#if templates.length > 0 && onApplyTemplate}
         <button
           type="button"
@@ -185,28 +356,41 @@
           </div>
           <div class="template-popover-list">
             {#each templates as tpl (tpl.name)}
-              <button
-                type="button"
-                class="template-popover-item"
-                disabled={!tpl.readyOutOfBox}
-                onclick={() => pickTemplate(tpl.name)}
-                title={tpl.readyOutOfBox
-                  ? `Open ${tpl.title}`
-                  : `Requires dynamic inputs — ask Ara to apply template "${tpl.name}"`}
-              >
-                <span class="template-item-row">
-                  <span class="template-item-title">{tpl.title}</span>
-                  <span class="template-item-meta">
-                    {tpl.tileCount} {tpl.tileCount === 1 ? 'tile' : 'tiles'} · {tpl.source}
+              <div class="template-popover-entry">
+                <button
+                  type="button"
+                  class="template-popover-item"
+                  disabled={!tpl.readyOutOfBox}
+                  onclick={() => pickTemplate(tpl.name)}
+                  title={tpl.readyOutOfBox
+                    ? `Open ${tpl.title}`
+                    : `Requires dynamic inputs — ask Ara to apply template "${tpl.name}"`}
+                >
+                  <span class="template-item-row">
+                    <span class="template-item-title">{tpl.title}</span>
+                    <span class="template-item-meta">
+                      {#if (tpl.pageCount ?? 1) > 1}{tpl.pageCount}p · {/if}{tpl.tileCount} {tpl.tileCount === 1 ? 'tile' : 'tiles'} · {tpl.source}
+                    </span>
                   </span>
-                </span>
-                {#if tpl.description}
-                  <span class="template-item-desc">{tpl.description}</span>
+                  {#if tpl.description}
+                    <span class="template-item-desc">{tpl.description}</span>
+                  {/if}
+                  {#if !tpl.readyOutOfBox}
+                    <span class="template-item-hint">Ask Ara to populate inputs</span>
+                  {/if}
+                </button>
+                {#if tpl.readyOutOfBox && totalTileCount > 0}
+                  <button
+                    type="button"
+                    class="template-new-page-btn"
+                    onclick={() => pickTemplate(tpl.name, 'new_page')}
+                    title="Open {tpl.title} on a new Canvas page"
+                    aria-label="Open {tpl.title} on a new page"
+                  >
+                    <Icon name="plus" size={11} />
+                  </button>
                 {/if}
-                {#if !tpl.readyOutOfBox}
-                  <span class="template-item-hint">Ask Ara to populate inputs</span>
-                {/if}
-              </button>
+              </div>
             {/each}
           </div>
         </div>
@@ -246,6 +430,160 @@
       {/if}
     </div>
   </header>
+  {/if}
+
+  {#if showPageBar}
+  <div class="stage-page-bar">
+    <div
+      bind:this={pageTablistEl}
+      class="page-tablist"
+      role="tablist"
+      aria-label="Canvas pages"
+    >
+      {#each effectivePages as page, pIdx (page.id)}
+        {@const isSelected = page.id === activePage?.id}
+        {@const unread = unreadByPage[page.id] ?? 0}
+        <button
+          type="button"
+          role="tab"
+          id={`canvas-page-tab-${mode}-${page.id}`}
+          data-page-tab={page.id}
+          class="page-tab"
+          aria-selected={isSelected}
+          tabindex={isSelected ? 0 : -1}
+          draggable={effectivePages.length > 1}
+          data-dragging={draggingPageId === page.id || undefined}
+          data-drag-over={dragOverPageId === page.id || undefined}
+          onclick={() => onSelectPage?.(page.id)}
+          ondblclick={() => onRenamePage && startRenamePage(page)}
+          onkeydown={(e) => handlePageKeydown(e, pIdx)}
+          ondragstart={(e) => handlePageDragStart(page.id, e)}
+          ondragover={(e) => handlePageDragOver(page.id, e)}
+          ondrop={(e) => handlePageDrop(page.id, e)}
+          ondragend={handlePageDragEnd}
+        >
+          <span class="page-tab-label">{page.title}</span>
+          <span class="page-tab-count">{page.order.length}</span>
+          {#if unread > 0 && !isSelected}
+            <span class="page-tab-unread" aria-label="{unread} unread updates"></span>
+          {/if}
+        </button>
+      {/each}
+    </div>
+
+    <div class="page-bar-actions">
+      {#if creatingPage}
+        <form class="page-inline-form" onsubmit={submitCreatePage}>
+          <input
+            bind:this={newPageInputEl}
+            type="text"
+            class="page-inline-input"
+            bind:value={newPageTitle}
+            placeholder="Page name…"
+            aria-label="New page title"
+            maxlength="64"
+            onkeydown={(e) => {
+              if (e.key === 'Escape') creatingPage = false;
+            }}
+          />
+          <button type="submit" class="tile-icon-btn" aria-label="Create page" title="Create page">
+            <Icon name="check" size={12} />
+          </button>
+          <button
+            type="button"
+            class="tile-icon-btn"
+            aria-label="Cancel new page"
+            onclick={() => (creatingPage = false)}
+          >
+            <Icon name="x" size={12} />
+          </button>
+        </form>
+      {:else if renamingPageId !== null}
+        <form class="page-inline-form" onsubmit={submitRenamePage}>
+          <input
+            bind:this={renameInputEl}
+            type="text"
+            class="page-inline-input"
+            bind:value={renameTitle}
+            placeholder="Rename page…"
+            aria-label="Rename page"
+            maxlength="64"
+            onkeydown={(e) => {
+              if (e.key === 'Escape') renamingPageId = null;
+            }}
+          />
+          <button type="submit" class="tile-icon-btn" aria-label="Save page name" title="Save name">
+            <Icon name="check" size={12} />
+          </button>
+          <button
+            type="button"
+            class="tile-icon-btn"
+            aria-label="Cancel rename"
+            onclick={() => (renamingPageId = null)}
+          >
+            <Icon name="x" size={12} />
+          </button>
+        </form>
+      {:else}
+        {#if activePage && onRenamePage}
+          <button
+            type="button"
+            class="tile-icon-btn"
+            onclick={() => startRenamePage(activePage)}
+            title="Rename page “{activePage.title}”"
+            aria-label="Rename page {activePage.title}"
+          >
+            <Icon name="pencil" size={12} />
+          </button>
+        {/if}
+        {#if effectivePages.length > 1 && activePage && onReorderPages}
+          {@const activeIdx = effectivePages.findIndex((p) => p.id === activePage.id)}
+          <button
+            type="button"
+            class="tile-icon-btn"
+            disabled={activeIdx <= 0}
+            onclick={() => movePageBy(activePage.id, -1)}
+            title="Move page left"
+            aria-label="Move page {activePage.title} left"
+          >
+            <Icon name="arrow-left" size={12} />
+          </button>
+          <button
+            type="button"
+            class="tile-icon-btn"
+            disabled={activeIdx < 0 || activeIdx >= effectivePages.length - 1}
+            onclick={() => movePageBy(activePage.id, 1)}
+            title="Move page right"
+            aria-label="Move page {activePage.title} right"
+          >
+            <Icon name="arrow-right" size={12} />
+          </button>
+        {/if}
+        {#if effectivePages.length > 1 && activePage && onRemovePage}
+          <button
+            type="button"
+            class="tile-icon-btn"
+            onclick={() => onRemovePage?.(activePage.id)}
+            title="Close page “{activePage.title}”"
+            aria-label="Close page {activePage.title}"
+          >
+            <Icon name="trash-2" size={12} />
+          </button>
+        {/if}
+        {#if onCreatePage}
+          <button
+            type="button"
+            class="tile-icon-btn"
+            onclick={startCreatePage}
+            title="Add new page"
+            aria-label="Add new Canvas page"
+          >
+            <Icon name="plus" size={12} />
+          </button>
+        {/if}
+      {/if}
+    </div>
+  </div>
   {/if}
 
   <div class="stage-scroll">
@@ -365,6 +703,24 @@
               {/if}
 
               <div class="stage-tile-controls">
+                {#if effectivePages.length > 1 && onMoveTileToPage}
+                  <select
+                    class="tile-page-select"
+                    value={tile.pageId || activePage?.id || 'main'}
+                    aria-label="Move {tile.payload.title || tile.surfaceId} to page"
+                    title="Move tile to another page"
+                    onchange={(e) => {
+                      const targetId = e.currentTarget.value;
+                      if (targetId && targetId !== (tile.pageId || activePage?.id)) {
+                        onMoveTileToPage?.(tile.instanceId, targetId);
+                      }
+                    }}
+                  >
+                    {#each effectivePages as p (p.id)}
+                      <option value={p.id}>{p.title}</option>
+                    {/each}
+                  </select>
+                {/if}
                 {#if tiles.length > 1}
                   <button
                     type="button"
@@ -459,8 +815,159 @@
     contain: layout style;
   }
 
-  .stage-pane[data-has-header='false'] {
+  .stage-pane[data-has-header='true'][data-has-page-bar='true'] {
+    grid-template-rows: auto auto minmax(0, 1fr);
+  }
+
+  .stage-pane[data-has-header='false'][data-has-page-bar='false'] {
     grid-template-rows: minmax(0, 1fr);
+  }
+
+  .stage-page-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-2);
+    min-block-size: 2.25rem;
+    padding-inline: max(var(--sp-3), env(safe-area-inset-left, 0px))
+      max(var(--sp-3), env(safe-area-inset-right, 0px));
+    border-block-end: 1px solid var(--border-faint);
+    background: color-mix(in srgb, var(--canvas) 97%, var(--surface));
+    min-inline-size: 0;
+  }
+
+  .page-tablist {
+    display: flex;
+    align-items: stretch;
+    gap: 0.15rem;
+    overflow-x: auto;
+    scrollbar-width: none;
+    scroll-snap-type: inline proximity;
+    min-inline-size: 0;
+    flex: 1 1 auto;
+  }
+
+  .page-tablist::-webkit-scrollbar {
+    display: none;
+  }
+
+  .page-tab {
+    position: relative;
+    flex: none;
+    scroll-snap-align: start;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    min-block-size: 2.2rem;
+    padding: 0 0.65rem;
+    border: 0;
+    background: transparent;
+    color: var(--text-muted);
+    font: inherit;
+    font-size: var(--text-xs);
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .page-tab[aria-selected='true'] {
+    color: var(--text);
+  }
+
+  .page-tab[aria-selected='true']::after {
+    content: '';
+    position: absolute;
+    inset: auto 0.25rem 0;
+    border-block-end: 2px solid var(--accent);
+  }
+
+  .page-tab[data-dragging='true'] {
+    opacity: 0.45;
+  }
+
+  .page-tab[data-drag-over='true'] {
+    outline: 1px dashed var(--accent);
+    outline-offset: -2px;
+  }
+
+  .page-tab-count {
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
+    opacity: 0.85;
+  }
+
+  .page-tab-unread {
+    inline-size: 0.4rem;
+    block-size: 0.4rem;
+    border-radius: var(--r-full);
+    background: var(--accent);
+  }
+
+  .page-bar-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.2rem;
+    flex: none;
+  }
+
+  .page-inline-form {
+    display: flex;
+    align-items: center;
+    gap: 0.25rem;
+  }
+
+  .page-inline-input {
+    inline-size: 9rem;
+    block-size: 1.7rem;
+    padding: 0 0.45rem;
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm, 0.35rem);
+    background: var(--surface-input, var(--surface));
+    color: var(--text);
+    font: inherit;
+    font-size: var(--text-xs);
+  }
+
+  .tile-page-select {
+    max-inline-size: 6.5rem;
+    block-size: 1.5rem;
+    padding: 0 0.35rem;
+    border: 1px solid var(--border-faint);
+    border-radius: var(--r-sm, 0.35rem);
+    background: var(--surface);
+    color: var(--text-muted);
+    font: inherit;
+    font-size: var(--text-2xs);
+    cursor: pointer;
+  }
+
+  .template-popover-entry {
+    display: flex;
+    align-items: stretch;
+    gap: 2px;
+  }
+
+  .template-popover-entry .template-popover-item {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+  }
+
+  .template-new-page-btn {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    inline-size: 1.75rem;
+    border: 0;
+    border-radius: var(--r-md);
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+
+  .template-new-page-btn:hover {
+    background: var(--surface-hover, color-mix(in srgb, var(--text) 7%, transparent));
+    color: var(--text);
   }
 
   @media (prefers-reduced-motion: no-preference) {
@@ -586,7 +1093,9 @@
     align-items: start;
   }
 
-  @container stage (inline-size >= 44rem) {
+  /* Lowered from 44rem to 36rem (576px) so unfolded iPhone Duo portrait (669px)
+     and mid-width desktop splits get crisp 2-column side-by-side tiles. */
+  @container stage (inline-size >= 36rem) {
     .stage-grid {
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }

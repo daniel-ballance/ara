@@ -386,6 +386,7 @@ export interface SurfaceRecord {
   placement: SurfacePlacement;
   contentRev: number;
   size: TileSize;
+  pageId?: string;
   payload: SurfacePayload;
   anchor?: TranscriptAnchor | null;
   extensionName?: string | null;
@@ -396,8 +397,15 @@ export interface SurfaceRecord {
   removedAt?: string | null;
 }
 
+export interface CanvasPage {
+  id: string;
+  title: string;
+  order: string[];
+}
+
 export interface CanvasLayout {
   order: string[];
+  pages?: CanvasPage[];
   layoutRev: number;
   userArranged: boolean;
 }
@@ -424,9 +432,11 @@ export interface CanvasCommitValue {
     | 'restore'
     | 'stale'
     | 'interaction'
-    | 'apply_template';
+    | 'apply_template'
+    | 'pages';
   actor: 'model' | 'extension' | 'user' | 'system';
   revealHint: RevealHint;
+  revealPageId?: string | null;
   surface?: SurfaceRecord | null;
   surfaces?: SurfaceRecord[] | null;
   layout: CanvasLayout;
@@ -439,7 +449,9 @@ export interface CanvasTemplateSummary {
   tags: string[];
   source: 'workspace' | 'user' | 'package';
   packageName?: string | null;
-  defaultMode: 'replace' | 'append';
+  defaultMode: 'replace' | 'append' | 'new_page';
+  pageCount?: number;
+  pageIds?: string[];
   tileCount: number;
   tileIds: string[];
   hasInputs: boolean;
@@ -460,8 +472,9 @@ export interface SaveCanvasTemplateInput {
   tags?: string[];
   scope?: 'workspace' | 'user';
   tileIds?: string[] | null;
+  pageId?: string | null;
   includeData?: boolean;
-  defaultMode?: 'replace' | 'append';
+  defaultMode?: 'replace' | 'append' | 'new_page';
   overwrite?: boolean;
 }
 

@@ -335,4 +335,69 @@ describe('AG-UI transcript reducer', () => {
     expect(slice.surfacesById['sf_t1'].size).toBe('wide');
     expect(slice.surfacesById['sf_t2'].size).toBe('compact');
   });
+
+  it('hydrates and updates multi-page Canvas layout commits', () => {
+    const slice = createEmptyCanvasSlice();
+    const status = applyCanvasCommit(slice, {
+      version: 1,
+      threadId: 't1',
+      canvasRev: 1,
+      op: 'pages',
+      actor: 'user',
+      revealHint: 'user',
+      revealPageId: 'metrics',
+      layout: {
+        order: ['sf_1', 'sf_2'],
+        pages: [
+          { id: 'main', title: 'Overview', order: ['sf_1'] },
+          { id: 'metrics', title: 'Benchmarks', order: ['sf_2'] },
+        ],
+        layoutRev: 2,
+        userArranged: false,
+      },
+      surfaces: [
+        {
+          instanceId: 'sf_1',
+          surfaceId: 'overview',
+          ownerKind: 'model',
+          placement: 'canvas',
+          contentRev: 1,
+          size: 'wide',
+          pageId: 'main',
+          stale: false,
+          createdAt: '2026-12-05T00:00:00Z',
+          updatedAt: '2026-12-05T00:00:00Z',
+          payload: {
+            kind: 'a2ui',
+            components: [{ id: 'root', component: 'Column', children: [] }],
+            dataModel: {},
+          },
+        },
+        {
+          instanceId: 'sf_2',
+          surfaceId: 'bench',
+          ownerKind: 'model',
+          placement: 'canvas',
+          contentRev: 1,
+          size: 'normal',
+          pageId: 'metrics',
+          stale: false,
+          createdAt: '2026-12-05T00:00:00Z',
+          updatedAt: '2026-12-05T00:00:00Z',
+          payload: {
+            kind: 'a2ui',
+            components: [{ id: 'root', component: 'Column', children: [] }],
+            dataModel: {},
+          },
+        },
+      ],
+    });
+
+    expect(status).toBe('applied');
+    expect(slice.canvasLayout.pages).toEqual([
+      { id: 'main', title: 'Overview', order: ['sf_1'] },
+      { id: 'metrics', title: 'Benchmarks', order: ['sf_2'] },
+    ]);
+    expect(slice.surfacesById['sf_2'].pageId).toBe('metrics');
+  });
 });

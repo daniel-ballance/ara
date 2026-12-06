@@ -196,6 +196,8 @@ class TrustWorkspaceRequest(BaseModel):
 class SurfacePromoteRequest(BaseModel):
     expected_layout_rev: int | None = Field(default=None, alias="expectedLayoutRev")
     size: Literal["compact", "normal", "wide"] | None = None
+    page_id: str | None = Field(default=None, alias="pageId")
+    page_title: str | None = Field(default=None, alias="pageTitle")
 
     model_config = {"populate_by_name": True}
 
@@ -204,6 +206,8 @@ class SurfaceArrangeRequest(BaseModel):
     expected_layout_rev: int | None = Field(default=None, alias="expectedLayoutRev")
     order: list[str] | None = None
     sizes: dict[str, Literal["compact", "normal", "wide"]] | None = None
+    page_id: str | None = Field(default=None, alias="pageId")
+    move_tiles: dict[str, str] | None = Field(default=None, alias="moveTiles")
 
     model_config = {"populate_by_name": True}
 
@@ -214,11 +218,41 @@ class SurfaceRestoreRequest(BaseModel):
     model_config = {"populate_by_name": True}
 
 
+class CreateCanvasPageRequest(BaseModel):
+    title: str
+    page_id: str | None = Field(default=None, alias="pageId")
+    after_page_id: str | None = Field(default=None, alias="afterPageId")
+
+    model_config = {"populate_by_name": True}
+
+
+class RenameCanvasPageRequest(BaseModel):
+    title: str
+
+    model_config = {"populate_by_name": True}
+
+
+class ReorderCanvasPagesRequest(BaseModel):
+    page_order: list[str] = Field(alias="pageOrder")
+    expected_layout_rev: int | None = Field(default=None, alias="expectedLayoutRev")
+
+    model_config = {"populate_by_name": True}
+
+
+class MoveTileToPageRequest(BaseModel):
+    target_page_id: str = Field(alias="targetPageId")
+    target_page_title: str | None = Field(default=None, alias="targetPageTitle")
+
+    model_config = {"populate_by_name": True}
+
+
 class ApplyCanvasTemplateRequest(BaseModel):
     name: str
     data: dict[str, Any] | None = None
-    mode: Literal["replace", "append"] | None = None
+    mode: Literal["replace", "append", "new_page"] | None = None
     tile_ids: list[str] | None = Field(default=None, alias="tileIds")
+    page_id: str | None = Field(default=None, alias="pageId")
+    page_title: str | None = Field(default=None, alias="pageTitle")
 
     model_config = {"populate_by_name": True}
 
@@ -230,8 +264,9 @@ class SaveCanvasTemplateRequest(BaseModel):
     tags: list[str] = Field(default_factory=list)
     scope: Literal["workspace", "user"] = "workspace"
     tile_ids: list[str] | None = Field(default=None, alias="tileIds")
+    page_id: str | None = Field(default=None, alias="pageId")
     include_data: bool = Field(default=True, alias="includeData")
-    default_mode: Literal["replace", "append"] = Field(default="replace", alias="defaultMode")
+    default_mode: Literal["replace", "append", "new_page"] = Field(default="replace", alias="defaultMode")
     prompt_hint: str | None = Field(default=None, alias="promptHint")
     inputs_schema: dict[str, Any] | None = Field(default=None, alias="inputsSchema")
     overwrite: bool = False
@@ -1920,6 +1955,8 @@ def create_agui_app(
                 instance_id,
                 expected_layout_rev=req.expected_layout_rev,
                 size=req.size,
+                page_id=req.page_id,
+                page_title=req.page_title,
             )
         except CanvasError as exc:
             status = 404 if exc.code == "not_found" else 409
@@ -1953,6 +1990,8 @@ def create_agui_app(
                 expected_layout_rev=req.expected_layout_rev,
                 order=req.order,
                 sizes=req.sizes,
+                page_id=req.page_id,
+                move_tiles=req.move_tiles,
             )
         except CanvasError as exc:
             status = 404 if exc.code == "not_found" else 409
@@ -2089,6 +2128,8 @@ def create_agui_app(
                 data=req.data,
                 mode=req.mode,
                 tile_ids=req.tile_ids,
+                page_id=req.page_id,
+                page_title=req.page_title,
                 reveal_hint="user",
             )
         except CanvasError as exc:
@@ -2132,6 +2173,7 @@ def create_agui_app(
                 tags=req.tags,
                 scope=req.scope,
                 tile_ids=req.tile_ids,
+                page_id=req.page_id,
                 include_data=req.include_data,
                 default_mode=req.default_mode,
                 prompt_hint=req.prompt_hint,
@@ -2147,6 +2189,159 @@ def create_agui_app(
                 status = 400
             return JSONResponse(exc.to_dict(), status_code=status)
         return JSONResponse(saved, status_code=201)
+
+    async def create_thread_canvas_page_endpoint(request: Request) -> JSONResponse:
+        from ara.core.canvas import CanvasError
+
+        ct_err = _require_json_content_type(request)
+        if ct_err is not None:
+            return ct_err
+        thread_id, err = _validate_thread_id_param(request)
+        if err is not None:
+            return err
+        assert thread_id is not None
+        raw = await request.body()
+        try:
+            req = CreateCanvasPageRequest.model_validate_json(raw)
+        except ValidationError as exc:
+            return JSONResponse({"detail": exc.errors()}, status_code=422)
+        try:
+            commit, page = await runtime.user_create_canvas_page(
+                thread_id,
+                title=req.title,
+                page_id=req.page_id,
+                after_page_id=req.after_page_id,
+            )
+        except CanvasError as exc:
+            status = 409 if exc.code in ("already_exists", "page_limit_reached") else 400
+            return JSONResponse(exc.to_dict(), status_code=status)
+        return JSONResponse(
+            {
+                "ok": True,
+                "page": {"id": page.id, "title": page.title, "order": list(page.order)},
+                "commit": commit.to_wire_value(),
+            },
+            status_code=201,
+        )
+
+    async def rename_thread_canvas_page_endpoint(request: Request) -> JSONResponse:
+        from ara.core.canvas import CanvasError
+
+        ct_err = _require_json_content_type(request)
+        if ct_err is not None:
+            return ct_err
+        thread_id, err = _validate_thread_id_param(request)
+        if err is not None:
+            return err
+        assert thread_id is not None
+        page_id = request.path_params["page_id"]
+        raw = await request.body()
+        try:
+            req = RenameCanvasPageRequest.model_validate_json(raw)
+        except ValidationError as exc:
+            return JSONResponse({"detail": exc.errors()}, status_code=422)
+        try:
+            commit, page = await runtime.user_rename_canvas_page(
+                thread_id,
+                page_id=page_id,
+                title=req.title,
+            )
+        except CanvasError as exc:
+            status = 404 if exc.code == "not_found" else 400
+            return JSONResponse(exc.to_dict(), status_code=status)
+        return JSONResponse(
+            {
+                "ok": True,
+                "page": {"id": page.id, "title": page.title, "order": list(page.order)},
+                "commit": commit.to_wire_value() if commit is not None else None,
+            }
+        )
+
+    async def reorder_thread_canvas_pages_endpoint(request: Request) -> JSONResponse:
+        from ara.core.canvas import CanvasError
+
+        ct_err = _require_json_content_type(request)
+        if ct_err is not None:
+            return ct_err
+        thread_id, err = _validate_thread_id_param(request)
+        if err is not None:
+            return err
+        assert thread_id is not None
+        raw = await request.body()
+        try:
+            req = ReorderCanvasPagesRequest.model_validate_json(raw)
+        except ValidationError as exc:
+            return JSONResponse({"detail": exc.errors()}, status_code=422)
+        try:
+            commit = await runtime.user_reorder_canvas_pages(
+                thread_id,
+                page_order=req.page_order,
+                expected_layout_rev=req.expected_layout_rev,
+            )
+        except CanvasError as exc:
+            status = 404 if exc.code == "not_found" else 409
+            return JSONResponse(exc.to_dict(), status_code=status)
+        return JSONResponse(
+            {
+                "ok": True,
+                "commit": commit.to_wire_value() if commit is not None else None,
+            }
+        )
+
+    async def remove_thread_canvas_page_endpoint(request: Request) -> JSONResponse:
+        from ara.core.canvas import CanvasError
+
+        thread_id, err = _validate_thread_id_param(request)
+        if err is not None:
+            return err
+        assert thread_id is not None
+        page_id = request.path_params["page_id"]
+        move_tiles_to = request.query_params.get("moveTilesTo") or None
+        try:
+            commit = await runtime.user_remove_canvas_page(
+                thread_id,
+                page_id=page_id,
+                move_tiles_to=move_tiles_to,
+            )
+        except CanvasError as exc:
+            status = 404 if exc.code == "not_found" else 409
+            return JSONResponse(exc.to_dict(), status_code=status)
+        return JSONResponse({"ok": True, "commit": commit.to_wire_value()})
+
+    async def move_thread_surface_page_endpoint(request: Request) -> JSONResponse:
+        from ara.core.canvas import CanvasError
+
+        ct_err = _require_json_content_type(request)
+        if ct_err is not None:
+            return ct_err
+        thread_id, err = _validate_thread_id_param(request)
+        if err is not None:
+            return err
+        assert thread_id is not None
+        instance_id = request.path_params["instance_id"]
+        raw = await request.body()
+        try:
+            req = MoveTileToPageRequest.model_validate_json(raw)
+        except ValidationError as exc:
+            return JSONResponse({"detail": exc.errors()}, status_code=422)
+        try:
+            commit, rec = await runtime.user_move_tile_to_page(
+                thread_id,
+                surface_ref=instance_id,
+                target_page_id=req.target_page_id,
+                target_page_title=req.target_page_title,
+            )
+        except CanvasError as exc:
+            status = 404 if exc.code == "not_found" else 409
+            return JSONResponse(exc.to_dict(), status_code=status)
+        return JSONResponse(
+            {
+                "ok": True,
+                "instanceId": rec.instance_id,
+                "pageId": rec.page_id,
+                "commit": commit.to_wire_value() if commit is not None else None,
+            }
+        )
 
     async def thread_surface_action_endpoint(request: Request) -> JSONResponse:
         from a2ui.core.schema.v1_0 import A2uiRendererAction
@@ -2303,7 +2498,12 @@ def create_agui_app(
         Route("/threads/{thread_id}/surfaces/reset-layout", reset_thread_surfaces_layout_endpoint, methods=["POST"]),
         Route("/threads/{thread_id}/surfaces/apply-template", apply_thread_canvas_template_endpoint, methods=["POST"]),
         Route("/threads/{thread_id}/surfaces/save-template", save_thread_canvas_template_endpoint, methods=["POST"]),
+        Route("/threads/{thread_id}/surfaces/pages", create_thread_canvas_page_endpoint, methods=["POST"]),
+        Route("/threads/{thread_id}/surfaces/pages/reorder", reorder_thread_canvas_pages_endpoint, methods=["POST"]),
+        Route("/threads/{thread_id}/surfaces/pages/{page_id}", rename_thread_canvas_page_endpoint, methods=["PATCH"]),
+        Route("/threads/{thread_id}/surfaces/pages/{page_id}", remove_thread_canvas_page_endpoint, methods=["DELETE"]),
         Route("/threads/{thread_id}/surfaces/{instance_id}/promote", promote_thread_surface_endpoint, methods=["POST"]),
+        Route("/threads/{thread_id}/surfaces/{instance_id}/move-page", move_thread_surface_page_endpoint, methods=["POST"]),
         Route("/threads/{thread_id}/surfaces/{instance_id}/restore", restore_thread_surface_endpoint, methods=["POST"]),
         Route("/threads/{thread_id}/surfaces/{instance_id}", dismiss_thread_surface_endpoint, methods=["DELETE"]),
         Route("/threads/{thread_id}/surface-action", thread_surface_action_endpoint, methods=["POST"]),

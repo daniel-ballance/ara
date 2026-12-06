@@ -623,6 +623,7 @@ _CANVAS_TOOL_VERBS = {
     "update_surface": "Update",
     "promote_surface": "Promote",
     "arrange_canvas": "Arrange",
+    "manage_canvas_pages": "Pages",
     "remove_surface": "Remove",
     "read_canvas": "Read",
     "apply_canvas_template": "Open template",

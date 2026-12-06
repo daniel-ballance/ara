@@ -1837,9 +1837,20 @@ class AraTuiApp(App[None]):
         async with self._canvas_refresh_lock:
             canvas_pane = self.query_one("#canvas-pane", VerticalScroll)
             header = canvas_pane.query_one(".canvas-header", Static)
-            tiles = self.state.canvas_tiles()
+            pages = self.state.canvas_pages
+            active_pid = self.state.resolved_active_page_id()
+            tiles = self.state.active_page_canvas_tiles()
             noun = "tile" if len(tiles) == 1 else "tiles"
-            header.update(f"Canvas ({len(tiles)} {noun}) — Esc or Ctrl+G to return to chat")
+            if len(pages) > 1:
+                tabs = " · ".join(
+                    f"[{p['title']} ({len(p.get('order') or [])})]"
+                    if p["id"] == active_pid
+                    else f"{p['title']} ({len(p.get('order') or [])})"
+                    for p in pages
+                )
+                header.update(f"Canvas: {tabs} — /canvas page <id> · Ctrl+G to close")
+            else:
+                header.update(f"Canvas ({len(tiles)} {noun}) — Esc or Ctrl+G to return to chat")
             live = {tile.id for tile in tiles}
             for iid in self._canvas_tile_widgets.keys() - live:
                 await self._canvas_tile_widgets.pop(iid).remove()
@@ -2152,6 +2163,18 @@ class AraTuiApp(App[None]):
         if cmd == "/canvas" and not arg:
             await self.action_toggle_canvas()
             return
+
+        if cmd == "/canvas" and arg:
+            arg_parts = arg.strip().split()
+            if (
+                len(arg_parts) == 2
+                and arg_parts[0].lower() == "page"
+                and arg_parts[1].lower() not in ("new", "add", "create", "rename", "rm", "remove", "delete")
+            ):
+                if self.state.select_canvas_page(arg_parts[1]):
+                    self._set_canvas_open(True)
+                    await self._refresh_canvas_pane()
+                    return
 
         if cmd == "/theme":
             await self._dismiss_welcome()

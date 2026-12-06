@@ -191,10 +191,11 @@ Canvas Templates are reusable, declarative multi-tile A2UI v1.0 boards spanning 
 - **Locations & precedence:** workspace `.ara/canvases/*.{yaml,yml,json}` > user `~/.ara/canvases/` > installed `ara.resources` packages' `canvases/`.
 - **Zero trust required:** Declarative templates contain no host-executable Python; optional `handler_code` executes strictly inside Ara's Monty sandbox, and every tile is validated against the A2UI v1.0 / Ara Extended catalog.
 - **How to open or save:**
-  - **Web UI:** Click **Templates** or **Save** in the Canvas header, or open ready-out-of-box templates from the Command Palette (`Cmd/Ctrl+K`).
-  - **Slash commands (Web & TUI):** `/canvas templates`, `/canvas open <name> [--append|--replace]`, `/canvas save <name> [--user] [--no-data] [--overwrite]`.
-  - **Agent tools:** `search_canvas_templates`, `describe_canvas_template`, `apply_canvas_template`, and `save_canvas_template` (omitted on read-only agents).
-  - **Core Extensions:** `await host.apply_canvas_template("deploy-status", data={"status": "green"})` mounts the template's tiles under `<plugin>:<tile_id>` bound to the extension's `@ext.action(...)` handlers.
+  - **Web UI:** Click **Templates** (or its `+` icon to open on a new page) or **Save** (all pages or current page) in the Canvas header, manage pages in the horizontal page bar (`+ Page`, rename, reorder, close, move tiles between pages), or launch ready-out-of-box templates from the Command Palette (`Cmd/Ctrl+K`).
+  - **Slash commands (Web & TUI):** `/canvas templates`, `/canvas open <name> [--new-page|--append|--replace]`, `/canvas save <name> [--user] [--no-data] [--overwrite]`, `/canvas pages`, `/canvas page <id|new|rename|rm>`.
+  - **Agent tools:** `search_canvas_templates`, `describe_canvas_template`, `apply_canvas_template` (`replace` / `append` / `new_page`), `save_canvas_template` (omitted on read-only agents), plus `page_id` / `page_title` on `render_surface` / `promote_surface` and `manage_canvas_pages`.
+  - **Multi-page templates:** Replace top-level `tiles: [...]` with `pages: [{ id: overview, title: Overview, tiles: [...] }, { id: details, title: Details, tiles: [...] }]` to ship a complete multi-page mini-app out of the can.
+  - **Core Extensions:** `await host.apply_canvas_template("deploy-status", data={"status": "green"}, mode="new_page")` mounts the template's tiles under `<plugin>:<tile_id>` bound to the extension's `@ext.action(...)` handlers.
   - **Validation:** `ara pkg check` validates discovered `.ara/canvases/*.yaml` files alongside extensions and themes.
 
 ```yaml

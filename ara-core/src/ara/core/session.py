@@ -648,6 +648,8 @@ class _RuntimeHost:
         title: str | None = None,
         target: Literal["inline", "canvas"] = "inline",
         size: TileSize = "normal",
+        page_id: str | None = None,
+        page_title: str | None = None,
         replace: bool = True,
         reveal_hint: RevealHint | None = None,
         thread_id: str | None = None,
@@ -667,6 +669,8 @@ class _RuntimeHost:
             send_data_model=send_data_model,
             scope_prefix=f"g{self._generation_id}_n{seq}_",
             size=size,
+            page_id=page_id,
+            page_title=page_title,
             replace=replace,
             reveal_hint=reveal_hint,
             binding=binding,
@@ -722,8 +726,10 @@ class _RuntimeHost:
         name: str,
         *,
         data: Mapping[str, Any] | None = None,
-        mode: Literal["replace", "append"] | None = None,
+        mode: Literal["replace", "append", "new_page"] | None = None,
         tile_ids: Sequence[str] | None = None,
+        page_id: str | None = None,
+        page_title: str | None = None,
         reveal_hint: RevealHint = "auto",
         thread_id: str | None = None,
     ) -> list[str]:
@@ -736,6 +742,8 @@ class _RuntimeHost:
             data=data,
             mode=mode,
             tile_ids=tile_ids,
+            page_id=page_id,
+            page_title=page_title,
             scope_prefix=f"g{self._generation_id}_n{seq}_",
             reveal_hint=reveal_hint,
             binding=binding,
@@ -1891,8 +1899,10 @@ class AraRuntime:
             sub = parts[0].lower()
             if sub in ("open", "apply", "load") and len(parts) >= 2:
                 tpl_name = parts[1]
-                mode_arg: Literal["replace", "append"] | None = None
-                if "--append" in parts[2:]:
+                mode_arg: Literal["replace", "append", "new_page"] | None = None
+                if "--new-page" in parts[2:]:
+                    mode_arg = "new_page"
+                elif "--append" in parts[2:]:
                     mode_arg = "append"
                 elif "--replace" in parts[2:]:
                     mode_arg = "replace"
@@ -1909,6 +1919,47 @@ class AraRuntime:
                     return
                 await host.notify(
                     f"Opened Canvas template `{loaded.spec.name}` ({len(created)} tile{'s' if len(created) != 1 else ''}).",
+                    level="info",
+                )
+                return
+
+            if sub == "pages":
+                state = self.get_surface_state(tid, create_cache=False)
+                lines = [
+                    f"- `{p.id}` — {p.title} ({len(p.order)} tile{'s' if len(p.order) != 1 else ''})"
+                    for p in state.layout.pages
+                ]
+                await host.notify("Canvas pages:\n" + "\n".join(lines), level="info")
+                return
+
+            if sub == "page" and len(parts) >= 2:
+                page_op = parts[1].lower()
+                try:
+                    if page_op in ("new", "add", "create") and len(parts) >= 3:
+                        title_str = " ".join(parts[2:])
+                        _commit, page = await self.user_create_canvas_page(
+                            tid, title=title_str, via_active_stream=True
+                        )
+                        await host.notify(f"Created Canvas page `{page.id}` ({page.title}).", level="info")
+                        return
+                    if page_op == "rename" and len(parts) >= 4:
+                        pid = parts[2]
+                        title_str = " ".join(parts[3:])
+                        _commit, page = await self.user_rename_canvas_page(
+                            tid, page_id=pid, title=title_str, via_active_stream=True
+                        )
+                        await host.notify(f"Renamed Canvas page `{page.id}` to {page.title!r}.", level="info")
+                        return
+                    if page_op in ("rm", "remove", "delete") and len(parts) >= 3:
+                        pid = parts[2]
+                        await self.user_remove_canvas_page(tid, page_id=pid, via_active_stream=True)
+                        await host.notify(f"Removed Canvas page `{pid}`.", level="info")
+                        return
+                except CanvasError as exc:
+                    await host.notify(exc.message, level="warning")
+                    return
+                await host.notify(
+                    "Usage: `/canvas pages` | `/canvas page new <title>` | `/canvas page rename <id> <title>` | `/canvas page rm <id>`",
                     level="info",
                 )
                 return
@@ -1937,8 +1988,8 @@ class AraRuntime:
                 return
 
             await host.notify(
-                "Usage: `/canvas templates` | `/canvas open <name> [--append|--replace]` | "
-                "`/canvas save <name> [--user] [--no-data] [--overwrite]`",
+                "Usage: `/canvas templates` | `/canvas open <name> [--new-page|--append|--replace]` | "
+                "`/canvas save <name> [--user] [--no-data] [--overwrite]` | `/canvas pages` | `/canvas page new <title>`",
                 level="info",
             )
 
@@ -2232,6 +2283,8 @@ class AraRuntime:
         send_data_model: bool = False,
         scope_prefix: str | None = None,
         size: TileSize,
+        page_id: str | None = None,
+        page_title: str | None = None,
         replace: bool,
         reveal_hint: RevealHint | None,
         binding: ExtensionBinding,
@@ -2266,6 +2319,8 @@ class AraRuntime:
                 send_data_model=send_data_model,
                 scope_prefix=scope_prefix,
                 size=size,
+                page_id=page_id,
+                page_title=page_title,
                 anchor=anchor,
                 extension_binding=live_binding,
                 replace=replace,
@@ -2392,6 +2447,8 @@ class AraRuntime:
         *,
         expected_layout_rev: int | None = None,
         size: TileSize | None = None,
+        page_id: str | None = None,
+        page_title: str | None = None,
     ) -> tuple[CanvasCommit | None, SurfaceRecord]:
         async with self._surface_lock(thread_id):
             state = self.get_surface_state(thread_id)
@@ -2405,6 +2462,8 @@ class AraRuntime:
                 surface_ref=instance_id,
                 actor="user",
                 size=size,
+                page_id=page_id,
+                page_title=page_title,
                 reveal_hint="user",
             )
             if next_state is not state:
@@ -2418,6 +2477,8 @@ class AraRuntime:
         expected_layout_rev: int | None = None,
         order: Sequence[str] | None = None,
         sizes: dict[str, TileSize] | None = None,
+        page_id: str | None = None,
+        move_tiles: dict[str, str] | None = None,
     ) -> CanvasCommit | None:
         async with self._surface_lock(thread_id):
             state = self.get_surface_state(thread_id, create_cache=False)
@@ -2428,10 +2489,119 @@ class AraRuntime:
                 expected_layout_rev=expected_layout_rev,
                 order=order,
                 sizes=sizes,
+                page_id=page_id,
+                move_tiles=move_tiles,
             )
             if next_state is not state:
                 await self._commit_surface_state(thread_id, next_state, commit, via_active_stream=False)
             return commit
+
+    async def user_create_canvas_page(
+        self,
+        thread_id: str,
+        *,
+        title: str,
+        page_id: str | None = None,
+        after_page_id: str | None = None,
+        via_active_stream: bool = False,
+    ) -> tuple[CanvasCommit, Any]:
+        async with self._surface_lock(thread_id):
+            state = self.get_surface_state(thread_id)
+            next_state, commit, page = state.create_page(
+                title=title,
+                page_id=page_id,
+                after_page_id=after_page_id,
+                actor="user",
+            )
+            await self._commit_surface_state(
+                thread_id, next_state, commit, via_active_stream=via_active_stream
+            )
+            return commit, page
+
+    async def user_rename_canvas_page(
+        self,
+        thread_id: str,
+        *,
+        page_id: str,
+        title: str,
+        via_active_stream: bool = False,
+    ) -> tuple[CanvasCommit | None, Any]:
+        async with self._surface_lock(thread_id):
+            state = self.get_surface_state(thread_id)
+            next_state, commit, page = state.rename_page(
+                page_id=page_id,
+                title=title,
+                actor="user",
+            )
+            if next_state is not state:
+                await self._commit_surface_state(
+                    thread_id, next_state, commit, via_active_stream=via_active_stream
+                )
+            return commit, page
+
+    async def user_reorder_canvas_pages(
+        self,
+        thread_id: str,
+        *,
+        page_order: Sequence[str],
+        expected_layout_rev: int | None = None,
+        via_active_stream: bool = False,
+    ) -> CanvasCommit | None:
+        async with self._surface_lock(thread_id):
+            state = self.get_surface_state(thread_id)
+            next_state, commit = state.reorder_pages(
+                page_order=page_order,
+                expected_layout_rev=expected_layout_rev,
+                actor="user",
+            )
+            if next_state is not state:
+                await self._commit_surface_state(
+                    thread_id, next_state, commit, via_active_stream=via_active_stream
+                )
+            return commit
+
+    async def user_remove_canvas_page(
+        self,
+        thread_id: str,
+        *,
+        page_id: str,
+        move_tiles_to: str | None = None,
+        via_active_stream: bool = False,
+    ) -> CanvasCommit:
+        async with self._surface_lock(thread_id):
+            state = self.get_surface_state(thread_id)
+            next_state, commit = state.remove_page(
+                page_id=page_id,
+                move_tiles_to=move_tiles_to,
+                actor="user",
+            )
+            await self._commit_surface_state(
+                thread_id, next_state, commit, via_active_stream=via_active_stream
+            )
+            return commit
+
+    async def user_move_tile_to_page(
+        self,
+        thread_id: str,
+        *,
+        surface_ref: str,
+        target_page_id: str,
+        target_page_title: str | None = None,
+        via_active_stream: bool = False,
+    ) -> tuple[CanvasCommit | None, SurfaceRecord]:
+        async with self._surface_lock(thread_id):
+            state = self.get_surface_state(thread_id)
+            next_state, commit, rec = state.move_tile_to_page(
+                surface_ref=surface_ref,
+                target_page_id=target_page_id,
+                target_page_title=target_page_title,
+                actor="user",
+            )
+            if next_state is not state:
+                await self._commit_surface_state(
+                    thread_id, next_state, commit, via_active_stream=via_active_stream
+                )
+            return commit, rec
 
     async def user_reset_layout(self, thread_id: str) -> CanvasCommit:
         async with self._surface_lock(thread_id):
@@ -2516,43 +2686,83 @@ class AraRuntime:
         name: str,
         actor: Literal["model", "user"] = "user",
         data: Mapping[str, Any] | None = None,
-        mode: Literal["replace", "append"] | None = None,
+        mode: Literal["replace", "append", "new_page"] | None = None,
         tile_ids: Sequence[str] | None = None,
+        page_id: str | None = None,
+        page_title: str | None = None,
         on_conflict: Literal["replace", "suffix", "error"] = "suffix",
         reveal_hint: RevealHint = "auto",
         via_active_stream: bool = True,
         publish_live: bool = True,
     ) -> tuple[CanvasCommit, list[SurfaceRecord], Any]:
-        from ara.core.canvas_templates import resolve_template_tiles_and_data
+        from ara.core.canvas_templates import resolve_template_pages_and_data
 
         loaded = self.get_canvas_template(name)
-        resolved_pairs = resolve_template_tiles_and_data(
+        resolved_groups = resolve_template_pages_and_data(
             loaded.spec,
             data=data,
             tile_ids=tile_ids,
         )
         effective_mode = mode or loaded.spec.default_mode
-        tile_inputs = [
-            {
-                "surface_id": tile.id,
-                "title": tile.title,
-                "size": tile.size,
-                "catalog_id": tile.catalog_id,
-                "components": tile.components,
-                "data_model": merged_data,
-                "handler_code": tile.handler_code,
-                "send_data_model": tile.send_data_model,
-            }
-            for tile, merged_data in resolved_pairs
-        ]
+        pages_spec: list[dict[str, Any]] | None = None
+        tile_inputs: list[dict[str, Any]] = []
+        if loaded.spec.is_multipage:
+            pages_spec = [
+                {
+                    "id": p_id,
+                    "title": p_title,
+                    "tiles": [
+                        {
+                            "surface_id": tile.id,
+                            "title": tile.title,
+                            "size": tile.size,
+                            "catalog_id": tile.catalog_id,
+                            "components": tile.components,
+                            "data_model": merged_data,
+                            "handler_code": tile.handler_code,
+                            "send_data_model": tile.send_data_model,
+                        }
+                        for tile, merged_data in pairs
+                    ],
+                }
+                for p_id, p_title, pairs in resolved_groups
+            ]
+        else:
+            tile_inputs = [
+                {
+                    "surface_id": tile.id,
+                    "title": tile.title,
+                    "size": tile.size,
+                    "catalog_id": tile.catalog_id,
+                    "components": tile.components,
+                    "data_model": merged_data,
+                    "handler_code": tile.handler_code,
+                    "send_data_model": tile.send_data_model,
+                }
+                for _pid, _ptitle, pairs in resolved_groups
+                for tile, merged_data in pairs
+            ]
+        default_new_page_title = (
+            page_title or loaded.spec.title or loaded.spec.name.replace("-", " ").replace("_", " ").title()
+            if effective_mode == "new_page" and not loaded.spec.is_multipage
+            else page_title
+        )
+        default_new_page_id = (
+            page_id or loaded.spec.name
+            if effective_mode == "new_page" and not loaded.spec.is_multipage
+            else page_id
+        )
         async with self._surface_lock(thread_id):
             state = self.get_surface_state(thread_id)
             next_state, commit, created = state.apply_template(
                 tiles=tile_inputs,
+                pages_spec=pages_spec,
                 owner_kind="model",
                 actor=actor,
                 mode=effective_mode,
                 on_conflict=on_conflict,
+                target_page_id=default_new_page_id,
+                target_page_title=default_new_page_title,
                 reveal_hint=reveal_hint,
             )
             await self._commit_surface_state(
@@ -2570,13 +2780,15 @@ class AraRuntime:
         thread_id: str,
         template_name: str,
         data: Mapping[str, Any] | None = None,
-        mode: Literal["replace", "append"] | None = None,
+        mode: Literal["replace", "append", "new_page"] | None = None,
         tile_ids: Sequence[str] | None = None,
+        page_id: str | None = None,
+        page_title: str | None = None,
         scope_prefix: str | None = None,
         reveal_hint: RevealHint = "auto",
         binding: ExtensionBinding,
     ) -> list[SurfaceRecord]:
-        from ara.core.canvas_templates import resolve_template_tiles_and_data
+        from ara.core.canvas_templates import resolve_template_pages_and_data
 
         if not self._is_active_extension_uid(binding.ext_instance_uid):
             raise CanvasError(
@@ -2584,25 +2796,50 @@ class AraRuntime:
                 f"Retired extension instance {binding.extension_name!r} cannot apply canvas templates.",
             )
         loaded = self.get_canvas_template(template_name)
-        resolved_pairs = resolve_template_tiles_and_data(
+        resolved_groups = resolve_template_pages_and_data(
             loaded.spec,
             data=data,
             tile_ids=tile_ids,
         )
         effective_mode = mode or loaded.spec.default_mode
-        tile_inputs = [
-            {
-                "surface_id": f"{binding.extension_name}:{tile.id}",
-                "title": tile.title,
-                "size": tile.size,
-                "catalog_id": tile.catalog_id,
-                "components": tile.components,
-                "data_model": merged_data,
-                "handler_code": tile.handler_code,
-                "send_data_model": tile.send_data_model,
-            }
-            for tile, merged_data in resolved_pairs
-        ]
+        pages_spec: list[dict[str, Any]] | None = None
+        tile_inputs: list[dict[str, Any]] = []
+        if loaded.spec.is_multipage:
+            pages_spec = [
+                {
+                    "id": p_id,
+                    "title": p_title,
+                    "tiles": [
+                        {
+                            "surface_id": f"{binding.extension_name}:{tile.id}",
+                            "title": tile.title,
+                            "size": tile.size,
+                            "catalog_id": tile.catalog_id,
+                            "components": tile.components,
+                            "data_model": merged_data,
+                            "handler_code": tile.handler_code,
+                            "send_data_model": tile.send_data_model,
+                        }
+                        for tile, merged_data in pairs
+                    ],
+                }
+                for p_id, p_title, pairs in resolved_groups
+            ]
+        else:
+            tile_inputs = [
+                {
+                    "surface_id": f"{binding.extension_name}:{tile.id}",
+                    "title": tile.title,
+                    "size": tile.size,
+                    "catalog_id": tile.catalog_id,
+                    "components": tile.components,
+                    "data_model": merged_data,
+                    "handler_code": tile.handler_code,
+                    "send_data_model": tile.send_data_model,
+                }
+                for _pid, _ptitle, pairs in resolved_groups
+                for tile, merged_data in pairs
+            ]
         async with self._surface_lock(thread_id):
             if not self._is_active_extension_uid(binding.ext_instance_uid):
                 raise CanvasError(
@@ -2615,10 +2852,13 @@ class AraRuntime:
             )
             next_state, commit, created = state.apply_template(
                 tiles=tile_inputs,
+                pages_spec=pages_spec,
                 owner_kind="extension",
                 actor="extension",
                 mode=effective_mode,
                 on_conflict="replace",
+                target_page_id=page_id,
+                target_page_title=page_title,
                 extension_binding=live_binding,
                 scope_prefix=scope_prefix,
                 reveal_hint=reveal_hint,
@@ -2636,8 +2876,9 @@ class AraRuntime:
         tags: Sequence[str] = (),
         scope: Literal["workspace", "user"] = "workspace",
         tile_ids: Sequence[str] | None = None,
+        page_id: str | None = None,
         include_data: bool = True,
-        default_mode: Literal["replace", "append"] = "replace",
+        default_mode: Literal["replace", "append", "new_page"] = "replace",
         prompt_hint: str | None = None,
         inputs_schema: dict[str, Any] | None = None,
         overwrite: bool = False,
@@ -2657,6 +2898,7 @@ class AraRuntime:
             default_mode=default_mode,
             prompt_hint=prompt_hint,
             tile_ids=tile_ids,
+            page_id=page_id,
             include_data=include_data,
             inputs_schema=inputs_schema,
         )
@@ -2671,7 +2913,8 @@ class AraRuntime:
             "name": exported.spec.name,
             "scope": scope,
             "path": str(saved_path),
-            "tileCount": len(exported.spec.tiles),
+            "pageCount": len(exported.spec.pages) if exported.spec.pages else 1,
+            "tileCount": len(exported.spec.all_tiles()),
             "skippedExtensionTiles": exported.skipped_extension_tiles,
         }
 
@@ -2698,6 +2941,8 @@ class AraRuntime:
             components: list[dict[str, Any]],
             data_model: dict[str, Any] | None = None,
             size: TileSize,
+            page_id: str | None = None,
+            page_title: str | None = None,
             after_id: str | None,
             anchor: TranscriptAnchor | None,
             op_id: str | None,
@@ -2716,6 +2961,8 @@ class AraRuntime:
                         data_model=data_model,
                         handler_code=handler_code,
                         size=size,
+                        page_id=page_id,
+                        page_title=page_title,
                         after_id=after_id,
                         anchor=anchor,
                         op_id=op_id,
@@ -2735,6 +2982,7 @@ class AraRuntime:
                         instance_id=rec.instance_id,
                         surface_id=rec.surface_id,
                         placement=rec.placement,
+                        page_id=rec.page_id if rec.placement == "canvas" else None,
                         content_rev=rec.content_rev,
                         layout_rev=next_state.layout.layout_rev,
                         component_ids=comp_ids,
@@ -2797,6 +3045,8 @@ class AraRuntime:
             *,
             surface_id: str,
             size: TileSize | None,
+            page_id: str | None = None,
+            page_title: str | None = None,
             after_id: str | None,
             before_id: str | None,
         ) -> tuple[SurfaceToolResult, CanvasCommit | None]:
@@ -2807,6 +3057,8 @@ class AraRuntime:
                         surface_ref=surface_id,
                         actor="model",
                         size=size,
+                        page_id=page_id,
+                        page_title=page_title,
                         after_id=after_id,
                         before_id=before_id,
                     )
@@ -2825,6 +3077,7 @@ class AraRuntime:
                         instance_id=rec.instance_id,
                         surface_id=rec.surface_id,
                         placement=rec.placement,
+                        page_id=rec.page_id,
                         content_rev=rec.content_rev,
                         layout_rev=next_state.layout.layout_rev,
                         component_ids=comp_ids,
@@ -2838,6 +3091,8 @@ class AraRuntime:
             expected_layout_rev: int,
             order: list[str] | None,
             sizes: dict[str, TileSize] | None,
+            page_id: str | None = None,
+            move_tiles: dict[str, str] | None = None,
         ) -> tuple[CanvasToolResult, CanvasCommit | None]:
             async with self._surface_lock(thread_id):
                 state = self.get_surface_state(thread_id)
@@ -2847,6 +3102,8 @@ class AraRuntime:
                         expected_layout_rev=expected_layout_rev,
                         order=order,
                         sizes=sizes,
+                        page_id=page_id,
+                        move_tiles=move_tiles,
                     )
                 except CanvasError as exc:
                     return CanvasToolResult(**exc.to_dict()), None
@@ -2861,6 +3118,111 @@ class AraRuntime:
                             for iid in next_state.layout.order
                             if iid in next_state.surfaces
                         ],
+                    ),
+                    commit,
+                )
+
+        async def _on_manage_pages(
+            *,
+            action: Literal["create", "rename", "reorder", "remove", "move_tile"],
+            page_id: str | None = None,
+            title: str | None = None,
+            page_order: list[str] | None = None,
+            surface_id: str | None = None,
+            target_page_id: str | None = None,
+            target_page_title: str | None = None,
+            move_tiles_to: str | None = None,
+            after_page_id: str | None = None,
+        ) -> tuple[Any, CanvasCommit | None]:
+            from ara.core.a2ui import CanvasPageToolResult
+
+            async with self._surface_lock(thread_id):
+                state = self.get_surface_state(thread_id)
+                commit: CanvasCommit | None = None
+                next_state = state
+                res_page_id: str | None = page_id
+                try:
+                    if action == "create":
+                        if not title or not title.strip():
+                            raise CanvasError("invalid_page_title", "Provide `title` when creating a page.")
+                        next_state, commit, created_page = state.create_page(
+                            title=title,
+                            page_id=page_id,
+                            after_page_id=after_page_id,
+                            actor="model",
+                        )
+                        res_page_id = created_page.id
+                    elif action == "rename":
+                        if not page_id or not title:
+                            raise CanvasError("invalid_args", "Provide `page_id` and `title` to rename a page.")
+                        next_state, commit, renamed = state.rename_page(
+                            page_id=page_id,
+                            title=title,
+                            actor="model",
+                        )
+                        res_page_id = renamed.id
+                    elif action == "reorder":
+                        if not page_order:
+                            raise CanvasError("invalid_args", "Provide `page_order` to reorder pages.")
+                        next_state, commit = state.reorder_pages(
+                            page_order=page_order,
+                            actor="model",
+                        )
+                    elif action == "remove":
+                        if not page_id:
+                            raise CanvasError("invalid_args", "Provide `page_id` to remove a page.")
+                        next_state, commit = state.remove_page(
+                            page_id=page_id,
+                            move_tiles_to=move_tiles_to,
+                            actor="model",
+                        )
+                    elif action == "move_tile":
+                        if not surface_id or not target_page_id:
+                            raise CanvasError(
+                                "invalid_args",
+                                "Provide `surface_id` and `target_page_id` to move a tile.",
+                            )
+                        next_state, commit, moved_rec = state.move_tile_to_page(
+                            surface_ref=surface_id,
+                            target_page_id=target_page_id,
+                            target_page_title=target_page_title,
+                            actor="model",
+                        )
+                        res_page_id = moved_rec.page_id
+                except CanvasError as exc:
+                    return (
+                        CanvasPageToolResult(
+                            ok=False,
+                            code=exc.code,
+                            message=exc.message,
+                            hint=exc.hint,
+                            action=action,
+                        ),
+                        None,
+                    )
+                if next_state is not state and commit is not None:
+                    await self._commit_surface_state(
+                        thread_id, next_state, commit, via_active_stream=False, publish_live=False
+                    )
+                pages_out = [
+                    {
+                        "id": p.id,
+                        "title": p.title,
+                        "tile_ids": [
+                            next_state.surfaces[iid].surface_id
+                            for iid in p.order
+                            if iid in next_state.surfaces
+                        ],
+                    }
+                    for p in next_state.layout.pages
+                ]
+                return (
+                    CanvasPageToolResult(
+                        ok=True,
+                        action=action,
+                        page_id=res_page_id,
+                        layout_rev=next_state.layout.layout_rev,
+                        pages=pages_out,
                     ),
                     commit,
                 )
@@ -2924,6 +3286,7 @@ class AraRuntime:
                     "owner_kind": r.owner_kind,
                     "title": r.payload.title,
                     "size": r.size,
+                    "page_id": r.page_id,
                     "content_rev": r.content_rev,
                     "stale": r.stale,
                     "component_ids": (
@@ -2933,6 +3296,18 @@ class AraRuntime:
                     ),
                 }
                 for r in page
+            ]
+            pages_info = [
+                {
+                    "id": p.id,
+                    "title": p.title,
+                    "tile_ids": [
+                        state.surfaces[iid].surface_id
+                        for iid in p.order
+                        if iid in state.surfaces
+                    ],
+                }
+                for p in state.layout.pages
             ]
             recent_inline = [
                 {
@@ -2949,6 +3324,7 @@ class AraRuntime:
                 layout_rev=state.layout.layout_rev,
                 user_arranged=state.layout.user_arranged,
                 total_canvas_tiles=len(canvas_recs),
+                pages=pages_info,
                 tiles=tiles,
                 recent_inline=recent_inline,
             )
@@ -3063,8 +3439,10 @@ class AraRuntime:
             *,
             name: str,
             data: dict[str, Any] | None = None,
-            mode: Literal["replace", "append"] | None = None,
+            mode: Literal["replace", "append", "new_page"] | None = None,
             tile_ids: list[str] | None = None,
+            page_id: str | None = None,
+            page_title: str | None = None,
         ) -> tuple[Any, CanvasCommit | None]:
             from ara.core.a2ui import CanvasTemplateApplyResult
 
@@ -3076,6 +3454,8 @@ class AraRuntime:
                     data=data,
                     mode=mode,
                     tile_ids=tile_ids,
+                    page_id=page_id,
+                    page_title=page_title,
                     via_active_stream=False,
                     publish_live=False,
                 )
@@ -3100,6 +3480,7 @@ class AraRuntime:
                         {
                             "instance_id": r.instance_id,
                             "surface_id": r.surface_id,
+                            "page_id": r.page_id,
                             "title": r.payload.title,
                             "size": r.size,
                             "content_rev": r.content_rev,
@@ -3118,8 +3499,9 @@ class AraRuntime:
             tags: list[str] | None = None,
             scope: Literal["workspace", "user"] = "workspace",
             tile_ids: list[str] | None = None,
+            page_id: str | None = None,
             include_data: bool = True,
-            default_mode: Literal["replace", "append"] = "replace",
+            default_mode: Literal["replace", "append", "new_page"] = "replace",
             prompt_hint: str | None = None,
             inputs_schema: dict[str, Any] | None = None,
             overwrite: bool = False,
@@ -3135,6 +3517,7 @@ class AraRuntime:
                     tags=tags or (),
                     scope=scope,
                     tile_ids=tile_ids,
+                    page_id=page_id,
                     include_data=include_data,
                     default_mode=default_mode,
                     prompt_hint=prompt_hint,
@@ -3189,6 +3572,7 @@ class AraRuntime:
             on_remove=_on_remove,
             on_read=_on_read,
             on_test_action=_on_test_action,
+            on_manage_pages=_on_manage_pages,
             on_search_templates=_on_search_templates,
             on_describe_template=_on_describe_template,
             on_apply_template=_on_apply_template,

@@ -16,7 +16,7 @@ from typing import Annotated, Any, Literal
 from unicodedata import category
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from pydantic_core import to_json, to_jsonable_python
 
 from ara.core.a2ui import (
@@ -33,12 +33,17 @@ from ara.core.a2ui import (
 CANVAS_COMMIT_EVENT_NAME = "ara.canvas.commit"
 _UNSET: Any = object()
 
-MAX_CANVAS_TILES = 24
+MAX_CANVAS_TILES = 48
+MAX_CANVAS_PAGES = 12
 MAX_INLINE_SURFACES = 64
 MAX_SURFACE_PAYLOAD_BYTES = 128 * 1024
 MAX_TURN_CHECKPOINTS = 64
 MAX_OP_IDS = 256
 UNDO_WINDOW_SECONDS = 10.0
+
+DEFAULT_PAGE_ID = "main"
+DEFAULT_PAGE_TITLE = "Main"
+PAGE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 
 SurfacePlacement = Literal["inline", "canvas", "removed"]
 TileKind = Literal["a2ui", "mcp-app"]
@@ -56,6 +61,7 @@ CommitOp = Literal[
     "stale",
     "interaction",
     "apply_template",
+    "pages",
 ]
 CommitActor = Literal["model", "extension", "user", "system"]
 
@@ -151,6 +157,32 @@ class McpAppPayload(BaseModel):
 SurfacePayload = Annotated[A2UIPayload | McpAppPayload, Field(discriminator="kind")]
 
 
+def normalize_page_id(raw: str) -> str:
+    """Validate and normalize a Canvas page slug."""
+    cleaned = raw.strip().lower()
+    if not cleaned or not PAGE_ID_RE.fullmatch(cleaned):
+        raise CanvasError(
+            "invalid_page_id",
+            f"Invalid page_id {raw!r}. Use lowercase letters, digits, '-' or '_' (1-48 chars).",
+        )
+    return cleaned
+
+
+def default_page_title(page_id: str) -> str:
+    """Derive a clean human title from a page slug."""
+    if page_id == DEFAULT_PAGE_ID:
+        return DEFAULT_PAGE_TITLE
+    return page_id.replace("-", " ").replace("_", " ").strip().title() or DEFAULT_PAGE_TITLE
+
+
+def slugify_page_title(title: str) -> str:
+    """Convert a human page title into a valid page slug."""
+    slug = re.sub(r"[^a-z0-9_-]+", "-", title.strip().lower()).strip("-_")[:48]
+    if not slug or not slug[0].isalnum():
+        slug = "page"
+    return slug
+
+
 class SurfaceRecord(BaseModel):
     """Canonical server-owned surface record (inline card, live Canvas tile, or retired)."""
 
@@ -162,6 +194,7 @@ class SurfaceRecord(BaseModel):
     placement: SurfacePlacement
     content_rev: int = 1
     size: TileSize = "normal"
+    page_id: str = Field(default=DEFAULT_PAGE_ID, alias="pageId")
     payload: SurfacePayload
     anchor: TranscriptAnchor | None = None
     extension_binding: ExtensionBinding | None = None
@@ -172,12 +205,67 @@ class SurfaceRecord(BaseModel):
     removed_at: datetime | None = None
 
 
+class CanvasPage(BaseModel):
+    """One named page inside a multi-page thread Canvas."""
+
+    id: str = DEFAULT_PAGE_ID
+    title: str = DEFAULT_PAGE_TITLE
+    order: list[str] = Field(default_factory=list)
+
+
 class CanvasLayout(BaseModel):
-    """Per-thread ordered Canvas layout."""
+    """Per-thread ordered Canvas layout with first-class pages."""
 
     order: list[str] = Field(default_factory=list)
+    pages: list[CanvasPage] = Field(default_factory=list)
     layout_rev: int = 0
     user_arranged: bool = False
+
+    @model_validator(mode="after")
+    def _ensure_pages_and_order(self) -> CanvasLayout:
+        if not self.pages:
+            self.pages = [CanvasPage(id=DEFAULT_PAGE_ID, title=DEFAULT_PAGE_TITLE, order=list(self.order))]
+        else:
+            seen_pages: set[str] = set()
+            deduped_pages: list[CanvasPage] = []
+            seen_tiles: set[str] = set()
+            for page in self.pages:
+                if page.id in seen_pages:
+                    continue
+                seen_pages.add(page.id)
+                clean_order: list[str] = []
+                for iid in page.order:
+                    if iid not in seen_tiles:
+                        seen_tiles.add(iid)
+                        clean_order.append(iid)
+                page.order = clean_order
+                deduped_pages.append(page)
+            self.pages = deduped_pages or [CanvasPage(id=DEFAULT_PAGE_ID, title=DEFAULT_PAGE_TITLE)]
+            # Absorb any legacy order entries missing from pages into the first page.
+            for iid in self.order:
+                if iid not in seen_tiles:
+                    seen_tiles.add(iid)
+                    self.pages[0].order.append(iid)
+        self.sync_order()
+        return self
+
+    def sync_order(self) -> None:
+        self.order = [iid for p in self.pages for iid in p.order]
+
+    def get_page(self, page_id: str) -> CanvasPage | None:
+        for p in self.pages:
+            if p.id == page_id:
+                return p
+        return None
+
+    def default_page(self) -> CanvasPage:
+        return self.get_page(DEFAULT_PAGE_ID) or self.pages[0]
+
+    def page_for_tile(self, instance_id: str) -> CanvasPage | None:
+        for p in self.pages:
+            if instance_id in p.order:
+                return p
+        return None
 
 
 class TurnSurfaceCheckpoint(BaseModel):
@@ -196,11 +284,14 @@ class UndoEntry(BaseModel):
     instance_id: str
     previous_index: int
     previous_size: TileSize
+    previous_page_id: str = DEFAULT_PAGE_ID
     expires_at_epoch: float
 
 
 class CanvasCommit(BaseModel):
     """Atomic committed state delta emitted over AG-UI `CUSTOM("ara.canvas.commit")`."""
+
+    model_config = ConfigDict(populate_by_name=True)
 
     version: Literal[1] = 1
     thread_id: str
@@ -208,6 +299,7 @@ class CanvasCommit(BaseModel):
     op: CommitOp
     actor: CommitActor
     reveal_hint: RevealHint = "none"
+    reveal_page_id: str | None = Field(default=None, alias="revealPageId")
     surface: SurfaceRecord | None = None
     surfaces: list[SurfaceRecord] | None = None
     layout: CanvasLayout
@@ -222,6 +314,8 @@ class CanvasCommit(BaseModel):
             "revealHint": self.reveal_hint,
             "layout": _layout_to_wire(self.layout),
         }
+        if self.reveal_page_id is not None:
+            out["revealPageId"] = self.reveal_page_id
         if self.surface is not None:
             out["surface"] = _surface_to_wire(self.surface)
         if self.surfaces is not None:
@@ -471,6 +565,10 @@ def _manifest_token(value: Any, limit: int) -> str:
 def _layout_to_wire(layout: CanvasLayout) -> dict[str, Any]:
     return {
         "order": list(layout.order),
+        "pages": [
+            {"id": p.id, "title": p.title, "order": list(p.order)}
+            for p in layout.pages
+        ],
         "layoutRev": layout.layout_rev,
         "userArranged": layout.user_arranged,
     }
@@ -498,6 +596,7 @@ def _surface_to_wire(rec: SurfaceRecord) -> dict[str, Any]:
         "placement": rec.placement,
         "contentRev": rec.content_rev,
         "size": rec.size,
+        "pageId": rec.page_id,
         "payload": payload,
         "stale": rec.stale,
         "createdAt": rec.created_at.isoformat(),
@@ -663,6 +762,48 @@ class ThreadSurfaceState(BaseModel):
         for tok in expired:
             self.undo_entries.pop(tok, None)
 
+    def _ensure_page(
+        self,
+        page_id: str | None,
+        *,
+        page_title: str | None = None,
+    ) -> CanvasPage:
+        """Return existing target page (or auto-create it within `MAX_CANVAS_PAGES`)."""
+        if not page_id or not page_id.strip():
+            page = self.layout.default_page()
+            if page_title and page_title.strip() and page.title == DEFAULT_PAGE_TITLE and page.id == DEFAULT_PAGE_ID:
+                page.title = page_title.strip()[:64]
+            return page
+        norm = normalize_page_id(page_id)
+        existing = self.layout.get_page(norm)
+        if existing is not None:
+            if page_title and page_title.strip():
+                existing.title = page_title.strip()[:64]
+            return existing
+        if len(self.layout.pages) >= MAX_CANVAS_PAGES:
+            raise CanvasError(
+                "page_limit_reached",
+                f"Canvas already has {MAX_CANVAS_PAGES} pages.",
+                hint="Reuse an existing page or remove an unused page first.",
+            )
+        title = (page_title or "").strip()[:64] or default_page_title(norm)
+        created = CanvasPage(id=norm, title=title, order=[])
+        self.layout.pages.append(created)
+        return created
+
+    def _pick_unique_page_id(self, base_slug: str) -> str:
+        existing_ids = {p.id for p in self.layout.pages}
+        base = slugify_page_title(base_slug)
+        if base not in existing_ids:
+            return base
+        idx = 2
+        while True:
+            suffix = f"-{idx}"
+            cand = f"{base[: 48 - len(suffix)]}{suffix}"
+            if cand not in existing_ids:
+                return cand
+            idx += 1
+
     # ── Pure Transitions (return cloned updated state + CanvasCommit) ────────
 
     def render_surface(
@@ -682,6 +823,8 @@ class ThreadSurfaceState(BaseModel):
         scope_prefix: str | None = None,
         payload_override: McpAppPayload | None = None,
         size: TileSize = "normal",
+        page_id: str | None = None,
+        page_title: str | None = None,
         after_id: str | None = None,
         before_id: str | None = None,
         anchor: TranscriptAnchor | None = None,
@@ -789,15 +932,18 @@ class ThreadSurfaceState(BaseModel):
                         f"Canvas already has {MAX_CANVAS_TILES} active tiles.",
                         hint="Remove an unused Canvas tile before adding another.",
                     )
+                target_page = nxt._ensure_page(page_id, page_title=page_title)
                 rec.placement = "canvas"
                 rec.size = size
-                nxt.layout.order = _insert_into_order(
-                    nxt.layout.order,
+                rec.page_id = target_page.id
+                target_page.order = _insert_into_order(
+                    target_page.order,
                     rec.instance_id,
                     after_id=after_id,
                     before_id=before_id,
                     active_by_name=nxt.active_by_name,
                 )
+                nxt.layout.sync_order()
                 nxt.layout.layout_rev += 1
                 op: CommitOp = "promote"
                 auto_promoted = target == "inline"
@@ -821,6 +967,7 @@ class ThreadSurfaceState(BaseModel):
                 op=op,
                 actor=actor,
                 reveal_hint=hint,
+                reveal_page_id=rec.page_id if op == "promote" else None,
                 surface=rec.model_copy(deep=True),
                 layout=nxt.layout.model_copy(deep=True),
             )
@@ -838,6 +985,11 @@ class ThreadSurfaceState(BaseModel):
             )
 
         nxt = self.model_copy(deep=True)
+        resolved_page_id = DEFAULT_PAGE_ID
+        target_page: CanvasPage | None = None
+        if target == "canvas":
+            target_page = nxt._ensure_page(page_id, page_title=page_title)
+            resolved_page_id = target_page.id
         iid = _new_instance_id()
         rec = SurfaceRecord(
             instance_id=iid,
@@ -846,6 +998,7 @@ class ThreadSurfaceState(BaseModel):
             placement=target,
             content_rev=1,
             size=size,
+            page_id=resolved_page_id,
             payload=payload,
             anchor=anchor.model_copy(deep=True) if anchor is not None else None,
             extension_binding=resolved_binding.model_copy(deep=True) if resolved_binding is not None else None,
@@ -858,14 +1011,15 @@ class ThreadSurfaceState(BaseModel):
         nxt._archive_payload(iid, 1, payload)
         if op_id:
             nxt._record_op_id(op_id, iid)
-        if target == "canvas":
-            nxt.layout.order = _insert_into_order(
-                nxt.layout.order,
+        if target == "canvas" and target_page is not None:
+            target_page.order = _insert_into_order(
+                target_page.order,
                 iid,
                 after_id=after_id,
                 before_id=before_id,
                 active_by_name=nxt.active_by_name,
             )
+            nxt.layout.sync_order()
             nxt.layout.layout_rev += 1
         nxt.canvas_rev += 1
         resolved_hint: RevealHint = (
@@ -879,6 +1033,7 @@ class ThreadSurfaceState(BaseModel):
             op="render",
             actor=actor,
             reveal_hint=resolved_hint,
+            reveal_page_id=resolved_page_id if target == "canvas" else None,
             surface=rec.model_copy(deep=True),
             layout=nxt.layout.model_copy(deep=True),
         )
@@ -887,92 +1042,135 @@ class ThreadSurfaceState(BaseModel):
     def apply_template(
         self,
         *,
-        tiles: Sequence[Mapping[str, Any]],
+        tiles: Sequence[Mapping[str, Any]] = (),
+        pages_spec: Sequence[Mapping[str, Any]] | None = None,
         owner_kind: OwnerKind,
         actor: CommitActor,
-        mode: Literal["replace", "append"] = "replace",
+        mode: Literal["replace", "append", "new_page"] = "replace",
         on_conflict: Literal["replace", "suffix", "error"] = "suffix",
+        target_page_id: str | None = None,
+        target_page_title: str | None = None,
         extension_binding: ExtensionBinding | None = None,
         scope_prefix: str | None = None,
         reveal_hint: RevealHint = "auto",
         now: datetime | None = None,
     ) -> tuple[ThreadSurfaceState, CanvasCommit, list[SurfaceRecord]]:
-        """Atomically mount one or more validated Canvas tiles from a template.
+        """Atomically mount one or more validated Canvas tiles (single- or multi-page) from a template.
 
-        All tile payloads, IDs, and tile-limit budgets are validated before any
-        mutation occurs. In `replace` mode, existing Canvas tiles belonging to
-        the same owner (`model` or the same extension) are soft-retired while
-        preserving inline cards and other owners' Canvas tiles.
+        All tile payloads, IDs, page budgets, and tile-limit budgets are validated
+        before any mutation occurs.
+        - `replace`: retires existing same-owner Canvas tiles (on `target_page_id` if specified
+          for single-page templates, or across the whole Canvas for multi-page / unscoped apply),
+          while preserving inline cards and other owners' Canvas tiles.
+        - `append`: appends tiles onto the target/named page(s).
+        - `new_page`: allocates fresh page(s) without touching existing pages or tiles.
         """
-        if not tiles:
+        # Normalize inputs into an ordered list of `(page_id_hint, page_title_hint, raw_tile)` entries.
+        grouped_pages: list[tuple[str | None, str | None, list[Mapping[str, Any]]]] = []
+        if pages_spec is not None:
+            for p_entry in pages_spec:
+                p_tiles = list(p_entry.get("tiles") or [])
+                if not p_tiles:
+                    continue
+                grouped_pages.append(
+                    (
+                        str(p_entry.get("id") or "").strip() or None,
+                        str(p_entry.get("title") or "").strip() or None,
+                        p_tiles,
+                    )
+                )
+        elif tiles:
+            grouped_pages.append((target_page_id, target_page_title, list(tiles)))
+
+        if not grouped_pages:
             raise CanvasError("empty_template", "Canvas template contains no tiles to apply.")
 
         ts = now or datetime.now(UTC)
-        prepared: list[tuple[str, TileSize, A2UIPayload, ExtensionBinding | None]] = []
+        # Validate every tile payload upfront before mutating anything.
+        prepared_groups: list[
+            tuple[str | None, str | None, list[tuple[str, TileSize, A2UIPayload, ExtensionBinding | None]]]
+        ] = []
         seen_in_batch: set[str] = set()
         pattern = r"[A-Za-z0-9_.-]{1,64}"
         if owner_kind == "extension":
             pattern += r":[A-Za-z0-9_.-]{1,96}"
 
-        for raw in tiles:
-            cleaned_id = str(raw.get("surface_id") or raw.get("id") or "").strip()
-            if owner_kind == "model" and ":" in cleaned_id:
-                raise CanvasError("reserved_namespace", "Model surface IDs cannot use extension namespaces.")
-            if not re.fullmatch(pattern, cleaned_id):
-                raise CanvasError("invalid_surface_id", f"Invalid surface ID {cleaned_id!r}. Use a short ASCII slug.")
-            if extension_binding is not None and extension_binding.extension_name != cleaned_id.split(":", 1)[0]:
-                raise CanvasError("not_owner", f"Surface {cleaned_id!r} is outside the extension's namespace.")
-            if cleaned_id in seen_in_batch:
-                raise CanvasError("duplicate_surface_id", f"Duplicate surface ID {cleaned_id!r} in template.")
-            seen_in_batch.add(cleaned_id)
+        for p_id_hint, p_title_hint, raw_tiles in grouped_pages:
+            if p_id_hint is not None:
+                normalize_page_id(p_id_hint)
+            prepared_tiles: list[tuple[str, TileSize, A2UIPayload, ExtensionBinding | None]] = []
+            for raw in raw_tiles:
+                cleaned_id = str(raw.get("surface_id") or raw.get("id") or "").strip()
+                if owner_kind == "model" and ":" in cleaned_id:
+                    raise CanvasError("reserved_namespace", "Model surface IDs cannot use extension namespaces.")
+                if not re.fullmatch(pattern, cleaned_id):
+                    raise CanvasError("invalid_surface_id", f"Invalid surface ID {cleaned_id!r}. Use a short ASCII slug.")
+                if extension_binding is not None and extension_binding.extension_name != cleaned_id.split(":", 1)[0]:
+                    raise CanvasError("not_owner", f"Surface {cleaned_id!r} is outside the extension's namespace.")
+                if cleaned_id in seen_in_batch:
+                    raise CanvasError("duplicate_surface_id", f"Duplicate surface ID {cleaned_id!r} in template.")
+                seen_in_batch.add(cleaned_id)
 
-            raw_size = str(raw.get("size") or "normal")
-            if raw_size not in ("compact", "normal", "wide"):
-                raise CanvasError("invalid_size", f"Invalid tile size {raw_size!r}.")
-            tile_size: TileSize = raw_size  # type: ignore[assignment]
+                raw_size = str(raw.get("size") or "normal")
+                if raw_size not in ("compact", "normal", "wide"):
+                    raise CanvasError("invalid_size", f"Invalid tile size {raw_size!r}.")
+                tile_size: TileSize = raw_size  # type: ignore[assignment]
 
-            payload, button_actions = _build_validated_a2ui_payload(
-                cleaned_id,
-                root=raw.get("root"),
-                components=raw.get("components"),
-                data_model=raw.get("data_model"),
-                send_data_model=bool(raw.get("send_data_model", False)),
-                catalog_id=str(raw.get("catalog_id") or BASIC_CATALOG_ID),
-                title=raw.get("title"),
-                scope_prefix=scope_prefix,
-                handler_code=raw.get("handler_code"),
-            )
-            _check_payload_size(payload)
-            resolved_binding = (
-                extension_binding.model_copy(
-                    update={
-                        "button_actions": dict(button_actions),
-                        "component_scope_prefix": scope_prefix or "",
-                    }
+                payload, button_actions = _build_validated_a2ui_payload(
+                    cleaned_id,
+                    root=raw.get("root"),
+                    components=raw.get("components"),
+                    data_model=raw.get("data_model"),
+                    send_data_model=bool(raw.get("send_data_model", False)),
+                    catalog_id=str(raw.get("catalog_id") or BASIC_CATALOG_ID),
+                    title=raw.get("title"),
+                    scope_prefix=scope_prefix,
+                    handler_code=raw.get("handler_code"),
                 )
-                if extension_binding is not None
-                else None
-            )
-            prepared.append((cleaned_id, tile_size, payload, resolved_binding))
+                _check_payload_size(payload)
+                resolved_binding = (
+                    extension_binding.model_copy(
+                        update={
+                            "button_actions": dict(button_actions),
+                            "component_scope_prefix": scope_prefix or "",
+                        }
+                    )
+                    if extension_binding is not None
+                    else None
+                )
+                prepared_tiles.append((cleaned_id, tile_size, payload, resolved_binding))
+            prepared_groups.append((p_id_hint, p_title_hint, prepared_tiles))
 
         nxt = self.model_copy(deep=True)
         changed_surfaces: list[SurfaceRecord] = []
+        is_multipage_apply = pages_spec is not None and (
+            len(prepared_groups) > 1 or prepared_groups[0][0] is not None
+        )
 
         if mode == "replace":
+            scope_page = (
+                normalize_page_id(target_page_id)
+                if (target_page_id and not is_multipage_apply)
+                else None
+            )
             retire_ids: list[str] = []
-            for iid in list(nxt.layout.order):
-                existing = nxt.surfaces.get(iid)
-                if existing is None or existing.placement != "canvas":
+            for p in nxt.layout.pages:
+                if scope_page is not None and p.id != scope_page:
                     continue
-                if owner_kind == "model" and existing.owner_kind == "model":
-                    retire_ids.append(iid)
-                elif (
-                    owner_kind == "extension"
-                    and existing.owner_kind == "extension"
-                    and extension_binding is not None
-                    and existing.surface_id.split(":", 1)[0] == extension_binding.extension_name
-                ):
-                    retire_ids.append(iid)
+                for iid in list(p.order):
+                    existing = nxt.surfaces.get(iid)
+                    if existing is None or existing.placement != "canvas":
+                        continue
+                    if owner_kind == "model" and existing.owner_kind == "model":
+                        retire_ids.append(iid)
+                    elif (
+                        owner_kind == "extension"
+                        and existing.owner_kind == "extension"
+                        and extension_binding is not None
+                        and existing.surface_id.split(":", 1)[0] == extension_binding.extension_name
+                    ):
+                        retire_ids.append(iid)
+            retire_set = set(retire_ids)
             for iid in retire_ids:
                 rec = nxt.surfaces[iid]
                 rec.placement = "removed"
@@ -980,8 +1178,50 @@ class ThreadSurfaceState(BaseModel):
                 rec.updated_at = ts
                 if nxt.active_by_name.get(rec.surface_id) == iid:
                     nxt.active_by_name.pop(rec.surface_id, None)
-                nxt.layout.order = [x for x in nxt.layout.order if x != iid]
                 changed_surfaces.append(rec.model_copy(deep=True))
+            for p in nxt.layout.pages:
+                p.order = [x for x in p.order if x not in retire_set]
+            # For whole-canvas replace with a multi-page template, drop emptied non-extension pages
+            # so old pages don't linger empty beside the new template's pages.
+            if scope_page is None and is_multipage_apply:
+                non_empty_pages = [p for p in nxt.layout.pages if p.order]
+                nxt.layout.pages = non_empty_pages
+            nxt.layout.sync_order()
+
+        # Resolve target CanvasPage for each group
+        resolved_group_pages: list[
+            tuple[CanvasPage, list[tuple[str, TileSize, A2UIPayload, ExtensionBinding | None]]]
+        ] = []
+        for idx_g, (p_id_hint, p_title_hint, prepared_tiles) in enumerate(prepared_groups):
+            if mode == "new_page":
+                base_slug = p_id_hint or (p_title_hint or f"page-{len(nxt.layout.pages) + 1}")
+                fresh_id = nxt._pick_unique_page_id(base_slug)
+                fresh_title = (p_title_hint or "").strip()[:64] or default_page_title(
+                    p_id_hint or fresh_id
+                )
+                if len(nxt.layout.pages) >= MAX_CANVAS_PAGES:
+                    raise CanvasError(
+                        "page_limit_reached",
+                        f"Canvas already has {MAX_CANVAS_PAGES} pages.",
+                        hint="Use `mode=\"replace\"` or remove an unused page first.",
+                    )
+                page_obj = CanvasPage(id=fresh_id, title=fresh_title, order=[])
+                nxt.layout.pages.append(page_obj)
+            else:
+                if not nxt.layout.pages:
+                    pid = normalize_page_id(p_id_hint) if p_id_hint else DEFAULT_PAGE_ID
+                    title = (p_title_hint or "").strip()[:64] or default_page_title(pid)
+                    page_obj = CanvasPage(id=pid, title=title, order=[])
+                    nxt.layout.pages.append(page_obj)
+                else:
+                    effective_pid = p_id_hint if p_id_hint is not None else (
+                        target_page_id if idx_g == 0 else None
+                    )
+                    effective_title = p_title_hint if p_title_hint is not None else (
+                        target_page_title if idx_g == 0 else None
+                    )
+                    page_obj = nxt._ensure_page(effective_pid, page_title=effective_title)
+            resolved_group_pages.append((page_obj, prepared_tiles))
 
         reserved_names = set(nxt.active_by_name.keys())
 
@@ -1005,46 +1245,50 @@ class ThreadSurfaceState(BaseModel):
                     return cand
                 idx += 1
 
-        # Resolve surface_id collisions and compute final planned ids before checking tile budget.
-        planned: list[tuple[str, TileSize, A2UIPayload, ExtensionBinding | None]] = []
-        for cleaned_id, tile_size, payload, resolved_binding in prepared:
-            final_id = cleaned_id
-            existing_iid = nxt.active_by_name.get(cleaned_id)
-            if existing_iid is not None:
-                existing = nxt.surfaces[existing_iid]
-                if on_conflict == "error":
-                    raise CanvasError(
-                        "already_exists",
-                        f"Surface {cleaned_id!r} already exists ({existing.placement}, rev={existing.content_rev}).",
-                        details={"instance_id": existing.instance_id, "placement": existing.placement},
-                    )
-                can_replace_existing = (
-                    on_conflict == "replace"
-                    and existing.placement == "canvas"
-                    and existing.owner_kind == owner_kind
-                    and (
-                        owner_kind == "model"
-                        or (
-                            extension_binding is not None
-                            and existing.surface_id.split(":", 1)[0] == extension_binding.extension_name
+        # Resolve surface_id collisions across all planned tiles before checking tile budget.
+        planned: list[tuple[CanvasPage, str, TileSize, A2UIPayload, ExtensionBinding | None]] = []
+        for page_obj, prepared_tiles in resolved_group_pages:
+            for cleaned_id, tile_size, payload, resolved_binding in prepared_tiles:
+                final_id = cleaned_id
+                existing_iid = nxt.active_by_name.get(cleaned_id)
+                if existing_iid is not None:
+                    existing = nxt.surfaces[existing_iid]
+                    if on_conflict == "error":
+                        raise CanvasError(
+                            "already_exists",
+                            f"Surface {cleaned_id!r} already exists ({existing.placement}, rev={existing.content_rev}).",
+                            details={"instance_id": existing.instance_id, "placement": existing.placement},
+                        )
+                    can_replace_existing = (
+                        on_conflict == "replace"
+                        and existing.placement == "canvas"
+                        and existing.owner_kind == owner_kind
+                        and (
+                            owner_kind == "model"
+                            or (
+                                extension_binding is not None
+                                and existing.surface_id.split(":", 1)[0] == extension_binding.extension_name
+                            )
                         )
                     )
-                )
-                if can_replace_existing:
-                    existing.placement = "removed"
-                    existing.removed_at = ts
-                    existing.updated_at = ts
-                    nxt.active_by_name.pop(existing.surface_id, None)
-                    reserved_names.discard(existing.surface_id)
-                    nxt.layout.order = [x for x in nxt.layout.order if x != existing_iid]
-                    changed_surfaces.append(existing.model_copy(deep=True))
-                else:
+                    if can_replace_existing:
+                        existing.placement = "removed"
+                        existing.removed_at = ts
+                        existing.updated_at = ts
+                        nxt.active_by_name.pop(existing.surface_id, None)
+                        reserved_names.discard(existing.surface_id)
+                        for p in nxt.layout.pages:
+                            if existing_iid in p.order:
+                                p.order = [x for x in p.order if x != existing_iid]
+                        changed_surfaces.append(existing.model_copy(deep=True))
+                    else:
+                        final_id = _pick_suffixed_id(cleaned_id)
+                elif cleaned_id in reserved_names:
                     final_id = _pick_suffixed_id(cleaned_id)
-            elif cleaned_id in reserved_names:
-                final_id = _pick_suffixed_id(cleaned_id)
-            reserved_names.add(final_id)
-            planned.append((final_id, tile_size, payload, resolved_binding))
+                reserved_names.add(final_id)
+                planned.append((page_obj, final_id, tile_size, payload, resolved_binding))
 
+        nxt.layout.sync_order()
         if len(nxt.layout.order) + len(planned) > MAX_CANVAS_TILES:
             raise CanvasError(
                 "tile_limit_reached",
@@ -1055,7 +1299,7 @@ class ThreadSurfaceState(BaseModel):
             )
 
         created_records: list[SurfaceRecord] = []
-        for final_id, tile_size, payload, resolved_binding in planned:
+        for page_obj, final_id, tile_size, payload, resolved_binding in planned:
             iid = _new_instance_id()
             rec = SurfaceRecord(
                 instance_id=iid,
@@ -1064,6 +1308,7 @@ class ThreadSurfaceState(BaseModel):
                 placement="canvas",
                 content_rev=1,
                 size=tile_size,
+                page_id=page_obj.id,
                 payload=payload,
                 extension_binding=resolved_binding.model_copy(deep=True) if resolved_binding is not None else None,
                 stale=False,
@@ -1073,19 +1318,22 @@ class ThreadSurfaceState(BaseModel):
             nxt.surfaces[iid] = rec
             nxt.active_by_name[final_id] = iid
             nxt._archive_payload(iid, 1, payload)
-            nxt.layout.order.append(iid)
+            page_obj.order.append(iid)
             rec_copy = rec.model_copy(deep=True)
             changed_surfaces.append(rec_copy)
             created_records.append(rec_copy)
 
+        nxt.layout.sync_order()
         nxt.layout.layout_rev += 1
         nxt.canvas_rev += 1
+        first_page_id = resolved_group_pages[0][0].id if resolved_group_pages else nxt.layout.default_page().id
         commit = CanvasCommit(
             thread_id=nxt.thread_id,
             canvas_rev=nxt.canvas_rev,
             op="apply_template",
             actor=actor,
             reveal_hint=reveal_hint,
+            reveal_page_id=first_page_id,
             surfaces=changed_surfaces,
             layout=nxt.layout.model_copy(deep=True),
         )
@@ -1284,6 +1532,8 @@ class ThreadSurfaceState(BaseModel):
         actor: CommitActor,
         extension_name: str | None = None,
         size: TileSize | None = None,
+        page_id: str | None = None,
+        page_title: str | None = None,
         after_id: str | None = None,
         before_id: str | None = None,
         reveal_hint: RevealHint | None = None,
@@ -1328,19 +1578,22 @@ class ThreadSurfaceState(BaseModel):
             )
 
         nxt = self.model_copy(deep=True)
+        target_page = nxt._ensure_page(page_id, page_title=page_title)
         rec = nxt.surfaces[iid]
         ts = now or datetime.now(UTC)
         rec.placement = "canvas"
+        rec.page_id = target_page.id
         if size is not None:
             rec.size = size
         rec.updated_at = ts
-        nxt.layout.order = _insert_into_order(
-            nxt.layout.order,
+        target_page.order = _insert_into_order(
+            target_page.order,
             iid,
             after_id=after_id,
             before_id=before_id,
             active_by_name=nxt.active_by_name,
         )
+        nxt.layout.sync_order()
         nxt.layout.layout_rev += 1
         nxt.canvas_rev += 1
         hint: RevealHint = reveal_hint if reveal_hint is not None else ("user" if actor == "user" else "auto")
@@ -1350,6 +1603,7 @@ class ThreadSurfaceState(BaseModel):
             op="promote",
             actor=actor,
             reveal_hint=hint,
+            reveal_page_id=target_page.id,
             surface=rec.model_copy(deep=True),
             layout=nxt.layout.model_copy(deep=True),
         )
@@ -1362,11 +1616,13 @@ class ThreadSurfaceState(BaseModel):
         expected_layout_rev: int | None = None,
         order: Sequence[str] | None = None,
         sizes: dict[str, TileSize] | None = None,
+        page_id: str | None = None,
+        move_tiles: dict[str, str] | None = None,
         now: datetime | None = None,
     ) -> tuple[ThreadSurfaceState, CanvasCommit | None]:
-        """Reorder and/or resize active Canvas tiles atomically."""
-        if order is None and sizes is None:
-            raise CanvasError("invalid_layout", "Specify a tile order or sizes.")
+        """Reorder, resize, and/or move active Canvas tiles across pages atomically."""
+        if order is None and sizes is None and not move_tiles:
+            raise CanvasError("invalid_layout", "Specify a tile order, sizes, or move_tiles.")
         if expected_layout_rev is not None and self.layout.layout_rev != expected_layout_rev:
             raise CanvasError(
                 "stale_revision",
@@ -1385,6 +1641,31 @@ class ThreadSurfaceState(BaseModel):
         active_set = set(self.layout.order)
         nxt = self.model_copy(deep=True)
         ts = now or datetime.now(UTC)
+        changed_surfaces_map: dict[str, SurfaceRecord] = {}
+        reveal_page: str | None = None
+
+        if move_tiles:
+            for ref, raw_target_pid in move_tiles.items():
+                iid = self.resolve_instance_id(ref)
+                if iid is None or iid not in active_set:
+                    raise CanvasError("not_found", f"Tile {ref!r} is not an active Canvas tile.")
+                rec = nxt.surfaces[iid]
+                if actor == "model" and rec.owner_kind != "model":
+                    raise CanvasError(
+                        "not_owner",
+                        f"Tile {rec.surface_id!r} is owned by an extension and cannot be moved by the model.",
+                    )
+                target_page = nxt._ensure_page(raw_target_pid)
+                if rec.page_id != target_page.id:
+                    for p in nxt.layout.pages:
+                        if iid in p.order:
+                            p.order = [x for x in p.order if x != iid]
+                    target_page.order.append(iid)
+                    rec.page_id = target_page.id
+                    rec.updated_at = ts
+                    changed_surfaces_map[iid] = rec.model_copy(deep=True)
+                    reveal_page = target_page.id
+            nxt.layout.sync_order()
 
         if order is not None:
             resolved_prefix: list[str] = []
@@ -1400,10 +1681,34 @@ class ThreadSurfaceState(BaseModel):
                 if iid not in seen:
                     seen.add(iid)
                     resolved_prefix.append(iid)
-            remainder = [iid for iid in nxt.layout.order if iid not in seen]
-            nxt.layout.order = resolved_prefix + remainder
+            if page_id is not None:
+                norm_pid = normalize_page_id(page_id)
+                target_page = nxt.layout.get_page(norm_pid)
+                if target_page is None:
+                    raise CanvasError("not_found", f"Canvas page {norm_pid!r} not found.")
+                page_set = set(target_page.order)
+                page_prefix = [iid for iid in resolved_prefix if iid in page_set]
+                remainder = [iid for iid in target_page.order if iid not in set(page_prefix)]
+                target_page.order = page_prefix + remainder
+            elif len(nxt.layout.pages) == 1:
+                only_page = nxt.layout.pages[0]
+                remainder = [iid for iid in only_page.order if iid not in seen]
+                only_page.order = resolved_prefix + remainder
+            else:
+                # Reorder within each page while preserving page membership.
+                by_page: dict[str, list[str]] = {}
+                for iid in resolved_prefix:
+                    pid = nxt.surfaces[iid].page_id
+                    by_page.setdefault(pid, []).append(iid)
+                for p in nxt.layout.pages:
+                    prefix = by_page.get(p.id)
+                    if prefix:
+                        p_set = set(p.order)
+                        clean_prefix = [iid for iid in prefix if iid in p_set]
+                        rem = [iid for iid in p.order if iid not in set(clean_prefix)]
+                        p.order = clean_prefix + rem
+            nxt.layout.sync_order()
 
-        changed_surfaces: list[SurfaceRecord] = []
         if sizes:
             for ref, new_size in sizes.items():
                 iid = self.resolve_instance_id(ref)
@@ -1421,9 +1726,13 @@ class ThreadSurfaceState(BaseModel):
                 if rec.size != new_size:
                     rec.size = new_size
                     rec.updated_at = ts
-                    changed_surfaces.append(rec.model_copy(deep=True))
+                    changed_surfaces_map[iid] = rec.model_copy(deep=True)
 
-        if nxt.layout.order == self.layout.order and not changed_surfaces:
+        changed_surfaces = list(changed_surfaces_map.values())
+        pages_changed = [(p.id, p.title, p.order) for p in nxt.layout.pages] != [
+            (p.id, p.title, p.order) for p in self.layout.pages
+        ]
+        if nxt.layout.order == self.layout.order and not pages_changed and not changed_surfaces:
             return self, None
         if actor == "user":
             nxt.layout.user_arranged = True
@@ -1435,10 +1744,292 @@ class ThreadSurfaceState(BaseModel):
             op="arrange",
             actor=actor,
             reveal_hint="none",
+            reveal_page_id=reveal_page,
             surfaces=changed_surfaces or None,
             layout=nxt.layout.model_copy(deep=True),
         )
         return nxt, commit
+
+    # ── Page Management Transitions ──────────────────────────────────────────
+
+    def create_page(
+        self,
+        *,
+        title: str,
+        actor: CommitActor,
+        page_id: str | None = None,
+        after_page_id: str | None = None,
+    ) -> tuple[ThreadSurfaceState, CanvasCommit, CanvasPage]:
+        """Create a new Canvas page."""
+        clean_title = title.strip()[:64]
+        if not clean_title:
+            raise CanvasError("invalid_page_title", "Page title cannot be empty.")
+        if len(self.layout.pages) >= MAX_CANVAS_PAGES:
+            raise CanvasError(
+                "page_limit_reached",
+                f"Canvas already has {MAX_CANVAS_PAGES} pages.",
+                hint="Remove an unused page before creating another.",
+            )
+        nxt = self.model_copy(deep=True)
+        if page_id is not None and page_id.strip():
+            norm_pid = normalize_page_id(page_id)
+            if nxt.layout.get_page(norm_pid) is not None:
+                raise CanvasError("already_exists", f"Canvas page {norm_pid!r} already exists.")
+        else:
+            norm_pid = nxt._pick_unique_page_id(clean_title)
+
+        page = CanvasPage(id=norm_pid, title=clean_title, order=[])
+        if after_page_id:
+            norm_after = normalize_page_id(after_page_id)
+            idx = next((i for i, p in enumerate(nxt.layout.pages) if p.id == norm_after), -1)
+            if idx >= 0:
+                nxt.layout.pages.insert(idx + 1, page)
+            else:
+                nxt.layout.pages.append(page)
+        else:
+            nxt.layout.pages.append(page)
+        nxt.layout.sync_order()
+        nxt.layout.layout_rev += 1
+        nxt.canvas_rev += 1
+        commit = CanvasCommit(
+            thread_id=nxt.thread_id,
+            canvas_rev=nxt.canvas_rev,
+            op="pages",
+            actor=actor,
+            reveal_hint="user" if actor == "user" else "auto",
+            reveal_page_id=page.id,
+            layout=nxt.layout.model_copy(deep=True),
+        )
+        return nxt, commit, page.model_copy(deep=True)
+
+    def rename_page(
+        self,
+        *,
+        page_id: str,
+        title: str,
+        actor: CommitActor,
+    ) -> tuple[ThreadSurfaceState, CanvasCommit | None, CanvasPage]:
+        """Rename an existing Canvas page."""
+        norm_pid = normalize_page_id(page_id)
+        clean_title = title.strip()[:64]
+        if not clean_title:
+            raise CanvasError("invalid_page_title", "Page title cannot be empty.")
+        cur = self.layout.get_page(norm_pid)
+        if cur is None:
+            raise CanvasError("not_found", f"Canvas page {norm_pid!r} not found.")
+        if cur.title == clean_title:
+            return self, None, cur.model_copy(deep=True)
+        nxt = self.model_copy(deep=True)
+        page = nxt.layout.get_page(norm_pid)
+        assert page is not None
+        page.title = clean_title
+        nxt.layout.layout_rev += 1
+        nxt.canvas_rev += 1
+        commit = CanvasCommit(
+            thread_id=nxt.thread_id,
+            canvas_rev=nxt.canvas_rev,
+            op="pages",
+            actor=actor,
+            reveal_hint="none",
+            layout=nxt.layout.model_copy(deep=True),
+        )
+        return nxt, commit, page.model_copy(deep=True)
+
+    def reorder_pages(
+        self,
+        *,
+        page_order: Sequence[str],
+        actor: CommitActor,
+        expected_layout_rev: int | None = None,
+    ) -> tuple[ThreadSurfaceState, CanvasCommit | None]:
+        """Reorder Canvas pages atomically."""
+        if expected_layout_rev is not None and self.layout.layout_rev != expected_layout_rev:
+            raise CanvasError(
+                "stale_revision",
+                f"Canvas layout_rev is {self.layout.layout_rev}, expected {expected_layout_rev}.",
+                details={"current_layout_rev": self.layout.layout_rev},
+            )
+        if actor == "model" and self.layout.user_arranged:
+            raise CanvasError(
+                "user_positioned",
+                "The user manually arranged Canvas pages; agent rearrangement is paused.",
+            )
+        nxt = self.model_copy(deep=True)
+        by_id = {p.id: p for p in nxt.layout.pages}
+        reordered: list[CanvasPage] = []
+        seen: set[str] = set()
+        for raw in page_order:
+            norm = normalize_page_id(raw)
+            if norm not in by_id:
+                raise CanvasError("not_found", f"Canvas page {norm!r} not found.")
+            if norm not in seen:
+                seen.add(norm)
+                reordered.append(by_id[norm])
+        for p in nxt.layout.pages:
+            if p.id not in seen:
+                reordered.append(p)
+        if [p.id for p in reordered] == [p.id for p in self.layout.pages]:
+            return self, None
+        nxt.layout.pages = reordered
+        nxt.layout.sync_order()
+        if actor == "user":
+            nxt.layout.user_arranged = True
+        nxt.layout.layout_rev += 1
+        nxt.canvas_rev += 1
+        commit = CanvasCommit(
+            thread_id=nxt.thread_id,
+            canvas_rev=nxt.canvas_rev,
+            op="pages",
+            actor=actor,
+            reveal_hint="none",
+            layout=nxt.layout.model_copy(deep=True),
+        )
+        return nxt, commit
+
+    def remove_page(
+        self,
+        *,
+        page_id: str,
+        actor: CommitActor,
+        move_tiles_to: str | None = None,
+        now: datetime | None = None,
+    ) -> tuple[ThreadSurfaceState, CanvasCommit]:
+        """Remove a Canvas page (never the last page).
+
+        If `move_tiles_to` is specified, active tiles on the page migrate there.
+        Otherwise, model-owned tiles are retired; extension-owned tiles migrate
+        to the first remaining page for `user` actors (or raise `not_owner` for `model`).
+        """
+        norm_pid = normalize_page_id(page_id)
+        if len(self.layout.pages) <= 1:
+            raise CanvasError(
+                "cannot_remove_last_page",
+                "Cannot remove the only remaining Canvas page.",
+            )
+        target_cur = self.layout.get_page(norm_pid)
+        if target_cur is None:
+            raise CanvasError("not_found", f"Canvas page {norm_pid!r} not found.")
+
+        migrate_pid: str | None = None
+        if move_tiles_to is not None and move_tiles_to.strip():
+            migrate_pid = normalize_page_id(move_tiles_to)
+            if migrate_pid == norm_pid:
+                raise CanvasError("invalid_page_id", "`move_tiles_to` must be a different page.")
+            if self.layout.get_page(migrate_pid) is None:
+                raise CanvasError("not_found", f"Destination page {migrate_pid!r} not found.")
+
+        nxt = self.model_copy(deep=True)
+        ts = now or datetime.now(UTC)
+        page_obj = nxt.layout.get_page(norm_pid)
+        assert page_obj is not None
+        remaining = [p for p in nxt.layout.pages if p.id != norm_pid]
+        fallback_page = (
+            nxt.layout.get_page(migrate_pid) if migrate_pid is not None else remaining[0]
+        )
+        assert fallback_page is not None
+
+        changed_surfaces: list[SurfaceRecord] = []
+        for iid in list(page_obj.order):
+            rec = nxt.surfaces.get(iid)
+            if rec is None or rec.placement != "canvas":
+                continue
+            if migrate_pid is not None:
+                if actor == "model" and rec.owner_kind != "model":
+                    raise CanvasError(
+                        "not_owner",
+                        f"Page {norm_pid!r} contains extension-owned tile {rec.surface_id!r}.",
+                    )
+                rec.page_id = fallback_page.id
+                rec.updated_at = ts
+                fallback_page.order.append(iid)
+                changed_surfaces.append(rec.model_copy(deep=True))
+            elif rec.owner_kind == "extension":
+                if actor == "model":
+                    raise CanvasError(
+                        "not_owner",
+                        f"Page {norm_pid!r} contains extension-owned tile {rec.surface_id!r} and cannot be removed by the model.",
+                    )
+                rec.page_id = fallback_page.id
+                rec.updated_at = ts
+                fallback_page.order.append(iid)
+                changed_surfaces.append(rec.model_copy(deep=True))
+            else:
+                rec.placement = "removed"
+                rec.removed_at = ts
+                rec.updated_at = ts
+                if nxt.active_by_name.get(rec.surface_id) == iid:
+                    nxt.active_by_name.pop(rec.surface_id, None)
+                changed_surfaces.append(rec.model_copy(deep=True))
+
+        nxt.layout.pages = remaining
+        nxt.layout.sync_order()
+        nxt.layout.layout_rev += 1
+        nxt.canvas_rev += 1
+        commit = CanvasCommit(
+            thread_id=nxt.thread_id,
+            canvas_rev=nxt.canvas_rev,
+            op="pages",
+            actor=actor,
+            reveal_hint="none",
+            reveal_page_id=fallback_page.id,
+            surfaces=changed_surfaces or None,
+            layout=nxt.layout.model_copy(deep=True),
+        )
+        return nxt, commit
+
+    def move_tile_to_page(
+        self,
+        *,
+        surface_ref: str,
+        target_page_id: str,
+        target_page_title: str | None = None,
+        actor: CommitActor,
+        now: datetime | None = None,
+    ) -> tuple[ThreadSurfaceState, CanvasCommit | None, SurfaceRecord]:
+        """Move an active Canvas tile onto another page (auto-creating if `target_page_title` given)."""
+        iid = self.resolve_instance_id(surface_ref)
+        if iid is None or iid not in self.surfaces:
+            raise CanvasError("not_found", f"Surface {surface_ref!r} not found.")
+        cur = self.surfaces[iid]
+        if cur.placement != "canvas":
+            raise CanvasError("not_on_canvas", f"Surface {cur.surface_id!r} is not an active Canvas tile.")
+        if actor == "model" and cur.owner_kind != "model":
+            raise CanvasError(
+                "not_owner",
+                f"Tile {cur.surface_id!r} is owned by an extension and cannot be moved by the model.",
+            )
+        norm_pid = normalize_page_id(target_page_id)
+        if self.layout.get_page(norm_pid) is None and not target_page_title:
+            raise CanvasError("not_found", f"Canvas page {norm_pid!r} not found.")
+        if cur.page_id == norm_pid and self.layout.get_page(norm_pid) is not None:
+            return self, None, cur.model_copy(deep=True)
+
+        nxt = self.model_copy(deep=True)
+        target_page = nxt._ensure_page(norm_pid, page_title=target_page_title)
+        rec = nxt.surfaces[iid]
+        ts = now or datetime.now(UTC)
+        for p in nxt.layout.pages:
+            if iid in p.order:
+                p.order = [x for x in p.order if x != iid]
+        target_page.order.append(iid)
+        rec.page_id = target_page.id
+        rec.updated_at = ts
+        nxt.layout.sync_order()
+        if actor == "user":
+            nxt.layout.user_arranged = True
+        nxt.layout.layout_rev += 1
+        nxt.canvas_rev += 1
+        commit = CanvasCommit(
+            thread_id=nxt.thread_id,
+            canvas_rev=nxt.canvas_rev,
+            op="pages",
+            actor=actor,
+            reveal_hint="none",
+            reveal_page_id=target_page.id,
+            surface=rec.model_copy(deep=True),
+            layout=nxt.layout.model_copy(deep=True),
+        )
+        return nxt, commit, rec.model_copy(deep=True)
 
     def reset_layout(self, *, actor: CommitActor = "user") -> tuple[ThreadSurfaceState, CanvasCommit]:
         """Clear `user_arranged` so the agent may rearrange Canvas tiles again."""
@@ -1497,7 +2088,13 @@ class ThreadSurfaceState(BaseModel):
         rec = nxt.surfaces[iid]
         ts = now or datetime.now(UTC)
         was_canvas = rec.placement == "canvas"
-        prev_index = nxt.layout.order.index(iid) if iid in nxt.layout.order else len(nxt.layout.order)
+        prev_page = nxt.layout.page_for_tile(iid)
+        prev_page_id = prev_page.id if prev_page is not None else rec.page_id
+        prev_index = (
+            prev_page.order.index(iid)
+            if prev_page is not None and iid in prev_page.order
+            else (nxt.layout.order.index(iid) if iid in nxt.layout.order else len(nxt.layout.order))
+        )
         prev_size = rec.size
 
         rec.placement = "removed"
@@ -1506,7 +2103,10 @@ class ThreadSurfaceState(BaseModel):
         if nxt.active_by_name.get(rec.surface_id) == iid:
             nxt.active_by_name.pop(rec.surface_id, None)
         if was_canvas:
-            nxt.layout.order = [x for x in nxt.layout.order if x != iid]
+            for p in nxt.layout.pages:
+                if iid in p.order:
+                    p.order = [x for x in p.order if x != iid]
+            nxt.layout.sync_order()
             nxt.layout.layout_rev += 1
 
         undo_token: str | None = None
@@ -1518,6 +2118,7 @@ class ThreadSurfaceState(BaseModel):
                 instance_id=iid,
                 previous_index=prev_index,
                 previous_size=prev_size,
+                previous_page_id=prev_page_id,
                 expires_at_epoch=epoch + UNDO_WINDOW_SECONDS,
             )
 
@@ -1570,8 +2171,11 @@ class ThreadSurfaceState(BaseModel):
                 f"Cannot restore {rec.surface_id!r}: a newer surface already uses that name.",
             )
         nxt.active_by_name[rec.surface_id] = instance_id
-        insert_at = min(entry.previous_index, len(nxt.layout.order))
-        nxt.layout.order.insert(insert_at, instance_id)
+        restore_page = nxt.layout.get_page(entry.previous_page_id) or nxt.layout.default_page()
+        rec.page_id = restore_page.id
+        insert_at = min(entry.previous_index, len(restore_page.order))
+        restore_page.order.insert(insert_at, instance_id)
+        nxt.layout.sync_order()
         nxt.layout.layout_rev += 1
         nxt.canvas_rev += 1
         commit = CanvasCommit(
@@ -1580,6 +2184,7 @@ class ThreadSurfaceState(BaseModel):
             op="restore",
             actor="user",
             reveal_hint="user",
+            reveal_page_id=restore_page.id,
             surface=rec.model_copy(deep=True),
             layout=nxt.layout.model_copy(deep=True),
         )
@@ -1773,11 +2378,32 @@ class ThreadSurfaceState(BaseModel):
                 rec.extension_binding = None
             reconstructed_surfaces[iid] = rec
 
-        valid_order = [
-            iid
-            for iid in cp.layout.order
-            if iid in reconstructed_surfaces and reconstructed_surfaces[iid].placement == "canvas"
-        ]
+        reconstructed_pages: list[CanvasPage] = []
+        placed_ids: set[str] = set()
+        for cp_page in cp.layout.pages:
+            valid_page_order = [
+                iid
+                for iid in cp_page.order
+                if iid in reconstructed_surfaces and reconstructed_surfaces[iid].placement == "canvas"
+            ]
+            for iid in valid_page_order:
+                reconstructed_surfaces[iid].page_id = cp_page.id
+                placed_ids.add(iid)
+            reconstructed_pages.append(
+                CanvasPage(id=cp_page.id, title=cp_page.title, order=valid_page_order)
+            )
+        if not reconstructed_pages:
+            reconstructed_pages = [CanvasPage()]
+        for iid in cp.layout.order:
+            if (
+                iid not in placed_ids
+                and iid in reconstructed_surfaces
+                and reconstructed_surfaces[iid].placement == "canvas"
+            ):
+                reconstructed_surfaces[iid].page_id = reconstructed_pages[0].id
+                reconstructed_pages[0].order.append(iid)
+                placed_ids.add(iid)
+        valid_order = [iid for p in reconstructed_pages for iid in p.order]
         return ThreadSurfaceState(
             thread_id=new_thread_id,
             canvas_rev=self.canvas_rev,
@@ -1785,6 +2411,7 @@ class ThreadSurfaceState(BaseModel):
             active_by_name=active_by_name,
             layout=CanvasLayout(
                 order=valid_order,
+                pages=reconstructed_pages,
                 layout_rev=cp.layout.layout_rev,
                 user_arranged=cp.layout.user_arranged,
             ),
@@ -1814,14 +2441,25 @@ class ThreadSurfaceState(BaseModel):
         """Render bounded 1-line-per-tile manifest for dynamic model instructions."""
         canvas_tiles = self.active_canvas_records()
         inline_cards = self.active_inline_records()[-5:]
-        if not canvas_tiles and not inline_cards:
+        has_custom_pages = len(self.layout.pages) > 1 or (
+            len(self.layout.pages) == 1
+            and (self.layout.pages[0].id != DEFAULT_PAGE_ID or self.layout.pages[0].title != DEFAULT_PAGE_TITLE)
+        )
+        if not canvas_tiles and not inline_cards and not has_custom_pages:
             return ""
 
         lines: list[str] = []
-        if canvas_tiles:
+        if canvas_tiles or has_custom_pages:
             owner_tag = "user_positioned" if self.layout.user_arranged else "agent"
+            pages_bit = ""
+            if has_custom_pages:
+                p_list = ", ".join(
+                    f"{_manifest_token(p.id, 48)}:{_manifest_token(p.title, 40)!r}({len(p.order)})"
+                    for p in self.layout.pages
+                )
+                pages_bit = f" pages=[{p_list}]"
             lines.append(
-                f"[Canvas layout_rev={self.layout.layout_rev} arrangement={owner_tag} count={len(canvas_tiles)}/{MAX_CANVAS_TILES}]"
+                f"[Canvas layout_rev={self.layout.layout_rev} arrangement={owner_tag} count={len(canvas_tiles)}/{MAX_CANVAS_TILES}{pages_bit}]"
             )
             for idx, rec in enumerate(canvas_tiles[:MAX_CANVAS_TILES]):
                 title = _manifest_token(rec.payload.title or rec.surface_id, 80)
@@ -1830,6 +2468,8 @@ class ThreadSurfaceState(BaseModel):
                     f"rev={rec.content_rev}",
                     f"size={rec.size}",
                 ]
+                if has_custom_pages:
+                    flags.append(f"page={_manifest_token(rec.page_id, 48)}")
                 if rec.stale:
                     flags.append("stale")
                 if isinstance(rec.payload, A2UIPayload) and rec.payload.handler_code:

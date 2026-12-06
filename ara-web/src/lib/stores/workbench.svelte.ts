@@ -11,6 +11,7 @@ import {
   compactThread,
   connectMcpServer,
   createSession,
+  createThreadCanvasPage,
   createThreadWorktree,
   deleteCanvasTemplate,
   deleteProject,
@@ -31,11 +32,15 @@ import {
   fetchThreadSurfaces,
   fetchWorkspaceFiles,
   forkSession,
+  moveThreadSurfaceToPage,
   patchSession,
   patchThreadQueueItem,
   promoteThreadSurface,
   reconnectAllMcpServers,
   reloadPlugins,
+  removeThreadCanvasPage,
+  renameThreadCanvasPage,
+  reorderThreadCanvasPages,
   resetThreadSurfacesLayout,
   restoreThreadSurface,
   revokeWorkspaceTrust,
@@ -76,6 +81,7 @@ import type {
   AskUserPrompt,
   CanvasCommitValue,
   CanvasLayout,
+  CanvasPage,
   CanvasTemplateSummary,
   CommandSpec,
   CustomThemeMeta,
@@ -683,6 +689,22 @@ export class WorkbenchStore {
 
   get canvasTiles(): SurfaceRecord[] {
     return this.activeThread.canvasTiles;
+  }
+
+  get canvasPages(): CanvasPage[] {
+    return this.activeThread.canvasPages;
+  }
+
+  get activeCanvasPageId(): string {
+    return this.activeThread.resolvedActiveCanvasPageId;
+  }
+
+  get activePageCanvasTiles(): SurfaceRecord[] {
+    return this.activeThread.activePageCanvasTiles;
+  }
+
+  get canvasUnreadByPage(): Record<string, number> {
+    return this.activeThread.canvasUnreadByPage;
   }
 
   get canvasLayout(): CanvasLayout {
@@ -3893,11 +3915,42 @@ export class WorkbenchStore {
       void this.resyncThreadSurfaces(projectId, threadId);
     }
     const isActive = projectId === this.activeProjectId && threadId === this.activeThreadId;
-    if (!isActive) return;
-    const thread = this.activeThread;
-    const tileCount = thread.canvasTiles.length;
+    const thread = this.ensureThread(projectId, threadId);
 
-    if (tileCount === 0) {
+    // Keep active page synchronized with explicit revealPageId or valid page list.
+    const validPageIds = new Set(thread.canvasPages.map((p) => p.id));
+    if (commit.revealPageId && validPageIds.has(commit.revealPageId)) {
+      thread.activeCanvasPageId = commit.revealPageId;
+      if (thread.canvasUnreadByPage[commit.revealPageId]) {
+        const nextUnread = { ...thread.canvasUnreadByPage };
+        delete nextUnread[commit.revealPageId];
+        thread.canvasUnreadByPage = nextUnread;
+      }
+    } else if (!validPageIds.has(thread.activeCanvasPageId)) {
+      thread.activeCanvasPageId = thread.canvasPages[0]?.id ?? 'main';
+    } else if (commit.op === 'render' || commit.op === 'update' || commit.op === 'promote') {
+      const touchedPages = new Set<string>();
+      if (commit.surface?.placement === 'canvas' && commit.surface.pageId) {
+        touchedPages.add(commit.surface.pageId);
+      }
+      for (const s of commit.surfaces ?? []) {
+        if (s.placement === 'canvas' && s.pageId) touchedPages.add(s.pageId);
+      }
+      let nextUnread: Record<string, number> | null = null;
+      for (const pid of touchedPages) {
+        if (pid !== thread.resolvedActiveCanvasPageId && validPageIds.has(pid)) {
+          if (!nextUnread) nextUnread = { ...thread.canvasUnreadByPage };
+          nextUnread[pid] = (nextUnread[pid] ?? 0) + 1;
+        }
+      }
+      if (nextUnread) thread.canvasUnreadByPage = nextUnread;
+    }
+
+    if (!isActive) return;
+    const tileCount = thread.canvasTiles.length;
+    const hasMultiplePages = thread.canvasPages.length > 1;
+
+    if (tileCount === 0 && !hasMultiplePages) {
       this.stageOpen = false;
       this.stageFocusedId = null;
       this.stageMobileTab = 'chat';
@@ -4020,17 +4073,169 @@ export class WorkbenchStore {
   }
 
   jumpToCanvasTile(instanceId: string) {
+    const rec = this.activeThread.surfacesById[instanceId];
+    if (rec?.pageId) {
+      this.selectCanvasPage(rec.pageId);
+    }
     this.openStage(instanceId);
+  }
+
+  selectCanvasPage(pageId: string) {
+    const thread = this.activeThread;
+    if (!thread.canvasPages.some((p) => p.id === pageId)) return;
+    thread.activeCanvasPageId = pageId;
+    if (thread.canvasUnreadByPage[pageId]) {
+      const next = { ...thread.canvasUnreadByPage };
+      delete next[pageId];
+      thread.canvasUnreadByPage = next;
+    }
+    if (this.stageFocusedId) {
+      const focused = thread.surfacesById[this.stageFocusedId];
+      if (!focused || focused.pageId !== pageId) {
+        this.stageFocusedId = null;
+      }
+    }
+  }
+
+  async createCanvasPage(title: string, afterPageId?: string) {
+    const thread = this.activeThread;
+    const trimmed = title.trim();
+    if (!trimmed) return;
+    try {
+      const res = await createThreadCanvasPage(this.reqOpts, thread.id, {
+        title: trimmed,
+        afterPageId,
+      });
+      if (res.commit) {
+        thread.applyEvent(
+          { type: 'CUSTOM', name: 'ara.canvas.commit', value: res.commit },
+          {
+            isActive: true,
+            onCanvasCommit: (c, st) => this.handleCanvasCommit(thread.projectId, thread.id, c, st),
+          },
+        );
+      }
+      this.selectCanvasPage(res.page.id);
+      this.openStage();
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        return;
+      }
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  async renameCanvasPage(pageId: string, title: string) {
+    const thread = this.activeThread;
+    const trimmed = title.trim();
+    if (!trimmed) return;
+    try {
+      const res = await renameThreadCanvasPage(this.reqOpts, thread.id, pageId, trimmed);
+      if (res.commit) {
+        thread.applyEvent(
+          { type: 'CUSTOM', name: 'ara.canvas.commit', value: res.commit },
+          {
+            isActive: true,
+            onCanvasCommit: (c, st) => this.handleCanvasCommit(thread.projectId, thread.id, c, st),
+          },
+        );
+      }
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        return;
+      }
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  async reorderCanvasPages(pageOrder: string[]) {
+    const thread = this.activeThread;
+    try {
+      const res = await reorderThreadCanvasPages(this.reqOpts, thread.id, {
+        pageOrder,
+        expectedLayoutRev: thread.canvasLayout.layoutRev,
+      });
+      if (res.commit) {
+        thread.applyEvent(
+          { type: 'CUSTOM', name: 'ara.canvas.commit', value: res.commit },
+          {
+            isActive: true,
+            onCanvasCommit: (c, st) => this.handleCanvasCommit(thread.projectId, thread.id, c, st),
+          },
+        );
+      }
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        return;
+      }
+      if (err instanceof HttpStatusError && err.status === 409) {
+        await this.resyncThreadSurfaces(thread.projectId, thread.id);
+      }
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  async removeCanvasPage(pageId: string, moveTilesTo?: string) {
+    const thread = this.activeThread;
+    try {
+      const res = await removeThreadCanvasPage(this.reqOpts, thread.id, pageId, moveTilesTo);
+      if (res.commit) {
+        thread.applyEvent(
+          { type: 'CUSTOM', name: 'ara.canvas.commit', value: res.commit },
+          {
+            isActive: true,
+            onCanvasCommit: (c, st) => this.handleCanvasCommit(thread.projectId, thread.id, c, st),
+          },
+        );
+      }
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        return;
+      }
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }
+
+  async moveCanvasTileToPage(instanceId: string, targetPageId: string, targetPageTitle?: string) {
+    const thread = this.activeThread;
+    try {
+      const res = await moveThreadSurfaceToPage(this.reqOpts, thread.id, instanceId, {
+        targetPageId,
+        targetPageTitle,
+      });
+      if (res.commit) {
+        thread.applyEvent(
+          { type: 'CUSTOM', name: 'ara.canvas.commit', value: res.commit },
+          {
+            isActive: true,
+            onCanvasCommit: (c, st) => this.handleCanvasCommit(thread.projectId, thread.id, c, st),
+          },
+        );
+      }
+      const targetPage = thread.canvasPages.find((p) => p.id === res.pageId);
+      this.showToast(`Moved tile to “${targetPage?.title ?? res.pageId}”.`, 'info');
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        this.authRequired = true;
+        return;
+      }
+      this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    }
   }
 
   async promoteSurface(instanceId: string, size?: TileSize) {
     const thread = this.activeThread;
+    const pageId = thread.resolvedActiveCanvasPageId;
     try {
       const res = await promoteThreadSurface(
         this.reqOpts,
         thread.id,
         instanceId,
-        size ? { size } : {},
+        { ...(size ? { size } : {}), pageId },
       );
       if (res.commit) {
         thread.applyEvent(
@@ -4054,13 +4259,14 @@ export class WorkbenchStore {
     }
   }
 
-  async arrangeCanvas(order?: string[], sizes?: Record<string, TileSize>) {
+  async arrangeCanvas(order?: string[], sizes?: Record<string, TileSize>, pageId?: string) {
     const thread = this.activeThread;
     try {
       const res = await arrangeThreadSurfaces(this.reqOpts, thread.id, {
         expectedLayoutRev: thread.canvasLayout.layoutRev,
         order,
         sizes,
+        pageId,
       });
       if (res.commit) {
         thread.applyEvent(
@@ -4118,8 +4324,10 @@ export class WorkbenchStore {
     name: string,
     opts?: {
       data?: Record<string, unknown> | null;
-      mode?: 'replace' | 'append' | null;
+      mode?: 'replace' | 'append' | 'new_page' | null;
       tileIds?: string[] | null;
+      pageId?: string | null;
+      pageTitle?: string | null;
     },
   ) {
     const thread = this.activeThread;
@@ -4129,6 +4337,8 @@ export class WorkbenchStore {
         data: opts?.data,
         mode: opts?.mode,
         tileIds: opts?.tileIds,
+        pageId: opts?.pageId,
+        pageTitle: opts?.pageTitle,
       });
       if (res.commit) {
         thread.applyEvent(

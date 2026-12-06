@@ -1180,7 +1180,7 @@ _OUTER_CALL_ORDINAL_VAR: ContextVar[list[int] | None] = ContextVar("ara_outer_ca
 def _build_canvas_instructions() -> str:
     return (
         "You have Dynamic Canvas & A2UI v1.0 tools (`render_surface`, `update_surface`, "
-        "`promote_surface`, `arrange_canvas`, `remove_surface`, `read_canvas`, "
+        "`promote_surface`, `arrange_canvas`, `manage_canvas_pages`, `remove_surface`, `read_canvas`, "
         "`search_ui_components`, `describe_ui_components`, "
         "`search_canvas_templates`, `describe_canvas_template`, `apply_canvas_template`, "
         "`save_canvas_template`). Prefer A2UI surfaces over walls of text "
@@ -1199,11 +1199,15 @@ def _build_canvas_instructions() -> str:
         "Canvas tiles with `update_surface` instead of spawning duplicates, and pick tile `size` to "
         "match density (`compact` for KPIs/status, `normal` default, `wide` for charts, maps, tables, "
         "or side-by-side panels). Moving from Canvas back to chat is not allowed.\n"
+        "- **Multi-page Canvases:** Organize multi-view boards into named pages by passing `page_id` "
+        "(and optional `page_title`) on `render_surface` / `promote_surface` (auto-creates new pages), "
+        "or use `manage_canvas_pages` to create, rename, reorder, remove pages, or move tiles between "
+        "pages. Omit `page_id` for simple single-page Canvases.\n"
         "- **Canvas templates:** When a saved Canvas template fits the user's request (listed in the "
         "manifest or found via `search_canvas_templates`), call `describe_canvas_template(name)` and "
-        "`apply_canvas_template(name, data=...)` instead of rebuilding layout from scratch; soup-to-nuts "
-        "templates (`readyOutOfBox=true`) can be shown with zero `data`. When the user asks to save a "
-        "Canvas for reuse, call `save_canvas_template`.\n"
+        "`apply_canvas_template(name, data=..., mode=...)` (`replace`, `append`, or `new_page`) instead "
+        "of rebuilding layout from scratch; soup-to-nuts templates (`readyOutOfBox=true`) can be shown "
+        "with zero `data`. When the user asks to save a Canvas for reuse, call `save_canvas_template`.\n"
         "- In `update_surface`, pass `components` to upsert components by `id`, `remove_component_ids` "
         "to delete non-root components, `data_model` to replace the dataModel, or `data_model_path` "
         "+ `data_model_value` (`null` deletes the path).\n"
@@ -1244,6 +1248,7 @@ class SurfaceToolResult(BaseModel):
     instance_id: str | None = None
     surface_id: str | None = None
     placement: str | None = None
+    page_id: str | None = None
     content_rev: int | None = None
     layout_rev: int | None = None
     current_content_rev: int | None = None
@@ -1277,9 +1282,23 @@ class CanvasReadResult(BaseModel):
     layout_rev: int = 0
     user_arranged: bool = False
     total_canvas_tiles: int = 0
+    pages: list[dict[str, Any]] = Field(default_factory=list)
     tiles: list[dict[str, Any]] = Field(default_factory=list)
     recent_inline: list[dict[str, Any]] = Field(default_factory=list)
     surface: dict[str, Any] | None = None
+
+
+class CanvasPageToolResult(BaseModel):
+    """Typed return schema for `manage_canvas_pages`."""
+
+    ok: bool
+    code: str | None = None
+    message: str | None = None
+    hint: str | None = None
+    action: str | None = None
+    page_id: str | None = None
+    layout_rev: int | None = None
+    pages: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class SurfaceActionTestResult(BaseModel):
@@ -1358,6 +1377,7 @@ class CanvasCapability(AbstractCapability[Any]):
     get_manifest: Callable[[], str]
     get_turn_index: Callable[[], int]
     on_test_action: Callable[..., Awaitable[SurfaceActionTestResult]] | None = None
+    on_manage_pages: Callable[..., Awaitable[tuple[CanvasPageToolResult, CanvasCommit | None]]] | None = None
     on_search_templates: Callable[..., Awaitable[CanvasTemplateSearchResult]] | None = None
     on_describe_template: Callable[..., Awaitable[CanvasTemplateDescribeResult]] | None = None
     on_apply_template: Callable[..., Awaitable[tuple[CanvasTemplateApplyResult, CanvasCommit | None]]] | None = None
@@ -1419,11 +1439,13 @@ class CanvasCapability(AbstractCapability[Any]):
             data_model: dict[str, Any] | None = None,
             title: str | None = None,
             size: Literal["compact", "normal", "wide"] = "normal",
+            page_id: str | None = None,
+            page_title: str | None = None,
             after_id: str | None = None,
             op_id: str | None = None,
             handler_code: str | None = None,
         ) -> SurfaceToolResult:
-            """Create a new A2UI v1.0 surface inline (`inline`: quick single-glance, frozen) or on Canvas (`canvas`: dense/multi-view/live). Start `root` with a `Column` (not `Card`). Optional `handler_code` attaches a sandboxed Python `def handle_action(action, state, context):` module for zero-token code-only or code+prompt button logic."""
+            """Create a new A2UI v1.0 surface inline (`inline`: quick single-glance, frozen) or on Canvas (`canvas`: dense/multi-view/live). Pass `page_id` (and optional `page_title`) to place a Canvas tile on a named page (auto-creates new pages). Start `root` with a `Column` (not `Card`). Optional `handler_code` attaches a sandboxed Python `def handle_action(action, state, context):` module for zero-token code-only or code+prompt button logic."""
             anchor = self._current_anchor(ctx) if target == "inline" else None
             res, commit = await self.on_render(
                 surface_id=surface_id,
@@ -1432,6 +1454,8 @@ class CanvasCapability(AbstractCapability[Any]):
                 components=components,
                 data_model=data_model,
                 size=size,
+                page_id=page_id,
+                page_title=page_title,
                 after_id=after_id,
                 anchor=anchor,
                 op_id=op_id,
@@ -1477,6 +1501,8 @@ class CanvasCapability(AbstractCapability[Any]):
             ctx: RunContext[Any],
             surface_id: str,
             size: Literal["compact", "normal", "wide"] | None = None,
+            page_id: str | None = None,
+            page_title: str | None = None,
             after_id: str | None = None,
             before_id: str | None = None,
         ) -> SurfaceToolResult:
@@ -1484,6 +1510,8 @@ class CanvasCapability(AbstractCapability[Any]):
             res, commit = await self.on_promote(
                 surface_id=surface_id,
                 size=size,
+                page_id=page_id,
+                page_title=page_title,
                 after_id=after_id,
                 before_id=before_id,
             )
@@ -1497,16 +1525,52 @@ class CanvasCapability(AbstractCapability[Any]):
             expected_layout_rev: int,
             order: list[str] | None = None,
             sizes: dict[str, Literal["compact", "normal", "wide"]] | None = None,
+            page_id: str | None = None,
+            move_tiles: dict[str, str] | None = None,
         ) -> CanvasToolResult:
-            """Reorder and/or resize active Canvas tiles atomically."""
+            """Reorder, resize, and/or move active Canvas tiles across pages atomically."""
             res, commit = await self.on_arrange(
                 expected_layout_rev=expected_layout_rev,
                 order=order,
                 sizes=sizes,
+                page_id=page_id,
+                move_tiles=move_tiles,
             )
             if commit is not None:
                 await ctx.emit(CanvasCommitEvent(commit=commit, already_journaled=True))
             return res
+
+        if self.on_manage_pages is not None:
+
+            @toolset.tool
+            async def manage_canvas_pages(
+                ctx: RunContext[Any],
+                action: Literal["create", "rename", "reorder", "remove", "move_tile"],
+                page_id: str | None = None,
+                title: str | None = None,
+                page_order: list[str] | None = None,
+                surface_id: str | None = None,
+                target_page_id: str | None = None,
+                target_page_title: str | None = None,
+                move_tiles_to: str | None = None,
+                after_page_id: str | None = None,
+            ) -> CanvasPageToolResult:
+                """Create, rename, reorder, or remove Canvas pages, or move a tile between pages."""
+                assert self.on_manage_pages is not None
+                res, commit = await self.on_manage_pages(
+                    action=action,
+                    page_id=page_id,
+                    title=title,
+                    page_order=page_order,
+                    surface_id=surface_id,
+                    target_page_id=target_page_id,
+                    target_page_title=target_page_title,
+                    move_tiles_to=move_tiles_to,
+                    after_page_id=after_page_id,
+                )
+                if commit is not None:
+                    await ctx.emit(CanvasCommitEvent(commit=commit, already_journaled=True))
+                return res
 
         @toolset.tool
         async def remove_surface(
@@ -1599,16 +1663,20 @@ class CanvasCapability(AbstractCapability[Any]):
                 ctx: RunContext[Any],
                 name: str,
                 data: dict[str, Any] | None = None,
-                mode: Literal["replace", "append"] | None = None,
+                mode: Literal["replace", "append", "new_page"] | None = None,
                 tile_ids: list[str] | None = None,
+                page_id: str | None = None,
+                page_title: str | None = None,
             ) -> CanvasTemplateApplyResult:
-                """Mount a saved Canvas template onto the Canvas atomically. Omit `data` for soup-to-nuts canned templates, or pass per-tile data overrides (flat object shorthand for 1-tile templates)."""
+                """Mount a saved Canvas template onto the Canvas atomically (`replace`, `append`, or `new_page`). Omit `data` for soup-to-nuts canned templates, or pass per-tile data overrides."""
                 assert self.on_apply_template is not None
                 res, commit = await self.on_apply_template(
                     name=name,
                     data=data,
                     mode=mode,
                     tile_ids=tile_ids,
+                    page_id=page_id,
+                    page_title=page_title,
                 )
                 if commit is not None:
                     await ctx.emit(CanvasCommitEvent(commit=commit, already_journaled=True))
@@ -1625,13 +1693,14 @@ class CanvasCapability(AbstractCapability[Any]):
                 tags: list[str] | None = None,
                 scope: Literal["workspace", "user"] = "workspace",
                 tile_ids: list[str] | None = None,
+                page_id: str | None = None,
                 include_data: bool = True,
-                default_mode: Literal["replace", "append"] = "replace",
+                default_mode: Literal["replace", "append", "new_page"] = "replace",
                 prompt_hint: str | None = None,
                 inputs_schema: dict[str, Any] | None = None,
                 overwrite: bool = False,
             ) -> CanvasTemplateSaveResult:
-                """Save the current live Canvas (or selected tiles) as a reusable YAML template in `.ara/canvases/` (workspace) or `~/.ara/canvases/` (user)."""
+                """Save the current live Canvas (all pages, one `page_id`, or selected tiles) as a reusable YAML template in `.ara/canvases/` (workspace) or `~/.ara/canvases/` (user)."""
                 del ctx
                 assert self.on_save_template is not None
                 return await self.on_save_template(
@@ -1641,6 +1710,7 @@ class CanvasCapability(AbstractCapability[Any]):
                     tags=tags,
                     scope=scope,
                     tile_ids=tile_ids,
+                    page_id=page_id,
                     include_data=include_data,
                     default_mode=default_mode,
                     prompt_hint=prompt_hint,

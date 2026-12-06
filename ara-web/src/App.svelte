@@ -1178,8 +1178,11 @@
   {#if splitStageActive}
     <div class="stage-split-slot">
       <CanvasStage
-        tiles={store.canvasTiles}
+        tiles={store.activePageCanvasTiles}
         layout={store.canvasLayout}
+        pages={store.canvasPages}
+        activePageId={store.activeCanvasPageId}
+        unreadByPage={store.canvasUnreadByPage}
         focusedId={store.stageFocusedId}
         highlightedId={store.stageHighlightedId}
         mode="split"
@@ -1189,13 +1192,20 @@
         customVersion={store.customizations.componentVersion}
         onClose={() => withScrollAnchorPreserved(() => store.closeStage())}
         onFocusTile={(id) => store.focusCanvasTile(id)}
-        onReorder={(order) => void store.arrangeCanvas(order)}
+        onReorder={(order) => void store.arrangeCanvas(order, undefined, store.activeCanvasPageId)}
         onResizeTile={(id, size) => void store.arrangeCanvas(undefined, { [id]: size })}
         onResetLayout={() => void store.resetCanvasLayout()}
         onDismissTile={(id) => void store.dismissSurface(id)}
         onAction={(iid, msg) => void store.triggerSurfaceAction(iid, msg)}
         onDataChange={(iid, nextModel) => store.updateManagedSurfaceDataModel(iid, nextModel)}
-        onApplyTemplate={(name) => void store.applyCanvasTemplate(name)}
+        onSelectPage={(pid) => store.selectCanvasPage(pid)}
+        onCreatePage={(title, afterId) => void store.createCanvasPage(title, afterId)}
+        onRenamePage={(pid, title) => void store.renameCanvasPage(pid, title)}
+        onReorderPages={(pageOrder) => void store.reorderCanvasPages(pageOrder)}
+        onRemovePage={(pid) => void store.removeCanvasPage(pid)}
+        onMoveTileToPage={(iid, targetPid) => void store.moveCanvasTileToPage(iid, targetPid)}
+        onApplyTemplate={(name, applyMode) =>
+          void store.applyCanvasTemplate(name, applyMode ? { mode: applyMode } : undefined)}
         onOpenSaveTemplate={() => {
           void store.refreshCanvasTemplates();
           store.saveCanvasTemplateDialogOpen = true;
@@ -1566,8 +1576,11 @@
     {#if stageMode === 'tabs' && (stageHasTiles || store.stageOpen)}
       <div class="stage-tab-slot" hidden={!tabStageActive}>
         <CanvasStage
-          tiles={store.canvasTiles}
+          tiles={store.activePageCanvasTiles}
           layout={store.canvasLayout}
+          pages={store.canvasPages}
+          activePageId={store.activeCanvasPageId}
+          unreadByPage={store.canvasUnreadByPage}
           focusedId={store.stageFocusedId}
           highlightedId={store.stageHighlightedId}
           mode="tabs"
@@ -1577,13 +1590,20 @@
           customVersion={store.customizations.componentVersion}
           onClose={() => store.setStageMobileTab('chat')}
           onFocusTile={(id) => store.focusCanvasTile(id)}
-          onReorder={(order) => void store.arrangeCanvas(order)}
+          onReorder={(order) => void store.arrangeCanvas(order, undefined, store.activeCanvasPageId)}
           onResizeTile={(id, size) => void store.arrangeCanvas(undefined, { [id]: size })}
           onResetLayout={() => void store.resetCanvasLayout()}
           onDismissTile={(id) => void store.dismissSurface(id)}
           onAction={(iid, msg) => void store.triggerSurfaceAction(iid, msg)}
           onDataChange={(iid, nextModel) => store.updateManagedSurfaceDataModel(iid, nextModel)}
-          onApplyTemplate={(name) => void store.applyCanvasTemplate(name)}
+          onSelectPage={(pid) => store.selectCanvasPage(pid)}
+          onCreatePage={(title, afterId) => void store.createCanvasPage(title, afterId)}
+          onRenamePage={(pid, title) => void store.renameCanvasPage(pid, title)}
+          onReorderPages={(pageOrder) => void store.reorderCanvasPages(pageOrder)}
+          onRemovePage={(pid) => void store.removeCanvasPage(pid)}
+          onMoveTileToPage={(iid, targetPid) => void store.moveCanvasTileToPage(iid, targetPid)}
+          onApplyTemplate={(name, applyMode) =>
+            void store.applyCanvasTemplate(name, applyMode ? { mode: applyMode } : undefined)}
           onOpenSaveTemplate={() => {
             void store.refreshCanvasTemplates();
             store.saveCanvasTemplateDialogOpen = true;
@@ -1821,6 +1841,8 @@
 <SaveCanvasTemplateDialog
   open={store.saveCanvasTemplateDialogOpen}
   tileCount={store.canvasTiles.filter((t) => t.ownerKind === 'model' && t.payload.kind === 'a2ui').length}
+  pages={store.canvasPages}
+  activePageId={store.activeCanvasPageId}
   existingTemplates={store.canvasTemplates}
   onClose={() => {
     store.saveCanvasTemplateDialogOpen = false;

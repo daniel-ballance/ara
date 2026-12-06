@@ -2,6 +2,7 @@ import type {
   AGUIEvent,
   AgentChoice, AddProjectInput, ContextFileEntry, ContextSnapshot,
   CanvasCommitValue,
+  CanvasPage,
   CanvasTemplateLoadError,
   CanvasTemplateSummary,
   ClientPerfBatch,
@@ -1131,7 +1132,7 @@ export async function promoteThreadSurface(
   opts: AGUIRequestOptions,
   threadId: string,
   instanceId: string,
-  body?: { expectedLayoutRev?: number; size?: TileSize },
+  body?: { expectedLayoutRev?: number; size?: TileSize; pageId?: string; pageTitle?: string },
 ): Promise<{ ok: boolean; instanceId: string; commit: CanvasCommitValue | null }> {
   const resp = await fetch(
     buildUrl(
@@ -1155,7 +1156,13 @@ export async function promoteThreadSurface(
 export async function arrangeThreadSurfaces(
   opts: AGUIRequestOptions,
   threadId: string,
-  body: { expectedLayoutRev?: number; order?: string[]; sizes?: Record<string, TileSize> },
+  body: {
+    expectedLayoutRev?: number;
+    order?: string[];
+    sizes?: Record<string, TileSize>;
+    pageId?: string;
+    moveTiles?: Record<string, string>;
+  },
 ): Promise<{ ok: boolean; commit: CanvasCommitValue | null }> {
   const resp = await fetch(
     buildUrl(opts.baseUrl ?? '', `/threads/${encodeURIComponent(threadId)}/surfaces/arrange`),
@@ -1243,8 +1250,10 @@ export async function applyThreadCanvasTemplate(
   body: {
     name: string;
     data?: Record<string, unknown> | null;
-    mode?: 'replace' | 'append' | null;
+    mode?: 'replace' | 'append' | 'new_page' | null;
     tileIds?: string[] | null;
+    pageId?: string | null;
+    pageTitle?: string | null;
   },
 ): Promise<{ ok: boolean; templateName: string; tileCount: number; commit: CanvasCommitValue }> {
   const resp = await fetch(
@@ -1326,6 +1335,125 @@ export async function deleteCanvasTemplate(
     name: string;
     scope: string;
     path: string;
+  };
+}
+
+export async function createThreadCanvasPage(
+  opts: AGUIRequestOptions,
+  threadId: string,
+  body: { title: string; pageId?: string; afterPageId?: string },
+): Promise<{ ok: boolean; page: CanvasPage; commit: CanvasCommitValue }> {
+  const resp = await fetch(
+    buildUrl(opts.baseUrl ?? '', `/threads/${encodeURIComponent(threadId)}/surfaces/pages`),
+    {
+      method: 'POST',
+      headers: buildHeaders(opts.token, {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      }),
+      body: JSON.stringify(body),
+    },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
+  return (await resp.json()) as { ok: boolean; page: CanvasPage; commit: CanvasCommitValue };
+}
+
+export async function renameThreadCanvasPage(
+  opts: AGUIRequestOptions,
+  threadId: string,
+  pageId: string,
+  title: string,
+): Promise<{ ok: boolean; page: CanvasPage; commit: CanvasCommitValue | null }> {
+  const resp = await fetch(
+    buildUrl(
+      opts.baseUrl ?? '',
+      `/threads/${encodeURIComponent(threadId)}/surfaces/pages/${encodeURIComponent(pageId)}`,
+    ),
+    {
+      method: 'PATCH',
+      headers: buildHeaders(opts.token, {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      }),
+      body: JSON.stringify({ title }),
+    },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
+  return (await resp.json()) as { ok: boolean; page: CanvasPage; commit: CanvasCommitValue | null };
+}
+
+export async function reorderThreadCanvasPages(
+  opts: AGUIRequestOptions,
+  threadId: string,
+  body: { pageOrder: string[]; expectedLayoutRev?: number },
+): Promise<{ ok: boolean; commit: CanvasCommitValue | null }> {
+  const resp = await fetch(
+    buildUrl(opts.baseUrl ?? '', `/threads/${encodeURIComponent(threadId)}/surfaces/pages/reorder`),
+    {
+      method: 'POST',
+      headers: buildHeaders(opts.token, {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      }),
+      body: JSON.stringify(body),
+    },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
+  return (await resp.json()) as { ok: boolean; commit: CanvasCommitValue | null };
+}
+
+export async function removeThreadCanvasPage(
+  opts: AGUIRequestOptions,
+  threadId: string,
+  pageId: string,
+  moveTilesTo?: string,
+): Promise<{ ok: boolean; commit: CanvasCommitValue }> {
+  const qs = moveTilesTo ? `?moveTilesTo=${encodeURIComponent(moveTilesTo)}` : '';
+  const resp = await fetch(
+    buildUrl(
+      opts.baseUrl ?? '',
+      `/threads/${encodeURIComponent(threadId)}/surfaces/pages/${encodeURIComponent(pageId)}${qs}`,
+    ),
+    {
+      method: 'DELETE',
+      headers: buildHeaders(opts.token, { Accept: 'application/json' }),
+    },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
+  return (await resp.json()) as { ok: boolean; commit: CanvasCommitValue };
+}
+
+export async function moveThreadSurfaceToPage(
+  opts: AGUIRequestOptions,
+  threadId: string,
+  instanceId: string,
+  body: { targetPageId: string; targetPageTitle?: string },
+): Promise<{ ok: boolean; instanceId: string; pageId: string; commit: CanvasCommitValue | null }> {
+  const resp = await fetch(
+    buildUrl(
+      opts.baseUrl ?? '',
+      `/threads/${encodeURIComponent(threadId)}/surfaces/${encodeURIComponent(instanceId)}/move-page`,
+    ),
+    {
+      method: 'POST',
+      headers: buildHeaders(opts.token, {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      }),
+      body: JSON.stringify(body),
+    },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
+  return (await resp.json()) as {
+    ok: boolean;
+    instanceId: string;
+    pageId: string;
+    commit: CanvasCommitValue | null;
   };
 }
 

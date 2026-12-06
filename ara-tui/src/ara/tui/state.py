@@ -104,6 +104,8 @@ class TranscriptState:
         self.canvas_rev: int = 0
         self.canvas_layout_rev: int = 0
         self.canvas_order: list[str] = []
+        self.canvas_pages: list[dict[str, Any]] = [{"id": "main", "title": "Main", "order": []}]
+        self.active_canvas_page_id: str = "main"
         self.canvas_user_arranged: bool = False
         self.surfaces_by_id: dict[str, dict[str, Any]] = {}
         self.pending_interrupts: list[InterruptPrompt] = []
@@ -671,7 +673,7 @@ class TranscriptState:
         return sum(self.surfaces_by_id.get(iid, {}).get("placement") == "canvas" for iid in self.canvas_order)
 
     def canvas_tiles(self) -> list[A2UISurfaceItem]:
-        """Return ordered live Canvas tiles as A2UI items."""
+        """Return ordered live Canvas tiles across all pages as A2UI items."""
         tiles = []
         for iid in self.canvas_order:
             rec = self.surfaces_by_id.get(iid)
@@ -680,6 +682,52 @@ class TranscriptState:
                 if item is not None:
                     tiles.append(item)
         return tiles
+
+    def resolved_active_page_id(self) -> str:
+        ids = [p["id"] for p in self.canvas_pages if isinstance(p.get("id"), str)]
+        if self.active_canvas_page_id in ids:
+            return self.active_canvas_page_id
+        return ids[0] if ids else "main"
+
+    def select_canvas_page(self, page_id: str) -> bool:
+        target = page_id.strip().lower()
+        for p in self.canvas_pages:
+            if p.get("id") == target:
+                self.active_canvas_page_id = target
+                return True
+        return False
+
+    def active_page_canvas_tiles(self) -> list[A2UISurfaceItem]:
+        """Return ordered live Canvas tiles for the currently selected page."""
+        pid = self.resolved_active_page_id()
+        page = next((p for p in self.canvas_pages if p.get("id") == pid), None)
+        if page is None:
+            return self.canvas_tiles()
+        tiles = []
+        for iid in page.get("order") or []:
+            rec = self.surfaces_by_id.get(iid)
+            if rec and rec.get("placement") == "canvas":
+                item = _try_surface_record_to_item(rec)
+                if item is not None:
+                    tiles.append(item)
+        return tiles
+
+    def _sync_pages_from_layout(self, layout: dict[str, Any]) -> None:
+        raw_pages = layout.get("pages")
+        if isinstance(raw_pages, list) and raw_pages:
+            pages = [
+                {
+                    "id": str(p.get("id") or "main"),
+                    "title": str(p.get("title") or p.get("id") or "Main"),
+                    "order": [str(x) for x in (p.get("order") or []) if isinstance(x, str)],
+                }
+                for p in raw_pages
+                if isinstance(p, dict) and p.get("id")
+            ]
+            self.canvas_pages = pages or [{"id": "main", "title": "Main", "order": list(self.canvas_order)}]
+        else:
+            self.canvas_pages = [{"id": "main", "title": "Main", "order": list(self.canvas_order)}]
+        self.active_canvas_page_id = self.resolved_active_page_id()
 
     def _insert_anchored_surface(self, item: A2UISurfaceItem, rec: dict[str, Any]) -> UIAction:
         anchor = rec.get("anchor")
@@ -710,8 +758,12 @@ class TranscriptState:
     def cached_surface_projection(self) -> dict[str, Any]:
         return {
             "canvasRev": self.canvas_rev,
-            "layout": {"order": self.canvas_order, "layoutRev": self.canvas_layout_rev,
-                       "userArranged": self.canvas_user_arranged},
+            "layout": {
+                "order": self.canvas_order,
+                "pages": deepcopy(self.canvas_pages),
+                "layoutRev": self.canvas_layout_rev,
+                "userArranged": self.canvas_user_arranged,
+            },
             "surfaces": list(self.surfaces_by_id.values()),
         }
 
@@ -735,6 +787,7 @@ class TranscriptState:
         self.canvas_order = [x for x in (layout.get("order") or []) if isinstance(x, str)]
         self.canvas_layout_rev = int(layout.get("layoutRev") or 0)
         self.canvas_user_arranged = bool(layout.get("userArranged"))
+        self._sync_pages_from_layout(layout)
 
         raw_surfaces = (proj or {}).get("surfaces")
         self.surfaces_by_id = {
@@ -781,6 +834,11 @@ class TranscriptState:
             self.canvas_order = [str(x) for x in (layout.get("order") or []) if isinstance(x, str)]
             self.canvas_layout_rev = int(layout.get("layoutRev") or 0)
             self.canvas_user_arranged = bool(layout.get("userArranged"))
+            self._sync_pages_from_layout(layout)
+
+        reveal_page_id = value.get("revealPageId")
+        if isinstance(reveal_page_id, str) and reveal_page_id:
+            self.select_canvas_page(reveal_page_id)
 
         changed: list[dict[str, Any]] = []
         if isinstance(value.get("surface"), dict):

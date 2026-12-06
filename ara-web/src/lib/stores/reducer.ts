@@ -10,6 +10,7 @@ import type {
   AskUserPrompt,
   CanvasCommitValue,
   CanvasLayout,
+  CanvasPage,
   InterruptPrompt,
   NoticeCategory,
   StatusChip,
@@ -28,12 +29,42 @@ export interface CanvasSliceState {
   surfacesById: Record<string, SurfaceRecord>;
 }
 
+function normalizeCanvasLayout(raw: CanvasLayout | null | undefined): CanvasLayout {
+  if (!raw) {
+    return {
+      order: [],
+      pages: [{ id: 'main', title: 'Main', order: [] }],
+      layoutRev: 0,
+      userArranged: false,
+    };
+  }
+  const order = Array.isArray(raw.order) ? [...raw.order] : [];
+  const rawPages = Array.isArray(raw.pages) ? raw.pages : [];
+  const pages: CanvasPage[] =
+    rawPages.length > 0
+      ? rawPages
+          .filter((p): p is CanvasPage => Boolean(p && typeof p.id === 'string'))
+          .map((p) => ({
+            id: p.id,
+            title: typeof p.title === 'string' && p.title.trim() ? p.title : p.id,
+            order: Array.isArray(p.order) ? [...p.order] : [],
+          }))
+      : [{ id: 'main', title: 'Main', order: [...order] }];
+  const safePages = pages.length > 0 ? pages : [{ id: 'main', title: 'Main', order: [...order] }];
+  return {
+    order,
+    pages: safePages,
+    layoutRev: typeof raw.layoutRev === 'number' ? raw.layoutRev : 0,
+    userArranged: Boolean(raw.userArranged),
+  };
+}
+
 export function createEmptyCanvasSlice(): CanvasSliceState {
   return {
     canvasRev: 0,
     canvasNeedsResync: false,
     canvasDraftBaselines: {},
-    canvasLayout: { order: [], layoutRev: 0, userArranged: false },
+    canvasLayout: normalizeCanvasLayout(null),
     surfacesById: {},
   };
 }
@@ -46,7 +77,7 @@ export function hydrateCanvasProjection(
     slice.canvasRev = 0;
     slice.canvasNeedsResync = false;
     slice.canvasDraftBaselines = {};
-    slice.canvasLayout = { order: [], layoutRev: 0, userArranged: false };
+    slice.canvasLayout = normalizeCanvasLayout(null);
     slice.surfacesById = {};
     return;
   }
@@ -59,13 +90,7 @@ export function hydrateCanvasProjection(
     }
   }
   slice.canvasRev = typeof proj.canvasRev === 'number' ? proj.canvasRev : 0;
-  slice.canvasLayout = proj.layout
-    ? {
-        order: Array.isArray(proj.layout.order) ? [...proj.layout.order] : [],
-        layoutRev: typeof proj.layout.layoutRev === 'number' ? proj.layout.layoutRev : 0,
-        userArranged: Boolean(proj.layout.userArranged),
-      }
-    : { order: [], layoutRev: 0, userArranged: false };
+  slice.canvasLayout = normalizeCanvasLayout(proj.layout);
   slice.surfacesById = map;
   slice.canvasDraftBaselines = baselines;
   slice.canvasNeedsResync = false;
@@ -204,11 +229,7 @@ export function applyCanvasCommit(
   slice.surfacesById = nextMap;
   slice.canvasDraftBaselines = baselines;
   if (commit.layout) {
-    slice.canvasLayout = {
-      order: Array.isArray(commit.layout.order) ? [...commit.layout.order] : [],
-      layoutRev: typeof commit.layout.layoutRev === 'number' ? commit.layout.layoutRev : 0,
-      userArranged: Boolean(commit.layout.userArranged),
-    };
+    slice.canvasLayout = normalizeCanvasLayout(commit.layout);
   }
   slice.canvasRev = commit.canvasRev;
   return slice.canvasNeedsResync ? 'gap' : 'applied';

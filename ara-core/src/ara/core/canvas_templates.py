@@ -32,12 +32,17 @@ from ara.core.a2ui import BASIC_CATALOG_ID
 from ara.core.canvas import (
     A2UIPayload,
     CanvasError,
+    DEFAULT_PAGE_ID,
+    DEFAULT_PAGE_TITLE,
+    MAX_CANVAS_PAGES,
     MAX_CANVAS_TILES,
     ThreadSurfaceState,
     TileSize,
     _build_validated_a2ui_payload,
     _check_payload_size,
     _validate_data_model_keys,
+    default_page_title,
+    normalize_page_id,
 )
 
 TEMPLATE_SCHEMA_VERSION: Literal[1] = 1
@@ -48,7 +53,7 @@ TILE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
 TemplateSource = Literal["workspace", "user", "package"]
 TemplateScope = Literal["workspace", "user"]
-TemplateApplyMode = Literal["replace", "append"]
+TemplateApplyMode = Literal["replace", "append", "new_page"]
 TemplateConflictPolicy = Literal["replace", "suffix", "error"]
 
 
@@ -170,8 +175,36 @@ class CanvasTemplateTile(BaseModel):
         return value
 
 
+class CanvasTemplatePage(BaseModel):
+    """One named page inside a multi-page Canvas template."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    id: str
+    title: str | None = None
+    tiles: list[CanvasTemplateTile]
+
+    @field_validator("id")
+    @classmethod
+    def _validate_page_id(cls, value: str) -> str:
+        try:
+            return normalize_page_id(value)
+        except CanvasError as exc:
+            raise ValueError(exc.message) from exc
+
+    @field_validator("tiles")
+    @classmethod
+    def _validate_tiles_nonempty(cls, value: list[CanvasTemplateTile]) -> list[CanvasTemplateTile]:
+        if not value:
+            raise ValueError("Canvas template page must contain at least one tile.")
+        return value
+
+
 class CanvasTemplateSpec(BaseModel):
-    """Canonical Canvas template definition (`.ara/canvases/<name>.yaml`)."""
+    """Canonical Canvas template definition (`.ara/canvases/<name>.yaml`).
+
+    Supports single-page (`tiles: [...]`) and multi-page (`pages: [{id, title, tiles}, ...]`).
+    """
 
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
@@ -183,7 +216,8 @@ class CanvasTemplateSpec(BaseModel):
     default_mode: TemplateApplyMode = Field(default="replace", alias="defaultMode")
     prompt_hint: str | None = Field(default=None, alias="promptHint")
     inputs_schema: dict[str, Any] | None = Field(default=None, alias="inputsSchema")
-    tiles: list[CanvasTemplateTile]
+    tiles: list[CanvasTemplateTile] = Field(default_factory=list)
+    pages: list[CanvasTemplatePage] = Field(default_factory=list)
 
     @field_validator("name")
     @classmethod
@@ -214,19 +248,40 @@ class CanvasTemplateSpec(BaseModel):
             _validate_json_schema(value, label="inputs_schema")
         return value
 
+    def all_tiles(self) -> list[CanvasTemplateTile]:
+        if self.pages:
+            return [tile for page in self.pages for tile in page.tiles]
+        return list(self.tiles)
+
+    @property
+    def is_multipage(self) -> bool:
+        return bool(self.pages)
+
     @model_validator(mode="after")
-    def _validate_tiles(self) -> CanvasTemplateSpec:
-        if not self.tiles:
+    def _validate_tiles_and_pages(self) -> CanvasTemplateSpec:
+        if self.tiles and self.pages:
+            raise ValueError("Canvas template cannot specify both top-level `tiles` and `pages`.")
+        all_tiles = self.all_tiles()
+        if not all_tiles:
             raise ValueError("Canvas template must define at least one tile.")
-        if len(self.tiles) > MAX_CANVAS_TILES:
+        if len(self.pages) > MAX_CANVAS_PAGES:
             raise ValueError(
-                f"Canvas template defines {len(self.tiles)} tiles, exceeding limit of {MAX_CANVAS_TILES}."
+                f"Canvas template defines {len(self.pages)} pages, exceeding limit of {MAX_CANVAS_PAGES}."
             )
-        seen: set[str] = set()
-        for tile in self.tiles:
-            if tile.id in seen:
+        if len(all_tiles) > MAX_CANVAS_TILES:
+            raise ValueError(
+                f"Canvas template defines {len(all_tiles)} tiles, exceeding limit of {MAX_CANVAS_TILES}."
+            )
+        seen_pages: set[str] = set()
+        for page in self.pages:
+            if page.id in seen_pages:
+                raise ValueError(f"Duplicate page id {page.id!r} in canvas template {self.name!r}.")
+            seen_pages.add(page.id)
+        seen_tiles: set[str] = set()
+        for tile in all_tiles:
+            if tile.id in seen_tiles:
                 raise ValueError(f"Duplicate tile id {tile.id!r} in canvas template {self.name!r}.")
-            seen.add(tile.id)
+            seen_tiles.add(tile.id)
         return self
 
 
@@ -242,6 +297,8 @@ class CanvasTemplateSummary(BaseModel):
     source: TemplateSource
     package_name: str | None = Field(default=None, alias="packageName")
     default_mode: TemplateApplyMode = Field(default="replace", alias="defaultMode")
+    page_count: int = Field(default=1, alias="pageCount")
+    page_ids: list[str] = Field(default_factory=list, alias="pageIds")
     tile_count: int = Field(alias="tileCount")
     tile_ids: list[str] = Field(default_factory=list, alias="tileIds")
     has_inputs: bool = Field(default=False, alias="hasInputs")
@@ -269,18 +326,18 @@ class LoadedCanvasTemplate:
     @property
     def has_inputs(self) -> bool:
         return self.spec.inputs_schema is not None or any(
-            t.inputs_schema is not None for t in self.spec.tiles
+            t.inputs_schema is not None for t in self.spec.all_tiles()
         )
 
     @property
     def has_handlers(self) -> bool:
-        return any(bool(t.handler_code and t.handler_code.strip()) for t in self.spec.tiles)
+        return any(bool(t.handler_code and t.handler_code.strip()) for t in self.spec.all_tiles())
 
     @property
     def ready_out_of_box(self) -> bool:
         if self.spec.inputs_schema is not None and not _schema_satisfied_by({}, self.spec.inputs_schema):
             return False
-        for tile in self.spec.tiles:
+        for tile in self.spec.all_tiles():
             if tile.inputs_schema is not None and not _schema_satisfied_by(
                 tile.data_model, tile.inputs_schema
             ):
@@ -288,6 +345,8 @@ class LoadedCanvasTemplate:
         return True
 
     def to_summary(self) -> CanvasTemplateSummary:
+        all_tiles = self.spec.all_tiles()
+        page_ids = [p.id for p in self.spec.pages] if self.spec.pages else [DEFAULT_PAGE_ID]
         return CanvasTemplateSummary(
             name=self.spec.name,
             title=self.spec.title or self.spec.name.replace("-", " ").replace("_", " ").title(),
@@ -296,8 +355,10 @@ class LoadedCanvasTemplate:
             source=self.source,
             package_name=self.package_name,
             default_mode=self.spec.default_mode,
-            tile_count=len(self.spec.tiles),
-            tile_ids=[t.id for t in self.spec.tiles],
+            page_count=len(page_ids),
+            page_ids=page_ids,
+            tile_count=len(all_tiles),
+            tile_ids=[t.id for t in all_tiles],
             has_inputs=self.has_inputs,
             has_handlers=self.has_handlers,
             ready_out_of_box=self.ready_out_of_box,
@@ -307,9 +368,31 @@ class LoadedCanvasTemplate:
     def to_detail_dict(self) -> dict[str, Any]:
         """Full progressive-discovery payload for `describe_canvas_template` and REST detail."""
         summary = self.to_summary().model_dump(mode="json", by_alias=True)
+        tile_page_map: dict[str, str] = {}
+        pages_info: list[dict[str, Any]] = []
+        if self.spec.pages:
+            for p in self.spec.pages:
+                for t in p.tiles:
+                    tile_page_map[t.id] = p.id
+                pages_info.append(
+                    {
+                        "id": p.id,
+                        "title": p.title or default_page_title(p.id),
+                        "tileIds": [t.id for t in p.tiles],
+                    }
+                )
+        else:
+            pages_info.append(
+                {
+                    "id": DEFAULT_PAGE_ID,
+                    "title": DEFAULT_PAGE_TITLE,
+                    "tileIds": [t.id for t in self.spec.tiles],
+                }
+            )
         tiles_info = [
             {
                 "id": t.id,
+                "pageId": tile_page_map.get(t.id, DEFAULT_PAGE_ID),
                 "title": t.title,
                 "size": t.size,
                 "componentCount": len(t.components),
@@ -318,12 +401,13 @@ class LoadedCanvasTemplate:
                 "defaultDataModel": copy.deepcopy(t.data_model),
                 "inputsSchema": copy.deepcopy(t.inputs_schema),
             }
-            for t in self.spec.tiles
+            for t in self.spec.all_tiles()
         ]
         return {
             **summary,
             "promptHint": self.spec.prompt_hint,
             "inputsSchema": copy.deepcopy(self.spec.inputs_schema),
+            "pages": pages_info,
             "tiles": tiles_info,
         }
 
@@ -331,7 +415,7 @@ class LoadedCanvasTemplate:
 def validate_canvas_template_spec(spec: CanvasTemplateSpec) -> list[A2UIPayload]:
     """Validate every tile's A2UI v1.0 components, data model, size budget, and `handler_code`."""
     payloads: list[A2UIPayload] = []
-    for tile in spec.tiles:
+    for tile in spec.all_tiles():
         payload, _actions = _build_validated_a2ui_payload(
             tile.id,
             components=tile.components,
@@ -353,6 +437,7 @@ def resolve_template_tiles_and_data(
     tile_ids: Sequence[str] | None = None,
 ) -> list[tuple[CanvasTemplateTile, dict[str, Any]]]:
     """Select tiles and resolve/validate merged `data_model`s for applying a template."""
+    all_tiles = spec.all_tiles()
     if tile_ids is not None:
         requested = [str(t).strip() for t in tile_ids if str(t).strip()]
         if not requested:
@@ -360,7 +445,7 @@ def resolve_template_tiles_and_data(
                 "invalid_tile_selection",
                 "`tile_ids` cannot be empty when specified.",
             )
-        by_id = {t.id: t for t in spec.tiles}
+        by_id = {t.id: t for t in all_tiles}
         missing = [tid for tid in requested if tid not in by_id]
         if missing:
             raise CanvasTemplateError(
@@ -374,7 +459,7 @@ def resolve_template_tiles_and_data(
                 seen.add(tid)
                 selected.append(by_id[tid])
     else:
-        selected = list(spec.tiles)
+        selected = list(all_tiles)
 
     raw_data: dict[str, Any] | None = None
     if data is not None:
@@ -395,7 +480,6 @@ def resolve_template_tiles_and_data(
         selected_ids = {t.id for t in selected}
         if len(selected) == 1:
             sole = selected[0]
-            # Ergonomic shorthand: allow either `{tile_id: {...}}` or flat `{...}` for 1-tile templates.
             if (
                 len(raw_data) == 1
                 and sole.id in raw_data
@@ -434,6 +518,26 @@ def resolve_template_tiles_and_data(
             )
         resolved.append((tile, merged))
     return resolved
+
+
+def resolve_template_pages_and_data(
+    spec: CanvasTemplateSpec,
+    *,
+    data: Mapping[str, Any] | None = None,
+    tile_ids: Sequence[str] | None = None,
+) -> list[tuple[str | None, str | None, list[tuple[CanvasTemplateTile, dict[str, Any]]]]]:
+    """Resolve template into ordered `(page_id_or_none, page_title_or_none, [(tile, data), ...])` groups."""
+    resolved_flat = resolve_template_tiles_and_data(spec, data=data, tile_ids=tile_ids)
+    if not spec.pages:
+        return [(None, None, resolved_flat)]
+    merged_by_id = {tile.id: merged for tile, merged in resolved_flat}
+    selected_ids = set(merged_by_id.keys())
+    groups: list[tuple[str | None, str | None, list[tuple[CanvasTemplateTile, dict[str, Any]]]]] = []
+    for page in spec.pages:
+        page_pairs = [(t, merged_by_id[t.id]) for t in page.tiles if t.id in selected_ids]
+        if page_pairs:
+            groups.append((page.id, page.title or default_page_title(page.id), page_pairs))
+    return groups
 
 
 # ── File Loading & Discovery ─────────────────────────────────────────────────
@@ -598,6 +702,15 @@ class _LiteralBlockSafeDumper(yaml.SafeDumper):
 
 
 def _str_representer(dumper: yaml.SafeDumper, data: str) -> yaml.ScalarNode:
+    # Force double-quoted escaping for YAML 1.1 non-LF line breaks and control chars
+    # (e.g. U+0085 NEL, U+2028/U+2029, CR) so `yaml.safe_load` round-trips losslessly.
+    if any(
+        ch in ("\r", "\x85", "\u2028", "\u2029")
+        or (ord(ch) < 0x20 and ch not in ("\n", "\t"))
+        or (0x7F <= ord(ch) <= 0x9F)
+        for ch in data
+    ):
+        return dumper.represent_scalar("tag:yaml.org,2002:str", data, style='"')
     if "\n" in data:
         return dumper.represent_scalar("tag:yaml.org,2002:str", data, style="|")
     return dumper.represent_scalar("tag:yaml.org,2002:str", data)
@@ -626,12 +739,20 @@ def export_canvas_state_to_template(
     default_mode: TemplateApplyMode = "replace",
     prompt_hint: str | None = None,
     tile_ids: Sequence[str] | None = None,
+    page_id: str | None = None,
     include_data: bool = True,
     inputs_schema: dict[str, Any] | None = None,
 ) -> ExportedCanvasTemplate:
-    """Export active model-owned A2UI Canvas tiles into a validated `CanvasTemplateSpec`."""
+    """Export active model-owned A2UI Canvas tiles (single- or multi-page) into a `CanvasTemplateSpec`."""
     norm_name = normalize_template_name(name)
     active = state.active_canvas_records()
+
+    filter_page_id: str | None = None
+    if page_id is not None and page_id.strip():
+        filter_page_id = normalize_page_id(page_id)
+        if state.layout.get_page(filter_page_id) is None:
+            raise CanvasTemplateError("not_found", f"Canvas page {filter_page_id!r} not found.")
+        active = [rec for rec in active if rec.page_id == filter_page_id]
 
     if tile_ids is not None:
         wanted = {str(t).strip() for t in tile_ids if str(t).strip()}
@@ -650,10 +771,11 @@ def export_canvas_state_to_template(
     else:
         selected = active
 
-    tiles: list[CanvasTemplateTile] = []
     skipped_ext: list[str] = []
     skipped_non_a2ui: list[str] = []
     used_ids: set[str] = set()
+    tiles_by_page: dict[str, list[CanvasTemplateTile]] = {}
+    flat_tiles: list[CanvasTemplateTile] = []
 
     for rec in selected:
         if rec.owner_kind == "extension":
@@ -669,24 +791,24 @@ def export_canvas_state_to_template(
                 idx += 1
             tid = f"{tid}-{idx}"
         used_ids.add(tid)
-        tiles.append(
-            CanvasTemplateTile(
-                id=tid,
-                title=rec.payload.title,
-                size=rec.size,
-                catalog_id=(
-                    rec.payload.catalog_id
-                    if rec.payload.catalog_id and rec.payload.catalog_id != BASIC_CATALOG_ID
-                    else None
-                ),
-                components=copy.deepcopy(rec.payload.components),
-                data_model=copy.deepcopy(rec.payload.data_model) if include_data else {},
-                handler_code=rec.payload.handler_code,
-                send_data_model=rec.payload.send_data_model,
-            )
+        tpl_tile = CanvasTemplateTile(
+            id=tid,
+            title=rec.payload.title,
+            size=rec.size,
+            catalog_id=(
+                rec.payload.catalog_id
+                if rec.payload.catalog_id and rec.payload.catalog_id != BASIC_CATALOG_ID
+                else None
+            ),
+            components=copy.deepcopy(rec.payload.components),
+            data_model=copy.deepcopy(rec.payload.data_model) if include_data else {},
+            handler_code=rec.payload.handler_code,
+            send_data_model=rec.payload.send_data_model,
         )
+        flat_tiles.append(tpl_tile)
+        tiles_by_page.setdefault(rec.page_id, []).append(tpl_tile)
 
-    if not tiles:
+    if not flat_tiles:
         detail = ""
         if skipped_ext:
             detail = f" (skipped plugin-owned tiles: {', '.join(skipped_ext)})"
@@ -695,6 +817,32 @@ def export_canvas_state_to_template(
             f"No exportable model-owned A2UI tiles on the Canvas{detail}.",
             hint="Render at least one A2UI tile on the Canvas before saving a template.",
         )
+
+    # Preserve multi-page structure unless exporting a single default `main` page or explicit `page_id`.
+    populated_pages = [p for p in state.layout.pages if tiles_by_page.get(p.id)]
+    use_pages = filter_page_id is None and (
+        len(populated_pages) > 1
+        or (
+            len(populated_pages) == 1
+            and (
+                populated_pages[0].id != DEFAULT_PAGE_ID
+                or populated_pages[0].title != DEFAULT_PAGE_TITLE
+            )
+        )
+    )
+    pages_field: list[CanvasTemplatePage] = []
+    tiles_field: list[CanvasTemplateTile] = []
+    if use_pages:
+        for p in populated_pages:
+            pages_field.append(
+                CanvasTemplatePage(
+                    id=p.id,
+                    title=p.title,
+                    tiles=tiles_by_page[p.id],
+                )
+            )
+    else:
+        tiles_field = flat_tiles
 
     spec = CanvasTemplateSpec(
         version=TEMPLATE_SCHEMA_VERSION,
@@ -705,7 +853,8 @@ def export_canvas_state_to_template(
         default_mode=default_mode,
         prompt_hint=prompt_hint.strip() if isinstance(prompt_hint, str) and prompt_hint.strip() else None,
         inputs_schema=copy.deepcopy(inputs_schema) if inputs_schema is not None else None,
-        tiles=tiles,
+        tiles=tiles_field,
+        pages=pages_field,
     )
     validate_canvas_template_spec(spec)
     yaml_text = dump_canvas_template_yaml(spec)
@@ -715,6 +864,26 @@ def export_canvas_state_to_template(
         skipped_extension_tiles=skipped_ext,
         skipped_non_a2ui_tiles=skipped_non_a2ui,
     )
+
+
+def _tile_to_yaml_dict(tile: CanvasTemplateTile) -> dict[str, Any]:
+    td: dict[str, Any] = {"id": tile.id}
+    if tile.title:
+        td["title"] = tile.title
+    if tile.size != "normal":
+        td["size"] = tile.size
+    if tile.catalog_id:
+        td["catalog_id"] = tile.catalog_id
+    td["components"] = tile.components
+    if tile.data_model:
+        td["data_model"] = tile.data_model
+    if tile.handler_code:
+        td["handler_code"] = tile.handler_code
+    if tile.send_data_model:
+        td["send_data_model"] = True
+    if tile.inputs_schema is not None:
+        td["inputs_schema"] = tile.inputs_schema
+    return td
 
 
 def dump_canvas_template_yaml(spec: CanvasTemplateSpec) -> str:
@@ -735,26 +904,17 @@ def dump_canvas_template_yaml(spec: CanvasTemplateSpec) -> str:
         doc["prompt_hint"] = spec.prompt_hint
     if spec.inputs_schema is not None:
         doc["inputs_schema"] = spec.inputs_schema
-    tiles_out: list[dict[str, Any]] = []
-    for tile in spec.tiles:
-        td: dict[str, Any] = {"id": tile.id}
-        if tile.title:
-            td["title"] = tile.title
-        if tile.size != "normal":
-            td["size"] = tile.size
-        if tile.catalog_id:
-            td["catalog_id"] = tile.catalog_id
-        td["components"] = tile.components
-        if tile.data_model:
-            td["data_model"] = tile.data_model
-        if tile.handler_code:
-            td["handler_code"] = tile.handler_code
-        if tile.send_data_model:
-            td["send_data_model"] = True
-        if tile.inputs_schema is not None:
-            td["inputs_schema"] = tile.inputs_schema
-        tiles_out.append(td)
-    doc["tiles"] = tiles_out
+    if spec.pages:
+        pages_out: list[dict[str, Any]] = []
+        for page in spec.pages:
+            pd: dict[str, Any] = {"id": page.id}
+            if page.title:
+                pd["title"] = page.title
+            pd["tiles"] = [_tile_to_yaml_dict(t) for t in page.tiles]
+            pages_out.append(pd)
+        doc["pages"] = pages_out
+    else:
+        doc["tiles"] = [_tile_to_yaml_dict(t) for t in spec.tiles]
     return yaml.dump(
         doc,
         Dumper=_LiteralBlockSafeDumper,
