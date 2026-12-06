@@ -102,6 +102,38 @@ def test_core_is_ui_framework_free_and_fastmcp_lazy() -> None:
     assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
+def test_yaml_argument_repair_loads_on_first_run(tmp_path: Path) -> None:
+    spec = tmp_path / "repair.yaml"
+    spec.write_text("capabilities: [RepairToolArguments]\n", encoding="utf-8")
+    script = """
+import sys
+from pathlib import Path
+
+from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.models.function import FunctionModel
+
+from ara.main import load_agent
+
+def respond(messages, info):
+    for part in messages[-1].parts:
+        if isinstance(part, ToolReturnPart):
+            return ModelResponse(parts=[TextPart(str(part.content))])
+    return ModelResponse(parts=[ToolCallPart("echo", '{"text": "repaired"')])
+
+agent = load_agent(Path(sys.argv[1]), model=FunctionModel(respond))
+assert "json_repair" not in sys.modules
+
+@agent.tool_plain
+def echo(text: str) -> str:
+    return text
+
+assert agent.run_sync("Call echo").output == "repaired"
+assert "json_repair" in sys.modules
+"""
+    proc = subprocess.run([sys.executable, "-c", script, str(spec)], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
 def test_cli_help_boots_with_heavy_imports_blocked(tmp_path: Path) -> None:
     """`ara --help` renders with every heavy root hard-blocked at the import system."""
     script = f"""

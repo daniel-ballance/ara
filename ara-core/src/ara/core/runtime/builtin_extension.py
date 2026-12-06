@@ -24,307 +24,300 @@ class BuiltinExtension:
         self._rt = rt
 
     def build_core_extension(self) -> Extension[Any]:
-        """Built-in reserved `ara` extension owning `/perf`, `/plugins`, and `/trust`."""
-        rt = self._rt
+        """Built-in reserved `ara` extension for managing extensions, Canvas, and performance."""
         ext: Extension[Any] = Extension(
             name="ara",
             description="Core Ara management commands (/plugins, /perf, /trust)",
         )
 
-        @ext.command("/perf", "Show recent runtime performance")
-        async def _cmd_perf(host: Host[Any], arg: str) -> None:
-            await self.perf_command(host, arg)
-
-        async def _render_plugins_card(host: Host[Any]) -> None:
-            gen = rt.plugins.current
-            rows: list[list[str]] = []
-            for summary in gen.summaries():
-                cmds = ", ".join(summary.commands) or "—"
-                rows.append([summary.name, summary.source or "builtin", cmds, summary.description or "—"])
-
-            children: list[ComponentBuilderNode] = [
-                ui.Text(text="### Core Extensions"),
-            ]
-            if rows:
-                header = "| Extension | Source | Commands | Description |\n| --- | --- | --- | --- |"
-                body_lines = [
-                    "| " + " | ".join(cell.replace("|", "\\|").replace("\r", " ").replace("\n", " ") for cell in row) + " |"
-                    for row in rows
-                ]
-                children.append(ui.Text(text="\n".join([header, *body_lines])))
-            else:
-                children.append(ui.Text(text="No core extensions loaded."))
-
-            if gen.prompts:
-                prompt_list = ", ".join(f"`/{n}`" for n in sorted(gen.prompts))
-                children.append(ui.Text(text=f"**Prompts:** {prompt_list}", variant="caption"))
-
-            if gen.errors:
-                err_lines = "\n".join(f"- `{e.source}`: {e.error}" for e in gen.errors)
-                children.append(ui.Text(text=f"> **Load errors**\n>\n{err_lines}"))
-
-            if gen.untrusted_workspace and gen.untrusted_items:
-                preview = ", ".join(gen.untrusted_items[:8])
-                if len(gen.untrusted_items) > 8:
-                    preview += f" (+{len(gen.untrusted_items) - 8} more)"
-                children.append(
-                    ui.Text(
-                        text=(
-                            f"> **Untrusted project items gated in `{host.project_dir.name}`:** {preview}. "
-                            "Run `/trust` or `ara trust` to approve project plugins, MCP, TUI, and Web code."
-                        )
-                    )
-                )
-
-            buttons: list[ComponentBuilderNode] = [
-                ui.Button(
-                    child=ui.Text(text="Reload"),
-                    variant="primary",
-                    action=ui.Action(event=ui.ActionEvent(name="reload", user_message="Reload extensions")),
-                )
-            ]
-            if gen.untrusted_workspace and gen.untrusted_items:
-                buttons.append(
-                    ui.Button(
-                        child=ui.Text(text="Trust workspace"),
-                        action=ui.Action(event=ui.ActionEvent(name="trust", user_message="Trust workspace")),
-                    )
-                )
-            for summary in gen.summaries():
-                if summary.name in ("ara", "mcp"):
-                    continue
-                buttons.append(
-                    ui.Button(
-                        child=ui.Text(text=f"Disable {summary.name}"),
-                        action=ui.Action(
-                            event=ui.ActionEvent(
-                                name="disable",
-                                context={"name": summary.name},
-                                user_message=f"Disable {summary.name}",
-                            )
-                        ),
-                    )
-                )
-            children.append(ui.Divider())
-            children.append(ui.Row(children=buttons))
-
-            await host.surface(
-                "plugins",
-                title="Core Extensions",
-                root=ui.Card(child=ui.Column(children=children)),
-                target="canvas",
-                size="wide",
-                replace=True,
-                reveal_hint="user",
-            )
-
-        @ext.command("/plugins", "Inspect and manage loaded extensions, prompts, and trust")
-        async def _cmd_plugins(host: Host[Any], arg: str) -> None:
-            parts = arg.strip().split()
-            if len(parts) >= 2 and parts[0].lower() in ("enable", "disable"):
-                target = parts[1]
-                enabling = parts[0].lower() == "enable"
-                if target == "ara":
-                    await host.notify("Cannot disable core extension 'ara'.", level="warning")
-                    return
-                _written, warn = set_plugin_enabled(
-                    target, enabling, project_dir=host.project_dir
-                )
-                if warn:
-                    await host.notify(warn, level="warning")
-                await rt.request_reload()
-                await host.notify(
-                    f"{'Enabled' if enabling else 'Disabled'} extension {target!r}.", level="info"
-                )
-                await _render_plugins_card(host)
-                return
-            await _render_plugins_card(host)
-
-        @ext.command("/trust", "Approve project-local extensions, MCP, TUI, and Web code for this workspace")
-        async def _cmd_trust(host: Host[Any], _arg: str) -> None:
-            if not rt._allow_extensions:
-                await host.notify("Read-only agent cannot load project extensions.", level="warning")
-                return
-            trust_workspace(host.project_dir)
-            await rt.request_reload()
-            await host.notify(
-                f"Trusted workspace {host.project_dir} (plugins, MCP, TUI, Web).", level="info"
-            )
-            await _render_plugins_card(host)
-
-        @ext.action("reload")
-        async def _act_reload(host: Host[Any], _event: ActionEvent) -> None:
-            res = await rt.request_reload()
-            if res.errors:
-                await host.notify(
-                    f"Reloaded with {len(res.errors)} error(s): {res.errors[0].error}",
-                    level="warning",
-                )
-            else:
-                await host.notify(f"Reloaded extensions ({len(res.loaded)} loaded).", level="info")
-            await _render_plugins_card(host)
-
-        @ext.action("trust")
-        async def _act_trust(host: Host[Any], _event: ActionEvent) -> None:
-            await _cmd_trust(host, "")
-
-        @ext.action("disable")
-        async def _act_disable(host: Host[Any], event: ActionEvent) -> None:
-            target = str(event.context.get("name") or "").strip()
-            if not target or target == "ara":
-                return
-            _written, warn = set_plugin_enabled(target, False, project_dir=host.project_dir)
-            if warn:
-                await host.notify(warn, level="warning")
-            await rt.request_reload()
-            await host.notify(f"Disabled extension {target!r}.", level="info")
-            await _render_plugins_card(host)
-
-        @ext.action("enable")
-        async def _act_enable(host: Host[Any], event: ActionEvent) -> None:
-            target = str(event.context.get("name") or "").strip()
-            if not target:
-                return
-            _written, warn = set_plugin_enabled(target, True, project_dir=host.project_dir)
-            if warn:
-                await host.notify(warn, level="warning")
-            await rt.request_reload()
-            await host.notify(f"Enabled extension {target!r}.", level="info")
-            await _render_plugins_card(host)
-
-        @ext.command(
+        ext.command("/perf", "Show recent runtime performance")(self.perf_command)
+        ext.command("/plugins", "Inspect and manage loaded extensions, prompts, and trust")(self._cmd_plugins)
+        ext.command("/trust", "Approve project-local extensions, MCP, TUI, and Web code for this workspace")(
+            self._cmd_trust
+        )
+        ext.action("reload")(self._act_reload)
+        ext.action("trust")(self._act_trust)
+        ext.action("disable")(self._act_disable)
+        ext.action("enable")(self._act_enable)
+        ext.command(
             "/canvas",
             "List, open, or save reusable Canvas templates (`/canvas templates`, `/canvas open <name>`, `/canvas save <name>`)",
-        )
-        async def _cmd_canvas(host: Host[Any], arg: str) -> None:
-            import shlex
+        )(self._cmd_canvas)
+        return ext
 
-            try:
-                parts = shlex.split(arg.strip())
-            except ValueError as exc:
-                await host.notify(f"Invalid `/canvas` arguments: {exc}", level="warning")
-                return
+    async def _render_plugins_card(self, host: Host[Any]) -> None:
+        rt = self._rt
+        gen = rt.plugins.current
+        rows: list[list[str]] = []
+        for summary in gen.summaries():
+            cmds = ", ".join(summary.commands) or "—"
+            rows.append([summary.name, summary.source or "builtin", cmds, summary.description or "—"])
 
-            tid = host.thread_id or rt._thread_id
-            if not parts or parts[0].lower() in ("list", "templates", "ls"):
-                templates, errors = rt.list_canvas_templates()
-                if not templates and not errors:
-                    await host.notify(
-                        "No Canvas templates found in `.ara/canvases/`, `~/.ara/canvases/`, or installed packages. "
-                        "Use `/canvas save <name>` to save the current Canvas.",
-                        level="info",
+        children: list[ComponentBuilderNode] = [
+            ui.Text(text="### Core Extensions"),
+        ]
+        if rows:
+            header = "| Extension | Source | Commands | Description |\n| --- | --- | --- | --- |"
+            body_lines = [
+                "| " + " | ".join(cell.replace("|", "\\|").replace("\r", " ").replace("\n", " ") for cell in row) + " |"
+                for row in rows
+            ]
+            children.append(ui.Text(text="\n".join([header, *body_lines])))
+        else:
+            children.append(ui.Text(text="No core extensions loaded."))
+
+        if gen.prompts:
+            prompt_list = ", ".join(f"`/{n}`" for n in sorted(gen.prompts))
+            children.append(ui.Text(text=f"**Prompts:** {prompt_list}", variant="caption"))
+
+        if gen.errors:
+            err_lines = "\n".join(f"- `{e.source}`: {e.error}" for e in gen.errors)
+            children.append(ui.Text(text=f"> **Load errors**\n>\n{err_lines}"))
+
+        if gen.untrusted_workspace and gen.untrusted_items:
+            preview = ", ".join(gen.untrusted_items[:8])
+            if len(gen.untrusted_items) > 8:
+                preview += f" (+{len(gen.untrusted_items) - 8} more)"
+            children.append(
+                ui.Text(
+                    text=(
+                        f"> **Untrusted project items gated in `{host.project_dir.name}`:** {preview}. "
+                        "Run `/trust` or `ara trust` to approve project plugins, MCP, TUI, and Web code."
                     )
-                    return
-                lines = [
-                    f"- `{t.name}` — {t.title} ({t.tile_count} tile{'s' if t.tile_count != 1 else ''}, {t.source}"
-                    + (", ready out-of-box" if t.ready_out_of_box else ", requires inputs")
-                    + ")"
-                    for t in templates
-                ]
-                msg = "Canvas templates:\n" + "\n".join(lines)
-                if errors:
-                    msg += f"\n({len(errors)} invalid template file(s); run `ara pkg check` for details.)"
-                await host.notify(msg, level="info")
-                return
-
-            sub = parts[0].lower()
-            if sub in ("open", "apply", "load") and len(parts) >= 2:
-                tpl_name = parts[1]
-                mode_arg: Literal["replace", "append", "new_page"] | None = None
-                if "--new-page" in parts[2:]:
-                    mode_arg = "new_page"
-                elif "--append" in parts[2:]:
-                    mode_arg = "append"
-                elif "--replace" in parts[2:]:
-                    mode_arg = "replace"
-                try:
-                    _commit, created, loaded = await rt.apply_canvas_template(
-                        tid,
-                        name=tpl_name,
-                        actor="user",
-                        mode=mode_arg,
-                        reveal_hint="user",
-                    )
-                except CanvasError as exc:
-                    await host.notify(exc.message, level="warning")
-                    return
-                await host.notify(
-                    f"Opened Canvas template `{loaded.spec.name}` ({len(created)} tile{'s' if len(created) != 1 else ''}).",
-                    level="info",
                 )
-                return
-
-            if sub == "pages":
-                state = rt.get_surface_state(tid, create_cache=False)
-                lines = [
-                    f"- `{p.id}` — {p.title} ({len(p.order)} tile{'s' if len(p.order) != 1 else ''})"
-                    for p in state.layout.pages
-                ]
-                await host.notify("Canvas pages:\n" + "\n".join(lines), level="info")
-                return
-
-            if sub == "page" and len(parts) >= 2:
-                page_op = parts[1].lower()
-                try:
-                    if page_op in ("new", "add", "create") and len(parts) >= 3:
-                        title_str = " ".join(parts[2:])
-                        _commit, page = await rt.user_create_canvas_page(
-                            tid, title=title_str, via_active_stream=True
-                        )
-                        await host.notify(f"Created Canvas page `{page.id}` ({page.title}).", level="info")
-                        return
-                    if page_op == "rename" and len(parts) >= 4:
-                        pid = parts[2]
-                        title_str = " ".join(parts[3:])
-                        _commit, page = await rt.user_rename_canvas_page(
-                            tid, page_id=pid, title=title_str, via_active_stream=True
-                        )
-                        await host.notify(f"Renamed Canvas page `{page.id}` to {page.title!r}.", level="info")
-                        return
-                    if page_op in ("rm", "remove", "delete") and len(parts) >= 3:
-                        pid = parts[2]
-                        await rt.user_remove_canvas_page(tid, page_id=pid, via_active_stream=True)
-                        await host.notify(f"Removed Canvas page `{pid}`.", level="info")
-                        return
-                except CanvasError as exc:
-                    await host.notify(exc.message, level="warning")
-                    return
-                await host.notify(
-                    "Usage: `/canvas pages` | `/canvas page new <title>` | `/canvas page rename <id> <title>` | `/canvas page rm <id>`",
-                    level="info",
-                )
-                return
-
-            if sub == "save" and len(parts) >= 2:
-                tpl_name = parts[1]
-                flags = set(parts[2:])
-                scope: Literal["workspace", "user"] = "user" if "--user" in flags else "workspace"
-                include_data = "--no-data" not in flags
-                overwrite = "--overwrite" in flags or "-f" in flags
-                try:
-                    saved = await rt.save_canvas_template(
-                        tid,
-                        name=tpl_name,
-                        scope=scope,
-                        include_data=include_data,
-                        overwrite=overwrite,
-                    )
-                except CanvasError as exc:
-                    await host.notify(exc.message, level="warning")
-                    return
-                await host.notify(
-                    f"Saved Canvas template `{saved['name']}` ({saved['tileCount']} tile(s)) to {saved['path']}.",
-                    level="info",
-                )
-                return
-
-            await host.notify(
-                "Usage: `/canvas templates` | `/canvas open <name> [--new-page|--append|--replace]` | "
-                "`/canvas save <name> [--user] [--no-data] [--overwrite]` | `/canvas pages` | `/canvas page new <title>`",
-                level="info",
             )
 
-        return ext
+        buttons: list[ComponentBuilderNode] = [
+            ui.Button(
+                child=ui.Text(text="Reload"),
+                variant="primary",
+                action=ui.Action(event=ui.ActionEvent(name="reload", user_message="Reload extensions")),
+            )
+        ]
+        if gen.untrusted_workspace and gen.untrusted_items:
+            buttons.append(
+                ui.Button(
+                    child=ui.Text(text="Trust workspace"),
+                    action=ui.Action(event=ui.ActionEvent(name="trust", user_message="Trust workspace")),
+                )
+            )
+        for summary in gen.summaries():
+            if summary.name in ("ara", "mcp"):
+                continue
+            buttons.append(
+                ui.Button(
+                    child=ui.Text(text=f"Disable {summary.name}"),
+                    action=ui.Action(
+                        event=ui.ActionEvent(
+                            name="disable",
+                            context={"name": summary.name},
+                            user_message=f"Disable {summary.name}",
+                        )
+                    ),
+                )
+            )
+        children.append(ui.Divider())
+        children.append(ui.Row(children=buttons))
+
+        await host.surface(
+            "plugins",
+            title="Core Extensions",
+            root=ui.Card(child=ui.Column(children=children)),
+            target="canvas",
+            size="wide",
+            replace=True,
+            reveal_hint="user",
+        )
+
+    async def _set_plugin(self, host: Host[Any], name: str, *, enabled: bool) -> None:
+        _written, warn = set_plugin_enabled(name, enabled, project_dir=host.project_dir)
+        if warn:
+            await host.notify(warn, level="warning")
+        await self._rt.request_reload()
+        await host.notify(f"{'Enabled' if enabled else 'Disabled'} extension {name!r}.", level="info")
+        await self._render_plugins_card(host)
+
+    async def _cmd_plugins(self, host: Host[Any], arg: str) -> None:
+        parts = arg.strip().split()
+        if len(parts) >= 2 and parts[0].lower() in ("enable", "disable"):
+            target = parts[1]
+            if target == "ara":
+                await host.notify("Cannot disable core extension 'ara'.", level="warning")
+                return
+            await self._set_plugin(host, target, enabled=parts[0].lower() == "enable")
+            return
+        await self._render_plugins_card(host)
+
+    async def _cmd_trust(self, host: Host[Any], _arg: str) -> None:
+        rt = self._rt
+        if not rt.allow_extensions:
+            await host.notify("Read-only agent cannot load project extensions.", level="warning")
+            return
+        trust_workspace(host.project_dir)
+        await rt.request_reload()
+        await host.notify(
+            f"Trusted workspace {host.project_dir} (plugins, MCP, TUI, Web).", level="info"
+        )
+        await self._render_plugins_card(host)
+
+    async def _act_reload(self, host: Host[Any], _event: ActionEvent) -> None:
+        rt = self._rt
+        res = await rt.request_reload()
+        if res.errors:
+            await host.notify(
+                f"Reloaded with {len(res.errors)} error(s): {res.errors[0].error}",
+                level="warning",
+            )
+        else:
+            await host.notify(f"Reloaded extensions ({len(res.loaded)} loaded).", level="info")
+        await self._render_plugins_card(host)
+
+    async def _act_trust(self, host: Host[Any], _event: ActionEvent) -> None:
+        await self._cmd_trust(host, "")
+
+    async def _act_disable(self, host: Host[Any], event: ActionEvent) -> None:
+        target = str(event.context.get("name") or "").strip()
+        if target and target != "ara":
+            await self._set_plugin(host, target, enabled=False)
+
+    async def _act_enable(self, host: Host[Any], event: ActionEvent) -> None:
+        target = str(event.context.get("name") or "").strip()
+        if target:
+            await self._set_plugin(host, target, enabled=True)
+
+    async def _cmd_canvas(self, host: Host[Any], arg: str) -> None:
+        import shlex
+
+        rt = self._rt
+
+        try:
+            parts = shlex.split(arg.strip())
+        except ValueError as exc:
+            await host.notify(f"Invalid `/canvas` arguments: {exc}", level="warning")
+            return
+
+        tid = host.thread_id or rt.thread_id
+        if not parts or parts[0].lower() in ("list", "templates", "ls"):
+            templates, errors = rt.list_canvas_templates()
+            if not templates and not errors:
+                await host.notify(
+                    "No Canvas templates found in `.ara/canvases/`, `~/.ara/canvases/`, or installed packages. "
+                    "Use `/canvas save <name>` to save the current Canvas.",
+                    level="info",
+                )
+                return
+            lines = [
+                f"- `{t.name}` — {t.title} ({t.tile_count} tile{'s' if t.tile_count != 1 else ''}, {t.source}"
+                + (", ready out-of-box" if t.ready_out_of_box else ", requires inputs")
+                + ")"
+                for t in templates
+            ]
+            msg = "Canvas templates:\n" + "\n".join(lines)
+            if errors:
+                msg += f"\n({len(errors)} invalid template file(s); run `ara pkg check` for details.)"
+            await host.notify(msg, level="info")
+            return
+
+        sub = parts[0].lower()
+        if sub in ("open", "apply", "load") and len(parts) >= 2:
+            tpl_name = parts[1]
+            mode_arg: Literal["replace", "append", "new_page"] | None = None
+            if "--new-page" in parts[2:]:
+                mode_arg = "new_page"
+            elif "--append" in parts[2:]:
+                mode_arg = "append"
+            elif "--replace" in parts[2:]:
+                mode_arg = "replace"
+            try:
+                _commit, created, loaded = await rt.apply_canvas_template(
+                    tid,
+                    name=tpl_name,
+                    actor="user",
+                    mode=mode_arg,
+                    reveal_hint="user",
+                )
+            except CanvasError as exc:
+                await host.notify(exc.message, level="warning")
+                return
+            await host.notify(
+                f"Opened Canvas template `{loaded.spec.name}` ({len(created)} tile{'s' if len(created) != 1 else ''}).",
+                level="info",
+            )
+            return
+
+        if sub == "pages":
+            state = rt.get_surface_state(tid, create_cache=False)
+            lines = [
+                f"- `{p.id}` — {p.title} ({len(p.order)} tile{'s' if len(p.order) != 1 else ''})"
+                for p in state.layout.pages
+            ]
+            await host.notify("Canvas pages:\n" + "\n".join(lines), level="info")
+            return
+
+        if sub == "page" and len(parts) >= 2:
+            await self._edit_canvas_page(host, tid, parts[1:])
+            return
+
+        if sub == "save" and len(parts) >= 2:
+            tpl_name = parts[1]
+            flags = set(parts[2:])
+            scope: Literal["workspace", "user"] = "user" if "--user" in flags else "workspace"
+            include_data = "--no-data" not in flags
+            overwrite = "--overwrite" in flags or "-f" in flags
+            try:
+                saved = await rt.save_canvas_template(
+                    tid,
+                    name=tpl_name,
+                    scope=scope,
+                    include_data=include_data,
+                    overwrite=overwrite,
+                )
+            except CanvasError as exc:
+                await host.notify(exc.message, level="warning")
+                return
+            await host.notify(
+                f"Saved Canvas template `{saved['name']}` ({saved['tileCount']} tile(s)) to {saved['path']}.",
+                level="info",
+            )
+            return
+
+        await host.notify(
+            "Usage: `/canvas templates` | `/canvas open <name> [--new-page|--append|--replace]` | "
+            "`/canvas save <name> [--user] [--no-data] [--overwrite]` | `/canvas pages` | `/canvas page new <title>`",
+            level="info",
+        )
+
+    async def _edit_canvas_page(self, host: Host[Any], tid: str, parts: list[str]) -> None:
+        rt = self._rt
+        page_op = parts[0].lower()
+        try:
+            if page_op in ("new", "add", "create") and len(parts) >= 2:
+                title_str = " ".join(parts[1:])
+                _commit, page = await rt.user_create_canvas_page(
+                    tid, title=title_str, via_active_stream=True
+                )
+                await host.notify(f"Created Canvas page `{page.id}` ({page.title}).", level="info")
+                return
+            if page_op == "rename" and len(parts) >= 3:
+                pid = parts[1]
+                title_str = " ".join(parts[2:])
+                _commit, page = await rt.user_rename_canvas_page(
+                    tid, page_id=pid, title=title_str, via_active_stream=True
+                )
+                await host.notify(f"Renamed Canvas page `{page.id}` to {page.title!r}.", level="info")
+                return
+            if page_op in ("rm", "remove", "delete") and len(parts) >= 2:
+                pid = parts[1]
+                await rt.user_remove_canvas_page(tid, page_id=pid, via_active_stream=True)
+                await host.notify(f"Removed Canvas page `{pid}`.", level="info")
+                return
+        except CanvasError as exc:
+            await host.notify(exc.message, level="warning")
+            return
+        await host.notify(
+            "Usage: `/canvas pages` | `/canvas page new <title>` | `/canvas page rename <id> <title>` | `/canvas page rm <id>`",
+            level="info",
+        )
 
     def build_extension_help_capability(self) -> Any:
         """Deferred `ara-extensions` capability (zero turn-0 schema cost) for agent rt-extension."""

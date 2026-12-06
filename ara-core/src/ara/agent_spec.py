@@ -13,14 +13,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic_ai import Agent
-from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.capabilities import CAPABILITY_TYPES, AbstractCapability
-from pydantic_ai.models import Model
+lazy from pydantic_ai import Agent
+lazy from pydantic_ai.agent.spec import AgentSpec
+lazy from pydantic_ai.capabilities import CAPABILITY_TYPES, AbstractCapability
+lazy from pydantic_ai.models import Model
 
-from ara._shims.main import has_capability_shim, resolve_capability_type
-from ara._shims.main._models import AraModelResolver
-from ara._shims.main._spec import load_agent_spec, resolve_spec_model
+lazy from ara._shims.main import has_capability_shim, resolve_capability_type
+lazy from ara._shims.main._models import AraModelResolver
+lazy from ara._shims.main._spec import load_agent_spec, resolve_spec_model
 from ara.perf import measure_operation
 
 AGENTS_DIR = Path(__file__).parent / "agents"
@@ -76,13 +76,13 @@ def build_agent_from_spec(
     with measure_operation("agent.load", logger, root_level=logging.INFO) as timing:
         started = time.monotonic() if timing is not None else 0.0
         try:
-            return _build_agent_from_spec(spec, model=model)
+            return construct_agent_from_spec(spec, model=model)
         finally:
             if timing is not None:
                 timing["build_ms"] = (time.monotonic() - started) * 1000
 
 
-def _build_agent_from_spec(
+def construct_agent_from_spec(
     spec: AgentSpec,
     *,
     model: str | Model | None = None,
@@ -118,6 +118,9 @@ def _build_agent_from_spec(
     finally:
         _SPEC_READ_ONLY_VAR.reset(ro_tok)
         _ACTIVE_SPEC_BINDING_VAR.reset(binding_token)
+
+
+_build_agent_from_spec = construct_agent_from_spec
 
 
 def bind_agent_spec(spec: AgentSpec, *, binding: WorkspaceSpecBinding) -> AgentSpec:
@@ -195,6 +198,7 @@ __all__ = [
     "_spec_is_hard_read_only",
     "bind_agent_spec",
     "build_agent_from_spec",
+    "construct_agent_from_spec",
     "load_agent_spec",
     "spec_is_hard_read_only",
 ]

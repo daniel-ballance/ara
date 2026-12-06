@@ -312,7 +312,12 @@ class CanvasCapability(AbstractCapability[Any]):
 
     def __post_init__(self) -> None:
         toolset: FunctionToolset[Any] = FunctionToolset(id=self.id)
+        self._register_surface_and_layout_tools(toolset)
+        self._register_page_and_inspection_tools(toolset)
+        self._register_template_tools(toolset)
+        self._toolset = toolset
 
+    def _register_surface_and_layout_tools(self, toolset: FunctionToolset[Any]) -> None:
         @toolset.tool
         async def render_surface(
             ctx: RunContext[Any],
@@ -428,6 +433,7 @@ class CanvasCapability(AbstractCapability[Any]):
                 await ctx.emit(CanvasCommitEvent(commit=commit, already_journaled=True))
             return res
 
+    def _register_page_and_inspection_tools(self, toolset: FunctionToolset[Any]) -> None:
         @toolset.tool
         async def manage_canvas_pages(
             ctx: RunContext[Any],
@@ -514,6 +520,7 @@ class CanvasCapability(AbstractCapability[Any]):
             del ctx
             return describe_ui_components(names)
 
+    def _register_template_tools(self, toolset: FunctionToolset[Any]) -> None:
         @toolset.tool(metadata={"read_only": True})
         async def search_canvas_templates(
             ctx: RunContext[Any],
@@ -590,8 +597,6 @@ class CanvasCapability(AbstractCapability[Any]):
                     inputs_schema=inputs_schema,
                     overwrite=overwrite,
                 )
-
-        self._toolset = toolset
 
     def _dynamic_manifest(self) -> InstructionPart | None:
         manifest = self.backend.manifest()

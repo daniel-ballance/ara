@@ -10,11 +10,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from pydantic_ai.agent.spec import AgentSpec
-from pydantic_ai.exceptions import UserError
-from pydantic_ai.models import Model
+lazy from pydantic_ai.agent.spec import AgentSpec
+lazy from pydantic_ai.exceptions import UserError
+lazy from pydantic_ai.models import Model
 
-from ara.providers import is_ara_model, resolve_model
+lazy from ara.providers import is_ara_model, resolve_model
 
 
 def load_agent_spec(path: Path) -> AgentSpec:

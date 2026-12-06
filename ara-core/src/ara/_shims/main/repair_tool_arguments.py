@@ -10,20 +10,18 @@ from dataclasses import dataclass
 from typing import Any
 
 from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.tools import RunContext
 
 
-def build_repair_tool_arguments_type() -> type[AbstractCapability[Any]]:
-    """Build a YAML-loadable adapter for `RepairToolArguments` on demand."""
-    from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
+@dataclass(init=False)
+class SpecRepairToolArguments(AbstractCapability[Any]):
+    @classmethod
+    def get_serialization_name(cls) -> str:
+        return "RepairToolArguments"
 
-    @dataclass(init=False)
-    class _SpecRepairToolArguments(RepairToolArguments):
-        @classmethod
-        def get_serialization_name(cls) -> str:
-            return "RepairToolArguments"
+    async def for_run(self, ctx: RunContext[Any]) -> AbstractCapability[Any]:
+        # Keep json_repair out of spec construction and reuse Harness's validation hook
+        # and history writeback once the agent starts a run.
+        from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 
-        @classmethod
-        def from_spec(cls, **kwargs: Any) -> RepairToolArguments:
-            return RepairToolArguments(**kwargs)
-
-    return _SpecRepairToolArguments
+        return RepairToolArguments()

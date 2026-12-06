@@ -81,11 +81,11 @@ class DeleteConfirmation(BaseModel):
     )
 
 
-def _utc_now() -> str:
+def utc_now() -> str:
     return datetime.now(UTC).isoformat()
 
 
-class _WorkbenchStore:
+class WorkbenchStore:
     """Thread-safe SQLite store supporting both file paths and `:memory:`."""
 
     def __init__(self, database: str) -> None:
@@ -175,7 +175,7 @@ class _WorkbenchStore:
 
     def upsert_note(self, *, note_id: str, title: str, body: str, tags: list[str]) -> Note:
         normalized_tags = sorted({t.strip().lower() for t in tags if t.strip()})
-        now = _utc_now()
+        now = utc_now()
         with self._lock:
             conn = self._ensure_conn()
             conn.execute(

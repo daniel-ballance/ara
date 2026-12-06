@@ -281,6 +281,21 @@ def validate_a2ui_messages(
     )
 
 
+def _first_text_summary(components: Any) -> str | None:
+    if not isinstance(components, list):
+        return None
+    for component in components:
+        if not isinstance(component, Mapping) or component.get("component") != "Text":
+            continue
+        text = component.get("text")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        first_line = text.strip().splitlines()[0].lstrip("# ").strip()
+        if first_line:
+            return first_line[:80]
+    return None
+
+
 def extract_surface_summary(operations: Sequence[Mapping[str, Any]]) -> str | None:
     """Return a concise human-readable label for a batch of A2UI v1.0 operations."""
     for op in operations:
@@ -288,19 +303,14 @@ def extract_surface_summary(operations: Sequence[Mapping[str, Any]]) -> str | No
             continue
         for key in ("createSurface", "updateComponents"):
             body = op.get(key)
-            if isinstance(body, Mapping):
-                comps = body.get("components")
-                if isinstance(comps, list):
-                    for comp in comps:
-                        if isinstance(comp, Mapping) and comp.get("component") == "Text":
-                            txt = comp.get("text")
-                            if isinstance(txt, str) and txt.strip():
-                                first_line = txt.strip().splitlines()[0].lstrip("# ").strip()
-                                if first_line:
-                                    return first_line[:80]
-                sid = body.get("surfaceId")
-                if isinstance(sid, str) and sid:
-                    return sid
+            if not isinstance(body, Mapping):
+                continue
+            summary = _first_text_summary(body.get("components"))
+            if summary:
+                return summary
+            sid = body.get("surfaceId")
+            if isinstance(sid, str) and sid:
+                return sid
         body = op.get("deleteSurface")
         if isinstance(body, Mapping) and isinstance(body.get("surfaceId"), str):
             return f"Deleted surface {body['surfaceId']}"

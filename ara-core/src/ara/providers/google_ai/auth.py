@@ -75,7 +75,7 @@ def has_antigravity_credentials() -> bool:
     """Fast local heuristic check for an installed + signed-in Antigravity CLI.
 
     SHIM(agy-acp): Checks whether `~/.gemini/antigravity-cli` is non-empty
-    because `agy` lacks a fast `auth status` subcommand.
+    because `agy` offers interactive login but no noninteractive auth status command.
     Remove when: `agy` exposes a fast local auth-status check command.
     """
     try:

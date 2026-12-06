@@ -14,15 +14,15 @@ import time
 from pathlib import Path
 from typing import Literal
 
-from pydantic_ai import Agent
-from pydantic_ai.models import Model
+lazy from pydantic_ai import Agent
+lazy from pydantic_ai.models import Model
 
-from ara._shims.main._spec import load_agent_spec
+lazy from ara._shims.main._spec import load_agent_spec
 from ara.agent_spec import (
     AGENTS_DIR,
     WorkspaceSpecBinding,
-    _build_agent_from_spec,
     bind_agent_spec,
+    construct_agent_from_spec,
 )
 from ara.perf import measure_operation
 
@@ -49,7 +49,7 @@ def load_agent(
         try:
             if binding is not None:
                 spec = bind_agent_spec(spec, binding=binding)
-            return _build_agent_from_spec(spec, model=model, binding=binding)
+            return construct_agent_from_spec(spec, model=model, binding=binding)
         finally:
             if timing is not None:
                 timing["build_ms"] = (time.monotonic() - started) * 1000

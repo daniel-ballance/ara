@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import RLock
-from typing import Literal
+from typing import BinaryIO, Literal
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
@@ -352,6 +352,90 @@ def _open_or_create_mirror_dir(workspace_uploads_dir: Path, manifest: _MirrorMan
         os.close(parent_fd)
 
 
+def _mirror_file_matches(dir_fd: int, name: str, source: BinaryIO, source_size: int) -> bool:
+    same = False
+    try:
+        dest_fd = os.open(name, _REGULAR, dir_fd=dir_fd)
+        try:
+            target_info = os.fstat(dest_fd)
+            if not stat.S_ISREG(target_info.st_mode):
+                return False
+            with os.fdopen(dest_fd, "rb") as dest:
+                dest_fd = -1
+                same = (
+                    target_info.st_nlink == 1
+                    and target_info.st_size == source_size
+                    and hashlib.file_digest(source, "sha256").digest()
+                    == hashlib.file_digest(dest, "sha256").digest()
+                )
+                if same:
+                    os.fchmod(dest.fileno(), 0o400)
+        finally:
+            if dest_fd >= 0:
+                os.close(dest_fd)
+    except OSError:
+        pass
+    return same
+
+
+def _replace_mirror_file(dir_fd: int, name: str, source: BinaryIO, *, owned_dir: bool) -> bool:
+    source.seek(0)
+    tmp_name = f".ara-mirror-{uuid4().hex[:8]}.tmp"
+    tmp_fd = os.open(
+        tmp_name,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        0o600,
+        dir_fd=dir_fd,
+    )
+    try:
+        with os.fdopen(tmp_fd, "wb") as copy:
+            shutil.copyfileobj(source, copy)
+            copy.flush()
+            os.fchmod(copy.fileno(), 0o400)
+        try:
+            existing_info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            if stat.S_ISDIR(existing_info.st_mode):
+                if not owned_dir:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                    return False
+                _remove_readonly_fd(dir_fd, name)
+        except FileNotFoundError:
+            pass
+        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        return True
+    except Exception:
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def _sync_mirror_file(
+    canonical_dir: Path,
+    dir_fd: int,
+    name: str,
+    *,
+    owned_dir: bool,
+    previously_mirrored: set[str],
+) -> bool:
+    try:
+        fd, info = _open_file(canonical_dir, name, nested=False)
+    except OSError:
+        return False
+    with os.fdopen(fd, "rb") as source:
+        # Preserve pre-existing user files and directories that Ara did not mirror.
+        if not owned_dir and name not in previously_mirrored:
+            try:
+                os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                return False
+            except FileNotFoundError:
+                pass
+        return _mirror_file_matches(dir_fd, name, source, info.st_size) or _replace_mirror_file(
+            dir_fd, name, source, owned_dir=owned_dir
+        )
+
+
 def sync_uploads_mirror(canonical_dir: Path, workspace_uploads_dir: Path) -> None:
     """Repair the workspace mirror from canonical uploads before a chat turn.
 
@@ -377,71 +461,13 @@ def sync_uploads_mirror(canonical_dir: Path, workspace_uploads_dir: Path) -> Non
                 os.fchmod(dir_fd, 0o700)
             mirrored: set[str] = set()
             for entry in canonical_entries:
-                try:
-                    fd, info = _open_file(canonical_dir, entry.name, nested=False)
-                except OSError:
-                    continue
-                with os.fdopen(fd, "rb") as source:
-                    # For an unowned pre-existing user `uploads/` directory, never clobber a
-                    # pre-existing user file or subdirectory that Ara did not mirror.
-                    if not owned_dir and entry.name not in previously_mirrored:
-                        try:
-                            os.stat(entry.name, dir_fd=dir_fd, follow_symlinks=False)
-                            continue
-                        except FileNotFoundError:
-                            pass
-                    same = False
-                    try:
-                        dest_fd = os.open(entry.name, _REGULAR, dir_fd=dir_fd)
-                        try:
-                            target_info = os.fstat(dest_fd)
-                            if stat.S_ISREG(target_info.st_mode):
-                                with os.fdopen(dest_fd, "rb") as dest:
-                                    dest_fd = -1
-                                    same = (
-                                        target_info.st_nlink == 1
-                                        and target_info.st_size == info.st_size
-                                        and hashlib.file_digest(source, "sha256").digest()
-                                        == hashlib.file_digest(dest, "sha256").digest()
-                                    )
-                                    if same:
-                                        os.fchmod(dest.fileno(), 0o400)
-                        finally:
-                            if dest_fd >= 0:
-                                os.close(dest_fd)
-                    except OSError:
-                        pass
-                    if not same:
-                        source.seek(0)
-                        tmp_name = f".ara-mirror-{uuid4().hex[:8]}.tmp"
-                        tmp_fd = os.open(
-                            tmp_name,
-                            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                            0o600,
-                            dir_fd=dir_fd,
-                        )
-                        try:
-                            with os.fdopen(tmp_fd, "wb") as copy:
-                                shutil.copyfileobj(source, copy)
-                                copy.flush()
-                                os.fchmod(copy.fileno(), 0o400)
-                            try:
-                                existing_info = os.stat(entry.name, dir_fd=dir_fd, follow_symlinks=False)
-                                if stat.S_ISDIR(existing_info.st_mode):
-                                    if owned_dir:
-                                        _remove_readonly_fd(dir_fd, entry.name)
-                                    else:
-                                        os.unlink(tmp_name, dir_fd=dir_fd)
-                                        continue
-                            except FileNotFoundError:
-                                pass
-                            os.replace(tmp_name, entry.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-                        except Exception:
-                            try:
-                                os.unlink(tmp_name, dir_fd=dir_fd)
-                            except FileNotFoundError:
-                                pass
-                            raise
+                if _sync_mirror_file(
+                    canonical_dir,
+                    dir_fd,
+                    entry.name,
+                    owned_dir=owned_dir,
+                    previously_mirrored=previously_mirrored,
+                ):
                     mirrored.add(entry.name)
             if owned_dir:
                 for existing_name in os.listdir(dir_fd):

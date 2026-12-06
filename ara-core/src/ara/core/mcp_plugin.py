@@ -119,6 +119,38 @@ class _MCPState:
             )
         return rows
 
+    def describe_connections(self, entries: dict[str, dict[str, Any]]) -> None:
+        """Merge live connection status into the configured Settings entries."""
+        for name, conn in self.connections.items():
+            if name not in entries:
+                transport, target = _sanitize_mcp_target(
+                    url=conn.config.url,
+                    command=conn.config.command,
+                    args=conn.config.args,
+                    in_process=conn.config.server is not None,
+                )
+                entries[name] = {
+                    "name": name,
+                    "scope": "runtime",
+                    "transport": transport,
+                    "target": target,
+                    "enabled": True,
+                    "events": list(conn.config.events),
+                    "taskMode": conn.config.task_mode,
+                    "canToggle": False,
+                }
+            entries[name].update(
+                state="connected" if conn.connected else ("error" if conn.last_error else "lazy"),
+                lastError=conn.last_error,
+                pendingTasks=conn.pending_count,
+            )
+
+    def describe_recent_events(self) -> list[dict[str, Any]]:
+        return [
+            {"server": event.server, "eventName": event.event_name, "eventId": event.event_id}
+            for event in list(self.recent_events)[-5:]
+        ]
+
     async def resolve_tool(self, tool_spec: str) -> Any:
         from ara.core.mcp_direct import resolve_direct_tool
 
@@ -314,6 +346,12 @@ class _MCPState:
                 f"[MCP push event from {server_name}] Task `{corr}` finished with status `{status}`: {summary}",
                 thread_id=origin_thread,
             )
+
+
+def get_mcp_runtime(host: Host[Any] | None) -> _MCPState | None:
+    """Return the running MCP extension's state, if its lifespan has started."""
+    state = host.state if host is not None else None
+    return state if isinstance(state, _MCPState) else None
 
 
 def create_mcp_extension(
@@ -587,6 +625,7 @@ __all__ = [
     "_sanitize_mcp_target",
     "_task_surface_id",
     "create_mcp_extension",
+    "get_mcp_runtime",
     "has_untrusted_project_mcp",
     "list_mcp_server_entries",
     "load_mcp_server_configs",

@@ -13,7 +13,7 @@ from typing import Any
 # PEP 810 (Python 3.15): defer loading `pydantic_ai_harness` and individual shim
 # modules until a YAML spec actually references them.
 lazy import pydantic_ai_harness as harness
-from pydantic_ai.capabilities import AbstractCapability
+lazy from pydantic_ai.capabilities import AbstractCapability
 
 lazy from ara._shims.main.cdp_browser import build_cdp_browser_type
 lazy from ara._shims.main.code_mode import build_code_mode_type
@@ -27,7 +27,7 @@ lazy from ara._shims.main.model_spec import (
     build_file_understanding_type,
     build_model_fallback_type,
 )
-lazy from ara._shims.main.repair_tool_arguments import build_repair_tool_arguments_type
+lazy from ara._shims.main.repair_tool_arguments import SpecRepairToolArguments
 lazy from ara._shims.main.skills import build_skills_type
 lazy from ara._shims.main.sub_agents import build_sub_agents_type
 
@@ -43,7 +43,7 @@ _SHIM_BUILDERS: dict[str, Callable[[], type[AbstractCapability[Any]]]] = {
     "FileUnderstanding": lambda: build_file_understanding_type(),
     "Memory": lambda: build_memory_type(),
     "ModelFallback": lambda: build_model_fallback_type(),
-    "RepairToolArguments": lambda: build_repair_tool_arguments_type(),
+    "RepairToolArguments": lambda: SpecRepairToolArguments,
     "Skills": lambda: build_skills_type(),
     "SubAgents": lambda: build_sub_agents_type(),
 }

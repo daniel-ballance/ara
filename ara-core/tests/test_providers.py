@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 
 import pytest
@@ -151,7 +152,11 @@ async def test_provider_cold_start_only_on_connect_and_restart(tmp_path, monkeyp
         expected = ["bridge_start", "sdk_connect"]
     else:
         pytest.importorskip("acp")
-        from ara.providers.google_ai import model
+        from ara.providers.google_ai import session as acp_session
+
+        api_keys = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
+        for key in api_keys:
+            monkeypatch.setenv(key, "mock-api-key")
 
         class Connection:
             async def initialize(self, **kwargs):
@@ -161,12 +166,14 @@ async def test_provider_cold_start_only_on_connect_and_restart(tmp_path, monkeyp
                 return SimpleNamespace(session_id="session", config_options=[])
 
         @asynccontextmanager
-        async def spawn(*args, **kwargs):
+        async def spawn(*args, env, **kwargs):
+            assert all(key not in env for key in api_keys)
+            assert all(os.environ[key] == "mock-api-key" for key in api_keys)
             yield Connection(), None
 
-        monkeypatch.setattr(model, "FastMCPToolBridge", Bridge)
-        monkeypatch.setattr(model.acp, "spawn_agent_process", spawn)
-        session = model._AntigravityACPSession(model_name="google-test", provider=provider)
+        monkeypatch.setattr(acp_session, "FastMCPToolBridge", Bridge)
+        monkeypatch.setattr(acp_session.acp, "spawn_agent_process", spawn)
+        session = acp_session.AntigravityACPSession(model_name="google-test", provider=provider)
         expected = ["bridge_start", "process_spawn", "initialize", "new_session"]
 
     exporter = InMemorySpanExporter()

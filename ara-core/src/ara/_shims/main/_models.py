@@ -13,10 +13,10 @@ from dataclasses import dataclass
 from typing import Any
 
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.models import Model, ModelResolutionContext, infer_model
+lazy from pydantic_ai.models import Model, ModelResolutionContext, infer_model
 from pydantic_ai.settings import ModelSettings
 
-from ara.providers import is_ara_model, resolve_model
+lazy from ara.providers import is_ara_model, resolve_model
 
 
 @dataclass

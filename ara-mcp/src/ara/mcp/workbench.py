@@ -47,8 +47,8 @@ from ara.mcp.store import (
     JobRecord,
     Note,
     NoteList,
-    _utc_now,
-    _WorkbenchStore,
+    utc_now,
+    WorkbenchStore,
 )
 
 try:
@@ -136,6 +136,31 @@ _SERVER_INSTRUCTIONS = (
 )
 
 
+class JobCompletedEvent(BaseModel):
+    """Typed SEP-3415 event payload emitted when a workbench job reaches a terminal state."""
+
+    job_id: str = Field(description="Identifier of the completed job.")
+    name: str = Field(description="Job label.")
+    status: Literal["completed", "failed"] = Field(description="Terminal status.")
+    steps_completed: int = Field(description="Steps completed before termination.")
+    total_steps: int = Field(description="Total steps requested.")
+    summary: str = Field(description="Summary of the job output or error.")
+    resource_uri: str = Field(description="Resource URI for inspecting workbench stats.")
+
+    def for_subscription(
+        self,
+        *,
+        job_id: str | None = None,
+        status: Literal["completed", "failed"] | None = None,
+    ) -> JobCompletedEvent | None:
+        """Allow subscribers to filter push/poll streams by `job_id` and/or `status`."""
+        if job_id is not None and self.job_id != job_id:
+            return None
+        if status is not None and self.status != status:
+            return None
+        return self
+
+
 def build_workbench_server(
     settings: WorkbenchSettings | None = None,
     *,
@@ -147,7 +172,7 @@ def build_workbench_server(
     `WorkbenchSettings(database=":memory:")`) and avoids module-import side effects.
     """
     cfg = settings or WorkbenchSettings()
-    store = _WorkbenchStore(cfg.database)
+    store = WorkbenchStore(cfg.database)
 
     @asynccontextmanager
     async def _lifespan(_server: FastMCP) -> AsyncIterator[dict[str, Any]]:
@@ -175,36 +200,18 @@ def build_workbench_server(
     mcp.add_extension(events_ext)
     mcp.add_provider(SkillCatalogProvider([_WORKBENCH_SKILL]))
 
-    @events_ext.event(
+    events_ext.event(
         "job.completed",
         description="Emitted the moment a `run_job` background task finishes or fails.",
-    )
-    class JobCompletedEvent(BaseModel):
-        """Typed SEP-3415 event payload emitted when a workbench job reaches a terminal state."""
+    )(JobCompletedEvent)
+    _register_read_tools(mcp, store, cfg)
+    _register_note_write_tools(mcp, store)
+    _register_job_tool(mcp, store, events_ext)
+    _register_resources_and_prompts(mcp, store)
+    return mcp
 
-        job_id: str = Field(description="Identifier of the completed job.")
-        name: str = Field(description="Job label.")
-        status: Literal["completed", "failed"] = Field(description="Terminal status.")
-        steps_completed: int = Field(description="Steps completed before termination.")
-        total_steps: int = Field(description="Total steps requested.")
-        summary: str = Field(description="Summary of the job output or error.")
-        resource_uri: str = Field(description="Resource URI for inspecting workbench stats.")
 
-        def for_subscription(
-            self,
-            *,
-            job_id: str | None = None,
-            status: Literal["completed", "failed"] | None = None,
-        ) -> JobCompletedEvent | None:
-            """Allow subscribers to filter push/poll streams by `job_id` and/or `status`."""
-            if job_id is not None and self.job_id != job_id:
-                return None
-            if status is not None and self.status != status:
-                return None
-            return self
-
-    # --- Read-only tools (annotated `readOnlyHint=True` for CodeMode speculation) ---
-
+def _register_read_tools(mcp: FastMCP, store: WorkbenchStore, cfg: WorkbenchSettings) -> None:
     @mcp.tool(
         annotations={
             "title": "List Workspace Notes",
@@ -283,8 +290,8 @@ def build_workbench_server(
             )
         return record
 
-    # --- Mutating tools ---
 
+def _register_note_write_tools(mcp: FastMCP, store: WorkbenchStore) -> None:
     @mcp.tool(
         annotations={
             "title": "Create or Update Note",
@@ -372,8 +379,25 @@ def build_workbench_server(
             reason="Note deleted." if removed else "Note was already removed.",
         )
 
-    # --- Durable Task (`task=True`) married with Events (`events_ext.emit`) ---
 
+async def _emit_job_completed(
+    events: EventsExtension, job: JobRecord, *, status: Literal["completed", "failed"]
+) -> None:
+    await events.emit(
+        JobCompletedEvent(
+            job_id=job.job_id,
+            name=job.name,
+            status=status,
+            steps_completed=job.steps_completed,
+            total_steps=job.total_steps,
+            summary=job.summary,
+            resource_uri="workbench://stats",
+        ),
+        event_id=f"{job.job_id}:{status}",
+    )
+
+
+def _register_job_tool(mcp: FastMCP, store: WorkbenchStore, events_ext: EventsExtension) -> None:
     @mcp.tool(
         task=True,
         annotations={
@@ -417,7 +441,7 @@ def build_workbench_server(
                 steps_completed=0,
                 total_steps=steps,
                 summary=f"Started {name!r} ({steps} steps).",
-                updated_at=_utc_now(),
+                updated_at=utc_now(),
             )
         )
 
@@ -433,21 +457,10 @@ def build_workbench_server(
                         steps_completed=step - 1,
                         total_steps=steps,
                         summary=f"Job {name!r} failed at step {step}/{steps}.",
-                        updated_at=_utc_now(),
+                        updated_at=utc_now(),
                     )
                 )
-                await events_ext.emit(
-                    JobCompletedEvent(
-                        job_id=failed.job_id,
-                        name=failed.name,
-                        status="failed",
-                        steps_completed=failed.steps_completed,
-                        total_steps=failed.total_steps,
-                        summary=failed.summary,
-                        resource_uri="workbench://stats",
-                    ),
-                    event_id=f"{failed.job_id}:failed",
-                )
+                await _emit_job_completed(events_ext, failed, status="failed")
                 return failed
 
             await ctx.report_progress(
@@ -463,7 +476,7 @@ def build_workbench_server(
                     steps_completed=step,
                     total_steps=steps,
                     summary=f"Completed step {step}/{steps}.",
-                    updated_at=_utc_now(),
+                    updated_at=utc_now(),
                 )
             )
 
@@ -475,26 +488,15 @@ def build_workbench_server(
                 steps_completed=steps,
                 total_steps=steps,
                 summary=f"Finished {name!r} cleanly in {steps} steps.",
-                updated_at=_utc_now(),
+                updated_at=utc_now(),
             )
         )
         # Emit the SEP-3415 event so push subscribers wake up immediately (zero polling).
-        await events_ext.emit(
-            JobCompletedEvent(
-                job_id=completed.job_id,
-                name=completed.name,
-                status="completed",
-                steps_completed=completed.steps_completed,
-                total_steps=completed.total_steps,
-                summary=completed.summary,
-                resource_uri="workbench://stats",
-            ),
-            event_id=f"{completed.job_id}:completed",
-        )
+        await _emit_job_completed(events_ext, completed, status="completed")
         return completed
 
-    # --- Resources & Resource Templates ---
 
+def _register_resources_and_prompts(mcp: FastMCP, store: WorkbenchStore) -> None:
     @mcp.resource(
         "workbench://stats",
         name="workbench_stats",
@@ -515,8 +517,6 @@ def build_workbench_server(
         if note is None:
             raise ToolError(f"Resource workbench://notes/{note_id} not found.")
         return note.model_dump_json(indent=2)
-
-    # --- Prompts ---
 
     @mcp.prompt(
         name="triage_notes",
@@ -541,8 +541,6 @@ def build_workbench_server(
             "Summarize priorities, flag any failed jobs, and suggest the next concrete action."
         )
         return "\n".join(lines)
-
-    return mcp
 
 
 # ---------------------------------------------------------------------------

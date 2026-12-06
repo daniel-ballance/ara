@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -23,6 +24,7 @@ from ara.core.http.models import ToggleMcpServerRequest, TogglePluginRequest, Tr
 from ara.git_utils import resolve_git_metadata
 
 if TYPE_CHECKING:
+    from ara.core.plugins import PluginGeneration, PluginRegistry
     from ara.core.session import AraRuntime
 
 
@@ -44,21 +46,8 @@ def _validate_extension_name(raw: str) -> str:
 
 def _describe_extensions_snapshot(runtime: AraRuntime) -> dict[str, Any]:
     """Build a complete, read-only Settings snapshot for plugins, trust, prompts, packages, and MCP."""
-    import importlib.metadata
-
-    from ara.core.mcp_plugin import (
-        _MCPState,
-        _sanitize_mcp_target,
-        has_untrusted_project_mcp,
-        list_mcp_server_entries,
-    )
-    from ara.packages import list_installed_packages
-    from ara.plugin_config import read_plugins_table, is_plugin_enabled, read_plugin_configs
-    from ara.trust import (
-        discover_untrusted_project_items,
-        is_project_mcp_trusted,
-        is_workspace_trusted,
-    )
+    from ara.plugin_config import is_plugin_enabled, read_plugin_configs
+    from ara.trust import discover_untrusted_project_items, is_project_mcp_trusted, is_workspace_trusted
 
     workspace_dir = runtime.workspace_dir.resolve()
     workspace_name, _git_branch = resolve_git_metadata(workspace_dir)
@@ -82,15 +71,68 @@ def _describe_extensions_snapshot(runtime: AraRuntime) -> dict[str, Any]:
     )
 
     configs = read_plugin_configs(workspace_dir, trusted=trusted)
+    gen = registry.current
+    prompts_list = [
+        {
+            "name": tpl.name,
+            "description": tpl.description,
+            "source": tpl.source,
+        }
+        for tpl in sorted(gen.prompts.values(), key=lambda t: t.name.lower())
+    ]
+
+    return {
+        "workspaceName": workspace_name,
+        "workspaceDir": str(workspace_dir),
+        "trusted": trusted,
+        "mcpTrusted": mcp_trusted,
+        "untrustedItems": untrusted_items,
+        "plugins": _describe_plugins(
+            registry, gen, workspace_dir, configs, trusted=trusted, allow_extensions=allow_extensions
+        ),
+        "pluginErrors": [e.model_dump(mode="json") for e in gen.errors],
+        "prompts": prompts_list,
+        "packages": _describe_packages(workspace_dir, enabled=allow_extensions and registry.load_entry_points),
+        "mcp": _describe_mcp(
+            gen,
+            workspace_dir,
+            allow_extensions=allow_extensions,
+            trusted=mcp_trusted,
+            plugin_enabled=is_plugin_enabled("mcp", configs),
+        ),
+    }
+
+
+def _describe_packages(workspace_dir: Path, *, enabled: bool) -> list[dict[str, Any]]:
+    if not enabled:
+        return []
+    from ara.packages import list_installed_packages
+
+    try:
+        return [pkg.to_dict() for pkg in list_installed_packages(workspace_dir)]
+    except Exception:
+        return []
+
+
+def _describe_plugins(
+    registry: PluginRegistry,
+    gen: PluginGeneration,
+    workspace_dir: Path,
+    configs: dict[str, Any],
+    *,
+    trusted: bool,
+    allow_extensions: bool,
+) -> list[dict[str, Any]]:
+    from ara.plugin_config import is_plugin_enabled, read_plugins_table
+
     proj_plugins = read_plugins_table(workspace_dir / ".ara.toml") if trusted else {}
 
-    def _workspace_override(name: str) -> bool | None:
+    def workspace_override(name: str) -> bool | None:
         entry = proj_plugins.get(name)
         if isinstance(entry, dict) and "enabled" in entry:
             return entry["enabled"] is True
         return None
 
-    gen = registry.current
     plugins_list: list[dict[str, Any]] = []
     seen_names: set[str] = set()
 
@@ -105,7 +147,7 @@ def _describe_extensions_snapshot(runtime: AraRuntime) -> dict[str, Any]:
                 "sourceLabel": ext.source_label,
                 "enabled": True,
                 "configurable": summary.name != "ara",
-                "workspaceOverride": _workspace_override(summary.name),
+                "workspaceOverride": workspace_override(summary.name),
                 "commands": list(summary.commands),
                 "actions": list(summary.actions),
                 "capabilityCount": summary.capability_count,
@@ -113,112 +155,70 @@ def _describe_extensions_snapshot(runtime: AraRuntime) -> dict[str, Any]:
             }
         )
 
-    # Also surface disabled plugins without importing their code so Settings can re-enable them.
+    # Surface disabled plugins without importing their code so Settings can re-enable them.
     if allow_extensions:
-        for builtin in registry.builtins:
-            bname = builtin.name or "builtin"
-            if bname == "ara" or bname in seen_names:
+        candidates = _discover_plugin_candidates(registry, workspace_dir, trusted=trusted)
+        for name, description, source, source_label in candidates:
+            if name == "ara" or name in seen_names or is_plugin_enabled(name, configs):
                 continue
-            if not is_plugin_enabled(bname, configs):
-                seen_names.add(bname)
-                plugins_list.append(
-                    {
-                        "name": bname,
-                        "description": builtin.description,
-                        "source": "builtin",
-                        "sourceLabel": f"builtin:{bname}",
-                        "enabled": False,
-                        "configurable": True,
-                        "workspaceOverride": _workspace_override(bname),
-                        "commands": [],
-                        "actions": [],
-                        "capabilityCount": 0,
-                        "hasStatusChips": False,
-                    }
-                )
+            seen_names.add(name)
+            plugins_list.append(
+                {
+                    "name": name,
+                    "description": description,
+                    "source": source,
+                    "sourceLabel": source_label,
+                    "enabled": False,
+                    "configurable": True,
+                    "workspaceOverride": workspace_override(name),
+                    "commands": [],
+                    "actions": [],
+                    "capabilityCount": 0,
+                    "hasStatusChips": False,
+                }
+            )
+    return plugins_list
 
-        scan_dirs: list[tuple[Path, str]] = []
-        explicit_dirs = registry.explicit_plugin_dirs
-        if explicit_dirs:
-            scan_dirs.extend(explicit_dirs)
-        else:
-            if trusted:
-                scan_dirs.append((workspace_dir / ".ara" / "plugins", "workspace"))
-            scan_dirs.append((Path.home() / ".ara" / "plugins", "user"))
 
-        for directory, src in scan_dirs:
-            if not directory.is_dir():
-                continue
-            for path in sorted(directory.glob("*.py")):
-                if path.name.startswith("_"):
-                    continue
-                stem = path.stem
-                if stem == "ara" or stem in seen_names:
-                    continue
-                if not is_plugin_enabled(stem, configs):
-                    seen_names.add(stem)
-                    plugins_list.append(
-                        {
-                            "name": stem,
-                            "description": "",
-                            "source": src,
-                            "sourceLabel": str(path),
-                            "enabled": False,
-                            "configurable": True,
-                            "workspaceOverride": _workspace_override(stem),
-                            "commands": [],
-                            "actions": [],
-                            "capabilityCount": 0,
-                            "hasStatusChips": False,
-                        }
-                    )
+def _discover_plugin_candidates(
+    registry: PluginRegistry, workspace_dir: Path, *, trusted: bool
+) -> Iterator[tuple[str, str, str, str]]:
+    for builtin in registry.builtins:
+        name = builtin.name or "builtin"
+        yield name, builtin.description, "builtin", f"builtin:{name}"
 
-        if registry.load_entry_points:
-            for ep in importlib.metadata.entry_points(group="ara.plugins"):
-                ep_name = ep.name
-                if ep_name == "ara" or ep_name in seen_names:
-                    continue
-                if not is_plugin_enabled(ep_name, configs):
-                    seen_names.add(ep_name)
-                    plugins_list.append(
-                        {
-                            "name": ep_name,
-                            "description": "",
-                            "source": "package",
-                            "sourceLabel": f"entrypoint:{ep_name}",
-                            "enabled": False,
-                            "configurable": True,
-                            "workspaceOverride": _workspace_override(ep_name),
-                            "commands": [],
-                            "actions": [],
-                            "capabilityCount": 0,
-                            "hasStatusChips": False,
-                        }
-                    )
+    scan_dirs = list(registry.explicit_plugin_dirs)
+    if not scan_dirs:
+        if trusted:
+            scan_dirs.append((workspace_dir / ".ara" / "plugins", "workspace"))
+        scan_dirs.append((Path.home() / ".ara" / "plugins", "user"))
+    for directory, source in scan_dirs:
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.glob("*.py")):
+            if not path.name.startswith("_"):
+                yield path.stem, "", source, str(path)
 
-    prompts_list = [
-        {
-            "name": tpl.name,
-            "description": tpl.description,
-            "source": tpl.source,
-        }
-        for tpl in sorted(gen.prompts.values(), key=lambda t: t.name.lower())
-    ]
+    if registry.load_entry_points:
+        import importlib.metadata
 
-    packages_list: list[dict[str, Any]] = []
-    if allow_extensions and registry.load_entry_points:
-        try:
-            packages_list = [
-                pkg.to_dict() for pkg in list_installed_packages(workspace_dir)
-            ]
-        except Exception:
-            packages_list = []
+        for entry in importlib.metadata.entry_points(group="ara.plugins"):
+            yield entry.name, "", "package", f"entrypoint:{entry.name}"
 
-    # MCP servers: merge configured entries (including disabled) with live runtime connections.
-    mcp_plugin_enabled = is_plugin_enabled("mcp", configs)
+
+def _describe_mcp(
+    gen: PluginGeneration,
+    workspace_dir: Path,
+    *,
+    allow_extensions: bool,
+    trusted: bool,
+    plugin_enabled: bool,
+) -> dict[str, Any]:
+    from ara.core.mcp_plugin import get_mcp_runtime, has_untrusted_project_mcp, list_mcp_server_entries
+
     mcp_entries: dict[str, dict[str, Any]] = {}
     if allow_extensions:
-        for entry in list_mcp_server_entries(workspace_dir, trust_project=mcp_trusted):
+        for entry in list_mcp_server_entries(workspace_dir, trust_project=trusted):
             mcp_entries[entry["name"]] = {
                 **entry,
                 "state": "disabled" if not entry["enabled"] else "lazy",
@@ -226,80 +226,71 @@ def _describe_extensions_snapshot(runtime: AraRuntime) -> dict[str, Any]:
                 "pendingTasks": 0,
             }
 
-    mcp_ext = gen.get("mcp")
-    mcp_state: _MCPState | None = None
-    if mcp_ext is not None and mcp_ext.host is not None and isinstance(mcp_ext.host.state, _MCPState):
-        mcp_state = mcp_ext.host.state
-
-    recent_events: list[dict[str, Any]] = []
-    if mcp_state is not None:
-        for name, conn in mcp_state.connections.items():
-            conn_state = (
-                "connected"
-                if conn.connected
-                else ("error" if conn.last_error else "lazy")
-            )
-            if name in mcp_entries:
-                mcp_entries[name]["state"] = conn_state
-                mcp_entries[name]["lastError"] = conn.last_error
-                mcp_entries[name]["pendingTasks"] = conn.pending_count
-            else:
-                transport, target = _sanitize_mcp_target(
-                    url=conn.config.url,
-                    command=conn.config.command,
-                    args=conn.config.args,
-                    in_process=conn.config.server is not None,
-                )
-                mcp_entries[name] = {
-                    "name": name,
-                    "scope": "runtime",
-                    "transport": transport,
-                    "target": target,
-                    "enabled": True,
-                    "events": list(conn.config.events),
-                    "taskMode": conn.config.task_mode,
-                    "canToggle": False,
-                    "state": conn_state,
-                    "lastError": conn.last_error,
-                    "pendingTasks": conn.pending_count,
-                }
-        recent_events = [
-            {
-                "server": ev.server,
-                "eventName": ev.event_name,
-                "eventId": ev.event_id,
-            }
-            for ev in list(mcp_state.recent_events)[-5:]
-        ]
-
-    untrusted_mcp = (
-        mcp_state.untrusted_project_file
-        if mcp_state is not None
-        else (allow_extensions and has_untrusted_project_mcp(workspace_dir))
-    )
-
+    ext = gen.get("mcp")
+    state = get_mcp_runtime(ext.host if ext is not None else None)
+    if state is not None:
+        state.describe_connections(mcp_entries)
     return {
-        "workspaceName": workspace_name,
-        "workspaceDir": str(workspace_dir),
-        "trusted": trusted,
-        "mcpTrusted": mcp_trusted,
-        "untrustedItems": untrusted_items,
-        "plugins": plugins_list,
-        "pluginErrors": [e.model_dump(mode="json") for e in gen.errors],
-        "prompts": prompts_list,
-        "packages": packages_list,
-        "mcp": {
-            "pluginEnabled": mcp_plugin_enabled,
-            "untrustedProjectFile": untrusted_mcp,
-            "servers": [mcp_entries[k] for k in sorted(mcp_entries.keys(), key=str.lower)],
-            "recentEvents": recent_events,
-        },
+        "pluginEnabled": plugin_enabled,
+        "untrustedProjectFile": (
+            state.untrusted_project_file
+            if state is not None
+            else (allow_extensions and has_untrusted_project_mcp(workspace_dir))
+        ),
+        "servers": [mcp_entries[name] for name in sorted(mcp_entries, key=str.lower)],
+        "recentEvents": state.describe_recent_events() if state is not None else [],
     }
 
 
 def _extension_name_param(request: Request) -> str:
     with map_errors((ValueError, 400)):
         return _validate_extension_name(request.path_params["name"])
+
+
+async def _mcp_connection_action(runtime: AraRuntime, name: str | None, *, reconnect: bool) -> JSONResponse:
+    from ara.core.mcp_plugin import get_mcp_runtime
+
+    await runtime.start()
+    active_gen = runtime.plugins.current
+    active_gen.acquire()
+    try:
+        mcp_ext = active_gen.get("mcp")
+        host = mcp_ext.host if mcp_ext is not None else None
+        mcp_state = get_mcp_runtime(host)
+        if mcp_state is None:
+            return JSONResponse({"detail": "MCP extension is not active."}, status_code=404)
+        if name is not None:
+            conn = mcp_state.connections.get(name)
+            if conn is None:
+                return JSONResponse({"detail": f"MCP server {name!r} is not active."}, status_code=404)
+            ok = await (conn.reconnect() if reconnect else conn.ensure_connected())
+            if host is not None:
+                await host.refresh_status()
+            return JSONResponse(
+                {
+                    "ok": ok,
+                    "error": conn.last_error,
+                    "statusChips": [c.model_dump(mode="json") for c in runtime.status_chips()],
+                    "extensions": _describe_extensions_snapshot(runtime),
+                },
+                headers=NO_STORE,
+            )
+        results: dict[str, bool] = {}
+        for srv_name, conn in mcp_state.connections.items():
+            results[srv_name] = await conn.reconnect()
+        if host is not None:
+            await host.refresh_status()
+        return JSONResponse(
+            {
+                "ok": all(results.values()) if results else True,
+                "results": results,
+                "statusChips": [c.model_dump(mode="json") for c in runtime.status_chips()],
+                "extensions": _describe_extensions_snapshot(runtime),
+            },
+            headers=NO_STORE,
+        )
+    finally:
+        active_gen.release()
 
 
 def build_extension_routes(ctx: ServerContext) -> list[Route]:
@@ -358,64 +349,16 @@ def build_extension_routes(ctx: ServerContext) -> list[Route]:
             runtime, _describe_extensions_snapshot, ok=True, reload=result.model_dump(mode="json")
         )
 
-    async def _mcp_connection_action(name: str | None, *, reconnect: bool) -> JSONResponse:
-        from ara.core.mcp_plugin import _MCPState
-
-        await runtime.start()
-        active_gen = runtime.plugins.current
-        active_gen.acquire()
-        try:
-            mcp_ext = active_gen.get("mcp")
-            mcp_state = (
-                mcp_ext.host.state
-                if (mcp_ext is not None and mcp_ext.host is not None and isinstance(mcp_ext.host.state, _MCPState))
-                else None
-            )
-            if mcp_state is None:
-                return JSONResponse({"detail": "MCP extension is not active."}, status_code=404)
-            if name is not None:
-                conn = mcp_state.connections.get(name)
-                if conn is None:
-                    return JSONResponse({"detail": f"MCP server {name!r} is not active."}, status_code=404)
-                ok = await (conn.reconnect() if reconnect else conn.ensure_connected())
-                if mcp_ext is not None and mcp_ext.host is not None:
-                    await mcp_ext.host.refresh_status()
-                return JSONResponse(
-                    {
-                        "ok": ok,
-                        "error": conn.last_error,
-                        "statusChips": [c.model_dump(mode="json") for c in runtime.status_chips()],
-                        "extensions": _describe_extensions_snapshot(runtime),
-                    },
-                    headers=NO_STORE,
-                )
-            results: dict[str, bool] = {}
-            for srv_name, conn in mcp_state.connections.items():
-                results[srv_name] = await conn.reconnect()
-            if mcp_ext is not None and mcp_ext.host is not None:
-                await mcp_ext.host.refresh_status()
-            return JSONResponse(
-                {
-                    "ok": all(results.values()) if results else True,
-                    "results": results,
-                    "statusChips": [c.model_dump(mode="json") for c in runtime.status_chips()],
-                    "extensions": _describe_extensions_snapshot(runtime),
-                },
-                headers=NO_STORE,
-            )
-        finally:
-            active_gen.release()
-
     async def reconnect_all_mcp_endpoint(_request: Request) -> JSONResponse:
-        return await _mcp_connection_action(None, reconnect=True)
+        return await _mcp_connection_action(runtime, None, reconnect=True)
 
     @api_endpoint
     async def connect_mcp_server_endpoint(request: Request) -> JSONResponse:
-        return await _mcp_connection_action(_extension_name_param(request), reconnect=False)
+        return await _mcp_connection_action(runtime, _extension_name_param(request), reconnect=False)
 
     @api_endpoint
     async def reconnect_mcp_server_endpoint(request: Request) -> JSONResponse:
-        return await _mcp_connection_action(_extension_name_param(request), reconnect=True)
+        return await _mcp_connection_action(runtime, _extension_name_param(request), reconnect=True)
 
     async def get_trust_endpoint(_request: Request) -> JSONResponse:
         snap = _describe_extensions_snapshot(runtime)
