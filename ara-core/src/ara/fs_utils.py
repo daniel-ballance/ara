@@ -71,24 +71,32 @@ def atomic_write_text(
 
 
 @contextmanager
-def file_lock(lock_path: Path, *, exclusive: bool = True) -> Iterator[None]:
-    """Acquire a POSIX advisory `fcntl.flock` on `lock_path` (no-op on platforms without `fcntl`)."""
+def file_lock(lock_path: Path, *, exclusive: bool = True, best_effort: bool = False) -> Iterator[None]:
+    """Acquire a POSIX advisory `fcntl.flock` on `lock_path` (no-op on platforms without `fcntl`).
+
+    When `best_effort=True`, filesystems that reject `flock` (e.g. unsupported network mounts)
+    fall through cleanly instead of raising.
+    """
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    locked = False
     try:
         if fcntl is not None:
             op = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
             while True:
                 try:
                     fcntl.flock(fd, op)
+                    locked = True
                     break
                 except OSError as exc:
                     if exc.errno == errno.EINTR:
                         continue
+                    if best_effort:
+                        break
                     raise
         yield
     finally:
-        if fcntl is not None:
+        if fcntl is not None and locked:
             try:
                 fcntl.flock(fd, fcntl.LOCK_UN)
             except OSError:

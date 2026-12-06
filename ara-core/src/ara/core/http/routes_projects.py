@@ -20,7 +20,8 @@ from ara.core.http.routes_runtime import _agent_choices
 
 def build_project_routes(ctx: ServerContext) -> list[Route]:
     """Return Hub project registry, directory browser, and per-project proxy routes."""
-    from ara.core.context_store import context_response, resolve_context_location
+    from ara.core.context_routes import context_response
+    from ara.core.context_store import resolve_context_location
     from ara.core.projects import ProjectModeConflict, browse_directories, create_project
     from ara.core.sessions import SessionStore
     from ara.packages import discover_agent_specs

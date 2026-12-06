@@ -56,6 +56,7 @@ LEAF_MODULES = (
     "ara.providers._common",
     "ara._shims",
     "ara._shims.mcp",
+    "ara.mcp",
 )
 
 _PROBE = "import importlib, json, sys; importlib.import_module(sys.argv[1]); print(json.dumps(sorted(sys.modules)))"

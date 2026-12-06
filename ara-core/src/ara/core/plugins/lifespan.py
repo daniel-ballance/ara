@@ -89,8 +89,8 @@ class LifespanHandle:
             return
         cancelled = False
         if not self._ready.is_set():
-            # Runner is still inside `__aenter__` and will never observe `_stop`;
-            # cancel immediately instead of stalling for the full `stop_timeout`.
+            # Startup has not yielded yet (`__aenter__` is still in flight); cancel
+            # immediately rather than waiting out the full `stop_timeout` before aborting.
             task.cancel()
         else:
             try:

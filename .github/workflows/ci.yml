@@ -51,8 +51,7 @@ jobs:
           RATCHET_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           ratchet_args=()
-          if [[ -n "$RATCHET_BASE" && "$RATCHET_BASE" =~ [1-9a-f] ]]; then
-            git cat-file -e "$RATCHET_BASE^{commit}"
+          if [[ -n "$RATCHET_BASE" && "$RATCHET_BASE" =~ [1-9a-f] ]] && git cat-file -e "$RATCHET_BASE^{commit}" 2>/dev/null; then
             if git cat-file -e "$RATCHET_BASE:scripts/hygiene-ratchet.json" 2>/dev/null; then
               previous="$RUNNER_TEMP/ara-previous-hygiene-ratchet.json"
               git show "$RATCHET_BASE:scripts/hygiene-ratchet.json" > "$previous"

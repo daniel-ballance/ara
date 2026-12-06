@@ -85,7 +85,7 @@ def trust_workspace(workspace_dir: Path) -> Path:
     """Persist operator approval for `workspace_dir` in `trusted_workspaces.json`."""
     resolved = str(workspace_dir.resolve())
     store = _trusted_workspaces_path()
-    with file_lock(store.with_suffix(".lock")):
+    with file_lock(store.with_suffix(".lock"), best_effort=True):
         entries = _read_path_list(store)
         if resolved not in entries:
             entries.append(resolved)
@@ -100,7 +100,7 @@ def revoke_workspace_trust(workspace_dir: Path) -> bool:
     for store in (_trusted_workspaces_path(), _legacy_trusted_mcp_path()):
         if not store.is_file():
             continue
-        with file_lock(store.with_suffix(".lock")):
+        with file_lock(store.with_suffix(".lock"), best_effort=True):
             entries = _read_path_list(store)
             kept = [item for item in entries if item != resolved]
             if len(kept) != len(entries):
@@ -123,7 +123,7 @@ def trust_project_mcp(workspace_dir: Path) -> Path:
     """Persist MCP-only approval for `<workspace>/.mcp.json` in `trusted_mcp.json`."""
     resolved = str(workspace_dir.resolve())
     store = _legacy_trusted_mcp_path()
-    with file_lock(store.with_suffix(".lock")):
+    with file_lock(store.with_suffix(".lock"), best_effort=True):
         entries = _read_path_list(store)
         if resolved not in entries:
             entries.append(resolved)

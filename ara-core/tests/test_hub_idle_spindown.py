@@ -161,9 +161,16 @@ async def test_drain_refuses_when_extension_has_pending_work(hub_env):
     child_rt = children[0]
 
     pending_flag = {"busy": True}
-    fake_ext = SimpleNamespace(
-        lifespan=SimpleNamespace(value=SimpleNamespace(has_pending_work=lambda: pending_flag["busy"]))
-    )
+    from ara.core.plugins import LifespanHandle
+
+    async def _busy_lifespan(_host):
+        yield SimpleNamespace(has_pending_work=lambda: pending_flag["busy"])
+
+    from contextlib import asynccontextmanager
+
+    handle = LifespanHandle("busy-mcp", asynccontextmanager(_busy_lifespan), None)
+    await handle.start()
+    fake_ext = SimpleNamespace(lifespan=handle)
     orig_extensions = child_rt.plugins.current.extensions
     child_rt.plugins.current.extensions = (*orig_extensions, fake_ext)
     try:
@@ -174,3 +181,4 @@ async def test_drain_refuses_when_extension_has_pending_work(hub_env):
         assert await hub.drain_worker("scratch")
     finally:
         child_rt.plugins.current.extensions = orig_extensions
+        await handle.stop()

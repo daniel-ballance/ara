@@ -16,18 +16,18 @@ Optional provider, MCP, and telemetry extras live in `[project.optional-dependen
 ## Directory-Level Orientation Map
 
 - **`ara-core/src/ara/`**
-  - Leaf modules (outside `ara.core`, lazy-safe): `settings.py`, `fs_utils.py`, `git_utils.py`, `state_paths.py`, `agent_spec.py`, `trust.py`, `plugin_config.py`, `packages.py`, `themes.py`, `perf.py`, `perf_summary.py`, `client_perf.py`.
+  - Leaf modules (outside `ara.core`, lazy-safe): `settings.py`, `fs_utils.py`, `git_utils.py`, `state_paths.py`, `trust.py`, `plugin_config.py`, `packages.py`, `themes.py`, `perf.py`, `perf_summary.py`, `client_perf.py`.
   - `cli/` — Typer + Rich CLI (`app.py`, `pkg.py`, `sessions.py`, `perf.py`, `evals.py`).
   - `telemetry/` — Redacted `0600` JSONL logging, OTel GenAI tracing/metrics, and pure ASGI middleware (`logging.py`, `otel.py`, `middleware.py`).
-  - `main.py` & `agents/` — Dynamic YAML loader (`ara.yaml`, `py.yaml`, `review.yaml`).
+  - `main.py`, `agent_spec.py` & `agents/` — Dynamic YAML loader (`ara.yaml`, `py.yaml`, `review.yaml`).
   - `core/` — UI-free runtime & server:
     - `protocol.py` — Shared AG-UI / A2UI / Canvas wire constants (mirrored in `ara-web/src/lib/protocol.ts`).
-    - `session.py` — Thin `AraRuntime` facade delegating to collaborators in `core/runtime/` (`reload.py`, `host.py`, `turn.py`, `runs.py`, `queue.py`, `session_ops.py`, `thread_ops.py`, `canvas_service.py`, `canvas_tools.py`, `surface_actions.py`, `template_service.py`, `journal.py`, `commands.py`, `ask_user.py`, `model_select.py`, `profiles.py`, `recovery.py`, `agui.py`, `builtin_extension.py`).
+    - `session.py` — Thin `AraRuntime` facade delegating to collaborators in `core/runtime/` (`types.py`, `delegate.py`, `reload.py`, `host.py`, `turn.py`, `turn_state.py`, `runs.py`, `capabilities.py`, `queue.py`, `session_ops.py`, `thread_ops.py`, `canvas_service.py`, `canvas_tools.py`, `surface_actions.py`, `template_service.py`, `journal.py`, `commands.py`, `ask_user.py`, `model_select.py`, `profiles.py`, `recovery.py`, `agui.py`, `builtin_extension.py`).
     - `sessions.py` & `session_transforms.py` — Atomic JSONL session persistence, message repair, turn forks, and AG-UI snapshots.
-    - `server.py` & `http/` — Starlette AG-UI SSE server composed from route modules (`routes_agui.py`, `routes_sessions.py`, `routes_threads.py`, `routes_canvas.py`, `routes_extensions.py`, `routes_projects.py`, `routes_runtime.py`), `middleware.py`, `models.py`, and `web_shell.py`.
+    - `server.py` & `http/` — Starlette AG-UI SSE server composed from route modules (`routes_agui.py`, `routes_sessions.py`, `routes_threads.py`, `routes_canvas.py`, `routes_extensions.py`, `routes_projects.py`, `routes_runtime.py`), `common.py`, `middleware.py`, `models.py`, and `web_shell.py`.
     - `hub.py` & `projects.py` — Multi-project registry, Chats/Scratch workspace, and lazy reverse-proxied child worker hub (`/p/{project_id}/*`) with idle spin-down.
     - `canvas/` (`models.py`, `state.py`, `surfaces.py`, `layout.py`, `lifecycle.py`, `payloads.py`, `templates_apply.py`) + `canvas_{bindings,presence,templates}.py` — Multi-page Canvas state, templates, MCP co-driving, and co-presence.
-    - `a2ui/` (`builders.py`, `validation.py`, `events.py`, `canvas_capability.py`, `instructions.py`, `legacy.py`) + `a2ui_{catalog,docs}.py` — Official A2UI v1.0 catalog builders, validators, and model tools.
+    - `a2ui/` (`builders.py`, `validation.py`, `events.py`, `canvas_capability.py`, `instructions.py`, `legacy.py`) + `a2ui_{catalog,docs}.py`, `surface_runtime.py` — Official A2UI v1.0 catalog builders, validators, sandboxed handlers, and model tools.
     - `plugins/` (`contract.py`, `lifespan.py`, `generation.py`, `loader.py`, `registry.py`) — Core `Extension`/`Host` contract and refcounted generation lifecycle.
     - `mcp_{config,connection,plugin,toolset}.py`, `context_{store,routes}.py`, `assets.py`, `attachments.py`, `headless.py`, `evals.py`, `evals_phoenix.py`.
   - `providers/` — Lazy registry (`__init__.py`), shared helpers (`_common.py`, `_http.py`, `_storage.py`, `_mcp_bridge.py`, `_bridged_model.py`), and subscription providers (`chatgpt/`, `x/`, `claude/`, `google_ai/`).
@@ -56,7 +56,7 @@ Optional provider, MCP, and telemetry extras live in `[project.optional-dependen
    - Hard read-only agents (`review.yaml`) must omit `Shell` (or sandbox it); `defer_loading: true` hides tools, not `__aenter__` (which is why `_shims/main/cdp_browser.py` defers Chrome startup).
 4. **Preserve queue-suspended tool ownership in `FastMCPToolBridge`:** Never execute Ara tools directly inside Claude Code or Antigravity; always yield `ToolCallPart` to Pydantic AI and resume the suspended FastMCP handler on `ToolReturnPart`.
 5. **Keep CLI startup fast & leaf modules lazy:**
-   - Never import `pydantic_ai`, `pydantic_ai_harness`, `textual`, `ag_ui`, `a2ui`, `starlette`, `uvicorn`, `httpx2`, `opentelemetry`, `claude_agent_sdk`, `acp`, `fastmcp`, `fastmcp_tasks`, `fastmcp_events`, or `ara.core` eagerly in: `cli/`, `settings.py`, `telemetry/`, `perf.py`, `perf_summary.py`, `client_perf.py`, `trust.py`, `plugin_config.py`, `packages.py`, `themes.py`, `fs_utils.py`, `git_utils.py`, `state_paths.py`, `agent_spec.py`, `_shims/__init__.py`, `_shims/mcp/__init__.py`, `mcp/__init__.py`, `providers/__init__.py`, or `providers/_common.py`.
+   - Never import `pydantic_ai`, `pydantic_ai_harness`, `textual`, `ag_ui`, `a2ui`, `starlette`, `uvicorn`, `httpx2`, `opentelemetry`, `claude_agent_sdk`, `acp`, `fastmcp`, `fastmcp_tasks`, `fastmcp_events`, or `ara.core` eagerly in: `cli/`, `settings.py`, `telemetry/`, `perf.py`, `perf_summary.py`, `client_perf.py`, `trust.py`, `plugin_config.py`, `packages.py`, `themes.py`, `fs_utils.py`, `git_utils.py`, `state_paths.py`, `_shims/__init__.py`, `_shims/mcp/__init__.py`, `mcp/__init__.py`, `providers/__init__.py`, or `providers/_common.py`.
    - Keep those leaf modules outside `ara.core` (`ara/core/__init__.py` eagerly loads `a2ui` and `plugins`). Guard optional imports with clear `uv sync --extra <name>` errors.
 6. **Sanctioned protocols only:** Never spoof client identity or fingerprint headers to bypass server-side checks.
 7. **Quarantine shims & keep `ara-mcp` shim-free:**
@@ -68,10 +68,10 @@ Optional provider, MCP, and telemetry extras live in `[project.optional-dependen
    - Config: `pydantic-settings` in `ara/settings.py` (layered `~/.config/ara/config.toml` + `.ara.toml` + `.env` + env vars; never scatter raw `os.getenv`).
    - Data / FS / Git: `pydantic` (`BaseModel` / `TypeAdapter` / `pydantic_core`) over `dataclasses.asdict` + stdlib `json`; reuse `ara.fs_utils` and `ara.git_utils`.
 9. **Modularity, Boundaries & Anti-Spaghetti Guardrails:**
-   - **Hard size caps** (enforced by `make hygiene` / `scripts/hygiene-check.py`): **<= 650 lines** for Python/TS modules, **<= 700 lines** for Svelte components, **<= 750 lines** for test files, **<= 120 lines** per function, and **<= 6** nesting depth.
+   - **Size caps & downward-only ratchet** (enforced by `make hygiene` / `scripts/hygiene-check.py` + `scripts/hygiene-ratchet.json`): **<= 650 lines** for Python/TS modules, **<= 700 lines** for Svelte components, **<= 750 lines** for test files, plus **<= 120 lines** per Python function and **<= 6** Python nesting depth. Legacy exceptions live in `scripts/hygiene-ratchet.json` and may only shrink (CI rejects raised ceilings; run `python3 scripts/hygiene-check.py --update-ratchet` when a ratcheted entry drops by >50 lines or resolves).
    - **Extract instead of bloating facades:** add new collaborators, helpers, or components rather than piling methods onto `AraRuntime`, `WorkbenchStore`, `App.svelte`, or `AraTuiApp`. This applies equally to feature work **and** review/bugfix passes.
    - **Single source of truth for wire contracts:** define shared event names and payload schemas once in `ara-core/src/ara/core/protocol.py` and mirror them in `ara-web/src/lib/protocol.ts` (`lib/protocol/`).
-   - **Respect encapsulation:** zero untagged cross-module private (`_...`) imports or monkeypatches.
+   - **Respect encapsulation:** never introduce new cross-module private (`_...`) imports or untagged monkeypatches (grandfathered internal imports are ratcheted downward in `scripts/hygiene-ratchet.json`).
    - **Behavioral tests only:** never write source-scraping tests (`?raw`, `readFileSync`/`read_text` on `src/`), cross-test imports, or brittle prompt-prose locking tests.
    - **Reconcile formal verification on covered edits:** whenever edits touch files tracked by `.agents/skills/formal-verify-*`, follow `maintain-formal-verification-skill` and confirm `./verification/check-sync.sh` exits `0`.
    - **Verify before finishing:** run `make hygiene` and `make check`.

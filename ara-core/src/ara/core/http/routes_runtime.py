@@ -59,7 +59,7 @@ def _agent_choices(workspace: Path | None) -> JSONResponse:
 
 def build_runtime_routes(ctx: ServerContext, *, asset_index: Any) -> list[Route]:
     """Return runtime info/settings/perf/asset routes (`/_internal/drain` is added separately)."""
-    from ara.core.context_store import context_response
+    from ara.core.context_routes import context_response
 
     runtime = ctx.runtime
     hub = ctx.hub

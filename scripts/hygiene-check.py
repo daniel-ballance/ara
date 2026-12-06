@@ -31,7 +31,7 @@ EAGER_IMPORTS = (
 LEAF_MODULES = {
     "ara.cli", "ara.telemetry", "ara.settings", "ara.perf", "ara.perf_summary", "ara.client_perf",
     "ara.trust", "ara.plugin_config", "ara.packages", "ara.themes", "ara.fs_utils", "ara.git_utils",
-    "ara._shims", "ara._shims.mcp", "ara.providers", "ara.providers._common",
+    "ara.state_paths", "ara.mcp", "ara._shims", "ara._shims.mcp", "ara.providers", "ara.providers._common",
 }
 BOOTSTRAP_ENV = {
     # The package overlay must decide whether to activate before loading settings.
@@ -168,6 +168,8 @@ def python_test_paths(tree: ast.Module) -> dict[str, str]:
 def is_source_path(test_file: str, target: str) -> bool:
     target = target.replace("\\", "/")
     if SOURCE_PATH.search(target):
+        return True
+    if target.startswith(("src/", "./src/")):
         return True
     if target.startswith(("./", "../")):
         relative = posixpath.normpath(posixpath.join(posixpath.dirname(test_file), target))
@@ -348,6 +350,10 @@ class Scan:
                 target = ts_test_path(expression_tokens(tokens, i + 2), bindings)
                 if is_source_path(path, target):
                     self.issue(path, line, f"tests must not scrape source files ({target})")
+            if token == "glob" and i >= 4 and tokens[i - 4:i] == ["import", ".", "meta", "."]:
+                snippet = " ".join(tokens[i + 1:i + 24])
+                if "?raw" in snippet or "'raw'" in snippet or '"raw"' in snippet:
+                    self.issue(path, line, "tests must not import raw source via import.meta.glob")
 
 
 def enclosing_scopes(node: ast.AST, parents: dict, kinds=(*FUNCTIONS, ast.ClassDef)) -> list[str]:

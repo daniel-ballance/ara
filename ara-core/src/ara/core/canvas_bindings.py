@@ -23,12 +23,12 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_core import to_json, to_jsonable_python
 
+from ara.core.protocol import CANVAS_ACTIVITY_EVENT_NAME
+
 if TYPE_CHECKING:
     from ara.core.canvas import SurfaceRecord, ThreadSurfaceState
 
 logger = logging.getLogger(__name__)
-
-CANVAS_ACTIVITY_EVENT_NAME = "ara.canvas.activity"
 
 MAX_TOOL_BINDINGS_PER_TILE = 24
 MAX_REFRESH_ON_TOOLS = 12

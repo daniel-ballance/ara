@@ -358,7 +358,7 @@ class ExtensionLifecycle:
         if gen.refcount > 0:
             return True
         for loaded in gen.extensions:
-            state = loaded.lifespan.value if loaded.lifespan is not None else None
+            state = loaded.lifespan.state if loaded.lifespan is not None else None
             checker = getattr(state, "has_pending_work", None)
             if callable(checker):
                 try:

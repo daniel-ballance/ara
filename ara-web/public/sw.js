@@ -36,6 +36,8 @@ function extractRelativeChunks(jsText, includeDynamic = false) {
   if (includeDynamic) {
     const dynamicImport = /\bimport\(\s*["'`]\.\/([\w.-]+\.js)["'`]\s*\)/g;
     for (const [, name] of jsText.matchAll(dynamicImport)) paths.add(`/assets/${name}`);
+    const preloadedCss = /["'`]\/?assets\/([\w.-]+\.css)["'`]/g;
+    for (const [, name] of jsText.matchAll(preloadedCss)) paths.add(`/assets/${name}`);
   }
   return paths;
 }

@@ -176,7 +176,12 @@
         <select id="proj-mode" class="select-input" bind:value={mode} onchange={(event) => {
           const next = event.currentTarget.value;
           gitInit = false;
-          void loadAgents(next === 'code' || customPath ? pathInput : undefined);
+          const nextNeedsPath = next === 'code' || customPath;
+          if (nextNeedsPath && !listing && !loading) {
+            void loadDir(pathInput || null);
+          } else {
+            void loadAgents(nextNeedsPath ? pathInput : undefined);
+          }
         }}>
           <option value="code">Code</option>
           <option value="chat">Chat</option>

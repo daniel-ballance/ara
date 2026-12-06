@@ -532,7 +532,3 @@ def copy_chat_context(source: ContextLocation, target: ContextLocation) -> None:
                 shutil.copyfileobj(incoming, outgoing)
                 os.fchmod(outgoing.fileno(), 0o400)
         sync_uploads_mirror(uploads, target.workspace / "uploads")
-
-
-# Re-export HTTP context handler so existing imports (`from ara.core.context_store import context_response`) work.
-from ara.core.context_routes import context_response as context_response  # noqa: E402

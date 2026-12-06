@@ -30,7 +30,7 @@
     void code;
     void safeLang;
     if (codeEl && safeLang) {
-      void highlightCodeElement(codeEl);
+      void highlightCodeElement(codeEl, safeLang);
     }
   });
 

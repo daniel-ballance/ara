@@ -1,6 +1,6 @@
 import { writeFileSync } from 'node:fs';
 import { expect, test } from 'vitest';
-import { highlightToHtml } from '../src/lib/highlight';
+import { highlightToHtml } from '../src/lib/highlightEngine';
 import { renderMarkdownToHtml } from '../src/lib/markdown';
 import { applyAguiEvent, createReducerState } from '../src/lib/stores/reducer';
 import { groupTimelineRows } from '../src/lib/timeline';

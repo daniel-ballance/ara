@@ -186,7 +186,7 @@ async def parse_json_body[M: BaseModel](
     try:
         return model.model_validate_json(raw)
     except ValidationError as exc:
-        errors = exc.errors() if include_context else exc.errors(include_context=False)
+        errors = exc.errors(include_input=False, include_context=include_context)
         raise ApiError.detail(422, errors) from exc
 
 
