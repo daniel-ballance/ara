@@ -26,7 +26,7 @@ TLC checks all four safety invariants and built-in deadlock detection in a singl
 
 ## Coverage and synchronization
 
-Synced to commit `8593210` of the provider bridge modules.
+Synced to commit `9b55c2a` of the provider bridge modules.
 
 | Actor | Covered boundaries |
 | --- | --- |

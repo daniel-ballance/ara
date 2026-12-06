@@ -26,7 +26,7 @@ Ensure dev dependencies are synced (`uv sync --extra all` at repo root; `npm ci`
 
 ## Coverage and synchronization
 
-Synced to commit `8593210` (single unified baseline across Python and Web covered modules):
+Synced to commit `9b55c2a` (single unified baseline across Python and Web covered modules):
 
 - **Python session & runtime:** [sessions.py](../../../ara-core/src/ara/core/sessions.py), [session_transforms.py](../../../ara-core/src/ara/core/session_transforms.py), [runtime/session_ops.py](../../../ara-core/src/ara/core/runtime/session_ops.py), [runtime/surface_actions.py](../../../ara-core/src/ara/core/runtime/surface_actions.py).
 - **Python Canvas state:** [canvas/state.py](../../../ara-core/src/ara/core/canvas/state.py), [canvas/surfaces.py](../../../ara-core/src/ara/core/canvas/surfaces.py), [canvas/layout.py](../../../ara-core/src/ara/core/canvas/layout.py), [canvas/lifecycle.py](../../../ara-core/src/ara/core/canvas/lifecycle.py).
