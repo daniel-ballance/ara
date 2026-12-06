@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
@@ -44,6 +45,22 @@ def _local_authority(value: str, *, test_client: bool = False) -> bool:
     )
 
 
+def _is_loopback_peer(peer: str | None) -> bool:
+    if peer is None:
+        return False
+    if peer == "testclient":
+        return True
+    try:
+        addr = ipaddress.ip_address(peer)
+    except ValueError:
+        return False
+    return addr.is_loopback or (
+        isinstance(addr, ipaddress.IPv6Address)
+        and addr.ipv4_mapped is not None
+        and addr.ipv4_mapped.is_loopback
+    )
+
+
 def validate_mcp_admin_request(request: Request, *, has_server_token: bool, stdio: bool = False) -> None:
     """Enforce browser origin and socket boundaries before a mutation or Hub relay."""
     for origin in request.headers.getlist("origin"):
@@ -57,7 +74,7 @@ def validate_mcp_admin_request(request: Request, *, has_server_token: bool, stdi
     hosts = request.headers.getlist("host")
     if len(hosts) != 1 or not _local_authority(hosts[0], test_client=peer == "testclient"):
         raise ApiError.detail(403, "MCP administration requires a loopback Host or server authentication.")
-    if stdio and peer not in {"127.0.0.1", "::1", "testclient"}:
+    if stdio and not _is_loopback_peer(peer):
         raise ApiError.detail(403, "Stdio MCP configuration requires a local client or server authentication.")
 
 

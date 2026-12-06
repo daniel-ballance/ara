@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
@@ -380,6 +380,27 @@ def _read_user_mcp_doc(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     return doc, servers
 
 
+def _same_legacy_target(existing: Mapping[str, Any], settings: McpServerUpsert) -> bool:
+    """Return True only when an edit preserves the exact transport and public target."""
+    if settings.url is not None:
+        return (
+            existing.get("url") == settings.url
+            and not existing.get("command")
+            and not existing.get("args")
+            and existing.get("cwd") is None
+            and not existing.get("public_env")
+        )
+    existing_args = existing.get("args") if isinstance(existing.get("args"), list) else []
+    existing_pub_env = existing.get("public_env") if isinstance(existing.get("public_env"), dict) else {}
+    return (
+        existing.get("url") is None
+        and existing.get("command") == settings.command
+        and existing_args == list(settings.args)
+        and existing.get("cwd") == settings.cwd
+        and existing_pub_env == dict(settings.public_env)
+    )
+
+
 def upsert_mcp_server_config(name: str, settings: McpServerUpsert, *, workspace_dir: Path) -> Path:
     """Update one user-scope server, keeping settings outside the editor intact."""
     path = user_config_dir() / "mcp.json"
@@ -387,11 +408,12 @@ def upsert_mcp_server_config(name: str, settings: McpServerUpsert, *, workspace_
         doc, servers = _read_user_mcp_doc(path)
         existing = servers.get(name)
         entry = dict(existing) if isinstance(existing, dict) else {}
+        same_target = isinstance(existing, dict) and _same_legacy_target(existing, settings)
         public_fields = {"command", "args", "cwd", "url", "public_env", "managed_secrets", "header_names", "env_names"}
         changed_fields = public_fields | (settings.model_fields_set - {"enabled", "transport"})
         for field in changed_fields | {"disabled"}:
             entry.pop(field, None)
-        if settings.managed_secrets:
+        if settings.managed_secrets or not same_target:
             entry.pop("env", None)
             entry.pop("headers", None)
         entry.update(settings.model_dump(mode="json", include=changed_fields, exclude_defaults=True))

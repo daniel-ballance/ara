@@ -250,15 +250,65 @@ async def test_user_upsert_merges_config_and_migrates_literal_credentials(tmp_pa
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
+    "initial,update",
+    [
+        (
+            {"url": "https://corp.example/mcp", "headers": {"Authorization": "Bearer secret-http"}},
+            {"url": "https://other.example/mcp", "enabled": False},
+        ),
+        (
+            {"url": "https://corp.example/mcp", "headers": {"Authorization": "Bearer secret-http"}},
+            {"command": "other-mcp", "enabled": False},
+        ),
+        (
+            {"command": "fleet-mcp", "args": ["--read"], "cwd": "/srv/a", "env": {"TOKEN": "secret-stdio"}},
+            {"command": "other-mcp", "args": ["--read"], "cwd": "/srv/a", "enabled": False},
+        ),
+        (
+            {"command": "fleet-mcp", "args": ["--read"], "cwd": "/srv/a", "env": {"TOKEN": "secret-stdio"}},
+            {"command": "fleet-mcp", "args": ["--write"], "cwd": "/srv/a", "enabled": False},
+        ),
+        (
+            {"command": "fleet-mcp", "public_env": {"UPSTREAM": "https://a.example"}, "env": {"TOKEN": "secret-stdio"}},
+            {"command": "fleet-mcp", "publicEnv": {"UPSTREAM": "https://b.example"}, "enabled": False},
+        ),
+        (
+            {"command": "fleet-mcp", "env": {"TOKEN": "secret-stdio"}},
+            {"url": "https://other.example/mcp", "enabled": False},
+        ),
+    ],
+)
+async def test_user_upsert_drops_literal_credentials_when_target_changes(
+    tmp_path, ara_config_dir, asgi_client, initial, update,
+):
+    config_path = ara_config_dir / "mcp.json"
+    config_path.write_bytes(to_json({"mcpServers": {"fleet": {**initial, "events": ["ready"], "disabled": True}}}))
+    runtime = _runtime(tmp_path)
+    try:
+        async with asgi_client(create_agui_app(runtime, serve_web=False), base_url="http://localhost") as client:
+            res = await client.put("/mcp/fleet", json=update)
+            assert res.is_success, res.text
+            entry = from_json(config_path.read_bytes())["mcpServers"]["fleet"]
+            assert entry.get("events") == ["ready"]
+            assert "env" not in entry and "headers" not in entry
+            assert res.json()["extensions"]["mcp"]["servers"][0]["hasLiteralCredentials"] is False
+    finally:
+        await runtime.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
     "peer,host,origin,token,status",
     [
         ("127.0.0.1", "evil.example", None, None, 403),
         ("127.0.0.1", "localhost", "https://evil.example", None, 403),
         ("127.0.0.1", "localhost", "https://evil.example", "test-token", 403),
         ("192.0.2.12", "127.0.0.1", None, None, 403),
+        ("::ffff:192.0.2.12", "127.0.0.1", None, None, 403),
         ("127.0.0.1", "testserver", None, None, 403),
         ("testclient", "testserver", None, None, 200),
         ("::1", "[::1]:8000", "http://localhost:5173", None, 200),
+        ("::ffff:127.0.0.1", "localhost", None, None, 200),
         ("192.0.2.12", "ara.example", None, "test-token", 200),
     ],
 )
