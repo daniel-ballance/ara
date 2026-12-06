@@ -11,12 +11,16 @@ from fastmcp import FastMCP
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
 from pydantic_ai.models.function import DeltaToolCall, DeltaToolCalls, FunctionModel
+from pydantic_core import from_json
 
 from ara.core.canvas.binding_spec import ToolBinding
 from ara.core.canvas_templates import CanvasTemplateSpec, CanvasTemplateTile, save_canvas_template_file
 from ara.core.mcp_config import MCPServerConfig
+from ara.core.modules.page_state import PageStateStore
+from ara.core.modules.state import ModuleDescriptor
 from ara.core.protocol import CANVAS_ACTIVITY_EVENT_NAME
 from ara.core.recipes.spec import QueryRecipe, RecipeSource, RecipeTileBinding
+from ara.core.runtime.codriver import CoDriver
 from ara.core.server import create_agui_app
 from ara.core.session import AraRuntime
 from ara.core.sessions import SessionStore
@@ -174,3 +178,12 @@ async def test_codriver_checks_view_revision_keeps_history_clean_and_routes_acti
             store.session_path("mod:fleet")
     finally:
         await runtime.aclose()
+
+
+def test_codriver_context_serializes_as_strict_json() -> None:
+    pages = PageStateStore()
+    pages.patch("mod:fleet", "one", patch={"/filters": {"limit": float("inf")}})
+    mounted = {"fleet": ModuleDescriptor(module_id="fleet", scope_id="mod:fleet")}
+    context = CoDriver(mounted, pages).resolve({"ara": {"coDriver": {"moduleId": "fleet", "viewId": "one"}}})
+    assert context is not None
+    assert from_json(context.context_json, allow_inf_nan=False)["filters"] == {"limit": None}

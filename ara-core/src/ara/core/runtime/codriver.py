@@ -84,7 +84,7 @@ class CoDriver:
             "pageRev": snapshot.page_rev,
             **{key: snapshot.data.get(key) for key in ("selection", "activeRecord", "filters")},
         }
-        return CoDriverContext(descriptor.scope_id, to_json(context).decode("utf-8"))
+        return CoDriverContext(descriptor.scope_id, to_json(context, inf_nan_mode="null").decode("utf-8"))
 
 
 @dataclass
