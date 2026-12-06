@@ -1,6 +1,6 @@
 import { writeFileSync } from 'node:fs';
 import { expect, test } from 'vitest';
-import { highlightToHtml } from '../src/lib/highlightEngine';
+import { loadHighlighter } from '../src/lib/highlight';
 import { renderMarkdownToHtml } from '../src/lib/markdown';
 import { applyAguiEvent, createReducerState } from '../src/lib/stores/reducer';
 import { groupTimelineRows } from '../src/lib/timeline';
@@ -47,12 +47,14 @@ function measure(name: string, work: () => unknown) {
   };
 }
 
-test('fixed web render workloads', () => {
+test('fixed web render workloads', async () => {
   const output = process.env.ARA_BENCH_OUT;
   expect(output, 'ARA_BENCH_OUT must name the report destination').toBeTruthy();
   const state = replay();
   expect(state.items).toHaveLength(25);
   expect(renderMarkdownToHtml(markdown)).toContain('<pre');
+  const highlightToHtml = await loadHighlighter();
+  if (!highlightToHtml) throw new Error('Could not load the highlight engine');
   expect(highlightToHtml(diff, 'diff')).toContain('hljs-addition');
   expect(groupTimelineRows(state.items, false).length).toBeGreaterThan(0);
   const results = [

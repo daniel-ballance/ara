@@ -56,7 +56,11 @@ const MAX_HIGHLIGHT_CHARS = 60_000;
  * Highlight a code string into safe `hljs` HTML (`<span class="hljs-...">`).
  * Returns `null` if the block is too large or the language is unknown.
  */
-export function highlightToHtml(code: string, lang?: string | null): string | null {
+export function highlightToHtml(
+  code: string,
+  lang?: string | null,
+  measure?: (render: () => string) => string,
+): string | null {
   if (!code || code.length > MAX_HIGHLIGHT_CHARS) return null;
   const normalized = (lang ?? '').trim().toLowerCase();
   if (!normalized || normalized === 'text' || normalized === 'plaintext' || normalized === 'txt') {
@@ -64,7 +68,8 @@ export function highlightToHtml(code: string, lang?: string | null): string | nu
   }
   if (!hljs.getLanguage(normalized)) return null;
   try {
-    return hljs.highlight(code, { language: normalized, ignoreIllegals: true }).value;
+    const render = () => hljs.highlight(code, { language: normalized, ignoreIllegals: true }).value;
+    return measure ? measure(render) : render();
   } catch {
     return null;
   }

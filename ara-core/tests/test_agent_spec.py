@@ -328,7 +328,8 @@ async def test_code_mode_shell_approval(
                     resolved.append(event.value)
         assert completed or decision == "cancel"
         assert len(prompts) == 1
-        assert resolved == [{"request_id": prompts[0]["request_id"]}]
+        assert prompts[0]["threadId"] == runtime.thread_id
+        assert resolved == [{"request_id": prompts[0]["request_id"], "threadId": runtime.thread_id}]
         records, gap = runtime.journal_since(thread_id=runtime.thread_id)
         assert not gap
         assert [r.event["value"] for r in records if r.event.get("name") == "ara.ask_user_resolved"] == resolved

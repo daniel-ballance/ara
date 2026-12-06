@@ -39,11 +39,12 @@ export function inferLanguageFromPath(path: string): string | null {
   return EXT_TO_LANG[lower.slice(dot + 1)] ?? null;
 }
 
-type Highlighter = typeof import('./highlightEngine').highlightToHtml;
+type HighlightEngine = typeof import('./highlightEngine').highlightToHtml;
+type Highlighter = (code: string, lang?: string | null) => string | null;
 
-let loading: Promise<Highlighter | undefined> | undefined;
+let loading: Promise<HighlightEngine | undefined> | undefined;
 
-function loadEngine(): Promise<Highlighter | undefined> {
+function loadEngine(): Promise<HighlightEngine | undefined> {
   return loading ??= import('./highlightEngine').then(
     (engine) => engine.highlightToHtml,
     () => {
@@ -53,13 +54,13 @@ function loadEngine(): Promise<Highlighter | undefined> {
   );
 }
 
-export function createHighlighter(decorate?: (highlight: Highlighter) => Highlighter) {
+export function createHighlighter(measure?: Parameters<HighlightEngine>[2]) {
   let highlighter: Highlighter | undefined;
 
   async function loadHighlighter(): Promise<Highlighter | undefined> {
     if (highlighter) return highlighter;
     const engine = await loadEngine();
-    if (engine) highlighter ??= decorate ? decorate(engine) : engine;
+    if (engine) highlighter ??= measure ? (code, lang) => engine(code, lang, measure) : engine;
     return highlighter;
   }
 
