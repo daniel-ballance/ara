@@ -376,11 +376,11 @@ def _list_panes_count(mode: str, host: str, sock: str, session: str) -> int:
 
 
 def _pane_info(mode: str, host: str, sock: str, session: str) -> dict[str, Any]:
-    fmt = "#{alternate_on}\t#{pane_dead}\t#{pane_dead_status}\t#{pane_width}\t#{pane_height}"
+    fmt = "#{alternate_on}|#{pane_dead}|#{pane_dead_status}|#{pane_width}|#{pane_height}"
     res = run_tmux(mode, host, sock, ["display-message", "-t", session, "-p", fmt], check=False)
     if res.returncode != 0:
         return {"exists": False}
-    parts = res.stdout.decode("utf-8", errors="replace").strip().split("\t")
+    parts = res.stdout.decode("utf-8", errors="replace").strip().split("|")
     if len(parts) < 5:
         return {"exists": False}
     return {
