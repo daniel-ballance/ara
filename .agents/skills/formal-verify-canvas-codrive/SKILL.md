@@ -30,7 +30,7 @@ TLC checked **2,001,353 generated states**, **906,912 distinct states**, and dep
 
 ## Coverage and synchronization
 
-Synced to commit `9adaee7` as the pre-change anchor. The Canvas co-driving checks were reconciled against the implementation in this working tree. The checker reports drift while the edits are uncommitted.
+Synced to commit `776ac25`.
 
 - **Admission and outcomes:** [codrive/execution.py](../../../ara-core/src/ara/core/codrive/execution.py), [codrive/policy.py](../../../ara-core/src/ara/core/codrive/policy.py), [codrive/args.py](../../../ara-core/src/ara/core/codrive/args.py), [codrive/outcomes.py](../../../ara-core/src/ara/core/codrive/outcomes.py), [codrive/mirroring.py](../../../ara-core/src/ara/core/codrive/mirroring.py).
 - **MCP pin and cancellation:** [mcp_direct.py](../../../ara-core/src/ara/core/mcp_direct.py), [mcp_connection.py](../../../ara-core/src/ara/core/mcp_connection.py), [mcp_toolset.py](../../../ara-core/src/ara/core/mcp_toolset.py), [runtime/reload.py](../../../ara-core/src/ara/core/runtime/reload.py).
