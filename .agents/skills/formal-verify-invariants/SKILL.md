@@ -30,7 +30,7 @@ Ensure dev dependencies are synced (`uv sync --extra all` at repo root; `npm ci`
 
 ## Coverage and synchronization
 
-Synced to commit `1d4201f`.
+Synced to commit `8d19a07`.
 
 - **Python session & runtime:** [sessions.py](../../../ara-core/src/ara/core/sessions.py), [session_transforms.py](../../../ara-core/src/ara/core/session_transforms.py), [runtime/session_ops.py](../../../ara-core/src/ara/core/runtime/session_ops.py), [runtime/surface_actions.py](../../../ara-core/src/ara/core/runtime/surface_actions.py).
 - **Python Canvas state:** [canvas/state.py](../../../ara-core/src/ara/core/canvas/state.py), [canvas/surfaces.py](../../../ara-core/src/ara/core/canvas/surfaces.py), [canvas/layout.py](../../../ara-core/src/ara/core/canvas/layout.py), [canvas/lifecycle.py](../../../ara-core/src/ara/core/canvas/lifecycle.py).

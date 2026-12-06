@@ -30,7 +30,7 @@ TLC checked **11,033,459 generated states**, **1,285,236 distinct states**, and 
 
 ## Coverage and synchronization
 
-Synced to commit `88c17be`.
+Synced to commit `8d19a07`.
 
 - **Module state, PageState, policy & reactive graph:** [modules/state.py](../../../ara-core/src/ara/core/modules/state.py), [modules/page_state.py](../../../ara-core/src/ara/core/modules/page_state.py), [modules/policy.py](../../../ara-core/src/ara/core/modules/policy.py), [modules/reactive.py](../../../ara-core/src/ara/core/modules/reactive.py).
 - **Module HTTP surface & runtime wiring:** [http/canvas_modules.py](../../../ara-core/src/ara/core/http/canvas_modules.py), [runtime/canvas_codrive.py](../../../ara-core/src/ara/core/runtime/canvas_codrive.py).
