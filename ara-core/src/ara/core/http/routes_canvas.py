@@ -3,6 +3,7 @@
 from starlette.routing import Route
 
 from ara.core.http.canvas_actions import canvas_actions_routes
+from ara.core.http.canvas_modules import canvas_modules_routes
 from ara.core.http.canvas_pages import canvas_pages_routes
 from ara.core.http.canvas_surfaces import canvas_surfaces_routes
 from ara.core.http.canvas_templates import canvas_templates_routes
@@ -17,4 +18,5 @@ def build_canvas_routes(ctx: ServerContext) -> list[Route]:
     return [
         *library, *surfaces, *template_actions, *pages,
         promote, move_tile, restore, dismiss, *canvas_actions_routes(ctx),
+        *canvas_modules_routes(ctx),
     ]

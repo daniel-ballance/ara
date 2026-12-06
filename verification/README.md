@@ -13,6 +13,7 @@ Run from the repository root with Bash:
 ./verification/run-tla.sh mcp_bridge
 ./verification/run-tla.sh extension_reload
 ./verification/run-tla.sh canvas_codrive
+./verification/run-tla.sh module_ops
 ./verification/run-tla.sh                 # all configs under verification/tla/
 uv run pytest -q ara-core/tests/test_sessions_properties.py ara-core/tests/test_extensions_properties.py
 (cd ara-web && npm test -- src/lib/stores/reducer.property.test.ts src/lib/threadLifecycle.property.test.ts)
@@ -142,6 +143,14 @@ The Canvas model checks seven safety invariants and deadlock detection. TLC gene
 | Remove the terminal stutter | TLC deadlock check | 43 |
 
 TLC returned 12 for each safety mutation and 11 for the deadlock mutation. Eleven isolated Python mutations failed the new regressions for pinned arguments, stale dispatch, action context trust during edits and template application, commit marking, activity expiry, export provenance, descriptor cleanup, invalid template handling, and telemetry provider shutdown. The gated replays pause real in-process FastMCP calls during lookup, invocation, and sidecar persistence. They cover terminal activity across multiple mirrored tiles and verify that shutdown drains leased calls before stopping the generation. The property suites also cover focus and activity expiry, pointer assignments and deletions, provenance, scope-safe storage, and transactional template application. [test_canvas_codrive_replay.py](../ara-core/tests/test_canvas_codrive_replay.py), [test_canvas_codrive_properties.py](../ara-core/tests/test_canvas_codrive_properties.py), [test_canvas_template_properties.py](../ara-core/tests/test_canvas_template_properties.py), [test_canvas_template_storage.py](../ara-core/tests/test_canvas_template_storage.py), [test_telemetry.py](../ara-core/tests/test_telemetry.py)
+
+## Module operational safety
+
+- **Skill:** [formal-verify-module-ops](../.agents/skills/formal-verify-module-ops/SKILL.md)
+- **Model & view:** [ModuleOps.tla](tla/module_ops/ModuleOps.tla), [ModuleOps.cfg](tla/module_ops/ModuleOps.cfg), [view.mjs](tla/module_ops/view.mjs)
+- **Covered code & tests:** [modules/](../ara-core/src/ara/core/modules/) (`state.py`, `page_state.py`, `policy.py`, `reactive.py`), [http/canvas_modules.py](../ara-core/src/ara/core/http/canvas_modules.py), [runtime/canvas_codrive.py](../ara-core/src/ara/core/runtime/canvas_codrive.py), [a2ui/operational_components.py](../ara-core/src/ara/core/a2ui/operational_components.py), [test_phase2_guarded_ops.py](../ara-core/tests/test_phase2_guarded_ops.py), [test_phase2_properties.py](../ara-core/tests/test_phase2_properties.py), [test_mcp_guarded_writes.py](../ara-mcp/tests/test_mcp_guarded_writes.py)
+
+TLC checks six safety invariants (`ScopeIsolation`, `PreviewBoundExecution`, `NoTaintedSilentWrite`, `NoAutomaticCascade`, `SubscriptionLifecycle`, `ObserveNeverMutates`) plus `TypeOK` and deadlock checking across **11,033,459 generated states** and **1,285,236 distinct states** at depth **18**. Isolated `/tmp` mutations removing the `observe` mode guard at redemption or bypassing live `plan_digest` upstream-revision verification immediately fail TLC with `ObserveNeverMutates` and `PreviewBoundExecution` violations.
 
 ## Coverage and synchronization
 

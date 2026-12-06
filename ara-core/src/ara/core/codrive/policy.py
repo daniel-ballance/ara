@@ -11,7 +11,7 @@ from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from threading import Lock
-from typing import Any
+from typing import Any, Literal
 
 from ara.core.canvas.binding_spec import ToolBinding
 
@@ -34,24 +34,42 @@ class ResolvedMCPToolInfo:
 
 
 def should_require_confirmation(
-    binding: ToolBinding, *, tool_info: ResolvedMCPToolInfo, trusted_template: bool,
+    binding: ToolBinding,
+    *,
+    tool_info: ResolvedMCPToolInfo,
+    trusted_template: bool,
+    tainted: bool = False,
+    policy_confirm_reason: str | None = None,
 ) -> tuple[bool, str | None]:
     if tool_info.destructive:
         message = binding.confirm_message or f"Run `{tool_info.exposed_name}`?"
         if not message.casefold().startswith("destructive action:"):
             message = f"Destructive action: {message}"
         return True, message
+    if tainted and not tool_info.read_only:
+        return True, binding.confirm_message or (
+            f"Inputs include agent-proposed @page/* values; confirm `{tool_info.exposed_name}` before executing."
+        )
+    if binding.preview_tool is not None:
+        return True, binding.confirm_message or f"Review preview and confirm `{tool_info.exposed_name}`?"
     if not tool_info.read_only and not trusted_template:
         return True, binding.confirm_message or (
             f"This button on an untrusted tile will invoke MCP tool `{tool_info.exposed_name}`."
         )
+    if policy_confirm_reason is not None:
+        return True, binding.confirm_message or policy_confirm_reason
     if binding.confirm is True:
         return True, binding.confirm_message or f"Run {tool_info.title or tool_info.exposed_name}?"
     return False, None
 
 
 def allows_automatic_binding(binding: ToolBinding, tool: ResolvedMCPToolInfo) -> bool:
-    return tool.read_only and not tool.destructive and binding.confirm is not True
+    return (
+        tool.read_only
+        and not tool.destructive
+        and binding.confirm is not True
+        and binding.preview_tool is None
+    )
 
 
 def canonical_args_json(args: dict[str, Any]) -> str:
@@ -70,6 +88,10 @@ class ConfirmationScope:
     tool_generation: tuple[int, int, str]
     content_rev: int
     trust_state: tuple[bool, bool]
+    scope_kind: Literal["thread", "module"] = "thread"
+    view_id: str = ""
+    plan_digest: str = ""
+    page_rev: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +132,15 @@ class ConfirmationStore:
             self._pending[token] = _Challenge(scope, canonical_args, now + self._ttl)
         expires_at = datetime.now(UTC) + timedelta(seconds=self._ttl)
         return token, expires_at.isoformat()
+
+    def peek_plan_digest(self, token: str | None) -> str:
+        """Return the pinned `plan_digest` for an active challenge token without consuming it."""
+        if token is None or len(token) != 43:
+            return ""
+        with self._lock:
+            self._expire(self._clock())
+            challenge = self._pending.get(token)
+            return challenge.scope.plan_digest if challenge is not None else ""
 
     def consume(
         self, token: str | None, scope: ConfirmationScope, canonical_args: str | None = None,

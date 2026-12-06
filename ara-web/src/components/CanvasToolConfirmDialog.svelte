@@ -57,6 +57,38 @@
   const formattedArgs = $derived(
     pending ? JSON.stringify(pending.confirmation.args ?? {}, null, 2) : '{}',
   );
+
+  const previewData = $derived.by(() => {
+    const raw = pending?.confirmation.preview;
+    if (!raw || typeof raw !== 'object') return null;
+    const summary = typeof raw.summary === 'string' ? raw.summary : null;
+    const willPause = raw.will_pause === true;
+    const rawTargets = Array.isArray(raw.targets)
+      ? raw.targets
+      : Array.isArray(raw.devices)
+        ? raw.devices
+        : [];
+    const targets = rawTargets
+      .filter((t): t is Record<string, unknown> => Boolean(t && typeof t === 'object'))
+      .slice(0, 12)
+      .map((t) => ({
+        id: String(t.id ?? t.device_id ?? ''),
+        name: String(t.name ?? t.label ?? t.id ?? ''),
+        status: typeof t.current_status === 'string'
+          ? t.current_status
+          : typeof t.status === 'string'
+            ? t.status
+            : null,
+      }));
+    const totalTargetCount = rawTargets.length;
+    return { summary, willPause, targets, totalTargetCount };
+  });
+
+  const planDigest = $derived(
+    pending?.confirmation.planDigest && typeof pending.confirmation.planDigest === 'string'
+      ? pending.confirmation.planDigest
+      : null,
+  );
 </script>
 
 <dialog
@@ -102,6 +134,44 @@
           {pending.confirmation.server}:{pending.confirmation.tool}
         </code>
       </div>
+
+      {#if previewData || planDigest}
+        <section class="tool-confirm-preview" aria-label="Dry-run execution preview">
+          <div class="tool-confirm-preview-head">
+            <span class="tool-confirm-label">Dry-Run Preview</span>
+            {#if previewData?.willPause}
+              <span class="tool-confirm-pill" data-tone="info">Pauses for approval</span>
+            {/if}
+          </div>
+          {#if previewData?.summary}
+            <p class="tool-confirm-summary">{previewData.summary}</p>
+          {/if}
+          {#if previewData && previewData.targets.length > 0}
+            <ul class="tool-confirm-targets">
+              {#each previewData.targets as target (target.id || target.name)}
+                <li>
+                  <span class="tool-confirm-target-id">{target.id || '—'}</span>
+                  <span class="tool-confirm-target-name">{target.name}</span>
+                  {#if target.status}
+                    <span class="tool-confirm-target-status">{target.status}</span>
+                  {/if}
+                </li>
+              {/each}
+              {#if previewData.totalTargetCount > previewData.targets.length}
+                <li class="tool-confirm-target-more">
+                  +{previewData.totalTargetCount - previewData.targets.length} more targets
+                </li>
+              {/if}
+            </ul>
+          {/if}
+          {#if planDigest}
+            <div class="tool-confirm-digest">
+              <span class="tool-confirm-label">Plan Digest</span>
+              <code class="tool-confirm-code">{planDigest}</code>
+            </div>
+          {/if}
+        </section>
+      {/if}
 
       <div class="tool-confirm-args">
         <span class="tool-confirm-label">Arguments</span>
@@ -231,6 +301,87 @@
     overflow: auto;
     white-space: pre-wrap;
     word-break: break-word;
+  }
+
+  .tool-confirm-preview {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+    padding: var(--sp-2h) var(--sp-3);
+    border-radius: var(--r-md);
+    border: 1px solid var(--border);
+    background: var(--surface-raised);
+  }
+
+  .tool-confirm-preview-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-2);
+    flex-wrap: wrap;
+  }
+
+  .tool-confirm-pill {
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    padding: 2px var(--sp-2);
+    border-radius: var(--r-full);
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    color: var(--accent);
+  }
+
+  .tool-confirm-summary {
+    margin: 0;
+    font-size: var(--text-sm);
+    color: var(--text);
+    line-height: 1.4;
+  }
+
+  .tool-confirm-targets {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-1);
+    max-block-size: 8rem;
+    overflow-y: auto;
+  }
+
+  .tool-confirm-targets li {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    font-size: var(--text-xs);
+    color: var(--text);
+  }
+
+  .tool-confirm-target-id {
+    font-family: var(--font-mono);
+    color: var(--text-muted);
+  }
+
+  .tool-confirm-target-name {
+    font-weight: 500;
+    overflow-wrap: anywhere;
+  }
+
+  .tool-confirm-target-status {
+    margin-inline-start: auto;
+    font-family: var(--font-mono);
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
+  }
+
+  .tool-confirm-target-more {
+    color: var(--text-muted);
+    font-style: italic;
+  }
+
+  .tool-confirm-digest {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-1);
   }
 
   .tool-confirm-actions {

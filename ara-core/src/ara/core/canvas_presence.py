@@ -224,6 +224,13 @@ class CanvasPresenceStore:
         entry = self._threads.get(thread_id)
         return list(entry.events) if entry else []
 
+    def is_page_visible(self, thread_id: str, page_id: str) -> bool:
+        """Return True if at least one active client viewport lease currently views `page_id`."""
+        return any(
+            peer.active_page_id in (page_id, None)
+            for peer in self.peers(thread_id)
+        )
+
     def format_presence_manifest(self, thread_id: str) -> str:
         lines = []
         for peer in self.peers(thread_id):

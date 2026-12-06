@@ -1,20 +1,67 @@
-"""Typed Kestra OSS read-only HTTP client, models, and flow input schema normalization.
+"""Typed Kestra OSS async HTTP client (`httpx2`) with guarded preview/trigger/resume.
 
 Pure standalone module using `httpx2` + `pydantic` (zero `ara-core` imports).
 """
 
 from __future__ import annotations
 
+import json
+from collections import OrderedDict
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC
 from typing import Any
 
 import httpx2
-from pydantic import BaseModel, Field
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-MAX_PAGE_SIZE = 200
-_SENSITIVE_KEY_TOKENS = ("token", "secret", "password", "apikey", "api_key", "credential")
+from ara.mcp.kestra_models import (
+    MAX_PAGE_SIZE,
+    ExecutionDetail,
+    ExecutionList,
+    ExecutionLogEntry,
+    ExecutionLogPage,
+    ExecutionPlan,
+    ExecutionResumeResult,
+    ExecutionSummary,
+    ExecutionTriggerResult,
+    FlowList,
+    FlowRevisionSchema,
+    FlowSummary,
+    KestraSummaryResource,
+    TaskRunSummary,
+    build_flow_input_json_schema,
+    compute_execution_plan_digest,
+    execution_to_summary,
+    extract_execution_site_meta,
+    flow_has_pause_task,
+    parse_iso_timestamp,
+    parse_labels,
+    redact_inputs,
+)
+
+__all__ = [
+    "MAX_PAGE_SIZE",
+    "ExecutionDetail",
+    "ExecutionList",
+    "ExecutionLogEntry",
+    "ExecutionLogPage",
+    "ExecutionPlan",
+    "ExecutionResumeResult",
+    "ExecutionSummary",
+    "ExecutionTriggerResult",
+    "FlowList",
+    "FlowRevisionSchema",
+    "FlowSummary",
+    "KestraClient",
+    "KestraClientError",
+    "KestraSettings",
+    "KestraSummaryResource",
+    "TaskRunSummary",
+    "build_flow_input_json_schema",
+    "compute_execution_plan_digest",
+    "extract_execution_site_meta",
+]
 
 
 class KestraClientError(RuntimeError):
@@ -28,315 +75,34 @@ class KestraClientError(RuntimeError):
 class KestraSettings(BaseSettings):
     """Configuration for the Ara Kestra MCP server (`ARA_MCP_KESTRA_*`)."""
 
-    model_config = SettingsConfigDict(
-        env_prefix="ARA_MCP_KESTRA_",
-        env_file=".env",
-        env_file_encoding="utf-8",
-        extra="ignore",
-    )
+    model_config = SettingsConfigDict(env_prefix="ARA_MCP_KESTRA_", extra="ignore")
 
     url: str = "http://127.0.0.1:8081"
-    """Base URL of the Kestra instance (e.g. `http://127.0.0.1:8081`)."""
-
     username: str = ""
-    """Optional Kestra Basic Auth username (email format)."""
-
     password: str = ""
-    """Optional Kestra Basic Auth password."""
-
     api_token: str = ""
-    """Optional Bearer API token (used instead of Basic Auth when provided)."""
-
     tenant: str = "main"
-    """Kestra tenant segment (`main` for Kestra 1.x OSS; empty string falls back to `/api/v1`)."""
-
     timeout_seconds: float = Field(default=15.0, ge=1.0, le=120.0)
     default_page_size: int = Field(default=50, ge=1, le=MAX_PAGE_SIZE)
     mask_error_details: bool = True
 
 
-# ---------------------------------------------------------------------------
-# Typed return models (published as MCP `outputSchema`)
-# ---------------------------------------------------------------------------
-
-
-class FlowSummary(BaseModel):
-    namespace: str
-    flow_id: str
-    revision: int
-    description: str = ""
-    disabled: bool = False
-    input_count: int = 0
-    trigger_count: int = 0
-    labels: dict[str, str] = Field(default_factory=dict)
-
-
-class FlowList(BaseModel):
-    items: list[FlowSummary]
-    total: int
-    limit: int
-    offset: int
-    next_offset: int | None = None
-
-
-class FlowRevisionSchema(BaseModel):
-    namespace: str
-    flow_id: str
-    revision: int
-    description: str = ""
-    input_schema: dict[str, Any] = Field(default_factory=dict)
-    raw_input_count: int = 0
-
-
-class ExecutionSummary(BaseModel):
-    execution_id: str
-    namespace: str
-    flow_id: str
-    flow_revision: int | None = None
-    state: str
-    site_id: int | None = None
-    site_slug: str | None = None
-    labels: dict[str, str] = Field(default_factory=dict)
-    start_date: str = ""
-    end_date: str | None = None
-    duration_ms: int | None = None
-
-
-class ExecutionList(BaseModel):
-    items: list[ExecutionSummary]
-    total: int
-    limit: int
-    offset: int
-    next_offset: int | None = None
-
-
-class TaskRunSummary(BaseModel):
-    task_run_id: str
-    task_id: str
-    state: str
-    attempts: int = 1
-    start_date: str = ""
-    end_date: str | None = None
-
-
-class ExecutionDetail(BaseModel):
-    execution_id: str
-    namespace: str
-    flow_id: str
-    flow_revision: int | None = None
-    state: str
-    site_id: int | None = None
-    site_slug: str | None = None
-    labels: dict[str, str] = Field(default_factory=dict)
-    inputs: dict[str, Any] = Field(default_factory=dict)
-    task_runs: list[TaskRunSummary] = Field(default_factory=list)
-    start_date: str = ""
-    end_date: str | None = None
-
-
-class ExecutionLogEntry(BaseModel):
-    seq: int
-    timestamp: str = ""
-    level: str = "INFO"
-    task_id: str | None = None
-    message: str = ""
-
-
-class ExecutionLogPage(BaseModel):
-    execution_id: str
-    items: list[ExecutionLogEntry]
-    total: int
-    next_cursor: int | None = None
-    truncated: bool = False
-
-
-class KestraSummaryResource(BaseModel):
-    url: str
-    api_prefix: str
-    flow_count: int
-    execution_count: int
-
-
-# ---------------------------------------------------------------------------
-# Pure normalization helpers
-# ---------------------------------------------------------------------------
-
-
-def _parse_labels(raw: Any) -> dict[str, str]:
-    out: dict[str, str] = {}
-    if isinstance(raw, list):
-        for item in raw:
-            if isinstance(item, dict) and item.get("key") is not None:
-                out[str(item["key"])] = str(item.get("value", ""))
-    elif isinstance(raw, Mapping):
-        for k, v in raw.items():
-            out[str(k)] = str(v)
-    return out
-
-
-def _coerce_int(raw: Any) -> int | None:
-    if isinstance(raw, bool):
-        return None
-    if isinstance(raw, int):
-        return raw
-    if isinstance(raw, str):
-        cleaned = raw.strip()
-        if cleaned.isdigit():
-            return int(cleaned)
-    return None
-
-
-def extract_execution_site_meta(raw: Mapping[str, Any]) -> tuple[int | None, str | None]:
-    """Extract immutable integer `site_id` and `site_slug` from Kestra labels or inputs."""
-    labels = _parse_labels(raw.get("labels"))
-    inputs = raw.get("inputs") if isinstance(raw.get("inputs"), Mapping) else {}
-    site_id = _coerce_int(labels.get("site_id"))
-    if site_id is None:
-        site_id = _coerce_int(inputs.get("site_id"))
-    site_slug = labels.get("site_slug") or (
-        str(inputs["site_slug"]) if inputs.get("site_slug") is not None else None
-    )
-    return site_id, site_slug
-
-
-def _redact_inputs(raw: Any) -> dict[str, Any]:
-    if not isinstance(raw, Mapping):
-        return {}
-    out: dict[str, Any] = {}
-    for k, v in raw.items():
-        key_str = str(k)
-        lowered = key_str.lower()
-        if any(tok in lowered for tok in _SENSITIVE_KEY_TOKENS):
-            out[key_str] = "<redacted>" if v else ""
+def _serialize_form_inputs(inputs: Mapping[str, Any]) -> dict[str, tuple[None, str]]:
+    files: dict[str, tuple[None, str]] = {}
+    for key, val in inputs.items():
+        if val is None:
+            continue
+        if isinstance(val, bool):
+            files[str(key)] = (None, "true" if val else "false")
+        elif isinstance(val, (dict, list)):
+            files[str(key)] = (None, json.dumps(val, separators=(",", ":")))
         else:
-            out[key_str] = v
-    return out
-
-
-def _parse_iso_timestamp(value: str | None) -> datetime | None:
-    if not value:
-        return None
-    cleaned = value.strip()
-    if cleaned.endswith("Z"):
-        cleaned = cleaned[:-1] + "+00:00"
-    try:
-        return datetime.fromisoformat(cleaned)
-    except ValueError:
-        return None
-
-
-def _duration_ms(raw_state: Mapping[str, Any]) -> int | None:
-    start = _parse_iso_timestamp(str(raw_state.get("startDate") or ""))
-    end = _parse_iso_timestamp(str(raw_state.get("endDate") or ""))
-    if start is not None and end is not None:
-        return max(0, int((end - start).total_seconds() * 1000))
-    return None
-
-
-_KESTRA_TYPE_MAP: dict[str, dict[str, Any]] = {
-    "STRING": {"type": "string"},
-    "INT": {"type": "integer"},
-    "FLOAT": {"type": "number"},
-    "BOOL": {"type": "boolean"},
-    "BOOLEAN": {"type": "boolean"},
-    "DATETIME": {"type": "string", "format": "date-time"},
-    "DATE": {"type": "string", "format": "date"},
-    "TIME": {"type": "string", "format": "time"},
-    "DURATION": {"type": "string"},
-    "JSON": {"type": "object"},
-    "ARRAY": {"type": "array"},
-    "URI": {"type": "string", "format": "uri"},
-    "SECRET": {"type": "string", "writeOnly": True},
-    "ENUM": {"type": "string"},
-    "MULTISELECT": {"type": "array", "items": {"type": "string"}},
-}
-
-
-def _coerce_typed_default(raw_default: Any, json_type: str | None) -> Any:
-    if not isinstance(raw_default, str):
-        return raw_default
-    stripped = raw_default.strip()
-    if json_type == "boolean":
-        lowered = stripped.lower()
-        if lowered == "true":
-            return True
-        if lowered == "false":
-            return False
-    elif json_type == "integer":
-        try:
-            return int(stripped)
-        except ValueError:
-            return raw_default
-    elif json_type == "number":
-        try:
-            return float(stripped)
-        except ValueError:
-            return raw_default
-    return raw_default
-
-
-def build_flow_input_json_schema(raw_inputs: Any) -> dict[str, Any]:
-    """Convert Kestra flow `inputs` declarations into a normalized JSON Schema object."""
-    properties: dict[str, Any] = {}
-    required: list[str] = []
-    if not isinstance(raw_inputs, list):
-        return {"type": "object", "properties": {}, "required": [], "additionalProperties": False}
-    for item in raw_inputs:
-        if not isinstance(item, Mapping):
-            continue
-        field_id = str(item.get("id") or "").strip()
-        if not field_id:
-            continue
-        k_type = str(item.get("type") or "STRING").upper()
-        prop: dict[str, Any] = dict(_KESTRA_TYPE_MAP.get(k_type, {"type": "string"}))
-        if item.get("displayName"):
-            prop["title"] = str(item["displayName"])
-        if item.get("description"):
-            prop["description"] = str(item["description"])
-        if "defaults" in item and item["defaults"] is not None:
-            prop["default"] = _coerce_typed_default(item["defaults"], prop.get("type"))
-        if isinstance(item.get("values"), list) and item["values"]:
-            if prop.get("type") == "array":
-                prop["items"] = {"type": "string", "enum": list(item["values"])}
-            else:
-                prop["enum"] = list(item["values"])
-        properties[field_id] = prop
-        is_required = item.get("required", True) is not False and "defaults" not in item
-        if is_required:
-            required.append(field_id)
-    return {
-        "type": "object",
-        "properties": properties,
-        "required": required,
-        "additionalProperties": False,
-    }
-
-
-def _execution_to_summary(ex: Mapping[str, Any]) -> ExecutionSummary:
-    state_obj = ex.get("state") if isinstance(ex.get("state"), Mapping) else {}
-    site_id, site_slug = extract_execution_site_meta(ex)
-    return ExecutionSummary(
-        execution_id=str(ex.get("id") or ""),
-        namespace=str(ex.get("namespace") or ""),
-        flow_id=str(ex.get("flowId") or ""),
-        flow_revision=ex.get("flowRevision") if isinstance(ex.get("flowRevision"), int) else None,
-        state=str(state_obj.get("current") or ""),
-        site_id=site_id,
-        site_slug=site_slug,
-        labels=_parse_labels(ex.get("labels")),
-        start_date=str(state_obj.get("startDate") or ""),
-        end_date=str(state_obj["endDate"]) if state_obj.get("endDate") else None,
-        duration_ms=_duration_ms(state_obj),
-    )
-
-
-# ---------------------------------------------------------------------------
-# Async Kestra OSS HTTP client (`httpx2`)
-# ---------------------------------------------------------------------------
+            files[str(key)] = (None, str(val))
+    return files
 
 
 class KestraClient:
-    """Read-only async Kestra REST API client."""
+    """Async Kestra REST API client supporting read-only queries and guarded pause/resume writes."""
 
     def __init__(
         self,
@@ -349,6 +115,8 @@ class KestraClient:
         self._transport = transport
         self._http: httpx2.AsyncClient | None = None
         self._api_prefix: str | None = None
+        self._trigger_receipts: OrderedDict[str, ExecutionTriggerResult] = OrderedDict()
+        self._resume_receipts: OrderedDict[str, ExecutionResumeResult] = OrderedDict()
 
     def _client_kwargs(self) -> dict[str, Any]:
         headers = {"Accept": "application/json"}
@@ -358,13 +126,16 @@ class KestraClient:
             headers["Authorization"] = f"Bearer {token}"
         elif self.settings.username:
             auth = (self.settings.username, self.settings.password)
-        return {
+        kwargs: dict[str, Any] = {
             "base_url": self._base_url,
             "headers": headers,
-            "auth": auth,
             "timeout": self.settings.timeout_seconds,
-            "transport": self._transport,
         }
+        if auth is not None:
+            kwargs["auth"] = auth
+        if self._transport is not None:
+            kwargs["transport"] = self._transport
+        return kwargs
 
     async def open(self) -> None:
         if self._http is None:
@@ -382,8 +153,8 @@ class KestraClient:
             await self.open()
         assert self._http is not None
         candidates = (
-            [f"/api/v1/{self.settings.tenant.strip('/')}", "/api/v1"]
-            if self.settings.tenant.strip("/")
+            [f"/api/v1/{self.settings.tenant}", "/api/v1"]
+            if self.settings.tenant
             else ["/api/v1", "/api/v1/main"]
         )
         for prefix in candidates:
@@ -421,6 +192,43 @@ class KestraClient:
             )
         return resp.json()
 
+    async def _post(
+        self,
+        subpath: str,
+        *,
+        params: dict[str, Any] | None = None,
+        files: dict[str, tuple[None, str]] | None = None,
+        json_body: dict[str, Any] | None = None,
+    ) -> Any:
+        if self._http is None:
+            await self.open()
+        assert self._http is not None
+        prefix = await self._resolve_prefix()
+        clean_params = {k: v for k, v in (params or {}).items() if v is not None}
+        url = f"{prefix}/{subpath.lstrip('/')}"
+        req_kwargs: dict[str, Any] = {"params": clean_params}
+        if files is not None:
+            req_kwargs["files"] = files
+        elif json_body is not None:
+            req_kwargs["json"] = json_body
+        try:
+            resp = await self._http.post(url, **req_kwargs)
+        except Exception as exc:
+            raise KestraClientError(f"Kestra POST failed for {url}: {exc}") from exc
+        if resp.status_code == 404:
+            raise KestraClientError(f"Kestra resource not found: {subpath}", status_code=404)
+        if resp.status_code >= 400:
+            raise KestraClientError(
+                f"Kestra API error ({resp.status_code}) on POST {url}: {resp.text[:240]}",
+                status_code=resp.status_code,
+            )
+        if not resp.content:
+            return {}
+        try:
+            return resp.json()
+        except Exception:
+            return {}
+
     async def list_flows(
         self,
         *,
@@ -445,12 +253,34 @@ class KestraClient:
                 disabled=bool(f.get("disabled", False)),
                 input_count=len(f.get("inputs") or []),
                 trigger_count=len(f.get("triggers") or []),
-                labels=_parse_labels(f.get("labels")),
+                labels=parse_labels(f.get("labels")),
             )
             for f in raw_items
         ]
         next_offset = offset + len(items) if offset + len(items) < total else None
         return FlowList(items=items, total=total, limit=limit, offset=offset, next_offset=next_offset)
+
+    async def _fetch_flow_obj(
+        self,
+        namespace: str,
+        flow_id: str,
+        *,
+        revision: int | None = None,
+    ) -> Mapping[str, Any]:
+        if revision is not None:
+            revs = await self._get(f"flows/{namespace}/{flow_id}/revisions")
+            if isinstance(revs, list):
+                for rev_item in revs:
+                    if isinstance(rev_item, Mapping) and rev_item.get("revision") == revision:
+                        return rev_item
+            raise KestraClientError(
+                f"Flow {namespace}/{flow_id} revision {revision} not found.",
+                status_code=404,
+            )
+        raw = await self._get(f"flows/{namespace}/{flow_id}")
+        if not isinstance(raw, Mapping):
+            raise KestraClientError(f"Unexpected response for flow {namespace}/{flow_id}.")
+        return raw
 
     async def get_flow_revision_schema(
         self,
@@ -459,21 +289,7 @@ class KestraClient:
         *,
         revision: int | None = None,
     ) -> FlowRevisionSchema:
-        flow_obj: Mapping[str, Any] | None = None
-        if revision is not None:
-            revs = await self._get(f"flows/{namespace}/{flow_id}/revisions")
-            if isinstance(revs, list):
-                for rev_item in revs:
-                    if isinstance(rev_item, Mapping) and rev_item.get("revision") == revision:
-                        flow_obj = rev_item
-                        break
-            if flow_obj is None:
-                raise KestraClientError(
-                    f"Flow {namespace}/{flow_id} revision {revision} not found.",
-                    status_code=404,
-                )
-        else:
-            flow_obj = await self._get(f"flows/{namespace}/{flow_id}")
+        flow_obj = await self._fetch_flow_obj(namespace, flow_id, revision=revision)
         raw_inputs = flow_obj.get("inputs") or []
         return FlowRevisionSchema(
             namespace=str(flow_obj.get("namespace") or namespace),
@@ -483,6 +299,154 @@ class KestraClient:
             input_schema=build_flow_input_json_schema(raw_inputs),
             raw_input_count=len(raw_inputs) if isinstance(raw_inputs, list) else 0,
         )
+
+    async def preview_flow_execution(
+        self,
+        namespace: str,
+        flow_id: str,
+        *,
+        inputs: Mapping[str, Any] | None = None,
+        revision: int | None = None,
+    ) -> ExecutionPlan:
+        """Read-only preview validating inputs against a pinned flow revision and computing `plan_digest`."""
+        flow_obj = await self._fetch_flow_obj(namespace, flow_id, revision=revision)
+        resolved_rev = int(flow_obj.get("revision") or revision or 1)
+        schema = build_flow_input_json_schema(flow_obj.get("inputs") or [])
+        declared = set((schema.get("properties") or {}).keys())
+        clean_inputs = dict(inputs or {})
+        unknown = sorted(k for k in clean_inputs if k not in declared and k not in {"plan_digest", "idempotency_key"})
+        if declared and unknown:
+            raise KestraClientError(
+                f"Unknown input(s) {unknown} for {namespace}/{flow_id}@rev{resolved_rev}.",
+                status_code=400,
+            )
+        missing_req = [
+            req for req in (schema.get("required") or [])
+            if req not in clean_inputs or clean_inputs[req] is None
+        ]
+        if missing_req:
+            raise KestraClientError(
+                f"Missing required input(s) {missing_req} for {namespace}/{flow_id}@rev{resolved_rev}.",
+                status_code=400,
+            )
+        digest = compute_execution_plan_digest(
+            namespace=namespace,
+            flow_id=flow_id,
+            revision=resolved_rev,
+            inputs=clean_inputs,
+        )
+        will_pause = flow_has_pause_task(flow_obj.get("tasks"))
+        device_ids = clean_inputs.get("device_ids")
+        target_note = f" on {len(device_ids)} device(s)" if isinstance(device_ids, list) else ""
+        pause_note = " (will pause for approval)" if will_pause else ""
+        return ExecutionPlan(
+            plan_digest=digest,
+            namespace=namespace,
+            flow_id=flow_id,
+            revision=resolved_rev,
+            inputs=redact_inputs(clean_inputs),
+            will_pause=will_pause,
+            summary=f"Run {namespace}/{flow_id}@rev{resolved_rev}{target_note}{pause_note}",
+        )
+
+    async def trigger_flow_execution(
+        self,
+        namespace: str,
+        flow_id: str,
+        *,
+        inputs: Mapping[str, Any] | None = None,
+        plan_digest: str,
+        revision: int | None = None,
+        idempotency_key: str | None = None,
+    ) -> ExecutionTriggerResult:
+        """Guarded write: recompute live revision `plan_digest`, fail closed on drift, deduplicate by key."""
+        clean_key = idempotency_key.strip() if isinstance(idempotency_key, str) and idempotency_key.strip() else None
+        if clean_key is not None and clean_key in self._trigger_receipts:
+            return self._trigger_receipts[clean_key].model_copy(update={"deduplicated": True})
+
+        live_plan = await self.preview_flow_execution(
+            namespace, flow_id, inputs=inputs, revision=revision,
+        )
+        if live_plan.plan_digest != plan_digest.strip():
+            raise KestraClientError(
+                "plan_digest_mismatch: flow revision or inputs drifted since preview. "
+                f"Expected {plan_digest!r}, live state is {live_plan.plan_digest!r}. Re-preview before triggering.",
+                status_code=409,
+            )
+
+        submit_inputs = dict(inputs or {})
+        flow_obj = await self._fetch_flow_obj(namespace, flow_id, revision=live_plan.revision)
+        declared_inputs = {
+            str(item.get("id")) for item in (flow_obj.get("inputs") or []) if isinstance(item, Mapping)
+        }
+        if "plan_digest" in declared_inputs:
+            submit_inputs["plan_digest"] = live_plan.plan_digest
+        if clean_key is not None and "idempotency_key" in declared_inputs:
+            submit_inputs["idempotency_key"] = clean_key
+
+        form_files = _serialize_form_inputs(submit_inputs)
+        created = await self._post(
+            f"executions/{namespace}/{flow_id}",
+            files=form_files if form_files else None,
+        )
+        exec_id = str(created.get("id") or "")
+        state_cur = str((created.get("state") or {}).get("current") or "CREATED")
+        res_rev = int(created.get("flowRevision") or live_plan.revision)
+        result = ExecutionTriggerResult(
+            ok=True,
+            execution_id=exec_id,
+            namespace=namespace,
+            flow_id=flow_id,
+            revision=res_rev,
+            state=state_cur,
+            plan_digest=live_plan.plan_digest,
+            deduplicated=False,
+            summary=f"Triggered {namespace}/{flow_id}@rev{res_rev} -> execution {exec_id} ({state_cur})",
+        )
+        if clean_key is not None:
+            self._trigger_receipts[clean_key] = result
+            while len(self._trigger_receipts) > 128:
+                self._trigger_receipts.popitem(last=False)
+        return result
+
+    async def resume_paused_execution(
+        self,
+        execution_id: str,
+        *,
+        on_resume: Mapping[str, Any] | None = None,
+        idempotency_key: str | None = None,
+    ) -> ExecutionResumeResult:
+        """Approve and resume a `PAUSED` Kestra execution (idempotent on `idempotency_key`)."""
+        clean_key = idempotency_key.strip() if isinstance(idempotency_key, str) and idempotency_key.strip() else None
+        if clean_key is not None and clean_key in self._resume_receipts:
+            return self._resume_receipts[clean_key].model_copy(update={"deduplicated": True})
+
+        detail = await self.get_execution_detail(execution_id)
+        if detail.state.upper() != "PAUSED":
+            raise KestraClientError(
+                f"Execution {execution_id!r} is in state {detail.state!r}, not PAUSED.",
+                status_code=409,
+            )
+        form_files = _serialize_form_inputs(on_resume or {})
+        await self._post(
+            f"executions/{execution_id}/resume",
+            files=form_files if form_files else None,
+        )
+        after = await self.get_execution_detail(execution_id)
+        result = ExecutionResumeResult(
+            ok=True,
+            execution_id=execution_id,
+            previous_state=detail.state,
+            state=after.state,
+            resumed=True,
+            deduplicated=False,
+            summary=f"Resumed execution {execution_id} ({detail.state} -> {after.state})",
+        )
+        if clean_key is not None:
+            self._resume_receipts[clean_key] = result
+            while len(self._resume_receipts) > 128:
+                self._resume_receipts.popitem(last=False)
+        return result
 
     async def list_executions(
         self,
@@ -504,7 +468,7 @@ class KestraClient:
         }
         if state:
             params["state"] = state.upper()
-        since_dt = _parse_iso_timestamp(since)
+        since_dt = parse_iso_timestamp(since)
         if since_dt is not None:
             params["startDate"] = since_dt.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
         elif since:
@@ -514,13 +478,13 @@ class KestraClient:
 
         matched: list[ExecutionSummary] = []
         for ex in raw_items:
-            summary = _execution_to_summary(ex)
+            summary = execution_to_summary(ex)
             if site_id is not None and summary.site_id != site_id:
                 continue
             if state and summary.state.upper() != state.upper():
                 continue
             if since_dt is not None:
-                ex_dt = _parse_iso_timestamp(summary.start_date)
+                ex_dt = parse_iso_timestamp(summary.start_date)
                 if ex_dt is not None and ex_dt < since_dt:
                     continue
             matched.append(summary)
@@ -554,8 +518,8 @@ class KestraClient:
             state=str(state_obj.get("current") or ""),
             site_id=site_id,
             site_slug=site_slug,
-            labels=_parse_labels(ex.get("labels")),
-            inputs=_redact_inputs(ex.get("inputs")),
+            labels=parse_labels(ex.get("labels")),
+            inputs=redact_inputs(ex.get("inputs")),
             task_runs=task_runs,
             start_date=str(state_obj.get("startDate") or ""),
             end_date=str(state_obj["endDate"]) if state_obj.get("endDate") else None,

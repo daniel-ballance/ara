@@ -43,7 +43,7 @@ SurfacePlacement = Literal["inline", "canvas", "removed"]
 
 TileSize = Literal["compact", "normal", "wide"]
 
-OwnerKind = Literal["model", "extension"]
+OwnerKind = Literal["model", "extension", "module"]
 
 RevealHint = Literal["none", "auto", "user"]
 

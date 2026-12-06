@@ -5,9 +5,16 @@ type SurfacePlacement = 'inline' | 'canvas' | 'removed';
 
 export type TileSize = 'compact' | 'normal' | 'wide';
 
-type OwnerKind = 'model' | 'extension';
+type OwnerKind = 'model' | 'extension' | 'module';
 
 type RevealHint = 'none' | 'auto' | 'user';
+
+interface EventSubscriptionMeta {
+  server: string;
+  event: string;
+  match?: Record<string, unknown>;
+  mode?: 'refresh' | 'patch';
+}
 
 interface TranscriptAnchor {
   toolCallId?: string | null;
@@ -30,6 +37,9 @@ interface ToolBindingMeta {
   loadingPath?: string | null;
   onLoad?: boolean;
   refreshOn?: string[];
+  onChange?: string[];
+  subscribeOn?: EventSubscriptionMeta[];
+  previewTool?: string | null;
   mirror?: 'auto' | 'always' | 'off';
   confirm?: boolean | null;
   confirmMessage?: string | null;
@@ -44,6 +54,7 @@ interface RecipeTileBindingMeta {
   errorPath?: string | null;
   onLoad?: boolean;
   refreshAction?: string | null;
+  subscribeOn?: EventSubscriptionMeta[];
 }
 
 export interface ToolConfirmationPayload {
@@ -55,6 +66,8 @@ export interface ToolConfirmationPayload {
   trustedTemplate: boolean;
   reason?: string | null;
   confirmationToken: string;
+  planDigest?: string | null;
+  preview?: Record<string, unknown> | null;
   expiresAt?: string | null;
 }
 

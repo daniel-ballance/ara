@@ -243,7 +243,7 @@ def scope_component_ids(
             if isinstance(copied.get(slot), str):
                 copied[slot] = _map_id(copied[slot])
 
-        if copied.get("component") == "Button":
+        if copied.get("component") in ("Button", "ActionForm"):
             act = copied.get("action")
             if isinstance(act, Mapping):
                 ev = act.get("event")
@@ -256,10 +256,10 @@ def scope_component_ids(
 
 
 def extract_button_actions(components: Sequence[Mapping[str, Any]]) -> dict[str, str]:
-    """Return `{component_id: action_event_name}` for all `Button`s in `components`."""
+    """Return `{component_id: action_event_name}` for all `Button` and `ActionForm` controls in `components`."""
     out: dict[str, str] = {}
     for comp in components:
-        if comp.get("component") == "Button" and isinstance(comp.get("id"), str):
+        if comp.get("component") in ("Button", "ActionForm") and isinstance(comp.get("id"), str):
             act = comp.get("action")
             if isinstance(act, Mapping):
                 ev = act.get("event")

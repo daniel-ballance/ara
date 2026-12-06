@@ -389,4 +389,25 @@ _COMPONENT_DOCS: tuple[_ComponentDoc, ...] = (
         summary="ISO-8601 date/time picker (`value`, `label?`, `enableDate?`, `enableTime?`).",
         keywords=("date", "time", "calendar", "schedule", "datetime"),
     ),
+    _ComponentDoc(
+        name="DataGrid",
+        category="data",
+        catalog="ara",
+        summary="Operational table with explicit `rowKey` selection checkboxes, keyboard navigation, and named formatters (`rowKey`, `columns`, `rows`, `selectionMode?`, `selectedIds?`, `activeRowId?`).",
+        keywords=("grid", "datagrid", "devices", "selection", "bulk", "table", "inventory"),
+    ),
+    _ComponentDoc(
+        name="RecordView",
+        category="data",
+        catalog="ara",
+        summary="Structured detail panel composed of named field sections (`sections`, `record?`, `title?`, `status?`, `loading?`).",
+        keywords=("record", "detail", "inspector", "entity", "device", "drawer"),
+    ),
+    _ComponentDoc(
+        name="ActionForm",
+        category="inputs",
+        catalog="ara",
+        summary="Revision-scoped typed parameter form driven by a JSON Schema (`inputSchema`, `values`, `revision?`, `title?`, `description?`).",
+        keywords=("form", "schema", "workflow", "action", "kestra", "inputs", "parameters"),
+    ),
 )

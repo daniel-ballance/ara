@@ -25,6 +25,60 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("ara.mcp.plugin")
 
+
+class PushEventMailbox:
+    """Bounded O(1) non-blocking mailbox so `MCPEventSubscriber` never stalls the stdio pipe."""
+
+    def __init__(self, *, maxsize: int = 256) -> None:
+        self._queue: asyncio.Queue[tuple[str, str, dict[str, Any]]] = asyncio.Queue(maxsize=maxsize)
+        self._listener: Any = None
+        self._dropped: int = 0
+        self._task: asyncio.Task[None] | None = None
+
+    def set_listener(self, listener: Any) -> None:
+        self._listener = listener
+
+    @property
+    def dropped_count(self) -> int:
+        return self._dropped
+
+    def enqueue(self, server_name: str, event_name: str, data: dict[str, Any]) -> None:
+        if self._listener is None:
+            return
+        if self._queue.full():
+            try:
+                self._queue.get_nowait()
+                self._dropped += 1
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            self._queue.put_nowait((server_name, event_name, data))
+        except asyncio.QueueFull:
+            self._dropped += 1
+            return
+        if self._task is None or self._task.done():
+            try:
+                self._task = asyncio.create_task(self._drain())
+            except RuntimeError:
+                pass
+
+    async def _drain(self) -> None:
+        while True:
+            server_name, event_name, data = await self._queue.get()
+            listener = self._listener
+            if listener is not None:
+                try:
+                    listener(server_name, event_name, data)
+                except Exception:
+                    logger.debug("MCP push listener failed for %s/%s", server_name, event_name, exc_info=True)
+
+    async def aclose(self) -> None:
+        task = self._task
+        self._task = None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
 # Suppresses agent-call mirroring when a Canvas binding invokes an MCP tool directly for a human click.
 DIRECT_CANVAS_MCP_CALL: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "ara_direct_canvas_mcp_call", default=False
@@ -49,6 +103,18 @@ def _match_task_tool_name(name: str, task_tools: Sequence[str]) -> str | None:
     return None
 
 
+def _tool_safety_flags(tool: ToolsetTool[Any]) -> tuple[bool, bool]:
+    definition = getattr(tool, "tool_def", None)
+    metadata = getattr(definition, "metadata", None) or {}
+    annotations = metadata.get("annotations")
+    if not isinstance(annotations, dict):
+        annotations = {}
+    read_only = annotations.get("readOnlyHint") is True
+    destructive_hint = annotations.get("destructiveHint")
+    destructive = destructive_hint is True or (destructive_hint is None and not read_only)
+    return read_only, destructive
+
+
 class PersistentMCPToolset(AbstractToolset[Any]):
     """Delegates to a warm `_ServerConnection` without crashing turns on broken servers."""
 
@@ -71,7 +137,7 @@ class PersistentMCPToolset(AbstractToolset[Any]):
         if not await self._conn.ensure_connected() or self._conn.toolset is None:
             return {}
         try:
-            return await self._conn.toolset.get_tools(ctx)
+            tools = await self._conn.toolset.get_tools(ctx)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -79,6 +145,21 @@ class PersistentMCPToolset(AbstractToolset[Any]):
             await self._conn.disconnect()
             self._state.schedule_status_refresh()
             return {}
+        controller = self._state.autonomy_controller
+        if controller is None:
+            return tools
+        filtered: dict[str, ToolsetTool[Any]] = {}
+        for exposed_name, tool in tools.items():
+            read_only, destructive = _tool_safety_flags(tool)
+            if controller.is_tool_visible_to_agent(
+                server_name=self._conn.config.name,
+                raw_tool_name=self._conn.raw_tool_name(exposed_name),
+                exposed_name=exposed_name,
+                read_only=read_only,
+                destructive=destructive,
+            ):
+                filtered[exposed_name] = tool
+        return filtered
 
     async def call_tool(
         self,
@@ -125,7 +206,25 @@ class PersistentMCPToolset(AbstractToolset[Any]):
             self._conn.push_active_call_thread(origin_thread_id)
 
         raw_tool_name = self._conn.raw_tool_name(name)
-        observer = None if DIRECT_CANVAS_MCP_CALL.get() else self._state.tool_call_observer
+        is_direct_canvas = DIRECT_CANVAS_MCP_CALL.get()
+        controller = self._state.autonomy_controller
+        if not is_direct_canvas and controller is not None:
+            read_only, destructive = _tool_safety_flags(tool)
+            decision = controller.evaluate_call(
+                server_name=self._conn.config.name,
+                raw_tool_name=raw_tool_name,
+                exposed_name=name,
+                args=tool_args if isinstance(tool_args, dict) else {},
+                read_only=read_only,
+                destructive=destructive,
+            )
+            if decision.action == "deny":
+                raise PermissionError(
+                    decision.reason or f"MCP tool {self._conn.config.name}:{raw_tool_name} denied by autonomy policy."
+                )
+        if origin_thread_id and pre_corr and is_direct_canvas:
+            self._state.no_wake_tasks.add((self._conn.config.name, pre_corr))
+        observer = None if is_direct_canvas else self._state.tool_call_observer
         call_id = str(getattr(ctx, "tool_call_id", None) or f"m_{uuid4().hex[:10]}")
         started = time.monotonic()
         observation = {
@@ -172,6 +271,8 @@ class PersistentMCPToolset(AbstractToolset[Any]):
             and result.get("submitted") is True
         ):
             corr = str(result.get("correlation_id") or result.get("task_id") or "job")
+            if is_direct_canvas:
+                self._state.no_wake_tasks.add((self._conn.config.name, corr))
             if origin_thread_id:
                 self._state.task_threads[(self._conn.config.name, corr)] = origin_thread_id
             # Only emit the initial "running" card if completion hasn't already arrived.

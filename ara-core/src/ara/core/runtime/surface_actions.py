@@ -142,6 +142,8 @@ class SurfaceActions:
         surface_id: str | None = None,
         confirmed: bool = False,
         confirmation_token: str | None = None,
+        view_id: str = "",
+        plan_digest: str | None = None,
         model: str | None = None,
         reasoning_effort: str | None = None,
         permission_mode: PermissionMode | None = None,
@@ -170,6 +172,7 @@ class SurfaceActions:
                 source_component_id=source_component_id, label=label or action_id,
                 event_context=payload, client_data_model=data_model, surface_id=surface_id,
                 confirmed=confirmed, confirmation_token=confirmation_token,
+                view_id=view_id, plan_digest=plan_digest,
             )
         rec_handler_code: str | None = None
         rec_data_model: dict[str, Any] = {}
@@ -180,8 +183,8 @@ class SurfaceActions:
             rec = state.get_active(surface_ref)
             if rec is None:
                 raise LookupError(f"Surface {surface_ref!r} is no longer active.")
-            if rec.owner_kind != "model":
-                raise ValueError("Model surface action cannot target an extension-owned surface.")
+            if rec.owner_kind not in ("model", "module"):
+                raise ValueError("Model/module surface action cannot target an extension-owned surface.")
             if surface_id is not None and surface_id != rec.surface_id:
                 raise ValueError("Surface ID does not match the active surface.")
             if isinstance(rec.payload, A2UIPayload):
@@ -210,6 +213,8 @@ class SurfaceActions:
                 label=effective_label,
                 event_context=payload,
                 client_data_model=data_model,
+                view_id=view_id,
+                plan_digest=plan_digest,
             )
         handler = await self._run_model_handler(
             thread_id, rec, action_id, effective_label, rec_handler_code,

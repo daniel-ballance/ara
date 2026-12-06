@@ -1,8 +1,9 @@
-"""Bind the Canvas co-driving services to one Ara runtime."""
+"""Bind the Canvas co-driving, Query Recipe, and Module operational services to one Ara runtime."""
 
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from ag_ui.core import CustomEvent
@@ -10,6 +11,10 @@ from ag_ui.core import CustomEvent
 from ara.core.canvas_presence import CanvasPresenceStore, ViewportPresence
 from ara.core.codrive.activity import CanvasActivityEvent
 from ara.core.codrive.execution import CanvasToolBindingExecutor
+from ara.core.modules.page_state import PageStateStore
+from ara.core.modules.policy import AutonomyPolicyController
+from ara.core.modules.reactive import ChangeLogCursorPoller, OnChangeController, SubscriptionCoalescer
+from ara.core.modules.state import ModuleDescriptor
 from ara.core.protocol import CANVAS_ACTIVITY_EVENT_NAME, CANVAS_PRESENCE_EVENT_NAME
 from ara.core.recipes.executor import RecipeExecutor
 from ara.core.surface_runtime import SurfaceHandlerRunner
@@ -19,9 +24,39 @@ if TYPE_CHECKING:
     from ara.core.session import AraRuntime
 
 
+@dataclass
+class ModuleRuntimeServices:
+    """Cohesive holder for Phase 2 module operational primitives on `AraRuntime`."""
+
+    page_states: PageStateStore
+    autonomy: AutonomyPolicyController
+    on_change: OnChangeController
+    subscriptions: SubscriptionCoalescer
+    pollers: dict[str, ChangeLogCursorPoller] = field(default_factory=dict)
+    mounted: dict[str, ModuleDescriptor] = field(default_factory=dict)
+
+    async def drain(self) -> None:
+        for poller in list(self.pollers.values()):
+            await poller.aclose()
+        await self.on_change.drain()
+        await self.subscriptions.aclose()
+
+    async def aclose(self) -> None:
+        await self.drain()
+        self.pollers.clear()
+        self.page_states.clear()
+        self.mounted.clear()
+
+
 def create_canvas_codrive(
     runtime: AraRuntime,
-) -> tuple[SurfaceHandlerRunner, CanvasPresenceStore, CanvasToolBindingExecutor, RecipeExecutor]:
+) -> tuple[
+    SurfaceHandlerRunner,
+    CanvasPresenceStore,
+    CanvasToolBindingExecutor,
+    RecipeExecutor,
+    ModuleRuntimeServices,
+]:
     presence_loop: asyncio.AbstractEventLoop | None = None
 
     def publish_presence(thread_id: str, peers: list[ViewportPresence]) -> None:
@@ -48,6 +83,8 @@ def create_canvas_codrive(
 
     handler = SurfaceHandlerRunner()
     presence = CanvasPresenceStore(on_change=publish_presence)
+    page_states = PageStateStore()
+    autonomy = AutonomyPolicyController(mode="assist")
     executor = CanvasToolBindingExecutor(
         runtime_id=runtime._runtime_id,
         get_surface_lock=runtime._canvas.surface_lock,
@@ -60,6 +97,8 @@ def create_canvas_codrive(
         run_monty_handler=handler.execute,
         record_user_event=presence.record_event,
         spawn_bg_task=runtime._spawn_bg_task,
+        page_states=page_states,
+        autonomy=autonomy,
     )
     recipes = RecipeExecutor(
         get_surface_lock=runtime._canvas.surface_lock,
@@ -70,4 +109,25 @@ def create_canvas_codrive(
         run_pure_function=handler.execute_pure_function,
         is_open=lambda: not runtime._closed,
     )
-    return handler, presence, executor, recipes
+    on_change = OnChangeController(
+        get_surface_lock=runtime._canvas.surface_lock,
+        get_surface_state=lambda tid: runtime.get_surface_state(tid, create_cache=False),
+        commit_surface_state=runtime._commit_surface_state,
+        resolve_mcp_tool=runtime._extensions.resolve_mcp_tool_for_canvas,
+        page_states=page_states,
+        is_open=lambda: not runtime._closed,
+    )
+    page_states.set_on_change(lambda snap, _delta, changed: on_change.schedule_for_change(snap, changed))
+    subscriptions = SubscriptionCoalescer(
+        is_page_visible=presence.is_page_visible,
+        run_recipe=lambda sid, rname: recipes.run_recipe(sid, rname, actor="user"),
+        run_binding=executor.run_automatic_binding,
+        is_open=lambda: not runtime._closed,
+    )
+    modules = ModuleRuntimeServices(
+        page_states=page_states,
+        autonomy=autonomy,
+        on_change=on_change,
+        subscriptions=subscriptions,
+    )
+    return handler, presence, executor, recipes, modules

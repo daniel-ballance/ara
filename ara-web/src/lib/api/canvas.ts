@@ -323,6 +323,10 @@ export async function triggerThreadSurfaceAction(
     confirmed?: boolean;
     /** Server-issued token for the exact challenge the user confirmed (never re-derived client-side). */
     confirmationToken?: string;
+    /** Explicit dry-run plan digest pinned by preview-first confirmation. */
+    planDigest?: string;
+    /** View / window identifier for per-view PageState scoping. */
+    viewId?: string;
     action?: {
       name: string;
       surfaceId: string;

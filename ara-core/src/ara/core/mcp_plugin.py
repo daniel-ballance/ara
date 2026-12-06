@@ -35,6 +35,7 @@ from ara.core.mcp_config import (
 from ara.core.mcp_connection import _ServerConnection
 from ara.core.mcp_toolset import (
     DIRECT_CANVAS_MCP_CALL as _DIRECT_CANVAS_MCP_CALL,
+    PushEventMailbox,
     make_direct_run_ctx as _make_direct_run_ctx,
     _match_task_tool_name,
     _MCPCapability,
@@ -91,11 +92,17 @@ class _MCPState:
         self.recent_events: deque[_RecentEventRecord] = deque(maxlen=50)
         self.task_threads: dict[tuple[str, str], str] = {}
         self.completed_tasks: set[tuple[str, str]] = set()
+        self.no_wake_tasks: set[tuple[str, str]] = set()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self.tool_call_observer: Any = None
+        self.autonomy_controller: Any = None
+        self._push_mailbox = PushEventMailbox(maxsize=256)
         self.capability: _MCPCapability | None = (
             _MCPCapability(state=self) if self.connections else None
         )
+
+    def set_push_listener(self, listener: Any) -> None:
+        self._push_mailbox.set_listener(listener)
 
     def status_snapshot(self) -> list[dict[str, Any]]:
         """Return a serializable status snapshot for all configured MCP connections."""
@@ -175,6 +182,7 @@ class _MCPState:
         self.spawn_task(self.host.refresh_status())
 
     async def aclose(self) -> None:
+        await self._push_mailbox.aclose()
         for task in list(self._bg_tasks):
             task.cancel()
         if self._bg_tasks:
@@ -244,6 +252,7 @@ class _MCPState:
         await self.host.refresh_status()
 
     def on_push_event(self, server_name: str, event_name: str, occ: Any) -> None:
+        """Strictly O(1) non-blocking push ingest into bounded mailbox so stdio subscriber never stalls."""
         data = dict(getattr(occ, "data", {}) or {})
         event_id = str(getattr(occ, "event_id", ""))
         self.recent_events.append(
@@ -254,6 +263,7 @@ class _MCPState:
                 data=data,
             )
         )
+        self._push_mailbox.enqueue(server_name, event_name, data)
 
     def on_task_wake(self, server_name: str, occ: Any) -> None:
         data = dict(getattr(occ, "data", {}) or {})
@@ -341,7 +351,9 @@ class _MCPState:
         await self.host.refresh_status()
 
         conn = self.connections.get(server_name)
-        if conn is not None and conn.config.auto_wake:
+        suppress_wake = (server_name, corr) in self.no_wake_tasks
+        self.no_wake_tasks.discard((server_name, corr))
+        if conn is not None and conn.config.auto_wake and not suppress_wake:
             await self.host.send_prompt(
                 f"[MCP push event from {server_name}] Task `{corr}` finished with status `{status}`: {summary}",
                 thread_id=origin_thread,

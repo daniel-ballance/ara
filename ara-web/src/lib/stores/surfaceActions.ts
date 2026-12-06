@@ -26,6 +26,7 @@ export async function confirmPendingToolAction(this: WorkbenchStore) {
   await sendSurfaceAction(this, thread, pending.instanceId, { action }, requestGen, {
     confirmed: true,
     confirmationToken: pending.confirmation.confirmationToken,
+    ...(pending.confirmation.planDigest ? { planDigest: pending.confirmation.planDigest } : {}),
   });
 }
 
@@ -54,7 +55,7 @@ async function sendSurfaceAction(
   instanceId: string,
   payload: { action: A2UIActionMessage['action']; dataModel?: Record<string, unknown> },
   requestGen: number,
-  confirm?: { confirmed: true; confirmationToken: string },
+  confirm?: { confirmed: true; confirmationToken: string; planDigest?: string },
 ) {
   const target = loadedCanvasRuntime(store).commands.capture(thread);
   const { action, dataModel } = payload;

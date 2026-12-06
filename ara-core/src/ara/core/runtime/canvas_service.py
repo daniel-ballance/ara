@@ -102,6 +102,7 @@ class CanvasService:
                 thread_id, page_ids={page.id for page in state.layout.pages},
                 focused_pages={record.instance_id: record.page_id for record in state.active_canvas_records()},
             )
+            rt._modules.subscriptions.sync_scope(thread_id, state)
             for commit in commits:
                 if commit is not None:
                     event = self.emit_canvas_commit(
@@ -533,6 +534,8 @@ class CanvasService:
             )
         except ValueError as exc:
             raise CanvasError("invalid_presence", str(exc)) from exc
+        if not leaving and active_page_id:
+            self._rt._modules.subscriptions.on_page_focus(thread_id, active_page_id)
         return {
             "presence": presence.to_wire() if presence is not None else None,
             "peers": [peer.to_wire() for peer in store.peers(thread_id)],
@@ -616,6 +619,7 @@ class CanvasService:
         rt._canvas_presence.clear()
         rt._canvas_bindings.clear()
         rt._recipes.clear()
+        await rt._modules.aclose()
         await rt._surface_handler_runner.aclose()
 
 

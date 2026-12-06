@@ -5,12 +5,17 @@ Pure standalone module using stdlib `ipaddress` + `pydantic` (zero `ara-core` im
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
+import json
 from collections.abc import Sequence
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
 MAX_PAGE_SIZE = 200
+VALID_DEVICE_STATUSES = ("offline", "active", "planned", "staged", "failed", "inventory", "decommissioning")
+DeviceStatusValue = Literal["offline", "active", "planned", "staged", "failed", "inventory", "decommissioning"]
 
 
 class ContactSummary(BaseModel):
@@ -166,6 +171,59 @@ class NetBoxSummaryResource(BaseModel):
     prefix_count: int
     device_count: int
     contact_count: int
+
+
+class DeviceMutationTarget(BaseModel):
+    device_id: int
+    name: str
+    site_slug: str | None = None
+    current_status: str
+    target_status: str
+    last_updated: str = ""
+
+
+class DeviceMutationPlan(BaseModel):
+    plan_digest: str
+    device_ids: list[int]
+    target_status: str
+    comment: str = ""
+    devices: list[DeviceMutationTarget]
+    changed_count: int
+    summary: str
+
+
+class DeviceMutationResult(BaseModel):
+    ok: bool = True
+    plan_digest: str
+    target_status: str
+    updated_ids: list[int]
+    unchanged_ids: list[int] = Field(default_factory=list)
+    devices: list[DeviceMutationTarget]
+    deduplicated: bool = False
+    summary: str
+
+
+def compute_device_plan_digest(
+    devices: Sequence[DeviceMutationTarget],
+    *,
+    target_status: str,
+    comment: str = "",
+) -> str:
+    """Compute a deterministic SHA-256 digest over exact device IDs, pre-state, and target status."""
+    canonical = {
+        "target_status": target_status,
+        "comment": comment.strip(),
+        "devices": [
+            {
+                "device_id": d.device_id,
+                "current_status": d.current_status,
+                "last_updated": d.last_updated,
+            }
+            for d in sorted(devices, key=lambda item: item.device_id)
+        ],
+    }
+    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return f"sha256:{hashlib.sha256(encoded).hexdigest()}"
 
 
 def _usable_host_capacity(

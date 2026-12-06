@@ -1,0 +1,63 @@
+id: device-maintenance-window
+namespace: ops
+description: >
+  Guarded multi-device maintenance workflow with an explicit Kestra Pause gate
+  for operator Approve & Resume verification.
+
+labels:
+  service: netbox
+  category: maintenance
+
+inputs:
+  - id: device_ids
+    type: JSON
+    defaults: "[]"
+    displayName: Target NetBox Device IDs
+    description: Explicit list of immutable integer NetBox device IDs selected by the operator.
+  - id: target_status
+    type: STRING
+    defaults: "planned"
+    displayName: Target Status
+    description: Target NetBox device status for the maintenance window.
+  - id: reason
+    type: STRING
+    defaults: "Scheduled maintenance window"
+    displayName: Maintenance Reason
+    description: Operator-provided justification for the change window.
+  - id: plan_digest
+    type: STRING
+    defaults: ""
+    displayName: Plan Digest
+    description: SHA-256 plan digest pinned during dry-run preview confirmation.
+  - id: idempotency_key
+    type: STRING
+    defaults: ""
+    displayName: Idempotency Key
+    description: Deduplication key bound to the single-use confirmation challenge.
+
+tasks:
+  - id: tag_maintenance
+    type: io.kestra.plugin.core.execution.Labels
+    labels:
+      action: device_maintenance
+      target_status: "{{ inputs.target_status }}"
+      plan_digest: "{{ inputs.plan_digest }}"
+      idempotency_key: "{{ inputs.idempotency_key }}"
+
+  - id: log_plan
+    type: io.kestra.plugin.core.log.Log
+    message: "Prepared guarded maintenance for devices={{ inputs.device_ids }} target={{ inputs.target_status }} plan={{ inputs.plan_digest }}"
+
+  - id: operator_approval_gate
+    type: io.kestra.plugin.core.flow.Pause
+    onResume:
+      - id: approved_by
+        type: STRING
+        defaults: "operator"
+      - id: approval_note
+        type: STRING
+        defaults: "Approved via Ara console"
+
+  - id: log_completed
+    type: io.kestra.plugin.core.log.Log
+    message: "Resumed and completed maintenance for devices={{ inputs.device_ids }} approved_by={{ outputs.operator_approval_gate.onResume.approved_by }}"

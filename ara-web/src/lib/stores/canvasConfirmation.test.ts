@@ -86,6 +86,29 @@ it('submits only the displayed confirmationToken and never re-reads mutated form
   expect(workbench.pendingToolConfirmation).toBeNull();
 });
 
+it('forwards planDigest alongside confirmationToken on dry-run preview confirmations', async () => {
+  const { workbench } = seedTile({ selected: [1, 2, 3, 4, 5, 6] });
+  const responses = [
+    required('tok-plan', {
+      planDigest: 'sha256:plan123',
+      preview: { summary: '6 devices', will_pause: true },
+    }),
+    Response.json({ ok: true, mode: 'mcp_tool', instanceId: 'sf_1' }),
+  ];
+  routeFetch((path) => (path.endsWith('/surface-action') ? responses.shift() : undefined));
+
+  await workbench.triggerSurfaceAction('sf_1', actionMsg('schedule'));
+  expect(workbench.pendingToolConfirmation?.confirmation.planDigest).toBe('sha256:plan123');
+  await workbench.confirmPendingToolAction();
+
+  const [, confirmed] = bodiesFor('/surface-action');
+  expect(confirmed).toMatchObject({
+    confirmed: true,
+    confirmationToken: 'tok-plan',
+    planDigest: 'sha256:plan123',
+  });
+});
+
 it('ignores stale out-of-order challenges and never reopens a dismissed dialog', async () => {
   const { workbench } = seedTile();
   const deferred: Array<(r: Response) => void> = [];

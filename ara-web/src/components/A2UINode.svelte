@@ -2,6 +2,7 @@
   const loadA2UIChart = () => import('./a2ui/A2UIChart.svelte');
   const loadA2UIGeoMap = () => import('./a2ui/A2UIGeoMap.svelte');
   const loadA2UIDiagram = () => import('./a2ui/A2UIDiagram.svelte');
+  const loadA2UIOperational = () => import('./a2ui/A2UIOperationalHost.svelte');
 </script>
 
 <script lang="ts">
@@ -476,6 +477,13 @@
         style: weightStyle,
         ariaLabel: a11yLabel,
       }}
+    />
+
+  {:else if kind === 'DataGrid' || kind === 'RecordView' || kind === 'ActionForm'}
+    <A2UILazyHost
+      loader={loadA2UIOperational}
+      label="Loading control…"
+      props={{ comp, surface, basePath, itemIndex, disabled, a11yLabel, weightStyle, onAction, onDataChange }}
     />
 
   {:else}

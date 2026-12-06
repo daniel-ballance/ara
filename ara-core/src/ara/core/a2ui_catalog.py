@@ -26,6 +26,10 @@ lazy from a2ui.core.catalog.functions import FunctionApi, create_function_implem
 from pydantic import BaseModel, Field
 
 from ara.core.a2ui.extended_components import build_extended_component_apis
+from ara.core.a2ui.operational_components import (
+    OPERATIONAL_COMPONENT_NAMES,
+    build_operational_component_apis,
+)
 from ara.core.a2ui_docs import _COMPONENT_DOCS, UIComponentCategory, _ComponentDoc
 from ara.core.protocol import BASIC_CATALOG_ID
 
@@ -50,17 +54,20 @@ __all__ = [
 ARA_CATALOG_ID = "https://ara.dev/specification/v1_0/catalogs/ara/catalog.json"
 
 
-EXTENDED_COMPONENT_NAMES: frozenset[str] = frozenset(
-    {
-        "Show",
-        "Metric",
-        "SegmentedBar",
-        "Table",
-        "CodeBlock",
-        "Chart",
-        "GeoMap",
-        "Diagram",
-    }
+EXTENDED_COMPONENT_NAMES: frozenset[str] = (
+    frozenset(
+        {
+            "Show",
+            "Metric",
+            "SegmentedBar",
+            "Table",
+            "CodeBlock",
+            "Chart",
+            "GeoMap",
+            "Diagram",
+        }
+    )
+    | OPERATIONAL_COMPONENT_NAMES
 )
 
 EXTENDED_FUNCTION_NAMES: frozenset[str] = frozenset(
@@ -196,7 +203,11 @@ def get_ara_catalog() -> Any:
     basic = get_basic_catalog()
     return basic.derive(
         catalog_id=ARA_CATALOG_ID,
-        components=[*basic.components.keys(), *build_extended_component_apis()],
+        components=[
+            *basic.components.keys(),
+            *build_extended_component_apis(),
+            *build_operational_component_apis(),
+        ],
         functions=[*basic.functions.keys(), *_build_extended_function_apis()],
     )
 

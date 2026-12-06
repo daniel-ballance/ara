@@ -279,7 +279,7 @@ class RecipeExecutor:
         for rec in state.active_canvas_records():
             if instance_ids is not None and rec.instance_id not in instance_ids:
                 continue
-            if rec.owner_kind != "model" or rec.stale or not isinstance(rec.payload, A2UIPayload):
+            if rec.owner_kind not in ("model", "module") or rec.stale or not isinstance(rec.payload, A2UIPayload):
                 continue
             rb = rec.payload.recipe_binding
             if rb is not None and rb.recipe == recipe_name:
@@ -425,7 +425,7 @@ class RecipeExecutor:
         for rec in state.active_canvas_records():
             if allowed is not None and rec.instance_id not in allowed:
                 continue
-            if rec.owner_kind != "model" or rec.stale or not isinstance(rec.payload, A2UIPayload):
+            if rec.owner_kind not in ("model", "module") or rec.stale or not isinstance(rec.payload, A2UIPayload):
                 continue
             rb = rec.payload.recipe_binding
             if rb is not None and rb.on_load and rb.recipe in state.recipes and rb.recipe not in seen:

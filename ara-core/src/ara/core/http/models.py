@@ -246,6 +246,8 @@ class SurfaceActionRequest(BaseModel):
     action: dict[str, Any] | None = None
     confirmed: bool = False
     confirmation_token: str | None = Field(default=None, alias="confirmationToken")
+    view_id: str = Field(default="", alias="viewId")
+    plan_digest: str | None = Field(default=None, alias="planDigest")
     start_run: bool = Field(default=True, alias="startRun")
     model: str | None = None
     reasoning_effort: str | None = Field(default=None, alias="reasoningEffort")
@@ -274,3 +276,32 @@ class SurfaceDataPatchRequest(BaseModel):
     patch: dict[str, Any] = Field(default_factory=dict)
     deletes: list[str] = Field(default_factory=list)
     client_mutation_id: str | None = Field(default=None, alias="clientMutationId")
+
+
+class MountModuleRequest(BaseModel):
+    """Mount a saved Live Module or template into a persistent `owner_kind="module"` scope."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    template_name: str = Field(alias="templateName")
+    data: dict[str, Any] | None = None
+    recipe_params: dict[str, Any] | None = Field(default=None, alias="recipeParams")
+    wait_for_hydration: bool = Field(default=False, alias="waitForHydration")
+
+
+class PageStatePatchRequest(BaseModel):
+    """Per-window `PageState` patch keyed by `(scope_id, view_id)`."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    patch: dict[str, Any] = Field(default_factory=dict)
+    deletes: list[str] = Field(default_factory=list)
+    writer: Literal["user", "model"] = "user"
+
+
+class AutonomyModeRequest(BaseModel):
+    """Update runtime MCP autonomy mode (`observe` or `assist`)."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    mode: Literal["observe", "assist"]

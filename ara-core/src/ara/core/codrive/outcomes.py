@@ -42,7 +42,7 @@ def active_binding(
     state: ThreadSurfaceState, instance_id: str, action_id: str,
 ) -> tuple[SurfaceRecord, ToolBinding] | None:
     record = state.get_active(instance_id)
-    if record is None or record.instance_id != instance_id or record.stale or record.owner_kind != "model":
+    if record is None or record.instance_id != instance_id or record.stale or record.owner_kind not in ("model", "module"):
         return None
     if not isinstance(record.payload, A2UIPayload):
         return None

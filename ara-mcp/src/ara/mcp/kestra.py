@@ -20,6 +20,9 @@ from ara.mcp.kestra_client import (
     ExecutionDetail,
     ExecutionList,
     ExecutionLogPage,
+    ExecutionPlan,
+    ExecutionResumeResult,
+    ExecutionTriggerResult,
     FlowList,
     FlowRevisionSchema,
     KestraClient,
@@ -40,6 +43,20 @@ except ImportError as exc:  # pragma: no cover - guarded optional extra
 
 _READ_ONLY_ANNOTATIONS: dict[str, Any] = {
     "readOnlyHint": True,
+    "idempotentHint": True,
+    "destructiveHint": False,
+    "openWorldHint": False,
+}
+
+_GUARDED_WRITE_ANNOTATIONS: dict[str, Any] = {
+    "readOnlyHint": False,
+    "idempotentHint": False,
+    "destructiveHint": True,
+    "openWorldHint": False,
+}
+
+_RESUME_ANNOTATIONS: dict[str, Any] = {
+    "readOnlyHint": False,
     "idempotentHint": True,
     "destructiveHint": False,
     "openWorldHint": False,
@@ -152,6 +169,59 @@ def _register_kestra_tools(mcp: FastMCP, client: KestraClient, cfg: KestraSettin
             raise ToolError(str(exc)) from None
 
 
+def _register_kestra_write_tools(mcp: FastMCP, client: KestraClient) -> None:
+    @mcp.tool(annotations={"title": "Preview Kestra Flow Execution", **_READ_ONLY_ANNOTATIONS})
+    async def preview_flow_execution(
+        namespace: Annotated[str, Field(min_length=1, description="Kestra flow namespace.")],
+        flow_id: Annotated[str, Field(min_length=1, description="Kestra flow ID.")],
+        inputs: Annotated[dict[str, Any] | None, Field(description="Typed flow inputs.")] = None,
+        revision: Annotated[int | None, Field(ge=1, description="Optional pinned flow revision.")] = None,
+    ) -> ExecutionPlan:
+        """Read-only dry-run preview returning a pinned flow revision and SHA-256 `plan_digest`."""
+        try:
+            return await client.preview_flow_execution(
+                namespace, flow_id, inputs=inputs, revision=revision,
+            )
+        except KestraClientError as exc:
+            raise ToolError(str(exc)) from None
+
+    @mcp.tool(annotations={"title": "Trigger Kestra Flow Execution", **_GUARDED_WRITE_ANNOTATIONS})
+    async def trigger_flow_execution(
+        namespace: Annotated[str, Field(min_length=1, description="Kestra flow namespace.")],
+        flow_id: Annotated[str, Field(min_length=1, description="Kestra flow ID.")],
+        plan_digest: Annotated[str, Field(min_length=8, description="Pinned SHA-256 `plan_digest` from preview.")],
+        inputs: Annotated[dict[str, Any] | None, Field(description="Typed flow inputs.")] = None,
+        revision: Annotated[int | None, Field(ge=1, description="Optional pinned flow revision.")] = None,
+        idempotency_key: Annotated[str | None, Field(description="Optional deduplication key.")] = None,
+    ) -> ExecutionTriggerResult:
+        """Guarded write: verifies live `plan_digest` against pinned flow revision before triggering."""
+        try:
+            return await client.trigger_flow_execution(
+                namespace,
+                flow_id,
+                inputs=inputs,
+                plan_digest=plan_digest,
+                revision=revision,
+                idempotency_key=idempotency_key,
+            )
+        except KestraClientError as exc:
+            raise ToolError(str(exc)) from None
+
+    @mcp.tool(annotations={"title": "Resume Paused Kestra Execution", **_RESUME_ANNOTATIONS})
+    async def resume_paused_execution(
+        execution_id: Annotated[str, Field(min_length=1, description="Paused Kestra execution ID.")],
+        on_resume: Annotated[dict[str, Any] | None, Field(description="Optional onResume input values.")] = None,
+        idempotency_key: Annotated[str | None, Field(description="Optional deduplication key.")] = None,
+    ) -> ExecutionResumeResult:
+        """Approve and resume a `PAUSED` Kestra execution (fails closed if not paused)."""
+        try:
+            return await client.resume_paused_execution(
+                execution_id, on_resume=on_resume, idempotency_key=idempotency_key,
+            )
+        except KestraClientError as exc:
+            raise ToolError(str(exc)) from None
+
+
 def build_kestra_server(
     settings: KestraSettings | None = None,
     *,
@@ -181,6 +251,7 @@ def build_kestra_server(
     )
     mcp.add_provider(SkillCatalogProvider([_KESTRA_SKILL]))
     _register_kestra_tools(mcp, k_client, cfg)
+    _register_kestra_write_tools(mcp, k_client)
 
     @mcp.resource(
         "kestra://summary",

@@ -114,7 +114,7 @@ async def thread_surface_action(request: Request, *, runtime: AraRuntime) -> JSO
         return JSONResponse({"ok": True, "mode": "extension", "instanceId": rec.instance_id})
 
     with canvas_errors(default=400), map_errors(
-        (LookupError, 404), (RuntimeError, 409), (ValueError, 400), ok=False,
+        (PermissionError, 403), (LookupError, 404), (RuntimeError, 409), (ValueError, 400), ok=False,
     ):
         result = await runtime.dispatch_model_surface_action(
             thread_id,
@@ -129,6 +129,8 @@ async def thread_surface_action(request: Request, *, runtime: AraRuntime) -> JSO
             surface_id=supplied_surface_id,
             confirmed=req.confirmed,
             confirmation_token=req.confirmation_token,
+            view_id=req.view_id,
+            plan_digest=req.plan_digest,
             model=req.model,
             reasoning_effort=req.reasoning_effort,
             permission_mode=req.permission_mode,

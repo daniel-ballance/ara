@@ -61,7 +61,7 @@ class BindingMirrors:
                 return
             for record in self._outcomes.state(thread_id).active_canvas_records():
                 payload = record.payload
-                if record.owner_kind != "model" or record.stale or not isinstance(payload, A2UIPayload):
+                if record.owner_kind not in ("model", "module") or record.stale or not isinstance(payload, A2UIPayload):
                     continue
                 for action, binding in payload.tool_bindings.items():
                     if binding.mirror != "off" and tool_name_matches(
@@ -72,11 +72,18 @@ class BindingMirrors:
                         break
 
     async def _start_mirror(self, key: _CallKey, call: BindingCall, payload: A2UIPayload) -> None:
-        patch = {
-            path: to_jsonable_python(call.args[name])
-            for name, path in call.binding.input_map.items() if name in call.args
-        }
-        self._outcomes.reserve(call, patch)
+        is_module_tile = call.record.owner_kind == "module"
+        patch = (
+            {}
+            if is_module_tile
+            else {
+                path: to_jsonable_python(call.args[name])
+                for name, path in call.binding.input_map.items()
+                if name in call.args and not path.startswith("@page/")
+            }
+        )
+        if not is_module_tile:
+            self._outcomes.reserve(call, patch)
         component_id = next((
             component for component, action in extract_button_actions(payload.components).items()
             if action == call.action_id
@@ -89,6 +96,9 @@ class BindingMirrors:
         )
         self._mirrors.setdefault(key, []).append((call, activity))
         self._publish(call.thread_id, activity)
+        if is_module_tile:
+            # Non-destructive mirroring: persistent module tiles receive ephemeral activity overlays only.
+            return
         try:
             await self._outcomes.write_loading(call, patch)
         except Exception:
@@ -110,18 +120,20 @@ class BindingMirrors:
         try:
             while mirrored:
                 call, activity = mirrored[0]
-                try:
-                    if cancelled:
-                        await settle_cancelled(self._outcomes, call)
-                    else:
-                        await apply_binding_outcome(self._outcomes, call, result=normalized, error=error)
-                except Exception:
-                    logger.debug("Canvas mirror outcome failed", exc_info=True)
+                if call.record.owner_kind != "module":
+                    try:
+                        if cancelled:
+                            await settle_cancelled(self._outcomes, call)
+                        else:
+                            await apply_binding_outcome(self._outcomes, call, result=normalized, error=error)
+                    except Exception:
+                        logger.debug("Canvas mirror outcome failed", exc_info=True)
                 self._publish(thread_id, activity.model_copy(
                     update={"phase": terminal, "summary": summary, "duration_ms": duration_ms},
                 ))
                 mirrored.popleft()
-                self._outcomes.release(call)
+                if call.record.owner_kind != "module":
+                    self._outcomes.release(call)
         except asyncio.CancelledError:
             for call, activity in mirrored:
                 if not call.committed:
@@ -146,7 +158,7 @@ class BindingMirrors:
         return [
             ((thread_id, record.instance_id, action), binding)
             for record in self._outcomes.state(thread_id).active_canvas_records()
-            if record.owner_kind == "model" and not record.stale and isinstance(record.payload, A2UIPayload)
+            if record.owner_kind in ("model", "module") and not record.stale and isinstance(record.payload, A2UIPayload)
             for action, binding in record.payload.tool_bindings.items()
             if binding.confirm is not True and predicate(record.instance_id, action, binding)
         ]

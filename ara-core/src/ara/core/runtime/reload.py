@@ -77,6 +77,8 @@ class ExtensionLifecycle:
                 loaded.host._generation_id = generation.generation_id
             if loaded.name == "mcp" and loaded.host.state is not None:
                 loaded.host.state.tool_call_observer = rt._mcp_tool_observer
+                loaded.host.state.autonomy_controller = rt._modules.autonomy
+                loaded.host.state.set_push_listener(rt._modules.subscriptions.on_event)
 
     def referenced_extension_ids(self, *, exclude_gen_id: int | None = None) -> set[int]:
         """Return object ids of extensions still referenced by any live, retired, or in-flight generation.

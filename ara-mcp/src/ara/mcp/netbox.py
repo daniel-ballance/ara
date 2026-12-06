@@ -21,6 +21,9 @@ from ara.mcp.netbox_client import (
     ContactList,
     DeviceDetail,
     DeviceList,
+    DeviceMutationPlan,
+    DeviceMutationResult,
+    DeviceStatusValue,
     NetBoxClient,
     NetBoxClientError,
     NetBoxSettings,
@@ -43,6 +46,13 @@ _READ_ONLY_ANNOTATIONS: dict[str, Any] = {
     "readOnlyHint": True,
     "idempotentHint": True,
     "destructiveHint": False,
+    "openWorldHint": False,
+}
+
+_GUARDED_WRITE_ANNOTATIONS: dict[str, Any] = {
+    "readOnlyHint": False,
+    "idempotentHint": False,
+    "destructiveHint": True,
     "openWorldHint": False,
 }
 
@@ -177,6 +187,44 @@ def _register_netbox_tools(mcp: FastMCP, client: NetBoxClient, cfg: NetBoxSettin
             raise ToolError(str(exc)) from None
 
 
+def _register_netbox_write_tools(mcp: FastMCP, client: NetBoxClient) -> None:
+    @mcp.tool(annotations={"title": "Preview NetBox Device Status Change", **_READ_ONLY_ANNOTATIONS})
+    async def preview_device_status_change(
+        device_ids: Annotated[list[int], Field(min_length=1, max_length=100, description="Explicit NetBox device IDs.")],
+        target_status: Annotated[DeviceStatusValue, Field(description="Target NetBox device status.")],
+        comment: Annotated[str, Field(description="Optional maintenance comment.")] = "",
+    ) -> DeviceMutationPlan:
+        """Dry-run preview returning explicit device targets and a SHA-256 `plan_digest` (read-only)."""
+        try:
+            return await client.preview_device_status_change(
+                device_ids,
+                target_status=target_status,
+                comment=comment,
+            )
+        except NetBoxClientError as exc:
+            raise ToolError(str(exc)) from None
+
+    @mcp.tool(annotations={"title": "Apply NetBox Device Status Change", **_GUARDED_WRITE_ANNOTATIONS})
+    async def apply_device_status_change(
+        device_ids: Annotated[list[int], Field(min_length=1, max_length=100, description="Explicit NetBox device IDs.")],
+        target_status: Annotated[DeviceStatusValue, Field(description="Target NetBox device status.")],
+        plan_digest: Annotated[str, Field(min_length=8, description="Pinned SHA-256 `plan_digest` from preview.")],
+        comment: Annotated[str, Field(description="Optional maintenance comment.")] = "",
+        idempotency_key: Annotated[str | None, Field(description="Optional deduplication key.")] = None,
+    ) -> DeviceMutationResult:
+        """Guarded write: recomputes `plan_digest` against live NetBox state and fails closed on drift."""
+        try:
+            return await client.apply_device_status_change(
+                device_ids,
+                target_status=target_status,
+                plan_digest=plan_digest,
+                comment=comment,
+                idempotency_key=idempotency_key,
+            )
+        except NetBoxClientError as exc:
+            raise ToolError(str(exc)) from None
+
+
 def build_netbox_server(
     settings: NetBoxSettings | None = None,
     *,
@@ -206,6 +254,7 @@ def build_netbox_server(
     )
     mcp.add_provider(SkillCatalogProvider([_NETBOX_SKILL]))
     _register_netbox_tools(mcp, nb_client, cfg)
+    _register_netbox_write_tools(mcp, nb_client)
 
     @mcp.resource(
         "netbox://summary",

@@ -13,8 +13,45 @@ from ara.core.canvas.pointers import FORBIDDEN_DATA_MODEL_KEYS, get_json_pointer
 MAX_TOOL_BINDINGS_PER_TILE = 24
 MAX_REFRESH_ON_TOOLS = 12
 MAX_INPUT_MAP_ENTRIES = 32
+MAX_ON_CHANGE_PATHS = 8
+MAX_SUBSCRIBE_ON_ENTRIES = 8
 _TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,128}$")
 _ACTION_NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_EVENT_NAME_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,128}$")
+
+
+def validate_binding_pointer(raw: str) -> str:
+    """Validate a binding input pointer: either tile-local `/...` or per-view `@page/...`."""
+    if isinstance(raw, str) and raw.startswith("@page/"):
+        return "@page" + validate_json_pointer(raw[len("@page"):])
+    return validate_json_pointer(raw)
+
+
+class EventSubscriptionSpec(BaseModel):
+    """Visibility-gated push/polled subscription declaration (`mode: "refresh"` only in MVP)."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    server: str
+    event: str
+    mode: Literal["refresh"] = "refresh"
+    match: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("server", "event")
+    @classmethod
+    def _validate_ident(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or not _EVENT_NAME_RE.fullmatch(cleaned):
+            raise ValueError(f"Invalid subscription identifier {value!r}.")
+        return cleaned
+
+    @field_validator("match")
+    @classmethod
+    def _validate_match(cls, value: dict[str, Any]) -> dict[str, Any]:
+        for k in value:
+            if str(k) in FORBIDDEN_DATA_MODEL_KEYS:
+                raise ValueError(f"Forbidden key {k!r} in subscribe_on match filter.")
+        return value
 
 
 class ToolBinding(BaseModel):
@@ -23,6 +60,7 @@ class ToolBinding(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
     tool: str
+    preview_tool: str | None = Field(default=None, alias="previewTool")
     input_map: dict[str, str] = Field(default_factory=dict, alias="inputMap")
     static_args: dict[str, Any] = Field(default_factory=dict, alias="staticArgs")
     result_path: str | None = Field(default=None, alias="resultPath")
@@ -30,7 +68,9 @@ class ToolBinding(BaseModel):
     loading_path: str | None = Field(default=None, alias="loadingPath")
     on_result_action: str | None = Field(default=None, alias="onResultAction")
     on_load: bool = Field(default=False, alias="onLoad")
+    on_change: list[str] = Field(default_factory=list, alias="onChange")
     refresh_on: list[str] = Field(default_factory=list, alias="refreshOn")
+    subscribe_on: list[EventSubscriptionSpec] = Field(default_factory=list, alias="subscribeOn")
     mirror: Literal["auto", "always", "off"] = "auto"
     confirm: bool | None = None
     confirm_message: str | None = Field(default=None, alias="confirmMessage")
@@ -47,6 +87,18 @@ class ToolBinding(BaseModel):
             )
         return cleaned
 
+    @field_validator("preview_tool")
+    @classmethod
+    def _validate_preview_tool(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned or not _TOOL_NAME_RE.fullmatch(cleaned):
+            raise ValueError(
+                f"Invalid preview MCP tool name {value!r}: use 1-128 characters [A-Za-z0-9_.:/-]."
+            )
+        return cleaned
+
     @field_validator("input_map")
     @classmethod
     def _validate_input_map(cls, value: dict[str, str]) -> dict[str, str]:
@@ -57,8 +109,32 @@ class ToolBinding(BaseModel):
             clean_arg = str(arg_name).strip()
             if not clean_arg or clean_arg in FORBIDDEN_DATA_MODEL_KEYS:
                 raise ValueError(f"Invalid input_map argument key {arg_name!r}.")
-            out[clean_arg] = validate_json_pointer(ptr)
+            out[clean_arg] = validate_binding_pointer(ptr)
         return out
+
+    @field_validator("on_change")
+    @classmethod
+    def _validate_on_change(cls, value: list[str]) -> list[str]:
+        if len(value) > MAX_ON_CHANGE_PATHS:
+            raise ValueError(f"on_change exceeds maximum of {MAX_ON_CHANGE_PATHS} paths.")
+        out: list[str] = []
+        seen: set[str] = set()
+        for raw in value:
+            cleaned = str(raw).strip()
+            if not cleaned.startswith("@page/"):
+                raise ValueError(f"on_change path {raw!r} must target a per-view @page/... path.")
+            norm = validate_binding_pointer(cleaned)
+            if norm not in seen:
+                seen.add(norm)
+                out.append(norm)
+        return out
+
+    @field_validator("subscribe_on")
+    @classmethod
+    def _validate_subscribe_on(cls, value: list[EventSubscriptionSpec]) -> list[EventSubscriptionSpec]:
+        if len(value) > MAX_SUBSCRIBE_ON_ENTRIES:
+            raise ValueError(f"subscribe_on exceeds maximum of {MAX_SUBSCRIBE_ON_ENTRIES} subscriptions.")
+        return value
 
     @field_validator("result_path", "error_path", "loading_path")
     @classmethod
@@ -176,7 +252,12 @@ def binding_inputs_changed(
             return previous is not current
         return to_json(previous) != to_json(current)
 
-    if any(changed(path) for binding in bindings.values() for path in binding.input_map.values()):
+    if any(
+        changed(path)
+        for binding in bindings.values()
+        for path in binding.input_map.values()
+        if not path.startswith("@page/")
+    ):
         return True
     repeated = any(isinstance(component.get("children"), Mapping) for component in components)
     for component in components:

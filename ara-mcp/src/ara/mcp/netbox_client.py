@@ -5,6 +5,8 @@ Pure standalone module using `httpx2` + `pydantic-settings` (zero `ara-core` imp
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from collections.abc import Sequence
 import ipaddress
 from typing import Any
 
@@ -14,12 +16,17 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from ara.mcp.netbox_models import (
     MAX_PAGE_SIZE,
+    VALID_DEVICE_STATUSES,
     ChangeLogEntry,
     ChangeLogList,
     ContactList,
     ContactSummary,
     DeviceDetail,
     DeviceList,
+    DeviceMutationPlan,
+    DeviceMutationResult,
+    DeviceMutationTarget,
+    DeviceStatusValue,
     DeviceSummary,
     InterfaceSummary,
     JournalEntrySummary,
@@ -28,17 +35,23 @@ from ara.mcp.netbox_models import (
     PrefixSummary,
     SiteList,
     SiteSummary,
+    compute_device_plan_digest,
     compute_non_overlapping_utilization,
 )
 
 __all__ = [
     "MAX_PAGE_SIZE",
+    "VALID_DEVICE_STATUSES",
     "ChangeLogEntry",
     "ChangeLogList",
     "ContactList",
     "ContactSummary",
     "DeviceDetail",
     "DeviceList",
+    "DeviceMutationPlan",
+    "DeviceMutationResult",
+    "DeviceMutationTarget",
+    "DeviceStatusValue",
     "DeviceSummary",
     "InterfaceSummary",
     "JournalEntrySummary",
@@ -144,6 +157,7 @@ class NetBoxClient:
         self._base_url = settings.url.rstrip("/")
         self._transport = transport
         self._http: httpx2.AsyncClient | None = None
+        self._idempotency_receipts: OrderedDict[str, DeviceMutationResult] = OrderedDict()
 
     def _headers(self) -> dict[str, str]:
         headers = {"Accept": "application/json"}
@@ -475,6 +489,142 @@ class NetBoxClient:
         ]
         last_id = items[-1].changelog_id if items else after_id
         return ChangeLogList(items=items, total=total, limit=limit, last_id=last_id)
+
+    async def _patch(self, subpath: str, payload: dict[str, Any]) -> Any:
+        if self._http is None:
+            await self.open()
+        assert self._http is not None
+        url = f"/api/{subpath.strip('/')}/"
+        try:
+            resp = await self._http.patch(url, json=payload)
+        except Exception as exc:
+            raise NetBoxClientError(f"NetBox PATCH failed for {subpath}: {exc}") from exc
+        if resp.status_code == 404:
+            raise NetBoxClientError(f"NetBox resource not found: {subpath}", status_code=404)
+        if resp.status_code >= 400:
+            raise NetBoxClientError(
+                f"NetBox API error ({resp.status_code}) on PATCH {subpath}: {resp.text[:240]}",
+                status_code=resp.status_code,
+            )
+        return resp.json()
+
+    async def _resolve_device_targets(
+        self,
+        device_ids: Sequence[int],
+        *,
+        target_status: str,
+    ) -> list[DeviceMutationTarget]:
+        unique_ids = sorted({int(did) for did in device_ids})
+        if not unique_ids:
+            raise NetBoxClientError("Provide at least one explicit NetBox device_id.")
+        if len(unique_ids) > 100:
+            raise NetBoxClientError("Guarded device mutation supports at most 100 explicit device IDs.")
+        if target_status not in VALID_DEVICE_STATUSES:
+            raise NetBoxClientError(
+                f"Invalid NetBox device status {target_status!r}. Expected one of {VALID_DEVICE_STATUSES}."
+            )
+        targets: list[DeviceMutationTarget] = []
+        for did in unique_ids:
+            raw = await self._get(f"dcim/devices/{did}")
+            targets.append(
+                DeviceMutationTarget(
+                    device_id=int(raw["id"]),
+                    name=str(raw.get("name") or f"device-{did}"),
+                    site_slug=_nested_str(raw.get("site"), "slug"),
+                    current_status=_choice_value(raw.get("status")),
+                    target_status=target_status,
+                    last_updated=str(raw.get("last_updated") or ""),
+                )
+            )
+        return targets
+
+    async def preview_device_status_change(
+        self,
+        device_ids: Sequence[int],
+        *,
+        target_status: str,
+        comment: str = "",
+    ) -> DeviceMutationPlan:
+        """Read-only dry-run preview returning explicit targets and a deterministic `plan_digest`."""
+        targets = await self._resolve_device_targets(device_ids, target_status=target_status)
+        digest = compute_device_plan_digest(targets, target_status=target_status, comment=comment)
+        changed = sum(1 for d in targets if d.current_status != target_status)
+        names = ", ".join(d.name for d in targets[:6])
+        if len(targets) > 6:
+            names += f" (+{len(targets) - 6} more)"
+        return DeviceMutationPlan(
+            plan_digest=digest,
+            device_ids=[d.device_id for d in targets],
+            target_status=target_status,
+            comment=comment.strip(),
+            devices=targets,
+            changed_count=changed,
+            summary=f"Set status={target_status!r} on {len(targets)} device(s) ({changed} changing): {names}",
+        )
+
+    async def apply_device_status_change(
+        self,
+        device_ids: Sequence[int],
+        *,
+        target_status: str,
+        plan_digest: str,
+        comment: str = "",
+        idempotency_key: str | None = None,
+    ) -> DeviceMutationResult:
+        """Guarded write: recompute live `plan_digest` and fail closed on any upstream drift."""
+        clean_key = idempotency_key.strip() if isinstance(idempotency_key, str) and idempotency_key.strip() else None
+        if clean_key is not None and clean_key in self._idempotency_receipts:
+            cached = self._idempotency_receipts[clean_key]
+            return cached.model_copy(update={"deduplicated": True})
+
+        live_plan = await self.preview_device_status_change(
+            device_ids, target_status=target_status, comment=comment,
+        )
+        if live_plan.plan_digest != plan_digest.strip():
+            raise NetBoxClientError(
+                "plan_digest_mismatch: upstream NetBox device state or selection changed since preview. "
+                f"Expected {plan_digest!r}, live state is {live_plan.plan_digest!r}. Re-preview before applying.",
+                status_code=409,
+            )
+
+        updated_ids: list[int] = []
+        unchanged_ids: list[int] = []
+        final_targets: list[DeviceMutationTarget] = []
+        clean_comment = comment.strip()
+        for dev in live_plan.devices:
+            if dev.current_status == target_status:
+                unchanged_ids.append(dev.device_id)
+                final_targets.append(dev)
+                continue
+            patch_body: dict[str, Any] = {"status": target_status}
+            if clean_comment:
+                patch_body["comments"] = clean_comment
+            patched = await self._patch(f"dcim/devices/{dev.device_id}", patch_body)
+            updated_ids.append(dev.device_id)
+            final_targets.append(
+                dev.model_copy(
+                    update={
+                        "current_status": _choice_value(patched.get("status")) or target_status,
+                        "last_updated": str(patched.get("last_updated") or dev.last_updated),
+                    }
+                )
+            )
+
+        result = DeviceMutationResult(
+            ok=True,
+            plan_digest=live_plan.plan_digest,
+            target_status=target_status,
+            updated_ids=updated_ids,
+            unchanged_ids=unchanged_ids,
+            devices=final_targets,
+            deduplicated=False,
+            summary=f"Updated {len(updated_ids)} device(s) to status={target_status!r} ({len(unchanged_ids)} already matched).",
+        )
+        if clean_key is not None:
+            self._idempotency_receipts[clean_key] = result
+            while len(self._idempotency_receipts) > 128:
+                self._idempotency_receipts.popitem(last=False)
+        return result
 
     async def summary(self) -> NetBoxSummaryResource:
         sites = await self._get("dcim/sites", {"limit": 1})

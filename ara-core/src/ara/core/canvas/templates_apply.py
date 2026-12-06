@@ -78,7 +78,7 @@ def apply_template(
         _retire_replaced_tiles(
             nxt, changed_surfaces, owner_kind, extension_binding, target_page_id, multipage, ts,
         )
-        if owner_kind == "model" and (target_page_id is None or multipage):
+        if owner_kind in ("model", "module") and (target_page_id is None or multipage):
             nxt.recipes.clear()
     if recipes:
         from ara.core.recipes.spec import validate_recipes_map
@@ -168,8 +168,8 @@ def _prepare_tiles(
         prepared_tiles: list[_PreparedTile] = []
         for raw in raw_tiles:
             cleaned_id = str(raw.get("surface_id") or raw.get("id") or "").strip()
-            if owner_kind == "model" and ":" in cleaned_id:
-                raise CanvasError("reserved_namespace", "Model surface IDs cannot use extension namespaces.")
+            if owner_kind in ("model", "module") and ":" in cleaned_id:
+                raise CanvasError("reserved_namespace", "Model/module surface IDs cannot use extension namespaces.")
             if not re.fullmatch(pattern, cleaned_id):
                 raise CanvasError("invalid_surface_id", f"Invalid surface ID {cleaned_id!r}. Use a short ASCII slug.")
             if extension_binding is not None and extension_binding.extension_name != cleaned_id.split(":", 1)[0]:
@@ -232,7 +232,7 @@ def _retire_replaced_tiles(
             existing = nxt.surfaces.get(iid)
             if existing is None or existing.placement != "canvas":
                 continue
-            if owner_kind == "model" and existing.owner_kind == "model" or (
+            if (owner_kind in ("model", "module") and existing.owner_kind == owner_kind) or (
                 owner_kind == "extension"
                 and existing.owner_kind == "extension"
                 and extension_binding is not None
@@ -346,7 +346,7 @@ def _plan_template_tiles(
                     and existing.placement == "canvas"
                     and existing.owner_kind == owner_kind
                     and (
-                        owner_kind == "model"
+                        owner_kind in ("model", "module")
                         or (
                             extension_binding is not None
                             and existing.surface_id.split(":", 1)[0] == extension_binding.extension_name

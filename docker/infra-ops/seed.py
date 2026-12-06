@@ -256,6 +256,8 @@ async def _seed_netbox(
     device_specs = [
         ("nyc-sw-01", nyc_site["id"], core_tenant["id"], sw_role["id"], "active"),
         ("nyc-sw-02", nyc_site["id"], core_tenant["id"], sw_role["id"], "active"),
+        ("nyc-rt-01", nyc_site["id"], core_tenant["id"], rt_role["id"], "active"),
+        ("nyc-rt-02", nyc_site["id"], core_tenant["id"], rt_role["id"], "active"),
         ("fra-rt-01", fra_site["id"], edge_tenant["id"], rt_role["id"], "active"),
         ("fra-rt-02", fra_site["id"], edge_tenant["id"], rt_role["id"], "staged"),
     ]
@@ -312,6 +314,35 @@ async def _detect_kestra_prefix(
     raise RuntimeError(f"Could not detect Kestra API prefix at {base_url}")
 
 
+async def _upsert_kestra_flow(
+    client: httpx2.AsyncClient,
+    base_url: str,
+    prefix: str,
+    auth: tuple[str, str],
+    namespace: str,
+    flow_id: str,
+    yaml_path: Path,
+) -> dict[str, Any]:
+    flow_yaml = yaml_path.read_text(encoding="utf-8")
+    put_url = f"{base_url}{prefix}/flows/{namespace}/{flow_id}"
+    resp = await client.put(
+        put_url,
+        auth=auth,
+        headers={"Content-Type": "application/x-yaml"},
+        content=flow_yaml.encode("utf-8"),
+    )
+    if resp.status_code == 404:
+        resp = await client.post(
+            f"{base_url}{prefix}/flows",
+            auth=auth,
+            headers={"Content-Type": "application/x-yaml"},
+            content=flow_yaml.encode("utf-8"),
+        )
+    if resp.status_code >= 400:
+        raise RuntimeError(f"Kestra flow upsert ({namespace}/{flow_id}) failed ({resp.status_code}): {resp.text[:400]}")
+    return dict(resp.json())
+
+
 async def _seed_kestra(
     client: httpx2.AsyncClient,
     base_url: str,
@@ -324,26 +355,12 @@ async def _seed_kestra(
     await _wait_until_ready(client, f"{base_url}/api/v1/configs", auth=auth, label="Kestra")
     prefix = await _detect_kestra_prefix(client, base_url, auth)
 
-    flow_yaml = (FLOWS_DIR / "site-health-audit.yaml").read_text(encoding="utf-8")
-    # Try PUT update first; POST create if not present.
-    put_url = f"{base_url}{prefix}/flows/ops/site-health-audit"
-    resp = await client.put(
-        put_url,
-        auth=auth,
-        headers={"Content-Type": "application/x-yaml"},
-        content=flow_yaml.encode("utf-8"),
+    flow_obj = await _upsert_kestra_flow(
+        client, base_url, prefix, auth, "ops", "site-health-audit", FLOWS_DIR / "site-health-audit.yaml"
     )
-    if resp.status_code == 404:
-        post_url = f"{base_url}{prefix}/flows"
-        resp = await client.post(
-            post_url,
-            auth=auth,
-            headers={"Content-Type": "application/x-yaml"},
-            content=flow_yaml.encode("utf-8"),
-        )
-    if resp.status_code >= 400:
-        raise RuntimeError(f"Kestra flow upsert failed ({resp.status_code}): {resp.text[:400]}")
-    flow_obj = resp.json()
+    maint_obj = await _upsert_kestra_flow(
+        client, base_url, prefix, auth, "ops", "device-maintenance-window", FLOWS_DIR / "device-maintenance-window.yaml"
+    )
 
     # Check if seeded executions for these sites already exist so re-running seed is idempotent.
     search_resp = await client.get(
@@ -398,6 +415,7 @@ async def _seed_kestra(
     return {
         "api_prefix": prefix,
         "flow": f"{flow_obj.get('namespace')}/{flow_obj.get('id')}@rev{flow_obj.get('revision')}",
+        "maintenance_flow": f"{maint_obj.get('namespace')}/{maint_obj.get('id')}@rev{maint_obj.get('revision')}",
         "triggered": triggered,
         "existing_count": len(existing),
     }

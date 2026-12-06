@@ -142,18 +142,30 @@ def test_kestra_mcp_tools_annotations_redaction_and_correlation() -> None:
         try:
             async with Client(server) as client:
                 tools = {t.name: t for t in await client.list_tools()}
-                assert set(tools) == {
+                read_only_tools = {
                     "list_flows",
                     "get_flow_revision_schema",
                     "list_executions",
                     "get_execution_detail",
                     "get_execution_logs",
+                    "preview_flow_execution",
                 }
-                for tool in tools.values():
+                assert set(tools) == read_only_tools | {
+                    "trigger_flow_execution",
+                    "resume_paused_execution",
+                }
+                for name, tool in tools.items():
                     assert tool.output_schema is not None
                     assert tool.annotations is not None
-                    assert tool.annotations.read_only_hint is True
-                    assert tool.annotations.destructive_hint is False
+                    if name in read_only_tools:
+                        assert tool.annotations.read_only_hint is True
+                        assert tool.annotations.destructive_hint is False
+                    elif name == "trigger_flow_execution":
+                        assert tool.annotations.read_only_hint is False
+                        assert tool.annotations.destructive_hint is True
+                    else:
+                        assert tool.annotations.read_only_hint is False
+                        assert tool.annotations.destructive_hint is False
 
                 flows = (await client.call_tool("list_flows", {"namespace": "ops"})).structured_content
                 assert flows is not None and flows["items"][0]["revision"] == 3

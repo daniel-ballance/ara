@@ -86,6 +86,7 @@ class CanvasTemplateService:
         publish_live: bool = True,
         only_if_pristine: bool = False,
         wait_for_hydration: bool = False,
+        owner_kind: Literal["model", "module"] = "model",
     ) -> tuple[CanvasCommit | None, list[SurfaceRecord], Any]:
         from ara.core.canvas_templates import resolve_template_pages_and_data
 
@@ -141,7 +142,7 @@ class CanvasTemplateService:
                 tiles=tile_inputs,
                 pages_spec=pages_spec,
                 recipes=loaded.spec.recipes,
-                owner_kind="model",
+                owner_kind=owner_kind,
                 actor=actor,
                 mode=effective_mode,
                 on_conflict=on_conflict,
@@ -370,6 +371,41 @@ class CanvasTemplateService:
                 next_state = state.register_recipe(norm_name, validated)
                 await rt._commit_surface_state(thread_id, next_state)
         return await rt._recipes.run_recipe(thread_id, norm_name, params=params, actor=actor)
+
+    async def mount_module_template(
+        self,
+        module_id: str,
+        *,
+        template_name: str,
+        data: Mapping[str, Any] | None = None,
+        recipe_params: Mapping[str, Any] | None = None,
+        wait_for_hydration: bool = False,
+    ) -> tuple[Any, CanvasCommit | None, list[SurfaceRecord], Any]:
+        """Mount a saved Live Module or template into a persistent `owner_kind="module"` scope."""
+        from ara.core.modules.state import ModuleDescriptor, module_scope_id, normalize_module_id
+
+        norm_mod = normalize_module_id(module_id)
+        scope_id = module_scope_id(norm_mod)
+        commit, created, loaded = await self.apply_canvas_template(
+            scope_id,
+            name=template_name,
+            actor="user",
+            data=data,
+            recipe_params=recipe_params,
+            mode="replace",
+            on_conflict="replace",
+            reveal_hint="user",
+            wait_for_hydration=wait_for_hydration,
+            owner_kind="module",
+        )
+        descriptor = ModuleDescriptor(
+            module_id=norm_mod,
+            scope_id=scope_id,
+            template_name=loaded.spec.name,
+            title=loaded.spec.title or loaded.spec.name,
+        )
+        self._rt._modules.mounted[norm_mod] = descriptor
+        return descriptor, commit, created, loaded
 
     def delete_canvas_template(
         self,

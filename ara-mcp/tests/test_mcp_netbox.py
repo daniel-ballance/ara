@@ -210,19 +210,25 @@ def test_netbox_mcp_tools_annotations_schemas_and_queries() -> None:
         try:
             async with Client(server) as client:
                 tools = {t.name: t for t in await client.list_tools()}
-                assert set(tools) == {
+                read_only_tools = {
                     "list_sites",
                     "list_prefixes",
                     "list_contacts",
                     "list_devices",
                     "get_device_detail",
                     "list_changelog",
+                    "preview_device_status_change",
                 }
-                for tool in tools.values():
+                assert set(tools) == read_only_tools | {"apply_device_status_change"}
+                for name, tool in tools.items():
                     assert tool.output_schema is not None
                     assert tool.annotations is not None
-                    assert tool.annotations.read_only_hint is True
-                    assert tool.annotations.destructive_hint is False
+                    if name in read_only_tools:
+                        assert tool.annotations.read_only_hint is True
+                        assert tool.annotations.destructive_hint is False
+                    else:
+                        assert tool.annotations.read_only_hint is False
+                        assert tool.annotations.destructive_hint is True
 
                 sites = (await client.call_tool("list_sites", {})).structured_content
                 assert sites is not None

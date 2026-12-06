@@ -447,7 +447,7 @@ def format_agent_manifest(state: ThreadSurfaceState) -> str:
         for idx, rec in enumerate(canvas_tiles[:MAX_CANVAS_TILES]):
             title = manifest_token(rec.payload.title or rec.surface_id, 80)
             flags: list[str] = [
-                "extension:readonly" if rec.owner_kind == "extension" else "model",
+                f"{rec.owner_kind}:readonly" if rec.owner_kind in ("extension", "module") else "model",
                 f"rev={rec.content_rev}",
                 f"size={rec.size}",
             ]

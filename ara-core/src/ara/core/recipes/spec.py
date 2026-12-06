@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from ara.core.canvas.binding_spec import EventSubscriptionSpec, MAX_SUBSCRIBE_ON_ENTRIES
 from ara.core.canvas.pointers import (
     FORBIDDEN_DATA_MODEL_KEYS,
     apply_pointer_patch,
@@ -216,6 +217,14 @@ class RecipeTileBinding(BaseModel):
     error_path: str | None = Field(default="/error", alias="errorPath")
     on_load: bool = Field(default=True, alias="onLoad")
     refresh_action: str | None = Field(default=None, alias="refreshAction")
+    subscribe_on: list[EventSubscriptionSpec] = Field(default_factory=list, alias="subscribeOn")
+
+    @field_validator("subscribe_on")
+    @classmethod
+    def _validate_subscribe_on(cls, value: list[EventSubscriptionSpec]) -> list[EventSubscriptionSpec]:
+        if len(value) > MAX_SUBSCRIBE_ON_ENTRIES:
+            raise ValueError(f"subscribe_on exceeds maximum of {MAX_SUBSCRIBE_ON_ENTRIES} subscriptions.")
+        return value
 
     @field_validator("recipe")
     @classmethod

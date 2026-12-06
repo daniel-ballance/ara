@@ -1,0 +1,46 @@
+---
+name: formal-verify-module-ops
+description: Verify persistent Module scopes, per-view PageState isolation and taint tracking, preview-bound guarded execution, visibility-gated subscriptions, and observe/assist autonomy policy after changes to ara-core/src/ara/core/modules/ or http/canvas_modules.py.
+---
+
+# Verify Module Operational Safety
+
+From the repository root, run:
+
+```sh
+./verification/run-tla.sh module_ops
+uv run pytest -q ara-core/tests/test_phase2_guarded_ops.py ara-core/tests/test_phase2_properties.py ara-mcp/tests/test_mcp_guarded_writes.py
+./verification/check-sync.sh
+```
+
+TLC checked **11,033,459 generated states**, **1,285,236 distinct states**, and depth **18**. Use external `/statechart` with [view.mjs](../../../verification/tla/module_ops/view.mjs) to read traces. [Mutation results and code-level coverage](../../../verification/README.md#module-operational-safety)
+
+## Properties
+
+| Check | Promise |
+| --- | --- |
+| `ScopeIsolation` | Per-view `PageState` selections and revisions stay strictly isolated across windows sharing a module scope; model writes can only target `/agent/*` and never mutate human `/selection` or `/activeRecord`. |
+| `PreviewBoundExecution` | Every guarded mutation requires explicit confirmation matching both the previewed selection (`page_rev`) and live upstream state/revision (`plan_digest`). Changed selection or upstream drift fails closed with zero mutation. |
+| `NoTaintedSilentWrite` | Any mutating binding reading model-written `@page/agent/*` state cannot execute without explicit operator confirmation, even on a trusted template. |
+| `NoAutomaticCascade` | Reactive `on_change` and `subscribe_on` bindings are strictly read-only and never write back to `PageState` or trigger mutations. |
+| `SubscriptionLifecycle` | Unmounted or closed scopes drop subscription refcounts to zero with no orphan dirty flags or refresh tasks; unseen pages never run background refreshes and flush cleanly on focus with at most 1 running + 1 pending refresh. |
+| `ObserveNeverMutates` | In `observe` mode, mutating and destructive tools are hidden from agents and rejected at both `PersistentMCPToolset` and Canvas admission chokepoints — including downgrades between preview and redemption. |
+| TLC deadlock check | Every bounded execution has an enabled transition or reaches `TerminalStutter` once closed. |
+| Hypothesis & live E2E | Property tests verify 16 KiB / depth 4 / 256-char / 500-ID `PageState` bounds, monotonic `page_rev`, delta convergence, `ToolPolicy` deny-precedence, `SubscriptionCoalescer` boundedness, and v1 `ThreadSurfaceState` round-trips. Real FastMCP NetBox + Kestra tests exercise Pause -> Approve & Resume, changed selection, upstream drift, and visibility-gated changelog refresh with 0 LLM calls. |
+
+## Coverage and synchronization
+
+Synced to commit `88c17be`.
+
+- **Module state, PageState, policy & reactive graph:** [modules/state.py](../../../ara-core/src/ara/core/modules/state.py), [modules/page_state.py](../../../ara-core/src/ara/core/modules/page_state.py), [modules/policy.py](../../../ara-core/src/ara/core/modules/policy.py), [modules/reactive.py](../../../ara-core/src/ara/core/modules/reactive.py).
+- **Module HTTP surface & runtime wiring:** [http/canvas_modules.py](../../../ara-core/src/ara/core/http/canvas_modules.py), [runtime/canvas_codrive.py](../../../ara-core/src/ara/core/runtime/canvas_codrive.py).
+- **Operational A2UI schemas:** [a2ui/operational_components.py](../../../ara-core/src/ara/core/a2ui/operational_components.py).
+
+## Bounds and omissions
+
+- TLC models two independent views (`v1`, `v2`), two distinct selections (`s1`, `s2`), upstream revision drift (`1 -> 2`), autonomy mode toggles (`observe` / `assist`), per-view preview/confirm challenges, visibility-gated event arrival, focus flush, unmount, and clean close.
+- Payload size/depth bounds, regex/glob rule matching, HTTP transport, and stdio BFF serialization are covered by Hypothesis (`test_phase2_properties.py`) and real FastMCP integration tests (`test_phase2_guarded_ops.py`, `test_mcp_guarded_writes.py`).
+
+## Maintenance
+
+Follow [maintain-formal-verification-skill](../maintain-formal-verification-skill/SKILL.md). Whenever changing `PageStateStore`, `AutonomyPolicyController`, `OnChangeController`, `SubscriptionCoalescer`, `ChangeLogCursorPoller`, or guarded preview/confirm admission, re-run `./verification/run-tla.sh module_ops` and the Phase 2 pytest suites, verify isolated mutations fail TLC, and update the sync commit.
