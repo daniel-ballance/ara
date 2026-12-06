@@ -31,7 +31,7 @@ TLC checked **2,336,025 generated states**, **1,044,908 distinct states**, and d
 
 ## Coverage and synchronization
 
-Synced to commit `776ac25`.
+Synced to commit `40e9a08`.
 
 - **Admission and outcomes:** [codrive/execution.py](../../../ara-core/src/ara/core/codrive/execution.py), [codrive/policy.py](../../../ara-core/src/ara/core/codrive/policy.py), [codrive/args.py](../../../ara-core/src/ara/core/codrive/args.py), [codrive/outcomes.py](../../../ara-core/src/ara/core/codrive/outcomes.py), [codrive/mirroring.py](../../../ara-core/src/ara/core/codrive/mirroring.py).
 - **MCP pin and cancellation:** [mcp_direct.py](../../../ara-core/src/ara/core/mcp_direct.py), [mcp_connection.py](../../../ara-core/src/ara/core/mcp_connection.py), [mcp_toolset.py](../../../ara-core/src/ara/core/mcp_toolset.py), [runtime/reload.py](../../../ara-core/src/ara/core/runtime/reload.py), [session.py](../../../ara-core/src/ara/core/session.py) (direct call drain before generation shutdown).
