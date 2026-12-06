@@ -123,6 +123,11 @@ class CanvasDrafts:
                         self._pending.pop(instance_id, None)
                     await self._canvas.apply_commit(result.get("commit"))
                 except Exception as exc:
+                    for path, edit in sent.items():
+                        if edits.get(path) is edit:
+                            del edits[path]
+                    if not edits:
+                        self._pending.pop(instance_id, None)
                     await self._canvas.notice(f"Canvas draft failed: {exc}")
                     return False
             return True

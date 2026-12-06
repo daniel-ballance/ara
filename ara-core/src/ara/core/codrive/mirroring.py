@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -98,7 +99,7 @@ class BindingMirrors:
         args: Mapping[str, Any], call_id: str, result: Any = None, error: str | None = None,
         phase: Literal["completed", "failed", "cancelled"] = "completed", duration_ms: int = 0,
     ) -> None:
-        mirrored = self._mirrors.pop((thread_id, server_name, raw_tool_name, call_id), [])
+        mirrored = deque(self._mirrors.pop((thread_id, server_name, raw_tool_name, call_id), []))
         cancelled = phase == "cancelled"
         try:
             normalized = normalize_mcp_result(result) if error is None and not cancelled and mirrored else None
@@ -107,7 +108,8 @@ class BindingMirrors:
         terminal = "cancelled" if cancelled else ("failed" if error else "completed")
         summary = "cancelled" if cancelled else (error or summarize_tool_result(normalized))
         try:
-            for call, activity in mirrored:
+            while mirrored:
+                call, activity = mirrored[0]
                 try:
                     if cancelled:
                         await settle_cancelled(self._outcomes, call)
@@ -118,9 +120,17 @@ class BindingMirrors:
                 self._publish(thread_id, activity.model_copy(
                     update={"phase": terminal, "summary": summary, "duration_ms": duration_ms},
                 ))
+                mirrored.popleft()
+                self._outcomes.release(call)
         except asyncio.CancelledError:
-            for call, _ in mirrored:
-                await settle_cancelled(self._outcomes, call)
+            for call, activity in mirrored:
+                if not call.committed:
+                    await settle_cancelled(self._outcomes, call)
+                self._publish(thread_id, activity.model_copy(update={
+                    "phase": terminal if call.committed else "cancelled",
+                    "summary": summary if call.committed else "cancelled",
+                    "duration_ms": duration_ms,
+                }))
             raise
         finally:
             for call, _ in mirrored:

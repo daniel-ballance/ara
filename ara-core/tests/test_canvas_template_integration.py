@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import pytest
@@ -352,8 +353,10 @@ async def test_template_model_save_preserves_provenance_and_full_trust_boundary(
     monkeypatch.setenv("ARA_TRUST_PROJECT_MCP", "1")
     workspace = tmp_path / "project"
     workspace.mkdir()
+    components = _simple_components(with_button=True)
+    components[-1]["action"] = {"event": {"name": "run", "context": {"target": {"@path": "/target"}}}}
     spec = CanvasTemplateSpec(name="human", tiles=[CanvasTemplateTile(
-        id="tile", components=_simple_components(), data_model={"headline": "original"},
+        id="tile", components=components, data_model={"headline": "original", "target": "original"},
         tool_bindings={"run": {"tool": "svc:run", "input_map": {"arg": "/headline"}}},
     )])
     for scope in ("user", "workspace"):
@@ -372,6 +375,14 @@ async def test_template_model_save_preserves_provenance_and_full_trust_boundary(
             "model-input", name="human-user", actor="model", data={"headline": "changed"},
         )
         assert records[0].payload.trusted_template is False
+        _, records, _ = await runtime.apply_canvas_template(
+            "model-context", name="human-workspace", actor="model", data={"target": "changed"},
+        )
+        assert records[0].payload.trusted_template is False
+        _, records, _ = await runtime.apply_canvas_template(
+            "model-sibling", name="human-workspace", actor="model", data={"unrelated": "changed"},
+        )
+        assert records[0].payload.trusted_template is True
 
         for scope in ("user", "workspace"):
             refused = await tools.save_template(name=f"human-{scope}", scope=scope, overwrite=True)
@@ -383,6 +394,110 @@ async def test_template_model_save_preserves_provenance_and_full_trust_boundary(
             _, records, _ = await runtime.apply_canvas_template(f"applied-{scope}", name=f"model-{scope}")
             assert records[0].payload.trusted_template is False
     finally:
+        await runtime.aclose()
+
+
+@pytest.mark.anyio
+async def test_package_and_user_templates_require_user_provenance(
+    tmp_path: Path, make_runtime, monkeypatch: pytest.MonkeyPatch, ara_config_dir: Path,
+) -> None:
+    from ara.trust import is_workspace_trusted
+
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("ARA_TRUST_PROJECT", raising=False)
+    assert not is_workspace_trusted(workspace)
+    package = tmp_path / "installed" / ".ara" / "canvases"
+    monkeypatch.setattr("ara.packages.discover_resource_subdirs", lambda *args, **kwargs: [("example", package)])
+    for source, root in (("package", tmp_path / "installed"), ("user", None)):
+        for author in ("model", "user"):
+            spec = CanvasTemplateSpec(
+                name=f"{source}-{author}", authored_by=author,
+                tiles=[CanvasTemplateTile(id="tile", components=_simple_components())],
+            )
+            save_canvas_template_file(spec, scope="user" if root is None else "workspace", workspace_dir=root)
+    runtime = make_runtime(workspace)
+    try:
+        for source in ("package", "user"):
+            for author in ("model", "user"):
+                name = f"{source}-{author}"
+                _, records, loaded = await runtime.apply_canvas_template(name, name=name)
+                assert loaded.source == source
+                assert records[0].payload.trusted_template is (author == "user")
+    finally:
+        await runtime.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("feature", ["binding", "handler"])
+async def test_http_save_preserves_model_provenance_unless_operator_reviewed(
+    feature: str, tmp_path: Path, make_runtime, asgi_client, ara_config_dir: Path,
+) -> None:
+    from ara.trust import trust_workspace
+
+    trust_workspace(tmp_path)
+    runtime = make_runtime(tmp_path)
+    thread = runtime.thread_id
+    try:
+        state, commit, _, _ = runtime.get_surface_state(thread).render_surface(
+            surface_id="counter", owner_kind="model", actor="model", target="canvas",
+            components=_simple_components(with_button=True), data_model={"count": 1}, **(
+                {"tool_bindings": {"bump": {"tool": "svc:bump"}}} if feature == "binding"
+                else {"handler_code": _BUMP_HANDLER}
+            ),
+        )
+        await runtime._commit_surface_state(thread, state, commit)
+        async with asgi_client(create_agui_app(runtime, serve_web=False)) as client:
+            url = f"/threads/{thread}/surfaces/save-template"
+            for name, reviewed in (("model-save", {}), ("reviewed-save", {"operatorReviewed": True})):
+                response = await client.post(url, json={"name": name, **reviewed})
+                assert response.status_code == 201, response.text
+                _, records, loaded = await runtime.apply_canvas_template(name, name=name)
+                assert loaded.spec.authored_by == ("user" if reviewed else "model")
+                assert records[0].payload.trusted_template is bool(reviewed)
+    finally:
+        await runtime.aclose()
+
+
+@pytest.mark.anyio
+async def test_template_save_snapshots_under_surface_lock_then_releases_for_disk_io(
+    tmp_path: Path, make_runtime, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = make_runtime(tmp_path)
+    thread = runtime.thread_id
+    writing = asyncio.Event()
+    release_write = Event()
+    loop = asyncio.get_running_loop()
+
+    def gated_save(*args, **kwargs):
+        loop.call_soon_threadsafe(writing.set)
+        assert release_write.wait(timeout=5)
+        return save_canvas_template_file(*args, **kwargs)
+
+    monkeypatch.setattr("ara.core.canvas_templates.save_canvas_template_file", gated_save)
+    save = None
+    try:
+        async with runtime._canvas.surface_lock(thread):
+            save = asyncio.create_task(runtime.save_canvas_template(thread, name="snapshot"))
+            await asyncio.sleep(0)
+            assert not save.done()
+            state, commit, tile, _ = runtime.get_surface_state(thread).render_surface(
+                surface_id="tile", owner_kind="model", actor="model", target="canvas",
+                components=_simple_components(), data_model={"headline": "snapshot"},
+            )
+            await runtime._commit_surface_state(thread, state, commit)
+        await asyncio.wait_for(writing.wait(), 5)
+        await asyncio.wait_for(runtime.user_patch_surface_data(
+            thread, tile.instance_id, patch={"/headline": "edited later"},
+        ), 5)
+        release_write.set()
+        assert (await asyncio.wait_for(save, 5))["ok"]
+        assert runtime.get_canvas_template("snapshot").spec.tiles[0].data_model == {"headline": "snapshot"}
+    finally:
+        release_write.set()
+        if save is not None:
+            await asyncio.gather(save, return_exceptions=True)
         await runtime.aclose()
 
 

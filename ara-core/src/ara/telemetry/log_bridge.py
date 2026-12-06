@@ -22,14 +22,18 @@ def build_otel_log_handler(
     from opentelemetry.sdk.logs import LoggerProvider
 
     logger_provider = LoggerProvider(resource=resource)
-    if log_record_processor is None:
-        from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
-        from opentelemetry.sdk.logs.export import BatchLogRecordProcessor
+    try:
+        if log_record_processor is None:
+            from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
+            from opentelemetry.sdk.logs.export import BatchLogRecordProcessor
 
-        log_record_processor = BatchLogRecordProcessor(
-            OTLPLogExporter(endpoint=endpoint, headers=headers, timeout=2)
-        )
-    logger_provider.add_log_record_processor(log_record_processor)
+            log_record_processor = BatchLogRecordProcessor(
+                OTLPLogExporter(endpoint=endpoint, headers=headers, timeout=2)
+            )
+        logger_provider.add_log_record_processor(log_record_processor)
+    except BaseException:
+        logger_provider.shutdown()
+        raise
 
     level_map: tuple[tuple[int, Any], ...] = (
         (logging.CRITICAL, SeverityNumber.FATAL),
@@ -64,12 +68,14 @@ def build_otel_log_handler(
                         if isinstance(v, (bool, int, float, str)):
                             attrs[f"ara.{k}"] = v
                 otel_logger = logger_provider.get_logger(record.name)
+                exception = record.exc_info[1] if record.exc_info else None
                 otel_logger.emit(
                     timestamp=int(record.created * 1_000_000_000),
                     severity_number=severity,
                     severity_text=record.levelname,
                     body=record.getMessage(),
                     attributes=attrs,
+                    exception=exception if isinstance(exception, BaseException) else None,
                 )
             except Exception:
                 self.handleError(record)

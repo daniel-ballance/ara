@@ -6,6 +6,7 @@
  * - URL query overrides (`?layout=canvas-first&canvas=<name>`)
  */
 
+import { clonePlain } from '../a2ui/pointers';
 import type { CanvasActivityEvent } from '../types';
 
 export interface CanvasActivityEntry extends CanvasActivityEvent {
@@ -47,7 +48,8 @@ function isDescendantPointer(ptr: string, ancestor: string): boolean {
 }
 
 function cloneJson<T>(value: T): T {
-  return value === undefined ? value : structuredClone(value);
+  // Never `structuredClone`: values may be Svelte `$state` proxies (DataCloneError).
+  return value === undefined ? value : clonePlain(value);
 }
 
 function sameJsonValue(a: unknown, b: unknown): boolean {
@@ -63,6 +65,30 @@ function sameJsonValue(a: unknown, b: unknown): boolean {
   );
 }
 
+/** Above this many element-level paths an equal-length array edit is sent as one whole-array write. */
+const MAX_ARRAY_ELEMENT_PATHS = 16;
+
+function diffValue(prevVal: unknown, nextVal: unknown, ptr: string, out: DataModelDiff): void {
+  if (isPlainRecord(prevVal) && isPlainRecord(nextVal)) {
+    diffInto(prevVal, nextVal, ptr, out);
+    return;
+  }
+  // Equal-length arrays diff element-by-element (`/items/0/name`) so editing one row's field never
+  // overwrites a concurrent edit to a sibling row/field; length changes replace the whole array.
+  if (Array.isArray(prevVal) && Array.isArray(nextVal) && prevVal.length === nextVal.length) {
+    const sub: DataModelDiff = { patch: {}, deletes: [] };
+    nextVal.forEach((item, i) => {
+      if (!sameJsonValue(prevVal[i], item)) diffValue(prevVal[i], item, `${ptr}/${i}`, sub);
+    });
+    if (Object.keys(sub.patch).length + sub.deletes.length <= MAX_ARRAY_ELEMENT_PATHS) {
+      Object.assign(out.patch, sub.patch);
+      out.deletes.push(...sub.deletes);
+      return;
+    }
+  }
+  out.patch[ptr] = nextVal;
+}
+
 function diffInto(prev: JsonRecord, next: JsonRecord, prefix: string, out: DataModelDiff): void {
   for (const [key, nextVal] of Object.entries(next)) {
     if (UNSAFE_KEYS.has(key) || nextVal === undefined) continue;
@@ -70,11 +96,8 @@ function diffInto(prev: JsonRecord, next: JsonRecord, prefix: string, out: DataM
     const present = hasKey(prev, key);
     const prevVal = present ? prev[key] : undefined;
     if (present && sameJsonValue(prevVal, nextVal)) continue;
-    if (present && isPlainRecord(prevVal) && isPlainRecord(nextVal)) {
-      diffInto(prevVal, nextVal, ptr, out);
-    } else {
-      out.patch[ptr] = nextVal;
-    }
+    if (present) diffValue(prevVal, nextVal, ptr, out);
+    else out.patch[ptr] = nextVal;
   }
   for (const key of Object.keys(prev)) {
     if (UNSAFE_KEYS.has(key) || !hasKey(prev, key) || hasKey(next, key)) continue;
@@ -101,36 +124,75 @@ function isEmptyDiff(diff: DataModelDiff): boolean {
   return diff.deletes.length === 0 && Object.keys(diff.patch).length === 0;
 }
 
+const ARRAY_INDEX = /^(?:0|[1-9]\d*)$/;
+
+/** Canonical RFC 6901 array index into `arr`, or `null` when malformed / out of bounds. */
+function arrayIndex(arr: unknown[], seg: string): number | null {
+  if (!ARRAY_INDEX.test(seg)) return null;
+  const index = Number(seg);
+  return index < arr.length ? index : null;
+}
+
+function isContainer(value: unknown): value is JsonRecord | unknown[] {
+  return isPlainRecord(value) || Array.isArray(value);
+}
+
 function readAt(root: unknown, segs: string[]): { found: boolean; value: unknown } {
   let cur: unknown = root;
   for (const seg of segs) {
-    if (!isPlainRecord(cur) || UNSAFE_KEYS.has(seg) || !hasKey(cur, seg)) return { found: false, value: undefined };
-    cur = cur[seg];
+    if (Array.isArray(cur)) {
+      const index = arrayIndex(cur, seg);
+      if (index === null) return { found: false, value: undefined };
+      cur = cur[index];
+    } else if (isPlainRecord(cur) && !UNSAFE_KEYS.has(seg) && hasKey(cur, seg)) {
+      cur = cur[seg];
+    } else {
+      return { found: false, value: undefined };
+    }
   }
   return { found: true, value: cur };
 }
 
+/** Assign `value` at `segs`, creating missing object parents; never invents or grows array slots. */
 function writeAt(root: JsonRecord, segs: string[], value: unknown): void {
   if (segs.length === 0 || segs.some((seg) => UNSAFE_KEYS.has(seg))) return;
-  let cur = root;
+  let cur: JsonRecord | unknown[] = root;
   for (const seg of segs.slice(0, -1)) {
-    if (!isPlainRecord(cur[seg])) cur[seg] = {};
-    cur = cur[seg] as JsonRecord;
+    if (Array.isArray(cur)) {
+      const index = arrayIndex(cur, seg);
+      if (index === null || !isContainer(cur[index])) return;
+      cur = cur[index] as JsonRecord | unknown[];
+      continue;
+    }
+    if (!isContainer(cur[seg])) cur[seg] = {};
+    cur = cur[seg] as JsonRecord | unknown[];
   }
-  cur[segs[segs.length - 1]] = cloneJson(value);
+  const leaf = segs[segs.length - 1];
+  if (Array.isArray(cur)) {
+    const index = arrayIndex(cur, leaf);
+    if (index !== null) cur[index] = cloneJson(value);
+    return;
+  }
+  cur[leaf] = cloneJson(value);
 }
 
 function removeAt(root: JsonRecord, segs: string[]): void {
   if (segs.length === 0 || UNSAFE_KEYS.has(segs[segs.length - 1])) return;
   const parent = readAt(root, segs.slice(0, -1));
-  if (parent.found && isPlainRecord(parent.value)) delete parent.value[segs[segs.length - 1]];
+  const leaf = segs[segs.length - 1];
+  if (parent.found && Array.isArray(parent.value)) {
+    const index = arrayIndex(parent.value, leaf);
+    if (index !== null) parent.value.splice(index, 1);
+  } else if (parent.found && isPlainRecord(parent.value)) {
+    delete parent.value[leaf];
+  }
 }
 
 const byDepth = (a: string, b: string) => splitPointer(a).length - splitPointer(b).length;
 
 /** Apply a `{ patch, deletes }` diff to a clone of `base` (parent paths before children). */
 export function applyDataModelDiff(base: JsonRecord | undefined, diff: DataModelDiff): JsonRecord {
-  const root: JsonRecord = isPlainRecord(base) ? structuredClone(base) : {};
+  const root: JsonRecord = isPlainRecord(base) ? cloneJson(base) : {};
   for (const ptr of [...diff.deletes].sort(byDepth)) removeAt(root, splitPointer(ptr));
   for (const ptr of Object.keys(diff.patch).sort(byDepth)) writeAt(root, splitPointer(ptr), diff.patch[ptr]);
   return root;
@@ -141,7 +203,7 @@ export function applyDataModelDiff(base: JsonRecord | undefined, diff: DataModel
  * Paths absent in `local` are removed from the result.
  */
 export function overlayDirtyPaths(incoming: JsonRecord, local: JsonRecord, ptrs: string[]): JsonRecord {
-  const root = structuredClone(incoming);
+  const root = cloneJson(incoming);
   for (const ptr of [...ptrs].sort(byDepth)) {
     const segs = splitPointer(ptr);
     const hit = readAt(local, segs);
@@ -177,11 +239,11 @@ function mergeDiffInto(ops: Map<string, DraftOp>, diff: DataModelDiff): void {
       continue;
     }
     const parentOp = ops.get(ancestor) as DraftOp;
-    const parentIsRecord = parentOp.kind === 'set' && isPlainRecord(parentOp.value);
+    const parentIsContainer = parentOp.kind === 'set' && isContainer(parentOp.value);
     // Deleting beneath a deleted or scalar ancestor is a no-op when applied sequentially.
-    if (op.kind === 'delete' && !parentIsRecord) continue;
+    if (op.kind === 'delete' && !parentIsContainer) continue;
     const rel = splitPointer(ptr.slice(ancestor.length));
-    const holder: JsonRecord = { v: parentIsRecord && parentOp.kind === 'set' ? parentOp.value : {} };
+    const holder: JsonRecord = { v: parentIsContainer && parentOp.kind === 'set' ? parentOp.value : {} };
     if (op.kind === 'set') writeAt(holder, ['v', ...rel], op.value);
     else removeAt(holder, ['v', ...rel]);
     ops.set(ancestor, { kind: 'set', value: holder.v });
@@ -208,12 +270,24 @@ export interface DraftMutation extends DataModelDiff {
   clientMutationId: string;
 }
 
+/**
+ * How a failed send is handled: `retry` re-queues it with bounded exponential backoff (then holds),
+ * `hold` re-queues it without a timer (sent with the next edit/flush), `drop` discards it via `onError`.
+ */
+export type DraftFailureDisposition = 'retry' | 'hold' | 'drop';
+
 export interface DraftSyncOptions {
   delayMs?: number;
   /** Called synchronously when a batch is snapshotted for sending (before the network call). */
   onSend?: (target: DraftTarget, mutation: DraftMutation) => void;
   onAck?: (target: DraftTarget, mutation: DraftMutation) => void;
+  /** The batch was permanently dropped (`drop` disposition): callers must roll back its pointers. */
   onError?: (target: DraftTarget, mutation: DraftMutation, error: unknown) => void;
+  /** The batch went back into the pending queue (its pointers are unsent again). */
+  onRequeue?: (target: DraftTarget, mutation: DraftMutation, error: unknown, info: { willRetry: boolean }) => void;
+  classifyError?: (error: unknown) => DraftFailureDisposition;
+  maxRetries?: number;
+  retryBaseDelayMs?: number;
   makeMutationId?: () => string;
 }
 
@@ -222,7 +296,10 @@ interface DraftSlot {
   ops: Map<string, DraftOp>;
   timer: ReturnType<typeof setTimeout> | null;
   tail: Promise<void> | null;
+  failures: number;
 }
+
+const MAX_RETRY_DELAY_MS = 30_000;
 
 let mutationCounter = 0;
 
@@ -257,17 +334,21 @@ export class DraftSyncQueue {
     }
     let slot = byInstance.get(target.instanceId);
     if (!slot) {
-      slot = { target, ops: new Map(), timer: null, tail: null };
+      slot = { target, ops: new Map(), timer: null, tail: null, failures: 0 };
       byInstance.set(target.instanceId, slot);
     }
     slot.target = target;
+    slot.failures = 0; // A fresh user edit restarts the bounded retry budget.
     mergeDiffInto(slot.ops, diff);
+    this.arm(slot, this.delayMs);
+  }
+
+  private arm(slot: DraftSlot, delayMs: number): void {
     if (slot.timer) clearTimeout(slot.timer);
-    const armed = slot;
     slot.timer = setTimeout(() => {
-      armed.timer = null;
-      void this.dispatch(armed);
-    }, this.delayMs);
+      slot.timer = null;
+      void this.dispatch(slot);
+    }, delayMs);
   }
 
   /** Send any queued edits for exactly this surface and await every earlier send for it. */
@@ -311,7 +392,7 @@ export class DraftSyncQueue {
     slot.ops = new Map();
     const target = slot.target;
     this.options.onSend?.(target, mutation);
-    const run = (slot.tail ?? Promise.resolve()).then(() => this.sendOne(target, mutation));
+    const run = (slot.tail ?? Promise.resolve()).then(() => this.sendOne(slot, target, mutation));
     slot.tail = run;
     void run.then(() => {
       if (slot.tail !== run) return;
@@ -321,17 +402,38 @@ export class DraftSyncQueue {
     return run;
   }
 
-  private async sendOne(target: DraftTarget, mutation: DraftMutation): Promise<void> {
-    let failed = false;
-    let error: unknown;
+  private async sendOne(slot: DraftSlot, target: DraftTarget, mutation: DraftMutation): Promise<void> {
     try {
       await this.sendPatch(target, mutation);
-    } catch (err) {
-      failed = true;
-      error = err;
+    } catch (error) {
+      this.handleFailure(slot, target, mutation, error);
+      return;
     }
-    if (failed) this.options.onError?.(target, mutation, error);
-    else this.options.onAck?.(target, mutation);
+    slot.failures = 0;
+    this.options.onAck?.(target, mutation);
+  }
+
+  private handleFailure(slot: DraftSlot, target: DraftTarget, mutation: DraftMutation, error: unknown): void {
+    const disposition = this.options.classifyError?.(error) ?? 'drop';
+    if (disposition === 'drop') {
+      this.options.onError?.(target, mutation, error);
+      return;
+    }
+    // Re-queue BENEATH newer pending edits: the failed batch is older, so later ops still win.
+    const merged = new Map<string, DraftOp>();
+    mergeDiffInto(merged, mutation);
+    mergeDiffInto(merged, opsToDiff(slot.ops));
+    slot.ops = merged;
+    slot.failures += 1;
+    const willRetry = disposition === 'retry' && slot.failures <= (this.options.maxRetries ?? 4);
+    this.options.onRequeue?.(target, mutation, error, { willRetry });
+    if (!willRetry) {
+      if (slot.timer) clearTimeout(slot.timer);
+      slot.timer = null;
+      return;
+    }
+    const base = this.options.retryBaseDelayMs ?? 1000;
+    this.arm(slot, Math.min(base * 2 ** (slot.failures - 1), MAX_RETRY_DELAY_MS));
   }
 
   private prune(slot: DraftSlot): void {

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -55,7 +56,7 @@ async def delete_canvas_template(request: Request, *, runtime: AraRuntime) -> JS
         raise ApiError.detail(400, "scope must be 'workspace' or 'user'.")
     scope: Literal["workspace", "user"] = raw_scope  # type: ignore[assignment]
     with canvas_errors(default=400):
-        deleted_path = runtime.delete_canvas_template(name=name, scope=scope)
+        deleted_path = await asyncio.to_thread(runtime.delete_canvas_template, name=name, scope=scope)
     return JSONResponse({"ok": True, "deleted": True, "name": name, "scope": scope, "path": str(deleted_path)})
 
 async def apply_thread_canvas_template(request: Request, *, runtime: AraRuntime) -> JSONResponse:
@@ -89,7 +90,7 @@ async def save_thread_canvas_template(request: Request, *, runtime: AraRuntime) 
     thread_id = thread_id_param(request, require_json=True)
     req = await parse_json_body(request, SaveCanvasTemplateRequest)
     with canvas_errors(default=400, codes={"already_exists": 409}):
-        saved = runtime.save_canvas_template(
+        saved = await runtime.save_canvas_template(
             thread_id,
             name=req.name,
             title=req.title,
@@ -103,6 +104,7 @@ async def save_thread_canvas_template(request: Request, *, runtime: AraRuntime) 
             prompt_hint=req.prompt_hint,
             inputs_schema=req.inputs_schema,
             overwrite=req.overwrite,
+            operator_reviewed=req.operator_reviewed,
         )
     return JSONResponse(saved, status_code=201)
 

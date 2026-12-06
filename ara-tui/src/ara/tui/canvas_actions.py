@@ -90,9 +90,11 @@ class CanvasActions:
             finally:
                 if self._tasks.get(action.instance_id) is asyncio.current_task():
                     del self._tasks[action.instance_id]
-                if token is not None and action.thread_id == app.transport.thread_id and not app._unmounting:
-                    self._canvas.drafts.schedule(action.instance_id)
-                    await app._drain_queue_if_ready()
+                if action.thread_id == app.transport.thread_id and not app._unmounting:
+                    if not self.draft_paused(action.instance_id):
+                        self._canvas.drafts.schedule(action.instance_id)
+                    if token is not None:
+                        await app._drain_queue_if_ready()
 
         self._tasks[action.instance_id] = asyncio.create_task(execute(), name="ara-tui-canvas-action")
 

@@ -71,6 +71,7 @@ class CanvasService:
                 return rt._session_store.save_surfaces(state) is not False
             except Exception:
                 logger.warning("Failed to persist surfaces sidecar for %s", state.thread_id, exc_info=True)
+                return False
         return True
 
     async def commit_surface_state(
@@ -80,6 +81,7 @@ class CanvasService:
         *commits: CanvasCommit | None,
         via_active_stream: bool = True,
         publish_live: bool = True,
+        on_committed: Callable[[], None] | None = None,
     ) -> CustomEvent | None:
         """Join the durable write and publish under the caller's per-thread lock."""
         rt = self._rt
@@ -106,6 +108,8 @@ class CanvasService:
                         thread_id, commit, via_active_stream=via_active_stream and cancelled is None,
                         publish_live=publish_live or cancelled is not None,
                     )
+            if on_committed is not None:
+                on_committed()
         if cancelled is not None:
             raise cancelled
         return event

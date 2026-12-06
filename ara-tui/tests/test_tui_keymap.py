@@ -381,6 +381,8 @@ def test_build_keymap_validation_and_tmux_root_conflict_detector() -> None:
     assert overlap.fatal and any("bound to both" in m for m in overlap.messages)
     printable = build_keymap(overrides={"view.clear": "x"})
     assert printable.fatal
+    space_printable = build_keymap(overrides={"canvas.toggle": "space"})
+    assert space_printable.fatal
     moved = build_keymap(overrides={"view.toggle_tools": "ctrl+g"})
     assert not moved.fatal and moved.keymap.labels("canvas.toggle") == ["Ctrl+X c", "Ctrl+X g"]
     leader = build_keymap(overrides={"app.leader": "ctrl+b", "canvas.toggle": "ctrl+b c"}).keymap
@@ -388,3 +390,24 @@ def test_build_keymap_validation_and_tmux_root_conflict_detector() -> None:
     custom = build_keymap([("ctrl+k", "toggle_tools", "Tools"), ("ctrl+e", "canvas.toggle", "")]).keymap
     assert custom.direct("ctrl+k")[0].action.target == "toggle_tools"
     assert custom.labels("canvas.toggle") == ["Ctrl+E"]
+
+
+def test_ctrl_c_cancels_busy_run_with_canvas_open_and_cancels_leader(tmp_path: Path) -> None:
+    async def _run() -> None:
+        transport = GatedTransport([_run_turn()])
+        app = _app(tmp_path, transport)
+        async with app.run_test(size=(100, 30)) as pilot:
+            await _start_busy_run(app, pilot, "long task")
+            await pilot.press("ctrl+g")
+            await wait_for_ui(pilot, lambda: app._canvas_open)
+            # Ctrl+X then Ctrl+C cancels leader mode cleanly without leaking into composer.
+            await pilot.press("ctrl+x")
+            assert app._keys.leader_active
+            await pilot.press("ctrl+c")
+            assert not app._keys.leader_active and app._is_busy
+            # Ctrl+C while busy with Canvas open cancels the active run on first press.
+            await pilot.press("ctrl+c")
+            await wait_for_ui(pilot, lambda: not app._is_busy)
+            assert app._canvas_open
+
+    asyncio.run(_run())

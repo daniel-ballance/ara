@@ -5,12 +5,14 @@ from __future__ import annotations
 import fcntl
 import os
 import secrets
+import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
 import yaml
 
+from ara.core.canvas import CanvasError
 from ara.core.template_library.export import dump_canvas_template_yaml
 from ara.core.template_library.files import (
     open_template_directory, parse_template, read_template_spec, template_names,
@@ -41,15 +43,21 @@ def _locked_scope(path: Path, *, create: bool) -> Iterator[int]:
         raise CanvasTemplateError("invalid_file", f"Cannot access Canvas template storage: {exc.strerror}.") from exc
 
 
-def _matching_files(directory: int, name: str, *, saving: bool) -> dict[str, CanvasTemplateSpec]:
-    matches = {}
+def _matching_files(
+    directory: int, name: str, *, saving: bool, overwrite: bool = False,
+) -> dict[str, CanvasTemplateSpec | None]:
+    matches: dict[str, CanvasTemplateSpec | None] = {}
     for candidate in template_names(directory):
         stem_matches = Path(candidate).stem.lower() == name
         try:
             existing = read_template_spec(directory, candidate)
-        except (CanvasTemplateError, ValueError, OSError, yaml.YAMLError) as exc:
+        except (CanvasError, ValueError, OSError, yaml.YAMLError) as exc:
             if stem_matches:
-                raise CanvasTemplateError("invalid_file", f"Unsafe or invalid template file {candidate!r}: {exc}") from exc
+                if not overwrite or isinstance(exc, OSError) or not stat.S_ISREG(os.stat(
+                    candidate, dir_fd=directory, follow_symlinks=False,
+                ).st_mode):
+                    raise CanvasTemplateError("invalid_file", f"Unsafe or invalid template file {candidate!r}: {exc}") from exc
+                matches[candidate] = None
             continue
         if existing.name == name:
             matches[candidate] = existing
@@ -96,9 +104,11 @@ def save_canvas_template_file(
     parse_template(text, target)
 
     with _locked_scope(path, create=True) as directory:
-        existing = _matching_files(directory, name, saving=True)
+        existing = _matching_files(directory, name, saving=True, overwrite=overwrite)
         if existing and (
-            not overwrite or (spec.authored_by == "model" and any(item.authored_by == "user" for item in existing.values()))
+            not overwrite or (spec.authored_by == "model" and any(
+                item is not None and item.authored_by == "user" for item in existing.values()
+            ))
         ):
             raise CanvasTemplateError("already_exists", f"Canvas template {name!r} already exists in {scope} scope.")
         _write_atomic(directory, target, content, overwrite=overwrite and target in existing)

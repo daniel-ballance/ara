@@ -127,7 +127,7 @@ The Canvas replay uses an `asyncio.Event` gate after commit. It confirms immedia
 
 ## Canvas co-driving and templates
 
-The Canvas model checks six safety invariants and deadlock detection. TLC generated **2,001,353 states**, found **906,912 distinct states** at depth **17**, and finished in **7 seconds**. The model covers two clients and two admissions on one shared path. It carries content revision, trust, generation, arguments, and expiry through confirmation admission. A newer invocation owns its output and loading paths even if an older invocation completes or cancels first. [CanvasCoDrive.tla](tla/canvas_codrive/CanvasCoDrive.tla), [CanvasCoDrive.cfg](tla/canvas_codrive/CanvasCoDrive.cfg), [view.mjs](tla/canvas_codrive/view.mjs)
+The Canvas model checks seven safety invariants and deadlock detection. TLC generated **2,336,025 states** and found **1,044,908 distinct states** at depth **19**. The model covers two clients and two admissions on one shared path. It carries content revision, trust, generation, arguments, and expiry through confirmation admission. Explicit and token-only submissions execute the approved arguments. Cancellation before a result commit clears owned loading. Cancellation delivered after the result write preserves completed activity. A newer invocation owns the shared output and loading paths. [CanvasCoDrive.tla](tla/canvas_codrive/CanvasCoDrive.tla), [CanvasCoDrive.cfg](tla/canvas_codrive/CanvasCoDrive.cfg), [view.mjs](tla/canvas_codrive/view.mjs)
 
 | Isolated mutation | Check that failed | Distinct states |
 | --- | --- | ---: |
@@ -135,12 +135,13 @@ The Canvas model checks six safety invariants and deadlock detection. TLC genera
 | Bypass expiry, revision, trust, generation, or submitted argument checks | `ScopedApproval` | 192, 178, 183, 640, 46 |
 | Execute an argument other than the stored value | `ScopedApproval` | 45 |
 | Admit a dismissed tile or invoke the replacement generation | `PinnedLiveAdmission` | 194, 609 |
-| Publish success and refresh after cancellation | `NoCancelledEffects` | 177 |
+| Publish success after pre-commit cancellation | `NoCancelledEffects` | 177 |
+| Replace completed activity with cancellation after the result commit | `CommittedOutcomePublishesCompletion` | 617 |
 | Let a stale completion overwrite the latest result | `NoStaleOutcome` | 4,809 |
 | Clear a newer call's loading flag during cancellation | `LoadingOwnedByLatest` | 4,810 |
 | Remove the terminal stutter | TLC deadlock check | 43 |
 
-TLC returned 12 for each safety mutation and 11 for the deadlock mutation. Eleven additional isolated Python mutations failed their targeted checks. The gated replays use real in-process FastMCP and pause lookup, admitted invocation, and overlapping tool calls at their await boundaries. The property suites exercise private confirmation state via its public store operations, viewport lease eviction, array path assignment and deletion, provenance, scope-safe storage, and transactional template application. [test_canvas_codrive_replay.py](../ara-core/tests/test_canvas_codrive_replay.py), [test_canvas_codrive_properties.py](../ara-core/tests/test_canvas_codrive_properties.py), [test_canvas_template_properties.py](../ara-core/tests/test_canvas_template_properties.py), [test_canvas_template_storage.py](../ara-core/tests/test_canvas_template_storage.py)
+TLC returned 12 for each safety mutation and 11 for the deadlock mutation. Eleven isolated Python mutations failed the new regressions for pinned arguments, stale dispatch, action context trust during edits and template application, commit marking, activity expiry, export provenance, descriptor cleanup, invalid template handling, and telemetry provider shutdown. The gated replays pause real in-process FastMCP calls during lookup, invocation, and sidecar persistence. They cover terminal activity across multiple mirrored tiles and verify that shutdown drains leased calls before stopping the generation. The property suites also cover focus and activity expiry, pointer assignments and deletions, provenance, scope-safe storage, and transactional template application. [test_canvas_codrive_replay.py](../ara-core/tests/test_canvas_codrive_replay.py), [test_canvas_codrive_properties.py](../ara-core/tests/test_canvas_codrive_properties.py), [test_canvas_template_properties.py](../ara-core/tests/test_canvas_template_properties.py), [test_canvas_template_storage.py](../ara-core/tests/test_canvas_template_storage.py), [test_telemetry.py](../ara-core/tests/test_telemetry.py)
 
 ## Coverage and synchronization
 

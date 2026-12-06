@@ -56,17 +56,21 @@ def template_names(directory: int) -> list[str]:
 
 def _read_regular(directory: int, name: str) -> str:
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-    with os.fdopen(fd, "rb") as stream:
-        opened = os.fstat(stream.fileno())
+    try:
+        opened = os.fstat(fd)
         if not stat.S_ISREG(opened.st_mode):
             raise CanvasTemplateError("invalid_file", f"Template {name!r} must be a regular file.")
-        if opened.st_size <= MAX_TEMPLATE_FILE_BYTES:
+        if opened.st_size > MAX_TEMPLATE_FILE_BYTES:
+            raise CanvasTemplateError("template_too_large", f"Template {name!r} exceeds {MAX_TEMPLATE_FILE_BYTES} bytes.")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
             payload = stream.read(MAX_TEMPLATE_FILE_BYTES + 1)
-            if len(payload) <= MAX_TEMPLATE_FILE_BYTES:
-                current = os.stat(name, dir_fd=directory, follow_symlinks=False)
-                if not stat.S_ISREG(current.st_mode) or not os.path.samestat(opened, current):
-                    raise CanvasTemplateError("invalid_file", f"Template {name!r} changed while reading.")
-                return payload.decode("utf-8")
+        if len(payload) <= MAX_TEMPLATE_FILE_BYTES:
+            current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if not stat.S_ISREG(current.st_mode) or not os.path.samestat(opened, current):
+                raise CanvasTemplateError("invalid_file", f"Template {name!r} changed while reading.")
+            return payload.decode("utf-8")
+    finally:
+        os.close(fd)
     raise CanvasTemplateError("template_too_large", f"Template {name!r} exceeds {MAX_TEMPLATE_FILE_BYTES} bytes.")
 
 

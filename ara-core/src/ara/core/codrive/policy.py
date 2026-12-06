@@ -37,7 +37,10 @@ def should_require_confirmation(
     binding: ToolBinding, *, tool_info: ResolvedMCPToolInfo, trusted_template: bool,
 ) -> tuple[bool, str | None]:
     if tool_info.destructive:
-        return True, binding.confirm_message or f"Destructive action: run `{tool_info.exposed_name}`?"
+        message = binding.confirm_message or f"Run `{tool_info.exposed_name}`?"
+        if not message.casefold().startswith("destructive action:"):
+            message = f"Destructive action: {message}"
+        return True, message
     if not tool_info.read_only and not trusted_template:
         return True, binding.confirm_message or (
             f"This button on an untrusted tile will invoke MCP tool `{tool_info.exposed_name}`."
@@ -109,7 +112,8 @@ class ConfirmationStore:
         return token, expires_at.isoformat()
 
     def consume(
-        self, token: str | None, scope: ConfirmationScope, canonical_args: str | None,
+        self, token: str | None, scope: ConfirmationScope, canonical_args: str | None = None,
+        *, resolve_submitted_args: Callable[[dict[str, Any]], str] | None = None,
     ) -> dict[str, Any] | None:
         if token is None or len(token) != 43:
             return None
@@ -118,11 +122,14 @@ class ConfirmationStore:
             challenge = self._pending.get(token)
             if challenge is None or challenge.scope != scope:
                 return None
+            args = json.loads(challenge.canonical_args_json)
+            if resolve_submitted_args is not None:
+                canonical_args = resolve_submitted_args(args)
             if canonical_args is not None and challenge.canonical_args_json != canonical_args:
                 return None
             if self._pending.pop(token, None) is not challenge:
                 return None
-        return json.loads(challenge.canonical_args_json)
+        return args
 
     def clear(self, thread_id: str | None = None) -> None:
         with self._lock:

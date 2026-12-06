@@ -302,7 +302,7 @@ class BuiltinExtension:
                 include_data = "--no-data" not in flags
                 overwrite = "--overwrite" in flags or "-f" in flags
                 try:
-                    saved = rt.save_canvas_template(
+                    saved = await rt.save_canvas_template(
                         tid,
                         name=tpl_name,
                         scope=scope,

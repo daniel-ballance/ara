@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -94,7 +95,9 @@ class CanvasTemplateService:
             if only_if_pristine and (state.layout.order or state.layout.layout_rev or state.layout.user_arranged):
                 return None, [], None
             loaded = rt.get_canvas_template(name)
-            template_trusted = loaded.spec.authored_by == "user" and is_workspace_trusted(rt.workspace_dir)
+            template_trusted = loaded.spec.authored_by == "user" and (
+                loaded.source in {"user", "package"} or is_workspace_trusted(rt.workspace_dir)
+            )
             resolved_groups = resolve_template_pages_and_data(
                 loaded.spec,
                 data=data,
@@ -114,7 +117,9 @@ class CanvasTemplateService:
                     "handler_code": tile.handler_code,
                     "tool_bindings": tile.tool_bindings,
                     "trusted_template": template_trusted and (
-                        actor == "user" or not binding_inputs_changed(tile.tool_bindings, tile.data_model, merged_data)
+                        actor == "user" or not binding_inputs_changed(
+                            tile.tool_bindings, tile.data_model, merged_data, components=tile.components,
+                        )
                     ),
                     "send_data_model": tile.send_data_model,
                 },
@@ -229,7 +234,7 @@ class CanvasTemplateService:
             await rt._commit_surface_state(thread_id, next_state, commit)
             return created
 
-    def save_canvas_template(
+    async def save_canvas_template(
         self,
         thread_id: str,
         *,
@@ -246,6 +251,7 @@ class CanvasTemplateService:
         inputs_schema: dict[str, Any] | None = None,
         overwrite: bool = False,
         authored_by: Literal["user", "model"] = "user",
+        operator_reviewed: bool = False,
     ) -> dict[str, Any]:
         from ara.core.canvas_templates import (
             export_canvas_state_to_template,
@@ -253,11 +259,14 @@ class CanvasTemplateService:
         )
 
         rt = self._rt
-        state = rt.get_surface_state(thread_id, create_cache=False)
-        exported = export_canvas_state_to_template(
+        async with rt._canvas.surface_lock(thread_id):
+            state = rt.get_surface_state(thread_id, create_cache=False).model_copy(deep=True)
+        exported = await asyncio.to_thread(
+            export_canvas_state_to_template,
             state,
             name=name,
             authored_by=authored_by,
+            operator_reviewed=operator_reviewed,
             title=title,
             description=description,
             tags=tags,
@@ -268,7 +277,8 @@ class CanvasTemplateService:
             include_data=include_data,
             inputs_schema=inputs_schema,
         )
-        saved_path = save_canvas_template_file(
+        saved_path = await asyncio.to_thread(
+            save_canvas_template_file,
             exported.spec,
             scope=scope,
             workspace_dir=self.template_workspace_dir(),
@@ -439,7 +449,7 @@ class ThreadTemplateTools:
         rt, thread_id = self._rt, self._thread_id
 
         try:
-            saved = rt.save_canvas_template(
+            saved = await rt.save_canvas_template(
                 thread_id,
                 name=name,
                 authored_by="model",

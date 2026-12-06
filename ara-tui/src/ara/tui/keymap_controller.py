@@ -69,6 +69,7 @@ class KeymapController:
         self.issues: tuple[str, ...] = ()
         self.leader_active = False
         self._flash_timer: Timer | None = None
+        self._leader_timer: Timer | None = None
         self._last_ctrl_c_at = 0.0
         self._handlers: dict[str, Callable[[Origin], Awaitable[bool]]] = {
             "app.leader": self._start_leader,
@@ -166,17 +167,26 @@ class KeymapController:
         if not self.keymap.leader_key:
             return False
         self.leader_active = True
+        self._stop_leader_timer()
+        self._leader_timer = self._app.set_timer(5.0, self.cancel_leader)
         self._show_hint(self.keymap.leader_hint(), timeout=None)
         return True
 
+    def _stop_leader_timer(self) -> None:
+        if self._leader_timer is not None:
+            self._leader_timer.stop()
+            self._leader_timer = None
+
     def cancel_leader(self) -> None:
+        self._stop_leader_timer()
         if self.leader_active:
             self.leader_active = False
             self._show_hint("", timeout=None)
 
     async def _handle_leader_key(self, event: events.Key) -> None:
         self.leader_active = False
-        if event.key == "escape":
+        self._stop_leader_timer()
+        if event.key in ("escape", "ctrl+c"):
             self._show_hint(f"{key_label(self.keymap.leader_key or 'ctrl+x')} cancelled", timeout=1.0)
             return
         binding = next((b for a in event_keys(event) if (b := self.keymap.chord(a))), None)
@@ -299,7 +309,11 @@ class KeymapController:
             app.copy_to_clipboard(focused.selected_text)
             return True
         if app._is_busy:
-            await self.dismiss_layer()
+            if await self._dismiss_interrupt_card():
+                return True
+            if await app._canvas.actions.interrupt():
+                return True
+            await self._cancel_work()
             return True
         composer = self._composer()
         if composer.editor.text or composer.attachments:

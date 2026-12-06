@@ -127,6 +127,8 @@ def update_manifest(run_dir: Path, mutator: Any) -> dict[str, Any]:
         data["run_dir"] = str(run_dir)
         data.setdefault("local_sockets", [])
         data.setdefault("remote_sockets", [])
+        data.setdefault("local_sessions", [])
+        data.setdefault("remote_sessions", [])
         data.setdefault("attach_daemons", [])
         data.setdefault("cua_windows", [])
         data.setdefault("remote_temp_dirs", [])
@@ -262,8 +264,12 @@ def cmd_attach_daemon(args: argparse.Namespace) -> int:
     if ctl_path.exists():
         ctl_path.unlink()
 
+    session_target = args.session or os.environ.get("ARA_DAEMON_SESSION", "")
+    if not session_target:
+        sys.stderr.write("ERROR: _attach-daemon requires --session or ARA_DAEMON_SESSION\n")
+        return 2
     if args.mode == "ssh":
-        remote = f"TERM=xterm-256color tmux -L {shlex.quote(args.socket)} attach-session -t {shlex.quote(args.session)}"
+        remote = f"TERM=xterm-256color tmux -L {shlex.quote(args.socket)} attach-session -t {shlex.quote(session_target)}"
         child_cmd = [
             "ssh", "-tt", *SSH_OPTS,
             "-o", "ServerAliveInterval=30",
@@ -271,7 +277,7 @@ def cmd_attach_daemon(args: argparse.Namespace) -> int:
             args.host, remote,
         ]
     else:
-        child_cmd = ["tmux", "-L", args.socket, "attach-session", "-t", args.session]
+        child_cmd = ["tmux", "-L", args.socket, "attach-session", "-t", session_target]
 
     mfd, proc = _spawn_pty_child(child_cmd, args.cols, args.rows)
     stop_event = threading.Event()
@@ -515,6 +521,105 @@ def cmd_verify_root_table(args: argparse.Namespace) -> int:
         run_tmux(mode, host, sock, ["kill-server"], check=False)
 
 
+def _capture_pid_identity(pid: int) -> dict[str, str]:
+    ticks = ""
+    try:
+        stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        rp = stat_text.rfind(")")
+        if rp != -1:
+            fields = stat_text[rp + 2:].split()
+            if len(fields) > 19:
+                ticks = fields[19]
+    except OSError:
+        pass
+
+    def _ps(fmt: str) -> str:
+        res = subprocess.run(
+            ["ps", "-o", fmt, "-p", str(pid)],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=False,
+        )
+        return res.stdout.strip() if res.returncode == 0 else ""
+
+    return {
+        "pid_start_ticks": ticks,
+        "pid_lstart": _ps("lstart="),
+        "pid_cmd": _ps("args=")[:200],
+    }
+
+
+def _pid_matches(
+    pid: int | None,
+    exp_ticks: str | None,
+    exp_lstart: str | None,
+    exp_cmd: str | None,
+) -> bool:
+    if not isinstance(pid, int) or pid <= 1:
+        return False
+    if not (exp_ticks or exp_lstart):
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+
+    if exp_ticks:
+        try:
+            stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+            rp = stat_text.rfind(")")
+            fields = stat_text[rp + 2:].split() if rp != -1 else []
+            if len(fields) <= 19 or fields[19] != str(exp_ticks):
+                return False
+        except OSError:
+            return False
+    elif exp_lstart:
+        res = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=False,
+        )
+        if res.returncode != 0 or res.stdout.strip() != str(exp_lstart):
+            return False
+
+    if exp_cmd:
+        res = subprocess.run(
+            ["ps", "-o", "args=", "-p", str(pid)],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=False,
+        )
+        live_cmd = res.stdout.strip()[:200] if res.returncode == 0 else ""
+        if not live_cmd or (live_cmd != str(exp_cmd) and str(exp_cmd) not in live_cmd):
+            return False
+    return True
+
+
+def _stop_pid_verified(
+    pid: int | None,
+    exp_ticks: str | None,
+    exp_lstart: str | None,
+    exp_cmd: str | None,
+) -> None:
+    if not _pid_matches(pid, exp_ticks, exp_lstart, exp_cmd):
+        return
+    assert pid is not None
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return
+    for _ in range(15):
+        if not _pid_matches(pid, exp_ticks, exp_lstart, exp_cmd):
+            return
+        time.sleep(0.05)
+    if _pid_matches(pid, exp_ticks, exp_lstart, exp_cmd):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def _socket_has_server(mode: str, host: str, sock: str) -> bool:
+    """Return True if a tmux server is already listening on `sock`."""
+    res = run_tmux(mode, host, sock, ["display-message", "-p", "#{pid}"], check=False)
+    return res.returncode == 0
+
+
 def _start_attach_daemon(
     run_dir: Path,
     name: str,
@@ -524,7 +629,7 @@ def _start_attach_daemon(
     session: str,
     cols: int,
     rows: int,
-) -> tuple[int, str | None, str]:
+) -> tuple[int, str | None, str, dict[str, str]]:
     tmux_dir = run_dir / "tmux"
     tmux_dir.mkdir(parents=True, exist_ok=True)
     ctl_sock = str(tmux_dir / f"{name}.ctl.sock")
@@ -533,7 +638,7 @@ def _start_attach_daemon(
 
     py_cmd = [
         sys.executable, str(Path(__file__).resolve()), "_attach-daemon",
-        "--mode", mode, "--host", host, "--socket", sock, "--session", session,
+        "--mode", mode, "--host", host, "--socket", sock,
         "--cols", str(cols), "--rows", str(rows), "--ctl-sock", ctl_sock, "--pty-log", pty_log,
     ]
 
@@ -546,7 +651,13 @@ def _start_attach_daemon(
     pid_file = tmux_dir / f"{name}.daemon.pid"
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", f"{run_dir.name}-{name}").strip("-")[:40]
     shell_cmd = "setsid nohup \"$@\" >>\"$ARA_DAEMON_LOG\" 2>&1 </dev/null & echo $! >\"$ARA_DAEMON_PID\""
-    env = dict(os.environ, ARA_DAEMON_LOG=daemon_log, ARA_DAEMON_PID=str(pid_file))
+    # Pass session_id (e.g. "$0") via env so `systemd-run --scope` never interprets `$0` in argv.
+    env = dict(
+        os.environ,
+        ARA_DAEMON_LOG=daemon_log,
+        ARA_DAEMON_PID=str(pid_file),
+        ARA_DAEMON_SESSION=session,
+    )
 
     if has_systemd:
         unit_base = f"ara-qa-pty-{slug}-{os.getpid()}"
@@ -560,17 +671,78 @@ def _start_attach_daemon(
         subprocess.run(["bash", "-c", shell_cmd, "_", *py_cmd], check=True, env=env)
 
     daemon_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    pid_identity = _capture_pid_identity(daemon_pid)
     # Wait for control socket to come up
     deadline = time.monotonic() + 8.0
     while time.monotonic() < deadline:
         if Path(ctl_sock).exists():
             try:
                 if ctl_request(ctl_sock, {"op": "status"}, timeout=1.0).get("ok"):
-                    return daemon_pid, unit_name, ctl_sock
+                    return daemon_pid, unit_name, ctl_sock, pid_identity
             except OSError:
                 pass
         time.sleep(0.1)
+
+    # Clean up failed daemon before raising
+    if unit_name and shutil.which("systemctl"):
+        subprocess.run(["systemctl", "--user", "stop", unit_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    _stop_pid_verified(
+        daemon_pid,
+        pid_identity.get("pid_start_ticks"),
+        pid_identity.get("pid_lstart"),
+        pid_identity.get("pid_cmd") or "_attach-daemon",
+    )
+    Path(ctl_sock).unlink(missing_ok=True)
+    pid_file.unlink(missing_ok=True)
     raise RuntimeError(f"Attach daemon did not open {ctl_sock}; see {daemon_log}")
+
+
+def _remove_session_from_manifest(
+    run_dir: Path,
+    *,
+    name: str,
+    mode: str,
+    host: str,
+    sock: str,
+    session: str,
+    session_id: str | None,
+    killed_server: bool,
+) -> None:
+    def _mut(d: dict[str, Any]) -> None:
+        d["attach_daemons"] = [x for x in (d.get("attach_daemons") or []) if x.get("name") != name]
+        if mode == "ssh":
+            d["remote_sessions"] = [
+                x for x in (d.get("remote_sessions") or [])
+                if not (
+                    x.get("host") == host
+                    and x.get("socket") == sock
+                    and (
+                        (session_id and x.get("session_id") == session_id)
+                        or x.get("session") == session
+                    )
+                )
+            ]
+            if killed_server:
+                d["remote_sockets"] = [
+                    x for x in (d.get("remote_sockets") or [])
+                    if not (x.get("host") == host and x.get("socket") == sock)
+                ]
+        else:
+            d["local_sessions"] = [
+                x for x in (d.get("local_sessions") or [])
+                if not (
+                    x.get("socket") == sock
+                    and (
+                        (session_id and x.get("session_id") == session_id)
+                        or x.get("session") == session
+                    )
+                )
+            ]
+            if killed_server:
+                d["local_sockets"] = [x for x in (d.get("local_sockets") or []) if x != sock]
+
+    if manifest_path(run_dir).is_file():
+        update_manifest(run_dir, _mut)
 
 
 def cmd_start(args: argparse.Namespace) -> int:
@@ -595,6 +767,9 @@ def cmd_start(args: argparse.Namespace) -> int:
     if Path(exit_file).exists():
         Path(exit_file).unlink()
 
+    # Only claim exclusive `kill-server` ownership if WE created a brand-new private socket.
+    owns_socket = not _socket_has_server(mode, host, sock)
+
     inner_cmd = args.command
     if mode == "ssh":
         wrapped = (
@@ -603,14 +778,16 @@ def cmd_start(args: argparse.Namespace) -> int:
             f'echo "[ara tui exited: $RC]"; sleep 86400'
         )
         remote_new = (
-            f"tmux -L {shlex.quote(sock)} -f {conf_arg} "
-            f"new-session -d -s {shlex.quote(session)} -x {args.cols} -y {args.rows} {shlex.quote(wrapped)} && "
-            f"tmux -L {shlex.quote(sock)} set-option -t {shlex.quote(session)} remain-on-exit on >/dev/null"
+            f"SID=$(tmux -L {shlex.quote(sock)} -f {conf_arg} "
+            f"new-session -d -P -F '#{{session_id}}' -s {shlex.quote(session)} -x {args.cols} -y {args.rows} {shlex.quote(wrapped)}) && "
+            f"tmux -L {shlex.quote(sock)} set-option -t \"$SID\" remain-on-exit on >/dev/null && "
+            f"printf '%s\\n' \"$SID\""
         )
         res = subprocess.run(["ssh", *SSH_OPTS, host, remote_new], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if res.returncode != 0:
             sys.stderr.write(res.stderr.decode("utf-8", errors="replace"))
             return res.returncode
+        session_id = res.stdout.decode("utf-8", errors="replace").strip().splitlines()[-1] if res.stdout.strip() else ""
     else:
         wrapped = (
             f"rm -f {shlex.quote(exit_file)}; "
@@ -618,60 +795,128 @@ def cmd_start(args: argparse.Namespace) -> int:
             f'echo "[ara tui exited: $RC]"; sleep 86400'
         )
         res = subprocess.run(
-            ["tmux", "-L", sock, "-f", conf_arg, "new-session", "-d", "-s", session,
-             "-x", str(args.cols), "-y", str(args.rows), wrapped],
+            ["tmux", "-L", sock, "-f", conf_arg, "new-session", "-d", "-P", "-F", "#{session_id}",
+             "-s", session, "-x", str(args.cols), "-y", str(args.rows), wrapped],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         if res.returncode != 0:
             sys.stderr.write(res.stderr.decode("utf-8", errors="replace"))
             return res.returncode
-        run_tmux(mode, host, sock, ["set-option", "-t", session, "remain-on-exit", "on"], check=False)
+        session_id = res.stdout.decode("utf-8", errors="replace").strip().splitlines()[-1] if res.stdout.strip() else ""
+        run_tmux(mode, host, sock, ["set-option", "-t", session_id or session, "remain-on-exit", "on"], check=False)
 
-    daemon_pid, unit_name, ctl_sock = _start_attach_daemon(
-        run_dir, args.name, mode, host, sock, session, args.cols, args.rows,
-    )
+    session_target = session_id or session
 
-    # Wait for attached client registration
-    clients: list[str] = []
-    deadline = time.monotonic() + 8.0
-    while time.monotonic() < deadline:
-        clients = _list_clients(mode, host, sock, session)
-        if clients:
-            break
-        time.sleep(0.15)
-
-    meta = {
+    # Record the newly created tmux session IMMEDIATELY upon creation (before attach daemon)
+    # so any crash or failure is tracked and can be rolled back cleanly.
+    meta: dict[str, Any] = {
         "name": args.name,
         "tier": "a2" if mode == "ssh" else "b",
         "mode": mode,
         "host": host if mode == "ssh" else "local",
         "socket": sock,
+        "owns_socket": owns_socket,
         "session": session,
+        "session_id": session_id or None,
         "config_path": conf_arg,
-        "ctl_sock": ctl_sock,
-        "daemon_pid": daemon_pid,
-        "daemon_unit": unit_name,
+        "ctl_sock": "",
+        "daemon_pid": None,
+        "daemon_pid_start_ticks": None,
+        "daemon_pid_lstart": None,
+        "daemon_pid_cmd": None,
+        "daemon_unit": None,
         "exit_file": exit_file if mode != "ssh" else None,
         "remote_exit_file": remote_exit_file if mode == "ssh" else None,
         "cols": args.cols,
         "rows": args.rows,
-        "input_path": "attached-pty+send-keys-k" if clients else "pane-fallback",
+        "input_path": "pending",
     }
     save_session_meta(run_dir, args.name, meta)
 
-    def _mut(d: dict[str, Any]) -> None:
+    def _record_session(d: dict[str, Any]) -> None:
         if mode == "ssh":
             d["host"] = host
-            entry = {"host": host, "socket": sock}
-            if entry not in d["remote_sockets"]:
-                d["remote_sockets"].append(entry)
+            sess_entry = {"host": host, "socket": sock, "session": session, "session_id": session_id or None}
+            if sess_entry not in d["remote_sessions"]:
+                d["remote_sessions"].append(sess_entry)
+            if owns_socket:
+                sock_entry = {"host": host, "socket": sock}
+                if sock_entry not in d["remote_sockets"]:
+                    d["remote_sockets"].append(sock_entry)
         else:
-            if sock not in d["local_sockets"]:
+            sess_entry = {"socket": sock, "session": session, "session_id": session_id or None}
+            if sess_entry not in d["local_sessions"]:
+                d["local_sessions"].append(sess_entry)
+            if owns_socket and sock not in d["local_sockets"]:
                 d["local_sockets"].append(sock)
-        d["attach_daemons"] = [x for x in d["attach_daemons"] if x.get("name") != args.name]
-        d["attach_daemons"].append({"name": args.name, "pid": daemon_pid, "unit": unit_name, "ctl_sock": ctl_sock})
 
-    update_manifest(run_dir, _mut)
+    update_manifest(run_dir, _record_session)
+
+    try:
+        daemon_pid, unit_name, ctl_sock, pid_identity = _start_attach_daemon(
+            run_dir, args.name, mode, host, sock, session_target, args.cols, args.rows,
+        )
+    except Exception as exc:
+        # Roll back the newly created tmux session immediately if attach-daemon startup fails.
+        run_tmux(mode, host, sock, ["kill-session", "-t", session_target], check=False)
+        killed_server = False
+        if owns_socket:
+            rem = run_tmux(mode, host, sock, ["list-sessions"], check=False)
+            if rem.returncode != 0 or not rem.stdout.strip():
+                run_tmux(mode, host, sock, ["kill-server"], check=False)
+                killed_server = True
+        if mode == "ssh" and remote_exit_file:
+            subprocess.run(
+                ["ssh", *SSH_OPTS, host, f"rm -f -- {shlex.quote(remote_exit_file)}"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        _remove_session_from_manifest(
+            run_dir,
+            name=args.name,
+            mode=mode,
+            host=host,
+            sock=sock,
+            session=session,
+            session_id=session_id or None,
+            killed_server=killed_server,
+        )
+        session_meta_path(run_dir, args.name).unlink(missing_ok=True)
+        sys.stderr.write(f"ERROR: Attach daemon startup failed (rolled back tmux session {session_target}): {exc}\n")
+        return 1
+
+    # Wait for attached client registration
+    clients: list[str] = []
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
+        clients = _list_clients(mode, host, sock, session_target)
+        if clients:
+            break
+        time.sleep(0.15)
+
+    meta.update({
+        "ctl_sock": ctl_sock,
+        "daemon_pid": daemon_pid,
+        "daemon_pid_start_ticks": pid_identity.get("pid_start_ticks") or None,
+        "daemon_pid_lstart": pid_identity.get("pid_lstart") or None,
+        "daemon_pid_cmd": pid_identity.get("pid_cmd") or None,
+        "daemon_unit": unit_name,
+        "input_path": "attached-pty+send-keys-k" if clients else "pane-fallback",
+    })
+    save_session_meta(run_dir, args.name, meta)
+
+    def _record_daemon(d: dict[str, Any]) -> None:
+        d["attach_daemons"] = [x for x in d["attach_daemons"] if x.get("name") != args.name]
+        d["attach_daemons"].append({
+            "name": args.name,
+            "pid": daemon_pid,
+            "pid_start_ticks": pid_identity.get("pid_start_ticks") or None,
+            "pid_lstart": pid_identity.get("pid_lstart") or None,
+            "pid_cmd": pid_identity.get("pid_cmd") or None,
+            "unit": unit_name,
+            "ctl_sock": ctl_sock,
+        })
+
+    update_manifest(run_dir, _record_daemon)
 
     if args.wait_ready > 0:
         ok = _wait_tui_ready(meta, args.wait_ready, require_alt_screen=not args.no_alt_screen)
@@ -894,28 +1139,53 @@ def cmd_stop(args: argparse.Namespace) -> int:
     if not p.is_file():
         return 0
     meta = json.loads(p.read_text(encoding="utf-8"))
-    if Path(meta["ctl_sock"]).exists():
+    ctl_sock = meta.get("ctl_sock") or ""
+    if ctl_sock and Path(ctl_sock).exists():
         try:
-            ctl_request(meta["ctl_sock"], {"op": "stop"}, timeout=2.0)
+            ctl_request(ctl_sock, {"op": "stop"}, timeout=2.0)
         except OSError:
             pass
     if meta.get("daemon_unit") and shutil.which("systemctl"):
         subprocess.run(["systemctl", "--user", "stop", meta["daemon_unit"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    pid = meta.get("daemon_pid")
-    if isinstance(pid, int) and pid > 1:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
-    run_tmux(meta["mode"], meta["host"], meta["socket"], ["kill-session", "-t", meta["session"]], check=False)
-    rem = run_tmux(meta["mode"], meta["host"], meta["socket"], ["list-sessions"], check=False)
-    if rem.returncode != 0 or not rem.stdout.strip():
-        run_tmux(meta["mode"], meta["host"], meta["socket"], ["kill-server"], check=False)
+
+    # Verify PID identity before signaling; NEVER kill a stored PID blindly.
+    _stop_pid_verified(
+        meta.get("daemon_pid"),
+        meta.get("daemon_pid_start_ticks"),
+        meta.get("daemon_pid_lstart"),
+        meta.get("daemon_pid_cmd") or "_attach-daemon",
+    )
+    if ctl_sock:
+        Path(ctl_sock).unlink(missing_ok=True)
+    (run_dir / "tmux" / f"{args.name}.daemon.pid").unlink(missing_ok=True)
+
+    session_target = meta.get("session_id") or meta["session"]
+    run_tmux(meta["mode"], meta["host"], meta["socket"], ["kill-session", "-t", session_target], check=False)
+
+    # ONLY call `kill-server` if WE exclusively created this private socket AND it is now empty.
+    killed_server = False
+    if meta.get("owns_socket") is True:
+        rem = run_tmux(meta["mode"], meta["host"], meta["socket"], ["list-sessions"], check=False)
+        if rem.returncode != 0 or not rem.stdout.strip():
+            run_tmux(meta["mode"], meta["host"], meta["socket"], ["kill-server"], check=False)
+            killed_server = True
+
     if meta["mode"] == "ssh" and meta.get("remote_exit_file"):
         subprocess.run(
             ["ssh", *SSH_OPTS, meta["host"], f"rm -f -- {shlex.quote(meta['remote_exit_file'])}"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
+
+    _remove_session_from_manifest(
+        run_dir,
+        name=args.name,
+        mode=meta["mode"],
+        host=meta["host"],
+        sock=meta["socket"],
+        session=meta["session"],
+        session_id=meta.get("session_id"),
+        killed_server=killed_server,
+    )
     p.unlink(missing_ok=True)
     return 0
 
@@ -938,7 +1208,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ad.add_argument("--mode", required=True)
     p_ad.add_argument("--host", required=True)
     p_ad.add_argument("--socket", required=True)
-    p_ad.add_argument("--session", required=True)
+    p_ad.add_argument("--session", default="")
     p_ad.add_argument("--cols", type=int, default=100)
     p_ad.add_argument("--rows", type=int, default=30)
     p_ad.add_argument("--ctl-sock", required=True)

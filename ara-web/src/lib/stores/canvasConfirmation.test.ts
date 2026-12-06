@@ -60,7 +60,9 @@ it('submits only the displayed confirmationToken and never re-reads mutated form
   const responses = [required('tok-1'), Response.json({ ok: true, mode: 'mcp_tool', instanceId: 'sf_1' })];
   routeFetch((path) => (path.endsWith('/surface-action') ? responses.shift() : undefined));
 
-  await workbench.triggerSurfaceAction('sf_1', actionMsg());
+  const clicked = actionMsg();
+  clicked.action.context = { id: 'n1', amount: 1 }; // resolved event context at click time
+  await workbench.triggerSurfaceAction('sf_1', clicked);
   const pending = workbench.pendingToolConfirmation;
   expect(pending?.confirmation.confirmationToken).toBe('tok-1');
   expect(pending).toMatchObject({ instanceId: 'sf_1', surfaceId: 'tile', actionId: 'delete', sourceComponentId: 'btn' });
@@ -73,7 +75,13 @@ it('submits only the displayed confirmationToken and never re-reads mutated form
   const [first, confirmed] = bodiesFor('/surface-action');
   expect(first).toMatchObject({ dataModel: { amount: 1 } });
   expect(first).not.toHaveProperty('confirmationToken');
-  expect(confirmed).toMatchObject({ confirmed: true, confirmationToken: 'tok-1', action: actionMsg().action });
+  expect(first).toMatchObject({ action: { context: { id: 'n1', amount: 1 } } });
+  // Redeem the pinned challenge: identity + token only, empty context/payload, no data model.
+  expect(confirmed).toMatchObject({
+    confirmed: true, confirmationToken: 'tok-1', instanceId: 'sf_1', surfaceId: 'tile',
+    action: { ...actionMsg().action, context: {} }, payload: {},
+  });
+  expect(confirmed.action).toEqual({ ...actionMsg().action, context: {} });
   expect(confirmed).not.toHaveProperty('dataModel');
   expect(workbench.pendingToolConfirmation).toBeNull();
 });

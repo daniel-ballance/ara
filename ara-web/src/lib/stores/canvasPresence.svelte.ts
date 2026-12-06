@@ -6,6 +6,8 @@ import { postCanvasPresence, type AGUIRequestOptions } from '../agui';
 import type { CanvasPresenceEvent, CanvasPresencePeer } from '../types';
 
 const CLIENT_ID_STORAGE_KEY = 'ara.canvas.clientId';
+/** Matches the TUI: renew well inside the server's 45s presence lease TTL. */
+export const PRESENCE_HEARTBEAT_MS = 15_000;
 
 function randomClientId(): string {
   const uuid = globalThis.crypto?.randomUUID?.();
@@ -60,7 +62,25 @@ export class CanvasPresenceState {
     }).catch(() => {});
   }
 
+  private heartbeat: ReturnType<typeof setInterval> | null = null;
+
+  /** Renew presence every {@link PRESENCE_HEARTBEAT_MS} while Canvas is visible (idempotent). */
+  startHeartbeat(tick: () => void): void {
+    if (this.heartbeat !== null) return;
+    this.heartbeat = setInterval(tick, PRESENCE_HEARTBEAT_MS);
+  }
+
+  stopHeartbeat(): void {
+    if (this.heartbeat !== null) clearInterval(this.heartbeat);
+    this.heartbeat = null;
+  }
+
+  get heartbeatActive(): boolean {
+    return this.heartbeat !== null;
+  }
+
   clear(): void {
+    this.stopHeartbeat();
     this.peersByThread = {};
   }
 }

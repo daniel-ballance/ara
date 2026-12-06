@@ -221,6 +221,7 @@ class SaveCanvasTemplateRequest(BaseModel):
     prompt_hint: str | None = Field(default=None, alias="promptHint")
     inputs_schema: dict[str, Any] | None = Field(default=None, alias="inputsSchema")
     overwrite: bool = False
+    operator_reviewed: bool = Field(default=False, alias="operatorReviewed", strict=True)
 
     model_config = {"populate_by_name": True}
 

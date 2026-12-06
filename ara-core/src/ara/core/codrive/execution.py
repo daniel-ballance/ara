@@ -6,7 +6,7 @@ import asyncio
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -17,6 +17,7 @@ from ara.core.codrive.activity import CanvasActivityEvent
 from ara.core.codrive.args import (
     compact_args_preview,
     normalize_mcp_result,
+    overlay_binding_context,
     resolve_binding_args,
     summarize_tool_result,
 )
@@ -50,6 +51,10 @@ class _HumanClick:
     confirmed: bool
     token: str | None
 
+    @property
+    def confirming(self) -> bool:
+        return self.confirmed or self.token is not None
+
 
 class CanvasToolBindingExecutor:
     def __init__(
@@ -73,6 +78,7 @@ class CanvasToolBindingExecutor:
         self._publish = publish_activity
         self._record_user_event = record_user_event
         self._confirmations = confirmations if confirmations is not None else ConfirmationStore()
+        self._inflight: set[asyncio.Task[Any]] = set()
         self._outcomes = BindingOutcomes(
             get_surface_lock=get_surface_lock, get_surface_state=get_surface_state,
             commit_surface_state=commit_surface_state, run_handler=run_monty_handler, is_open=is_open,
@@ -94,6 +100,24 @@ class CanvasToolBindingExecutor:
 
     async def on_agent_tool_finish(self, **kwargs: Any) -> None:
         await self._mirrors.on_agent_tool_finish(**kwargs)
+
+    async def _track_call[T](self, operation: Awaitable[T]) -> T:
+        task = asyncio.current_task()
+        assert task is not None
+        self._inflight.add(task)
+        try:
+            return await operation
+        finally:
+            self._inflight.discard(task)
+
+    async def drain(self) -> None:
+        """Cancel direct calls and wait for their cleanup and MCP lease release."""
+        current = asyncio.current_task()
+        inflight = self._inflight - {current}
+        for task in inflight:
+            task.cancel()
+        if inflight:
+            await asyncio.gather(*inflight, return_exceptions=True)
 
     def _find_click(self, click: _HumanClick) -> tuple[SurfaceRecord, ToolBinding]:
         if not self._outcomes.is_open():
@@ -124,21 +148,24 @@ class CanvasToolBindingExecutor:
         needs_confirmation, reason = should_require_confirmation(
             binding, tool_info=tool, trusted_template=template_trusted,
         )
-        if not (needs_confirmation or click.confirmed or click.token is not None):
+        if not (needs_confirmation or click.confirming):
             return resolve_args(), None
         scope = ConfirmationScope(
             self._runtime_id, click.thread_id, click.instance_id, click.component_id,
             click.action_id, tool.server_name, tool.raw_tool_name, tool.generation,
             record.content_rev, (workspace_trusted, record.payload.trusted_template),
         )
-        args = resolve_args() if click.event_context or click.client_data_model is not None else None
-        submitted_args = canonical_args_json(args) if args is not None else None
-        approved = self._confirmations.consume(click.token, scope, submitted_args)
+        def submitted_args(pinned: dict[str, Any]) -> str:
+            if click.client_data_model is not None:
+                return canonical_args_json(resolve_args())
+            return canonical_args_json(overlay_binding_context(binding, dict(pinned), click.event_context))
+
+        submitted = submitted_args if click.event_context or click.client_data_model is not None else None
+        approved = self._confirmations.consume(click.token, scope, resolve_submitted_args=submitted)
         if approved is not None:
             return approved, None
-        if args is None:
-            args = resolve_args()
-        token, expiry = self._confirmations.issue(scope, submitted_args or canonical_args_json(args))
+        args = resolve_args()
+        token, expiry = self._confirmations.issue(scope, canonical_args_json(args))
         return args, {
             "ok": False, "code": "confirmation_required", "mode": "mcp_tool", "instanceId": click.instance_id,
             "confirmation": {
@@ -153,19 +180,29 @@ class CanvasToolBindingExecutor:
         self, *, thread_id: str, instance_id: str, action_id: str,
         source_component_id: str, label: str, event_context: Mapping[str, Any] | None,
         client_data_model: Mapping[str, Any] | None, confirmed: bool = False,
-        confirmation_token: str | None = None,
+        confirmation_token: str | None = None, surface_id: str | None = None,
     ) -> dict[str, Any]:
         click = _HumanClick(
             thread_id, instance_id, action_id, source_component_id, label, event_context,
             client_data_model, confirmed, confirmation_token,
         )
-        async with self._outcomes.lock(thread_id):
-            _, original = self._find_click(click)
-        tool = await self._resolve(original.tool)
-        if tool is None:
-            raise ValueError(f"MCP tool {original.tool!r} is not connected.")
+        return await self._track_call(self._execute_human(click, surface_id))
+
+    async def _execute_human(self, click: _HumanClick, surface_id: str | None) -> dict[str, Any]:
+        thread_id = click.thread_id
         call: BindingCall | None = None
+        invoking = False
         try:
+            async with self._outcomes.lock(thread_id):
+                instance_id = self._outcomes.state(thread_id).resolve_instance_id(click.instance_id)
+                if instance_id is not None:
+                    click = replace(click, instance_id=instance_id)
+                record, original = self._find_click(click)
+                if surface_id is not None and surface_id != record.surface_id:
+                    raise ValueError("Surface ID does not match the active surface.")
+            tool = await self._resolve(original.tool)
+            if tool is None:
+                raise ValueError(f"MCP tool {original.tool!r} is not connected.")
             with ExitStack() as lease:
                 async with self._outcomes.lock(thread_id):
                     record, binding = self._find_click(click)
@@ -176,16 +213,19 @@ class CanvasToolBindingExecutor:
                     if challenge is not None:
                         return challenge
                     lease.enter_context(tool.lease())
-                    call = BindingCall(thread_id, record, action_id, binding, args, "user", label)
+                    call = BindingCall(thread_id, record, click.action_id, binding, args, "user", click.label)
                     self._outcomes.reserve(call, {})
                     await self._outcomes.write_loading(call, {})
                     self._find_click(click)
                     if self._is_workspace_trusted() != workspace_trusted:
                         raise LookupError("Workspace trust changed. Retry the Canvas action.")
-                return await self._run_human(call, tool, source_component_id)
-        except (asyncio.CancelledError, Exception):
-            if call is not None:
+                invoking = True
+                return await self._run_human(call, tool, click.component_id)
+        except (asyncio.CancelledError, Exception) as exc:
+            if call is not None and not call.committed:
                 await settle_cancelled(self._outcomes, call)
+            if click.confirming and not invoking and isinstance(exc, (LookupError, ValueError)):
+                return {"ok": False, "code": "stale_confirmation", "mode": "mcp_tool", "detail": str(exc)}
             raise
         finally:
             if call is not None:
@@ -216,11 +256,31 @@ class CanvasToolBindingExecutor:
             result, error = await self._tool_result(call, tool)
             data_model, message = await apply_binding_outcome(self._outcomes, call, result=result, error=error)
         except asyncio.CancelledError:
-            self._publish(call.thread_id, activity.model_copy(update={"phase": "cancelled", "summary": "cancelled"}))
+            if call.committed:
+                self._publish_human_outcome(call, tool, activity, started, result, error)
+            else:
+                self._publish(call.thread_id, activity.model_copy(update={"phase": "cancelled", "summary": "cancelled"}))
             raise
         except Exception as exc:
             self._publish(call.thread_id, activity.model_copy(update={"phase": "failed", "summary": str(exc)}))
             raise
+        summary, duration = self._publish_human_outcome(call, tool, activity, started, result, error)
+        response = {
+            "ok": error is None, "mode": "mcp_tool", "tool": tool.exposed_name,
+            "instanceId": call.instance_id, "durationMs": duration,
+        }
+        if error:
+            response["detail"] = error
+        if message or error is None:
+            response["message"] = message or f"{tool.title or tool.exposed_name}: {summary}"
+        if call.record.placement == "inline" and data_model is not None:
+            response["dataModel"] = data_model
+        return response
+
+    def _publish_human_outcome(
+        self, call: BindingCall, tool: ResolvedMCPToolInfo, activity: CanvasActivityEvent,
+        started: float, result: Any, error: str | None,
+    ) -> tuple[str, int]:
         summary = error or summarize_tool_result(result)
         duration = int((time.monotonic() - started) * 1000)
         phase: Literal["completed", "failed"] = "failed" if error else "completed"
@@ -235,21 +295,18 @@ class CanvasToolBindingExecutor:
             )
         if error is None:
             self._mirrors.schedule_refresh(call.thread_id, tool, exclude=(call.instance_id, call.action_id))
-        response = {
-            "ok": error is None, "mode": "mcp_tool", "tool": tool.exposed_name,
-            "instanceId": call.instance_id, "durationMs": duration,
-        }
-        if error:
-            response["detail"] = error
-        if message or error is None:
-            response["message"] = message or f"{tool.title or tool.exposed_name}: {summary}"
-        if call.record.placement == "inline" and data_model is not None:
-            response["dataModel"] = data_model
-        return response
+        return summary, duration
 
     async def _execute_automatic(
         self, thread_id: str, instance_id: str, action_id: str, expected: ToolBinding,
     ) -> None:
+        await self._track_call(self._run_automatic(thread_id, instance_id, action_id, expected))
+
+    async def _run_automatic(
+        self, thread_id: str, instance_id: str, action_id: str, expected: ToolBinding,
+    ) -> None:
+        if not self._outcomes.is_open():
+            return
         tool = await self._resolve(expected.tool)
         if tool is None or not allows_automatic_binding(expected, tool):
             return
@@ -275,7 +332,7 @@ class CanvasToolBindingExecutor:
                 result, error = await self._tool_result(call, tool)
                 await apply_binding_outcome(self._outcomes, call, result=result, error=error)
         except (asyncio.CancelledError, Exception):
-            if call is not None:
+            if call is not None and not call.committed:
                 await settle_cancelled(self._outcomes, call)
             raise
         finally:

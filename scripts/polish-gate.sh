@@ -58,6 +58,13 @@ run_stage() {
 
 S0="SKIP"; S1="SKIP"; S2="SKIP"; S3="SKIP"; S3_TUI="SKIP"; S4="SKIP"
 SYNC_NOTE=""
+CLEANUP_FILES=()
+cleanup_temps() {
+  if [ "${#CLEANUP_FILES[@]}" -gt 0 ]; then
+    rm -f "${CLEANUP_FILES[@]}"
+  fi
+}
+trap cleanup_temps EXIT
 
 if run_stage 0; then
   echo "================================================================"
@@ -68,7 +75,7 @@ if run_stage 0; then
     S0="SKIP"
   else
     DEP_JSON="$(mktemp)"
-    trap 'rm -f "$DEP_JSON"' EXIT
+    CLEANUP_FILES+=("$DEP_JSON")
     DEP_ARGS=(.agents/skills/ara-dependency-audit/scripts/inventory_deps.py --no-uv-dry-run --format json)
     DEP_RC=0
     if [ "$FAIL_ON_VULNS" -eq 1 ]; then
@@ -171,6 +178,10 @@ if run_stage 3; then
     echo "TUI smoke skipped (--skip-tui)."
     S3_TUI="SKIP"
   elif ! curl -fsS --max-time 3 "${URL}/health" >/dev/null 2>&1; then
+    if [ "$REQUIRE_TUI_TIER" -eq 1 ]; then
+      echo "ERROR: ${URL}/health is not reachable and --require-tui-tier is set; failing Stage 3 TUI smoke." >&2
+      exit 1
+    fi
     echo "WARN: ${URL}/health is not reachable; skipping Stage 3 live TUI smoke." >&2
     S3_TUI="SKIP (server unreachable)"
   else
@@ -181,8 +192,25 @@ if run_stage 3; then
     if [ "$TUI_TIER" = "b" ]; then
       TUI_ARGS+=(--local-omarchy-fixture)
     fi
-    python3 .agents/skills/ui-qa-tui/scripts/tui-smoke.py "${TUI_ARGS[@]}"
-    S3_TUI="PASS (tier=${TUI_TIER})"
+    TUI_JSON="$(mktemp)"
+    CLEANUP_FILES+=("$TUI_JSON")
+    TUI_RC=0
+    python3 .agents/skills/ui-qa-tui/scripts/tui-smoke.py "${TUI_ARGS[@]}" > "$TUI_JSON" || TUI_RC=$?
+    cat "$TUI_JSON"
+    if [ "$TUI_RC" -ne 0 ]; then
+      exit "$TUI_RC"
+    fi
+    TUI_EFF_TIER="$(python3 - "$TUI_JSON" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+    print(d.get("tier_effective") or "unknown")
+except Exception:
+    print("unknown")
+PY
+)"
+    S3_TUI="PASS (tier=${TUI_EFF_TIER}, requested=${TUI_TIER})"
+    rm -f "$TUI_JSON"
   fi
 fi
 

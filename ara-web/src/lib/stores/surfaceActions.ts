@@ -21,14 +21,19 @@ export function updateManagedSurfaceDataModel(this: WorkbenchStore, instanceId: 
   }
 }
 
-/** Submit ONLY the captured server challenge token; never re-read (possibly mutated) local form state. */
+/**
+ * Submit ONLY action identity + the captured server challenge token, with an empty event context and
+ * payload and no data model, so core redeems the exact pinned challenge arguments instead of
+ * recomputing them from (possibly mutated) local form state or stale persisted state.
+ */
 export async function confirmPendingToolAction(this: WorkbenchStore) {
   const confirmations = this[workbenchInternals].stage.confirmations;
   const pending = confirmations.take();
   if (!pending) return;
   const thread = this.ensureThread(pending.projectId, pending.threadId);
   const requestGen = confirmations.begin();
-  await sendSurfaceAction(this, thread, pending.instanceId, { action: pending.action }, requestGen, {
+  const action = { ...pending.action, context: {} };
+  await sendSurfaceAction(this, thread, pending.instanceId, { action }, requestGen, {
     confirmed: true,
     confirmationToken: pending.confirmation.confirmationToken,
   });
@@ -75,7 +80,7 @@ async function sendSurfaceAction(
       surfaceId: action.surfaceId,
       action,
       ...(dataModel ? { dataModel } : {}),
-      ...confirm,
+      ...(confirm ? { ...confirm, payload: {} } : {}),
       model: thread.modelLabel ?? undefined,
       reasoningEffort: thread.reasoningEffort ?? undefined,
       permissionMode: thread.permissionMode ?? undefined,

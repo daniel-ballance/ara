@@ -79,17 +79,18 @@ class CanvasPresenceStore:
 
     def __init__(
         self, *, max_threads: int = MAX_TRACKED_THREADS, max_events: int = MAX_USER_EVENTS_PER_THREAD,
-        max_clients: int = MAX_CLIENTS_PER_THREAD, ttl: float = 45,
+        max_clients: int = MAX_CLIENTS_PER_THREAD, ttl: float = 45, event_ttl: float = 1800.0,
         clock: Callable[[], float] = time.monotonic,
         on_change: Callable[[str, list[ViewportPresence]], None] | None = None,
     ) -> None:
-        if min(max_threads, max_events, max_clients, ttl) <= 0:
+        if min(max_threads, max_events, max_clients, ttl, event_ttl) <= 0:
             raise ValueError("Presence budgets and TTL must be positive.")
         self._max_threads = max_threads
         self._max_events = max_events
         self._max_clients = max_clients
         self._clock = clock
         self._ttl = ttl
+        self._event_ttl = event_ttl
         self._on_change = on_change
         self._threads: OrderedDict[str, _ThreadPresence] = OrderedDict()
 
@@ -102,7 +103,7 @@ class CanvasPresenceStore:
             count = len(entry.clients)
             while entry.clients and next(iter(entry.clients.values())).updated_at + self._ttl <= now:
                 entry.clients.popitem(last=False)
-            while entry.events and entry.events[0].updated_at + self._ttl <= now:
+            while entry.events and entry.events[0].updated_at + self._event_ttl <= now:
                 entry.events.popleft()
             if not entry.clients and not entry.events and thread_id != except_thread:
                 self._threads.pop(thread_id, None)

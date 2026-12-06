@@ -4,6 +4,8 @@ EXTENDS Naturals, Sequences, FiniteSets
 CONSTANTS Clients, MaxCalls
 TokenIds == Clients
 Arguments == {0, 1}
+PinnedArgs == 2
+Submissions == Arguments \cup {PinnedArgs}
 NoToken == [rev |-> 0, gen |-> 0, args |-> 0, deadline |-> 0, trusted |-> FALSE]
 
 VARIABLES now, revision, generation, trusted, live, closed, resolved, pending, spent,
@@ -12,6 +14,7 @@ vars == <<now, revision, generation, trusted, live, closed, resolved, pending, s
           calls, loading, resultWriter, ownerAtWrite>>
 
 Running == {i \in 1..Len(calls) : calls[i].phase = "running"}
+Committed == {i \in 1..Len(calls) : calls[i].phase = "committed"}
 Latest == Len(calls)
 
 Init ==
@@ -45,15 +48,18 @@ Admit(c, token, submitted) ==
     /\ pending[token] # NoToken
     /\ LET challenge == pending[token] IN
        /\ now < challenge.deadline
-       /\ challenge.rev = revision /\ challenge.gen = generation /\ challenge.args = submitted
+       /\ challenge.rev = revision /\ challenge.gen = generation
+       /\ (submitted = PinnedArgs \/ challenge.args = submitted)
        /\ challenge.trusted = trusted
        /\ calls' = Append(calls, [
                 client |-> c, nonce |-> token, challenge |-> challenge,
-                requestArgs |-> submitted, liveAtAdmission |-> live,
+                requestArgs |-> IF submitted = PinnedArgs THEN challenge.args ELSE submitted,
+                liveAtAdmission |-> live,
                 admissionRev |-> revision, admissionTime |-> now, admissionGen |-> generation,
                 admissionTrust |-> trusted,
                 pinnedGen |-> resolved[c], invokedGen |-> 0, executedArgs |-> challenge.args,
-                phase |-> "running", published |-> FALSE, refreshed |-> FALSE])
+                phase |-> "running", committed |-> FALSE,
+                published |-> FALSE, refreshed |-> FALSE])
     /\ pending' = [pending EXCEPT ![token] = NoToken]
     /\ spent' = spent \cup {token}
     /\ loading' = Len(calls) + 1
@@ -85,19 +91,36 @@ Dismiss ==
     /\ ~closed /\ live /\ live' = FALSE /\ loading' = 0
     /\ UNCHANGED <<now, revision, generation, trusted, closed, resolved, pending, spent, calls, resultWriter, ownerAtWrite>>
 
-\* Admission/lease is before the await. Even if a reload happens during the
-\* call, completion belongs to the original pinned handle.
-Finish(i) ==
+\* A successful write is joined under the lock, including when cancellation
+\* reaches the caller while the write is in progress. The state and commit
+\* event are published before that cancellation can reach the outcome handler.
+CommitResult(i) ==
+    /\ i \in Running /\ live /\ i = Latest
+    /\ calls' = [calls EXCEPT ![i].phase = "committed", ![i].committed = TRUE,
+                               ![i].invokedGen = calls[i].pinnedGen]
+    /\ resultWriter' = i /\ ownerAtWrite' = Latest /\ loading' = 0
+    /\ UNCHANGED <<now, revision, generation, trusted, live, closed, resolved, pending, spent>>
+
+FinishWithoutWrite(i) ==
     /\ i \in Running
+    /\ (~live \/ i # Latest)
     /\ calls' = [calls EXCEPT ![i].phase = "completed",
                                ![i].published = TRUE, ![i].refreshed = live,
                                ![i].invokedGen = calls[i].pinnedGen]
-    /\ IF live /\ i = Latest
-       THEN /\ resultWriter' = i /\ ownerAtWrite' = Latest /\ loading' = 0
-       ELSE UNCHANGED <<resultWriter, ownerAtWrite, loading>>
-    /\ UNCHANGED <<now, revision, generation, trusted, live, closed, resolved, pending, spent>>
+    /\ UNCHANGED <<now, revision, generation, trusted, live, closed, resolved, pending, spent,
+                    resultWriter, ownerAtWrite, loading>>
 
-Cancel(i) ==
+SettleCommitted(i, terminalPhase) ==
+    /\ i \in Committed
+    /\ calls' = [calls EXCEPT ![i].phase = terminalPhase,
+                               ![i].published = TRUE, ![i].refreshed = live]
+    /\ UNCHANGED <<now, revision, generation, trusted, live, closed, resolved, pending, spent,
+                    resultWriter, ownerAtWrite, loading>>
+
+FinishCommitted(i) == SettleCommitted(i, "completed")
+CancelAfterCommit(i) == SettleCommitted(i, "completed")
+
+CancelBeforeCommit(i) ==
     /\ i \in Running
     /\ calls' = [calls EXCEPT ![i].phase = "cancelled", ![i].invokedGen = calls[i].pinnedGen]
     /\ loading' = IF i = Latest THEN 0 ELSE loading
@@ -105,7 +128,7 @@ Cancel(i) ==
                     resultWriter, ownerAtWrite>>
 
 Close ==
-    /\ ~closed /\ Running = {}
+    /\ ~closed /\ Running = {} /\ Committed = {}
     /\ closed' = TRUE
     /\ UNCHANGED <<now, revision, generation, trusted, live, resolved, pending, spent,
                     calls, loading, resultWriter, ownerAtWrite>>
@@ -113,11 +136,13 @@ Close ==
 Terminal == closed /\ UNCHANGED vars
 
 Next ==
-    \/ \E c \in Clients : Resolve(c) \/ \E args \in Arguments : Issue(c, args)
-    \/ \E c \in Clients, t \in TokenIds, args \in Arguments : Admit(c, t, args)
-    \/ Edit \/ RevokeTrust \/ Reload \/ Tick \/ Dismiss
-    \/ \E i \in Running : Finish(i) \/ Cancel(i)
-    \/ Close \/ Terminal
+    IF Committed # {}
+    THEN \E i \in Committed : FinishCommitted(i) \/ CancelAfterCommit(i)
+    ELSE \/ \E c \in Clients : Resolve(c) \/ \E args \in Arguments : Issue(c, args)
+         \/ \E c \in Clients, t \in TokenIds, args \in Submissions : Admit(c, t, args)
+         \/ Edit \/ RevokeTrust \/ Reload \/ Tick \/ Dismiss
+         \/ \E i \in Running : CommitResult(i) \/ FinishWithoutWrite(i) \/ CancelBeforeCommit(i)
+         \/ Close \/ Terminal
 
 SingleUse ==
     Cardinality({calls[i].nonce : i \in 1..Len(calls)}) = Len(calls)
@@ -140,7 +165,12 @@ PinnedLiveAdmission ==
 NoCancelledEffects ==
     \A i \in 1..Len(calls) :
         calls[i].phase = "cancelled" =>
-        ~calls[i].published /\ ~calls[i].refreshed /\ resultWriter # i
+        ~calls[i].committed /\ ~calls[i].published /\ ~calls[i].refreshed /\ resultWriter # i
+
+CommittedOutcomePublishesCompletion ==
+    \A i \in 1..Len(calls) :
+        calls[i].committed =>
+        (calls[i].phase = "committed" \/ (calls[i].phase = "completed" /\ calls[i].published))
 
 NoStaleOutcome == resultWriter = ownerAtWrite
 

@@ -22,8 +22,11 @@ const steps = {
   Reload: 'commit a replacement MCP generation',
   Tick: 'advance the token clock',
   Dismiss: 'dismiss the Canvas tile',
-  Finish: 'settle a tool call and apply owned paths',
-  Cancel: 'cancel a tool call and clear owned loading',
+  CommitResult: 'commit and publish the result and clear owned loading',
+  FinishWithoutWrite: 'complete the call after the tile or write ownership changed',
+  FinishCommitted: 'publish completed activity',
+  CancelAfterCommit: 'publish completed activity and propagate cancellation to the caller',
+  CancelBeforeCommit: 'cancel before the result write and clear owned loading',
   Close: 'close the quiescent runtime',
   Terminal: 'runtime remains closed',
 };

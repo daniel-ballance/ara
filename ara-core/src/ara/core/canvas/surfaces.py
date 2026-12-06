@@ -536,7 +536,7 @@ def _updated_payload(
         new_trusted_template = not (
             changed_structure
             or new_handler_code != rec.payload.handler_code
-            or binding_inputs_changed(new_tool_bindings, rec.payload.data_model, new_dm)
+            or binding_inputs_changed(new_tool_bindings, rec.payload.data_model, new_dm, components=new_comps)
         )
 
     new_payload = A2UIPayload(

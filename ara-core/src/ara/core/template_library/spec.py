@@ -127,7 +127,10 @@ class CanvasTemplateSpec(BaseModel):
 
     version: Literal[1] = TEMPLATE_SCHEMA_VERSION
     name: str
-    authored_by: Literal["user", "model"] = Field(default="user", alias="authoredBy")
+    authored_by: Literal["user", "model"] = Field(
+        default="user", alias="authoredBy",
+        description="Template provenance. Exports preserve unreviewed model-authored bindings and handlers.",
+    )
     title: str | None = None
     description: str = ""
     tags: list[str] = Field(default_factory=list)

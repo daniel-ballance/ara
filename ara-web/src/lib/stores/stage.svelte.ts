@@ -1,5 +1,6 @@
 import type { AGUIRequestOptions } from '../agui';
 import { CANVAS_SPLIT_MAX, CANVAS_SPLIT_MIN } from '../canvasSplit';
+import { isPageVisible } from './browserLifecycle';
 import type { CanvasActivityEvent, CanvasCommitValue, CanvasPresenceEvent } from '../types';
 import type { CanvasActivityEntry } from './canvasCoDrive';
 import { CanvasConfirmationState } from './canvasConfirmation.svelte';
@@ -208,6 +209,7 @@ export class CanvasStageState {
       this.stageOpen = true;
       this.stageUserCollapsed = false;
       this.port.activeThread().canvasUnreadCount = 0;
+      this.reportCanvasPresence();
     }
   }
 
@@ -223,21 +225,52 @@ export class CanvasStageState {
     this.reportCanvasPresence();
   }
 
-  private reportCanvasPresence(opts: { leaving?: boolean; thread?: ThreadStore } = {}) {
+  private reportCanvasPresence(opts: { leaving?: boolean; thread?: ThreadStore; unfocused?: boolean } = {}) {
+    if (opts.leaving) this.presence.stopHeartbeat();
     if (!this.port.isConnected()) return;
     const thread = opts.thread ?? this.port.activeThread();
     if (!thread?.id) return;
     void this.presence.report(this.port.requestOptions(thread.projectId), thread.id, {
       activePageId: thread.activeCanvasPageId || 'main',
-      focusedInstanceId: opts.leaving ? null : this.stageFocusedId,
+      focusedInstanceId: opts.leaving || opts.unfocused ? null : this.stageFocusedId,
       leaving: opts.leaving,
     });
+    if (!opts.leaving && this.stageOpen) this.presence.startHeartbeat(() => this.presenceHeartbeat());
   }
 
-  /** Foreground thread is changing: leave the old thread's presence and drop its confirmation. */
+  /** 15s lease renewal; stops itself once Canvas is hidden, the page is backgrounded, or we disconnect. */
+  private presenceHeartbeat() {
+    if (!this.stageOpen || !this.port.isConnected() || !isPageVisible()) {
+      this.presence.stopHeartbeat();
+      return;
+    }
+    this.reportCanvasPresence();
+  }
+
+  /** Page hidden / unloading: leave presence now (the heartbeat would otherwise lapse silently). */
+  pausePresence() {
+    if (this.presence.heartbeatActive || this.stageOpen) this.reportCanvasPresence({ leaving: true });
+  }
+
+  /**
+   * Reconcile presence with Canvas visibility (page visible again, (re)connected, or the foreground
+   * thread settled): announce while open, otherwise leave if a heartbeat was still running.
+   */
+  syncPresence() {
+    if (this.stageOpen) this.reportCanvasPresence();
+    else if (this.presence.heartbeatActive) this.reportCanvasPresence({ leaving: true });
+  }
+
+  /**
+   * Foreground thread is changing: leave the old thread's presence, drop its confirmation, and
+   * immediately report presence for the new thread when Canvas is visible.
+   */
   onThreadSwitch(previous: ThreadStore | null | undefined, nextProjectId: string, nextThreadId: string) {
     if (previous && (previous.projectId !== nextProjectId || previous.id !== nextThreadId)) {
       this.reportCanvasPresence({ leaving: true, thread: previous });
+      if (this.stageOpen) {
+        this.reportCanvasPresence({ thread: this.port.ensureThread(nextProjectId, nextThreadId), unfocused: true });
+      }
     }
     this.confirmations.clearUnlessThread(nextProjectId, nextThreadId);
   }
@@ -258,6 +291,7 @@ export class CanvasStageState {
       this.stageUserCollapsed = false;
       // On compact viewports the copilot is a modal sheet; never let it cover the Canvas on entry.
       if (opts.compactViewport ?? isCompactCanvasViewport()) this.copilotOpen = false;
+      this.reportCanvasPresence();
       void this.ensureDefaultCanvasApplied();
     }
   }

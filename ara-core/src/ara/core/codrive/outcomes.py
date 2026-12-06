@@ -28,10 +28,14 @@ class BindingCall:
     actor: Literal["user", "model"]
     label: str
     sequence: int = 0
+    committed: bool = False
 
     @property
     def instance_id(self) -> str:
         return self.record.instance_id
+
+    def mark_committed(self) -> None:
+        self.committed = True
 
 
 def active_binding(
@@ -233,6 +237,7 @@ async def apply_binding_outcome(
         await _commit_outcome(
             outcomes, state, call, data_model, handler_updates,
             error=error, record_interaction=current and owns_all and not cancelled,
+            on_committed=call.mark_committed if current and not cancelled else None,
         )
         return data_model, message
 
@@ -247,7 +252,7 @@ def _apply_cleanup_patch(data_model: dict[str, Any], patch: dict[str, Any]) -> d
 async def _commit_outcome(
     outcomes: BindingOutcomes, state: ThreadSurfaceState, call: BindingCall,
     data_model: dict[str, Any], handler_updates: dict[str, Any], *,
-    error: str | None, record_interaction: bool,
+    error: str | None, record_interaction: bool, on_committed: Callable[[], None] | None,
 ) -> None:
     record = state.get_active(call.instance_id)
     assert record is not None and isinstance(record.payload, A2UIPayload)
@@ -270,7 +275,9 @@ async def _commit_outcome(
     else:
         return
     if next_state is not state:
-        await outcomes.commit(call.thread_id, next_state, commit, via_active_stream=False)
+        await outcomes.commit(
+            call.thread_id, next_state, commit, via_active_stream=False, on_committed=on_committed,
+        )
 
 
 async def settle_cancelled(outcomes: BindingOutcomes, call: BindingCall) -> None:

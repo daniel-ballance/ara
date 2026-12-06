@@ -1,10 +1,6 @@
 import { ASK_USER_EVENT_NAME, ASK_USER_RESOLVED_EVENT_NAME, NOTICE_EVENT_NAME, STATUS_ACTIVITY_TYPE } from '../protocol';
-import {
-  A2UI_ACTIVITY_TYPE,
-  A2UI_OPERATIONS_KEY,
-  applyA2UIOperations,
-  type A2UIMessage,
-} from '../a2ui';
+import { A2UI_ACTIVITY_TYPE, A2UI_OPERATIONS_KEY, applyA2UIOperations, type A2UIMessage } from '../a2ui';
+import { cloneJsonValue } from '../a2ui/pointers';
 import { parseSurfaceActionPrompt } from './canvasReducer';
 import { defaultMakeId, flushAssistantWireTurn } from './wireHistory';
 export * from './canvasReducer';
@@ -98,7 +94,7 @@ export function applyJsonPatch(
   doc: Record<string, unknown>,
   ops: unknown[],
 ): Record<string, unknown> {
-  const result = structuredClone(doc);
+  const result = cloneJsonValue(doc);
   for (const item of ops) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
     const { op, path, value } = item as Record<string, unknown>;
@@ -136,13 +132,13 @@ export function applyJsonPatch(
     const leaf = tokens[tokens.length - 1];
     if (Array.isArray(parent)) {
       const index = op === 'add' && leaf === '-' ? parent.length : arrayIndex(leaf);
-      if (op === 'add' && index <= parent.length) parent.splice(index, 0, structuredClone(value));
-      else if (op === 'replace' && index < parent.length) parent[index] = structuredClone(value);
+      if (op === 'add' && index <= parent.length) parent.splice(index, 0, cloneJsonValue(value));
+      else if (op === 'replace' && index < parent.length) parent[index] = cloneJsonValue(value);
       else if (op === 'remove' && index < parent.length) parent.splice(index, 1);
     } else if (op === 'remove') {
       delete (parent as Record<string, unknown>)[leaf];
     } else {
-      (parent as Record<string, unknown>)[leaf] = structuredClone(value);
+      (parent as Record<string, unknown>)[leaf] = cloneJsonValue(value);
     }
   }
   return result;

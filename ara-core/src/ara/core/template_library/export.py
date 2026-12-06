@@ -89,6 +89,7 @@ def export_canvas_state_to_template(
     *,
     name: str,
     authored_by: Literal["user", "model"] = "user",
+    operator_reviewed: bool = False,
     title: str | None = None,
     description: str = "",
     tags: Sequence[str] = (),
@@ -137,6 +138,10 @@ def export_canvas_state_to_template(
             tool_bindings=copy.deepcopy(rec.payload.tool_bindings),
             send_data_model=rec.payload.send_data_model,
         )
+        if not operator_reviewed and not rec.payload.trusted_template and (
+            tpl_tile.tool_bindings or tpl_tile.handler_code
+        ):
+            authored_by = "model"
         flat_tiles.append(tpl_tile)
         tiles_by_page.setdefault(rec.page_id, []).append(tpl_tile)
 

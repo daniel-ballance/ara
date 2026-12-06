@@ -221,6 +221,7 @@ export function resetToBlankThread(store: WorkbenchStore, projectId: string): st
     startMultiplexedStream(store, projectId);
   }
   store[workbenchInternals].registry.versionCounter++;
+  store[workbenchInternals].stage.syncPresence();
   store.syncDocumentTitle();
   return newId;
 }
@@ -264,6 +265,7 @@ export async function selectThread(this: WorkbenchStore, projectId: string, thre
   }
   this.stageOpen = thread.canvasTiles.length > 0;
   thread.canvasUnreadCount = 0;
+  this[workbenchInternals].stage.syncPresence();
   this.syncDocumentTitle();
 }
 

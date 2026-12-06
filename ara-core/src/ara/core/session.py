@@ -460,7 +460,7 @@ class AraRuntime:
         """Shut down in a fixed order (verified by TLA+ `ExtensionReload` for the extension steps).
 
         1. Mark closed and cancel turns, detached runs, and pending AskUser futures.
-        2. Cancel and drain in-flight `start()` / `request_reload()` lifecycle tasks.
+        2. Cancel and drain direct Canvas calls and in-flight extension lifecycle tasks.
         3. Cancel background retire/event tasks *before* sweeping lifespans.
         4. Stop every current, retired, and in-flight extension lifespan exactly once.
         5. Drop Canvas caches and close stateful subprocess-backed models.
@@ -468,6 +468,7 @@ class AraRuntime:
         self._closed = True
         self.cancel()
         current_task = asyncio.current_task()
+        await self._canvas_bindings.drain()
         await self._runs.shutdown(current_task)
         await self._extensions.cancel_inflight_lifecycles(current_task)
         if self._bg_tasks:

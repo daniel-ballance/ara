@@ -1,3 +1,4 @@
+import { clonePlain } from '../a2ui/pointers';
 import { SURFACE_ACTION_PREFIX, SURFACE_ACTION_SUFFIX } from '../protocol';
 import type { CanvasCommitValue, CanvasLayout, CanvasPage, SurfaceRecord, ThreadSurfacesProjection } from '../types';
 import { diffDataModelPaths, diffPaths, overlayDirtyPaths, type DataModelDiff } from './canvasCoDrive';
@@ -181,6 +182,29 @@ export function releaseCanvasDraftMutation(
   }
 }
 
+/**
+ * The server permanently rejected a draft batch (4xx): stop treating its pointers as dirty and revert
+ * them to the last known server values, so a stale local edit never masks future server/agent updates.
+ */
+export function rollbackCanvasDraftMutation(
+  slice: CanvasSliceState, instanceId: string, clientMutationId: string,
+): void {
+  const dirty = slice.canvasDraftDirty[instanceId];
+  if (!dirty) return;
+  const failed = Object.keys(dirty).filter((ptr) => dirty[ptr] === clientMutationId);
+  for (const ptr of failed) delete dirty[ptr];
+  const rec = slice.surfacesById[instanceId];
+  const baseline = slice.canvasDraftBaselines[instanceId];
+  if (failed.length > 0 && baseline && rec?.payload.kind === 'a2ui') {
+    const reverted = overlayDirtyPaths(rec.payload.dataModel ?? {}, baseline, failed);
+    slice.surfacesById[instanceId] = { ...rec, payload: { ...rec.payload, dataModel: reverted } };
+  }
+  if (Object.keys(dirty).length === 0) {
+    delete slice.canvasDraftDirty[instanceId];
+    delete slice.canvasDraftBaselines[instanceId];
+  }
+}
+
 /** An explicit surface action carried the full local data model: every current edit is submitted. */
 export function markCanvasDraftSubmitted(slice: CanvasSliceState, instanceId: string): void {
   delete slice.canvasDraftDirty[instanceId];
@@ -259,7 +283,8 @@ function mergeCanvasRecord(
   out: DraftBookkeeping,
   authoritativeUserUpdate = false,
 ): SurfaceRecord {
-  const next = structuredClone(rec);
+  // `rec` / its data model may be Svelte `$state` proxies: `structuredClone` would throw.
+  const next = clonePlain(rec);
   const id = rec.instanceId;
   const previous = slice.surfacesById[id];
   const baseline = slice.canvasDraftBaselines[id];

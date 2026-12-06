@@ -8,21 +8,39 @@ export function isPlainObject(val: unknown): val is Record<string, unknown> {
 
 /**
  * Pure JSON-value deep clone that safely unwraps Svelte 5 `$state` proxies
- * without hitting `structuredClone` DataCloneError exceptions.
+ * without hitting `structuredClone` DataCloneError exceptions. Only true cycles (a value nested
+ * inside itself) collapse to `null`; shared, non-cyclic references are cloned at every occurrence.
  */
-export function clonePlain<T>(val: T, seen = new WeakSet<object>()): T {
+export function clonePlain<T>(val: T, ancestors = new WeakSet<object>()): T {
   if (val === null || typeof val !== 'object') return val;
-  if (seen.has(val as object)) return null as T;
-  seen.add(val as object);
-  if (Array.isArray(val)) {
-    return val.map((item) => clonePlain(item, seen)) as unknown as T;
+  const obj = val as object;
+  if (ancestors.has(obj)) return null as T;
+  ancestors.add(obj);
+  try {
+    if (Array.isArray(val)) {
+      return val.map((item) => clonePlain(item, ancestors)) as unknown as T;
+    }
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(val as Record<string, unknown>)) {
+      if (DANGEROUS_KEYS.has(key)) continue;
+      out[key] = clonePlain((val as Record<string, unknown>)[key], ancestors);
+    }
+    return out as T;
+  } finally {
+    ancestors.delete(obj);
   }
-  const out: Record<string, unknown> = {};
-  for (const key of Object.keys(val as Record<string, unknown>)) {
-    if (DANGEROUS_KEYS.has(key)) continue;
-    out[key] = clonePlain((val as Record<string, unknown>)[key], seen);
+}
+
+/**
+ * Exact `structuredClone` for plain JSON, falling back to {@link clonePlain} when the value is (or
+ * contains) a Svelte 5 `$state` proxy, which `structuredClone` rejects with `DataCloneError`.
+ */
+export function cloneJsonValue<T>(val: T): T {
+  try {
+    return structuredClone(val);
+  } catch {
+    return clonePlain(val);
   }
-  return out as T;
 }
 
 function unescapeSegment(seg: string): string {

@@ -67,15 +67,16 @@ async def thread_surface_action(request: Request, *, runtime: AraRuntime) -> JSO
             422, "instanceId/surfaceId and actionId (or canonical A2UI v1.0 action) are required."
         )
 
-    state = runtime.get_surface_state(thread_id, create_cache=False)
-    rec = state.get_active(surface_ref)
-    if rec is None:
+    confirming = req.confirmed or req.confirmation_token is not None
+    supplied_surface_id = req_surface_id if req.surface_id is not None or req.action is not None else None
+    rec = None if confirming else runtime.get_surface_state(thread_id, create_cache=False).get_active(surface_ref)
+    if rec is None and not confirming:
         raise ApiError.detail(
             404, f"Surface {surface_ref!r} is no longer active.", ok=False, code="not_found"
         )
-    if (req.surface_id is not None or req.action is not None) and req_surface_id != rec.surface_id:
+    if rec is not None and supplied_surface_id is not None and supplied_surface_id != rec.surface_id:
         raise ApiError.detail(400, "Surface ID does not match the active surface.")
-    if rec.owner_kind == "extension":
+    if rec is not None and rec.owner_kind == "extension":
         await runtime.start()
         try:
             runtime.verify_action(
@@ -117,7 +118,7 @@ async def thread_surface_action(request: Request, *, runtime: AraRuntime) -> JSO
     ):
         result = await runtime.dispatch_model_surface_action(
             thread_id,
-            rec.instance_id,
+            rec.instance_id if rec is not None else surface_ref,
             action_name,
             label=user_message or action_name,
             payload=context,
@@ -125,6 +126,7 @@ async def thread_surface_action(request: Request, *, runtime: AraRuntime) -> JSO
             start_run=req.start_run,
             source_component_id=source_component_id,
             timestamp=timestamp,
+            surface_id=supplied_surface_id,
             confirmed=req.confirmed,
             confirmation_token=req.confirmation_token,
             model=req.model,

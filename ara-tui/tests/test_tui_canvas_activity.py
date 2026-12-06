@@ -266,3 +266,32 @@ def test_local_and_remote_passive_journals_observe_canvas_during_run(
         await local.aclose()
 
     asyncio.run(run())
+
+
+def test_remote_canvas_journal_delivers_retained_records_after_gap() -> None:
+    from ara.core.protocol import JOURNAL_GAP_EVENT_NAME
+    from ara.tui.transport.canvas_events import RemoteCanvasJournal
+
+    journal = RemoteCanvasJournal()
+    journal.initialize({"lastSeq": 2, "runtimeId": "rt-1"})
+    seen: list[CustomEvent] = []
+    # Gap followed immediately by retained record seq=5 (<= lastSeq=6) must NOT drop seq=5.
+    journal._receive(
+        {
+            "type": "CUSTOM",
+            "name": JOURNAL_GAP_EVENT_NAME,
+            "value": {"requestedAfter": 2, "lastSeq": 6, "restarted": False, "runtimeId": "rt-1"},
+        },
+        seen.append,
+    )
+    journal._receive(
+        {
+            "type": "CUSTOM",
+            "name": CANVAS_ACTIVITY_EVENT_NAME,
+            "seq": 5,
+            "value": {"callId": "c1", "phase": "running", "actor": "model", "tool": "srv:t"},
+        },
+        seen.append,
+    )
+    assert [e.name for e in seen] == [JOURNAL_GAP_EVENT_NAME, CANVAS_ACTIVITY_EVENT_NAME]
+    assert seen[1].value["callId"] == "c1"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import pytest
@@ -19,6 +20,8 @@ from ara.core.mcp_plugin import MCPServerConfig, create_mcp_extension
 from ara.core.mcp_toolset import PersistentMCPToolset, make_direct_run_ctx
 from ara.core.plugins import PluginRegistry
 from ara.core.protocol import CANVAS_ACTIVITY_EVENT_NAME
+from ara.core.server import create_agui_app
+from ara.core.sessions import SessionStore
 from ara.core.session import AraRuntime
 from ara.telemetry import reset_thread_id_context, set_thread_id_context
 from ara.trust import trust_workspace
@@ -34,11 +37,12 @@ def _extension(*servers: FastMCP):
     ])
 
 
-def _runtime(path: Path, *servers: FastMCP) -> AraRuntime:
+def _runtime(path: Path, *servers: FastMCP, sessions: bool = False) -> AraRuntime:
     trust_workspace(path)
     return AraRuntime(
         Agent(TestModel()), workspace_dir=path,
         plugins=PluginRegistry(workspace_dir=path, builtins=[_extension(*servers)], load_entry_points=False),
+        session_store=SessionStore(path / "sessions") if sessions else None,
     )
 
 
@@ -84,6 +88,19 @@ def _binding(**overrides: Any) -> ToolBinding:
     })
 
 
+async def _start_agent_call(runtime: AraRuntime) -> asyncio.Task[Any]:
+    await runtime.start()
+    state = runtime._active_mcp_state()
+    conn, exposed_name, tool, _ = await state.resolve_tool("server-0:operate")
+    context = set_thread_id_context(runtime.thread_id)
+    try:
+        return asyncio.create_task(PersistentMCPToolset(conn, state).call_tool(
+            exposed_name, {"arg": "agent"}, make_direct_run_ctx(), tool,
+        ))
+    finally:
+        reset_thread_id_context(context)
+
+
 @pytest.mark.anyio
 async def test_confirmation_is_single_use_bound_to_revision_args_and_generation(
     tmp_path: Path, ara_config_dir: Path,
@@ -123,6 +140,97 @@ async def test_confirmation_is_single_use_bound_to_revision_args_and_generation(
         await runtime.request_reload()
         assert _token(await _click(runtime, iid, confirmation_token=refreshed)) != refreshed
         assert invocations == ["draft"]
+    finally:
+        await runtime.aclose()
+
+
+@pytest.mark.anyio
+async def test_http_confirmation_resubmits_context_without_data_model(
+    tmp_path: Path, ara_config_dir: Path, asgi_client,
+) -> None:
+    mcp = FastMCP("draft")
+    invocations = []
+
+    @mcp.tool
+    async def operate(arg: str, context_arg: str) -> str:
+        invocations.append((arg, context_arg))
+        return arg
+
+    runtime = _runtime(tmp_path, mcp)
+    try:
+        iid = await _mount(runtime, {"run": _binding(confirm_message="Continue?")})
+        request = {"instanceId": iid, "actionId": "run", "sourceComponentId": "run"}
+        context = {"context_arg": "approved context"}
+        async with asgi_client(create_agui_app(runtime, serve_web=False)) as client:
+            url = f"/threads/{runtime.thread_id}/surface-action"
+            issued = (await client.post(url, json={
+                **request, "payload": context, "dataModel": {"form": {"input": "local draft"}},
+            })).json()
+            token = _token(issued)
+            assert issued["confirmation"]["destructive"] is True
+            assert issued["confirmation"]["reason"] == "Destructive action: Continue?"
+            redemption = {**request, "confirmationToken": token}
+            conflicting = (await client.post(url, json={
+                **redemption, "payload": {"context_arg": "changed"},
+            })).json()
+            assert _token(conflicting) != token
+            assert invocations == []
+            approved = (await client.post(url, json={**redemption, "payload": context})).json()
+            assert approved["ok"]
+            assert invocations == [("local draft", "approved context")]
+    finally:
+        await runtime.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("edit", ["remove", "prompt", "replace", "dismiss"])
+async def test_confirmation_never_falls_through_after_binding_changes(
+    edit: str, tmp_path: Path, ara_config_dir: Path, asgi_client,
+) -> None:
+    mcp = FastMCP("stale")
+    invoked = []
+
+    @mcp.tool(annotations={"destructiveHint": True})
+    async def operate(arg: str) -> str:
+        invoked.append(arg)
+        return arg
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    async def replacement() -> str:
+        invoked.append("replacement")
+        return "replacement"
+
+    runtime = _runtime(tmp_path, mcp)
+    try:
+        iid = await _mount(runtime, {"run": _binding()})
+        token = _token(await _click(runtime, iid))
+        if edit == "dismiss":
+            await runtime.user_dismiss_surface(runtime.thread_id, iid)
+        else:
+            state, commit, _ = runtime.get_surface_state(runtime.thread_id).update_surface(
+                surface_ref=iid, actor="model",
+                tool_bindings={"run": {"tool": "server-0:replacement"}} if edit == "replace" else {},
+                handler_code=(
+                    "def handle_action(action, state, context):\n    return {'message': 'ran handler'}"
+                    if edit == "remove" else None
+                ),
+            )
+            await runtime._commit_surface_state(runtime.thread_id, state, commit)
+        request = {"instanceId": iid, "actionId": "run", "sourceComponentId": "run"}
+        async with asgi_client(create_agui_app(runtime, serve_web=False)) as client:
+            url = f"/threads/{runtime.thread_id}/surface-action"
+            for confirmation in ({"confirmationToken": token}, {"confirmed": True}):
+                response = await client.post(url, json={**request, **confirmation})
+                assert response.status_code == 200
+                body = response.json()
+                assert body["ok"] is False
+                if edit == "replace":
+                    assert _token(body) != token
+                    assert body["confirmation"]["tool"] == "replacement"
+                else:
+                    assert body["code"] == "stale_confirmation"
+        assert invoked == []
+        assert runtime.thread_status(runtime.thread_id) == "idle"
     finally:
         await runtime.aclose()
 
@@ -232,17 +340,8 @@ async def test_cancelled_calls_clear_loading_without_result_success_or_refresh(
             "run": _binding(),
             "refresh": ToolBinding(tool="server-0:refresh", refresh_on=["server-0:operate"], result_path="/notes"),
         })
-        await runtime.start()
         if actor == "agent":
-            state = runtime._active_mcp_state()
-            conn, exposed_name, tool, _ = await state.resolve_tool("server-0:operate")
-            context = set_thread_id_context(runtime.thread_id)
-            try:
-                task = asyncio.create_task(PersistentMCPToolset(conn, state).call_tool(
-                    exposed_name, {"arg": "agent"}, make_direct_run_ctx(), tool,
-                ))
-            finally:
-                reset_thread_id_context(context)
+            task = await _start_agent_call(runtime)
         else:
             task = asyncio.create_task(_click(runtime, iid))
 
@@ -258,6 +357,133 @@ async def test_cancelled_calls_clear_loading_without_result_success_or_refresh(
     finally:
         release.set()
         await runtime.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("actor", "persist_result"), [("human", True), ("agent", True), ("human", False)])
+async def test_cancellation_during_durable_result_write_keeps_committed_activity(
+    actor: str, persist_result: bool, tmp_path: Path, ara_config_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mcp = FastMCP("commit-boundary")
+    commit_entered = asyncio.Event()
+    release_write = Event()
+    loop = asyncio.get_running_loop()
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    async def operate(arg: str) -> str:
+        return f"result:{arg}"
+
+    runtime = _runtime(tmp_path, mcp, sessions=True)
+    phases: dict[str, list[str]] = {}
+
+    def record_activity(event) -> None:
+        if getattr(event, "name", None) == CANVAS_ACTIVITY_EVENT_NAME:
+            phases.setdefault(event.value["instanceId"], []).append(event.value["phase"])
+
+    runtime.add_event_listener(record_activity)
+    store = runtime._session_store
+    assert store is not None
+    persist = store.save_surfaces
+
+    def gated_persist(state):
+        has_result = any(
+            isinstance(tile.payload, A2UIPayload) and tile.payload.data_model["rows"][0]["result"].startswith("result:")
+            for tile in state.active_canvas_records()
+        )
+        if has_result and not release_write.is_set():
+            loop.call_soon_threadsafe(commit_entered.set)
+            assert release_write.wait(timeout=5)
+            if not persist_result:
+                raise OSError("result sidecar write failed")
+        return persist(state)
+
+    monkeypatch.setattr(store, "save_surfaces", gated_persist)
+    try:
+        first = await _mount(runtime, {"run": _binding()}, name="first")
+        if actor == "agent":
+            second = await _mount(runtime, {"run": _binding()}, name="second")
+            task = await _start_agent_call(runtime)
+        else:
+            second = None
+            task = asyncio.create_task(_click(runtime, first))
+        await asyncio.wait_for(commit_entered.wait(), 5)
+        assert phases == {iid: ["running"] for iid in (first, second) if iid is not None}
+        assert task.cancel()
+        await asyncio.sleep(0)
+        release_write.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+        assert phases[first] == ["running", "completed" if persist_result else "cancelled"]
+        result = ("result:agent" if actor == "agent" else "result:stored") if persist_result else "initial"
+        assert _data(runtime, first)["rows"] == [{"result": result, "loading": False}]
+        disk = SessionStore(tmp_path / "sessions").load_surfaces(runtime.thread_id)
+        assert disk.surfaces[first].payload.data_model == _data(runtime, first)
+        if second is not None:
+            assert phases[second] == ["running", "cancelled"]
+            assert _data(runtime, second)["rows"] == [{"result": "initial", "loading": False}]
+    finally:
+        release_write.set()
+        await runtime.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("automatic", [False, True])
+async def test_shutdown_drains_direct_calls_before_stopping_pinned_mcp_generation(
+    automatic: bool, tmp_path: Path, ara_config_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mcp = FastMCP("shutdown")
+    tool_entered = asyncio.Event()
+    cleanup_entered = asyncio.Event()
+    release_cleanup = asyncio.Event()
+
+    @mcp.tool(annotations={"readOnlyHint": True})
+    async def operate(arg: str) -> str:
+        tool_entered.set()
+        await asyncio.Future()
+        return arg
+
+    runtime = _runtime(tmp_path, mcp)
+    resolve = runtime._canvas_bindings._resolve
+
+    async def gated_resolution(name: str):
+        tool = await resolve(name)
+        assert tool is not None and tool.handle is not None
+
+        async def gated_call(args, thread_id):
+            try:
+                return await tool.handle(args, thread_id)
+            finally:
+                cleanup_entered.set()
+                await release_cleanup.wait()
+
+        return replace(tool, handle=gated_call)
+
+    monkeypatch.setattr(runtime._canvas_bindings, "_resolve", gated_resolution)
+    shutdown = None
+    try:
+        iid = await _mount(runtime, {"run": _binding(on_load=automatic)})
+        operation = (
+            runtime._canvas_bindings.hydrate_on_load(runtime.thread_id, [iid]) if automatic else _click(runtime, iid)
+        )
+        call = asyncio.create_task(operation)
+        await asyncio.wait_for(tool_entered.wait(), 5)
+        generation = runtime.plugins.current
+        mcp_state = runtime._active_mcp_state()
+        connection = mcp_state.connections["server-0"]
+        shutdown = asyncio.create_task(runtime.aclose())
+        await asyncio.wait_for(cleanup_entered.wait(), 5)
+        assert not shutdown.done() and generation.refcount == 1 and connection.connected
+        release_cleanup.set()
+        await asyncio.wait_for(shutdown, 5)
+        assert generation.refcount == 0 and not connection.connected
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(call, 5)
+    finally:
+        release_cleanup.set()
+        if shutdown is None:
+            await runtime.aclose()
+        else:
+            await asyncio.gather(shutdown, return_exceptions=True)
 
 
 @pytest.mark.anyio

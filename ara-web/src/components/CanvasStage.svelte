@@ -519,9 +519,10 @@
       padding-block: var(--sp-1);
     }
 
+    /* Controls always take their own row, flush-left with the "Canvas" heading above it. */
     .stage-header-right {
-      flex: 1 1 auto;
-      justify-content: safe flex-end;
+      flex: 1 1 100%;
+      justify-content: flex-start;
       overflow-x: auto;
       overscroll-behavior-inline: contain;
       scrollbar-width: none;

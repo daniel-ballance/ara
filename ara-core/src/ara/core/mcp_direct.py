@@ -17,6 +17,8 @@ def _pinned_info(
     metadata = definition.metadata or {}
     annotations = metadata.get("annotations")
     annotations = dict(annotations) if isinstance(annotations, dict) else {}
+    read_only = annotations.get("readOnlyHint") is True
+    destructive_hint = annotations.get("destructiveHint")
     fingerprint = sha256(canonical_args_json({
         "description": definition.description,
         "parameters": definition.parameters_json_schema,
@@ -44,8 +46,8 @@ def _pinned_info(
         raw_tool_name=connection.raw_tool_name(exposed_name),
         exposed_name=exposed_name,
         title=str(annotations["title"]) if annotations.get("title") else None,
-        read_only=annotations.get("readOnlyHint") is True,
-        destructive=annotations.get("destructiveHint") is True,
+        read_only=read_only,
+        destructive=destructive_hint is True or (destructive_hint is None and not read_only),
         annotations=annotations,
         handle=invoke,
         generation=(0, connection.tool_generation, fingerprint),

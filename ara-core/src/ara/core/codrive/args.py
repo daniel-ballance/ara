@@ -28,6 +28,13 @@ def resolve_binding_args(
         if binding.omit_empty_args and (val is None or (isinstance(val, str) and not val.strip())):
             continue
         args[arg_name] = copy.deepcopy(val)
+    return overlay_binding_context(binding, args, event_context)
+
+
+def overlay_binding_context(
+    binding: ToolBinding, args: dict[str, Any], event_context: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Apply explicit context and static arguments over resolved or approved inputs."""
     if event_context:
         for key, val in event_context.items():
             if binding.omit_empty_args and (val is None or (isinstance(val, str) and not val.strip())):

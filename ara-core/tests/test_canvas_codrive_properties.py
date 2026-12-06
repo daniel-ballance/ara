@@ -13,7 +13,9 @@ from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
 
 from ara.core.canvas import A2UIPayload, ThreadSurfaceState
 from ara.core.canvas.binding_spec import ToolBinding
-from ara.core.canvas.pointers import apply_pointer_patch, delete_json_pointer, get_json_pointer, set_json_pointer
+from ara.core.canvas.pointers import (
+    apply_pointer_patch, delete_json_pointer, get_json_pointer, set_json_pointer, validate_json_pointer,
+)
 from ara.core.canvas_presence import CanvasPresenceStore
 from ara.core.codrive.args import resolve_binding_args
 from ara.core.codrive.policy import (
@@ -52,6 +54,21 @@ def test_array_pointer_assignment_delete_and_copy(elements, value, data) -> None
         set_json_pointer(document, "/a~1b/~0rows/00", value)
 
 
+@settings(max_examples=40, derandomize=True)
+@given(st.text(alphabet=" ab", max_size=10), _JSON_SCALAR)
+def test_pointer_preserves_empty_keys_and_whitespace(key, value) -> None:
+    path = f"/{key}"
+    assert validate_json_pointer(path) == path
+    binding = ToolBinding(tool="svc:run", input_map={"value": path}, omit_empty_args=False)
+    patched = set_json_pointer({"sibling": 1}, path, value)
+    assert patched == {"sibling": 1, key: value}
+    assert resolve_binding_args(binding, event_context=None, data_model=patched) == {"value": value}
+    assert delete_json_pointer(patched, path) == {"sibling": 1}
+    for invalid in ("", " /field"):
+        with pytest.raises(ValueError):
+            validate_json_pointer(invalid)
+
+
 @settings(max_examples=100, derandomize=True)
 @given(_JSON_SCALAR, _JSON_SCALAR, _JSON_SCALAR, st.booleans())
 def test_static_arguments_cannot_be_overridden_by_context_or_mapped_input(
@@ -78,21 +95,31 @@ def test_confirmation_and_automatic_admission_respect_destruction_and_trust(
 
 
 @settings(max_examples=50, derandomize=True, deadline=None)
-@given(st.lists(st.sampled_from(["input", "code", "component", "binding", "sibling"]), min_size=1, max_size=8))
+@given(st.lists(st.sampled_from(["input", "context", "code", "component", "binding", "sibling"]), min_size=1, max_size=8))
 def test_model_edits_to_security_relevant_tile_fields_revoke_trust_monotonically(edits) -> None:
     state, _, rec, _ = ThreadSurfaceState(thread_id="thread").render_surface(
         surface_id="tile", target="canvas", owner_kind="model", actor="user", trusted_template=True,
-        components=[{"id": "root", "component": "Text", "text": "ready"}],
-        data_model={"form": {"bound": "initial", "other": "initial"}},
+        components=[
+            {"id": "label", "component": "Text", "text": "ready"},
+            {"id": "root", "component": "Button", "child": "label", "action": {"event": {
+                "name": "run", "context": {"arg": {"@call": "formatString", "args": {
+                    "value": {"@path": "/form/context"},
+                }}},
+            }}},
+        ],
+        data_model={"form": {"bound": "initial", "other": "initial", "context": "initial"}},
         tool_bindings={"run": {"tool": "svc:run", "input_map": {"arg": "/form/bound"}}},
     )
     trusted = True
     for index, edit in enumerate(edits):
         kwargs = {
             "input": {"data_model_path": "/form/bound", "data_model_value": f"value-{index}"},
+            "context": {"data_model": {"form": {
+                **rec.payload.data_model["form"], "context": f"value-{index}",
+            }}},
             "sibling": {"data_model_path": "/form/other", "data_model_value": f"value-{index}"},
             "code": {"handler_code": f"def handle_action(action, state, context):\n    return {{'message': '{index}'}}\n"},
-            "component": {"components": [{"id": "root", "component": "Text", "text": f"label-{index}"}]},
+            "component": {"components": [{"id": "label", "component": "Text", "text": f"label-{index}"}]},
             "binding": {"tool_bindings": {"run": {"tool": "svc:run", "input_map": {"arg": "/form/bound"}}}},
         }[edit]
         state, _, rec = state.update_surface(surface_ref=rec.instance_id, actor="model", **kwargs)
@@ -131,7 +158,7 @@ class _PresenceMachine(RuleBasedStateMachine):
     def __init__(self) -> None:
         super().__init__()
         self.now = 0
-        self.store = CanvasPresenceStore(clock=lambda: self.now, ttl=5, max_threads=2, max_clients=2)
+        self.store = CanvasPresenceStore(clock=lambda: self.now, ttl=5, event_ttl=12, max_threads=2, max_clients=2)
         self.events: dict[int, int] = {}
         self.peers: OrderedDict[int, OrderedDict[int, tuple[int, int]]] = OrderedDict()
 
@@ -142,7 +169,7 @@ class _PresenceMachine(RuleBasedStateMachine):
             for client, (_, touched) in list(clients.items()):
                 if touched + 5 <= self.now:
                     del clients[client]
-            if thread in self.events and self.events[thread] + 5 <= self.now:
+            if thread in self.events and self.events[thread] + 12 <= self.now:
                 self.events.pop(thread)
             if not clients and thread not in self.events:
                 del self.peers[thread]
@@ -178,7 +205,22 @@ class _PresenceMachine(RuleBasedStateMachine):
             assert {peer.client_id: peer.active_page_id for peer in peers} == {
                 str(client): str(page) for client, (page, _) in self.peers.get(thread, {}).items()
             }
+            events = self.store.list_events(str(thread))
+            assert (events[-1].updated_at if events else None) == self.events.get(thread)
 
 
 TestPresenceLeases = _PresenceMachine.TestCase
 TestPresenceLeases.settings = settings(max_examples=50, stateful_step_count=35, derandomize=True)
+
+
+def test_activity_outlives_focus_for_agent_context() -> None:
+    now = 0.0
+    store = CanvasPresenceStore(clock=lambda: now)
+    store.update_presence("thread", active_page_id="main", focused_surface_id="tile")
+    store.record_event("thread", "mcp_tool", "user ran a tool on tile")
+    now = 45
+    assert not store.peers("thread")
+    now = 5 * 60
+    assert "user ran a tool on tile" in store.format_presence_manifest("thread")
+    now = 1800
+    assert not store.list_events("thread")

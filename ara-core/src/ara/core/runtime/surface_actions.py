@@ -164,6 +164,13 @@ class SurfaceActions:
             raise ValueError("Surface action payload exceeds 16 KiB.")
         if data_model is not None and len(to_json(data_model)) > 65_536:
             raise ValueError("Surface action dataModel exceeds 64 KiB.")
+        if confirmed or confirmation_token is not None:
+            return await rt._canvas_bindings.execute_human_binding(
+                thread_id=thread_id, instance_id=surface_ref, action_id=action_id,
+                source_component_id=source_component_id, label=label or action_id,
+                event_context=payload, client_data_model=data_model, surface_id=surface_id,
+                confirmed=confirmed, confirmation_token=confirmation_token,
+            )
         rec_handler_code: str | None = None
         rec_data_model: dict[str, Any] = {}
         has_tool_binding = False
@@ -195,8 +202,6 @@ class SurfaceActions:
                 label=effective_label,
                 event_context=payload,
                 client_data_model=data_model,
-                confirmed=confirmed,
-                confirmation_token=confirmation_token,
             )
         handler = await self._run_model_handler(
             thread_id, rec, action_id, effective_label, rec_handler_code,

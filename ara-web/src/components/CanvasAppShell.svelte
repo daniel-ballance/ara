@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import { attachBackdropLightDismiss, captureOpener, restoreOpener } from '../lib/sheet';
+  import Icon from './Icon.svelte';
 
   interface Props {
     copilotOpen: boolean;
@@ -77,6 +78,18 @@
     onclose={handleDialogClose}
   >
     <div class="canvas-app-copilot-sheet-inner">
+      <div class="canvas-app-copilot-sheet-bar">
+        <span class="canvas-app-copilot-sheet-title">Copilot</span>
+        <button
+          type="button"
+          class="icon-btn canvas-app-copilot-close"
+          aria-label="Close copilot"
+          title="Close copilot"
+          onclick={onCloseCopilot}
+        >
+          <Icon name="x" size={16} />
+        </button>
+      </div>
       {#if copilotOpen}
         {@render copilot()}
       {/if}
@@ -154,5 +167,50 @@
     display: flex;
     flex-direction: column;
     overflow: hidden;
+  }
+
+  /* One-tap dismiss on phones; the sheet bar owns the top safe area so the chat header below it
+   * (and its first button's focus ring) is never flush against the clipped sheet edge. */
+  .canvas-app-copilot-sheet-bar {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-2);
+    padding-block: max(var(--sp-1), env(safe-area-inset-top, 0px)) var(--sp-1);
+    padding-inline: var(--sp-3) max(var(--sp-1h), env(safe-area-inset-right, 0px));
+    border-block-end: 1px solid var(--border-faint);
+    background: var(--canvas);
+  }
+
+  :global(:root[data-vv-pinned='true']) .canvas-app-copilot-sheet-bar {
+    padding-block-start: var(--sp-1);
+  }
+
+  .canvas-app-copilot-sheet-title {
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .canvas-app-copilot-close:focus-visible {
+    outline-offset: -2px;
+  }
+
+  @media (pointer: coarse) {
+    .canvas-app-copilot-close {
+      inline-size: var(--target-size, 2.75rem);
+      block-size: var(--target-size, 2.75rem);
+    }
+  }
+
+  /* The chat header clips overflow; keep its edge buttons' focus rings inside the clip box. */
+  .canvas-app-copilot-sheet-inner :global(.topbar) {
+    padding-block-start: 0;
+    min-block-size: 2.75rem;
+  }
+
+  .canvas-app-copilot-sheet-inner :global(.topbar :focus-visible) {
+    outline-offset: -2px;
   }
 </style>

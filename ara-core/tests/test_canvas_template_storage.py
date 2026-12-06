@@ -89,6 +89,54 @@ def test_template_storage_rejects_symlinks_and_non_regular_files(tmp_path: Path)
     assert target.read_text() == text
 
 
+def test_template_read_closes_descriptor_for_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import errno
+    import os
+
+    from ara.core.canvas_templates import load_canvas_template_file
+
+    directory = tmp_path / "directory.yaml"
+    directory.mkdir()
+    real_open = os.open
+    descriptors = []
+
+    def track_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if path == directory.name:
+            descriptors.append(fd)
+        return fd
+
+    monkeypatch.setattr(os, "open", track_open)
+    for _ in range(3):
+        with pytest.raises(CanvasTemplateError, match="must be a regular file"):
+            load_canvas_template_file(directory)
+    assert len(descriptors) == 3
+    for fd in descriptors:
+        with pytest.raises(OSError) as exc:
+            os.fstat(fd)
+        assert exc.value.errno == errno.EBADF
+
+
+def test_invalid_sibling_does_not_block_storage_and_overwrite_can_repair_yaml(tmp_path: Path) -> None:
+    from ara.core.canvas import CanvasError
+    from ara.core.canvas_templates import load_canvas_template_file
+
+    scope = tmp_path / ".ara" / "canvases"
+    scope.mkdir(parents=True)
+    broken = scope / "broken.yaml"
+    broken.write_text("tiles: [{id: tile, components: [{id: root, component: UnknownComponent}]}]")
+    with pytest.raises(CanvasError) as exc:
+        load_canvas_template_file(broken)
+    assert type(exc.value) is CanvasError
+    saved = save_canvas_template_file(_spec(), scope="workspace", workspace_dir=tmp_path)
+    assert delete_canvas_template_file("sample", scope="workspace", workspace_dir=tmp_path) == saved
+    with pytest.raises(CanvasTemplateError, match="Unsafe or invalid"):
+        save_canvas_template_file(_spec("broken"), scope="workspace", workspace_dir=tmp_path)
+    broken.write_text("tiles: [")
+    assert save_canvas_template_file(_spec("broken"), scope="workspace", workspace_dir=tmp_path, overwrite=True) == broken
+    assert load_canvas_template_file(broken).spec.name == "broken"
+
+
 def test_template_read_limits_block_deep_wide_aliased_or_oversized_documents(tmp_path: Path) -> None:
     from ara.core.canvas_templates import MAX_TEMPLATE_FILE_BYTES, load_canvas_template_file
 

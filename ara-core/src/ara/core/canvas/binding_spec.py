@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -149,22 +149,55 @@ def tool_name_matches(
     return spec == f"{server_name}_{raw_tool_name}"
 
 
+def _context_paths(value: Any) -> Iterator[str]:
+    if isinstance(value, Mapping):
+        if isinstance(path := value.get("@path"), str):
+            yield path
+        for child in value.values():
+            yield from _context_paths(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _context_paths(child)
 
 
 def binding_inputs_changed(
     bindings: Mapping[str, ToolBinding], before: Mapping[str, Any], after: Mapping[str, Any],
+    *, components: Sequence[Mapping[str, Any]] = (),
 ) -> bool:
-    """Identify changes to data a declarative binding can pass to its tool."""
+    """Identify changes to model data that can reach an action's arguments."""
     from pydantic_core import to_json
 
     missing = object()
-    for binding in bindings.values():
-        for path in binding.input_map.values():
-            previous = get_json_pointer(before, path, missing)
-            current = get_json_pointer(after, path, missing)
-            if missing is previous or missing is current:
-                if previous is not current:
+
+    def changed(path: str) -> bool:
+        previous = get_json_pointer(before, path, missing)
+        current = get_json_pointer(after, path, missing)
+        if missing is previous or missing is current:
+            return previous is not current
+        return to_json(previous) != to_json(current)
+
+    if any(changed(path) for binding in bindings.values() for path in binding.input_map.values()):
+        return True
+    repeated = any(isinstance(component.get("children"), Mapping) for component in components)
+    for component in components:
+        action = component.get("action")
+        event = action.get("event") if isinstance(action, Mapping) else None
+        if not isinstance(event, Mapping):
+            continue
+        for path in _context_paths(event.get("context")):
+            normalized = path.strip()
+            # A2UI can resolve the whole document, instance-relative paths and
+            # zero-padded array indexes outside the strict binding pointer syntax.
+            if (
+                normalized in {"", "/"}
+                or (repeated and not normalized.startswith("/"))
+                or re.search(r"(?:^|/)0[0-9]+(?:/|$)", normalized)
+            ):
+                return to_json(before) != to_json(after)
+            try:
+                normalized = normalized if normalized.startswith("/") else re.sub(r"/+", "/", f"/{normalized}")
+                if changed(normalized) or (path != normalized and path.startswith("/") and changed(path)):
                     return True
-            elif to_json(previous) != to_json(current):
-                return True
+            except ValueError:
+                return to_json(before) != to_json(after)
     return False

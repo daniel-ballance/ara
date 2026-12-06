@@ -170,11 +170,11 @@ def key_label(key: str, *, chord: bool = False) -> str:
 
 
 def is_printable_key(key: str) -> bool:
-    """True when the key would type a character (bare char, or `shift+<char>`)."""
+    """True when the key would type a character (bare char, `space`, or `shift+<char>`)."""
     *mods, base = key.split("+")
     if any(m != "shift" for m in mods):
         return False
-    return base not in _NAMED_KEYS
+    return base == "space" or base not in _NAMED_KEYS
 
 
 # --- Resolved keymap ---

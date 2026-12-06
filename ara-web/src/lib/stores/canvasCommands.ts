@@ -243,10 +243,15 @@ export class CanvasCommands {
     name: string,
     opts?: CanvasTemplateOptions,
   ) {
-    await runCanvasMutation(this.capture(),
+    const target = this.capture();
+    await runCanvasMutation(target,
       (requestOptions, thread) => applyThreadCanvasTemplate(requestOptions, thread.id, { name, ...opts }),
       { afterCommit: (result, foreground) => {
-        if (result.skipped) return;
+        // `skipped: not_pristine` means the thread already has server tiles: hydrate them now.
+        if (result.skipped) {
+          void this.resyncThreadSurfaces(target.thread.projectId, target.thread.id);
+          return;
+        }
         if (foreground) this.port.openStage();
         this.port.showToast(
           `Opened Canvas template “${result.templateName}” (${result.tileCount} tile${result.tileCount === 1 ? '' : 's'}).`,

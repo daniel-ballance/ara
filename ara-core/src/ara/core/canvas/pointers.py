@@ -12,23 +12,18 @@ _ARRAY_INDEX = re.compile(r"0|[1-9][0-9]*")
 _BAD_ESCAPE = re.compile(r"~(?![01])")
 
 
-def validate_json_pointer(path: str, *, allow_root: bool = False) -> str:
-    """Validate a pointer, preserving Canvas's legacy '/' spelling for the root."""
+def validate_json_pointer(path: str) -> str:
+    """Validate a non-root JSON pointer without changing its keys."""
     if not isinstance(path, str):
         raise ValueError("JSON pointer path must be a string.")
-    cleaned = path.strip()
-    if cleaned in ("", "/"):
-        if allow_root:
-            return "/"
-        raise ValueError("JSON pointer path must not be root (`/`).")
-    if not cleaned.startswith("/"):
+    if not path.startswith("/"):
         raise ValueError(f"JSON pointer path {path!r} must start with '/'.")
-    for raw in cleaned.split("/")[1:]:
+    for raw in path[1:].split("/"):
         if _BAD_ESCAPE.search(raw):
             raise ValueError(f"Invalid JSON pointer escape in {path!r}.")
         if _decode(raw) in FORBIDDEN_DATA_MODEL_KEYS:
             raise ValueError(f"Forbidden key {_decode(raw)!r} in JSON pointer {path!r}.")
-    return cleaned
+    return path
 
 
 def _decode(segment: str) -> str:
@@ -36,8 +31,7 @@ def _decode(segment: str) -> str:
 
 
 def pointer_segments(path: str) -> tuple[str, ...]:
-    cleaned = validate_json_pointer(path, allow_root=True)
-    return () if cleaned == "/" else tuple(_decode(seg) for seg in cleaned[1:].split("/"))
+    return tuple(_decode(seg) for seg in validate_json_pointer(path)[1:].split("/"))
 
 
 def _array_index(segment: str, length: int) -> int:
@@ -83,12 +77,6 @@ def _parent(document: dict[str, Any], segments: tuple[str, ...], *, create: bool
 
 def _set(document: dict[str, Any], path: str, value: Any) -> None:
     segments = pointer_segments(path)
-    if not segments:
-        if not isinstance(value, dict):
-            raise ValueError("Root dataModel value must be a JSON object.")
-        document.clear()
-        document.update(copy.deepcopy(value))
-        return
     parent = _parent(document, segments[:-1], create=True)
     if isinstance(parent, list):
         parent[_array_index(segments[-1], len(parent))] = copy.deepcopy(value)
@@ -99,7 +87,6 @@ def _set(document: dict[str, Any], path: str, value: Any) -> None:
 
 
 def _delete(document: dict[str, Any], path: str) -> None:
-    validate_json_pointer(path)
     segments = pointer_segments(path)
     parent = _parent(document, segments[:-1], create=False)
     if isinstance(parent, list):

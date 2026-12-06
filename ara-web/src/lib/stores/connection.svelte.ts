@@ -285,6 +285,8 @@ async function performConnect(store: WorkbenchStore): Promise<boolean> {
       store.ensureThread(targetProject, freshId).hydrated = true;
       store[workbenchInternals].registry.versionCounter++;
       pushLocationHash(store, targetProject, freshId);
+      // Reusing the server's default thread: hydrate its existing Canvas tiles immediately.
+      if (health.threadId) void store.resyncThreadSurfaces(targetProject, freshId);
     }
 
     // Hold at most one long-lived SSE stream per tab (active project only).
@@ -295,6 +297,7 @@ async function performConnect(store: WorkbenchStore): Promise<boolean> {
     if (store.webLayout === 'canvas-first') {
       void store.ensureDefaultCanvasApplied();
     }
+    store[workbenchInternals].stage.syncPresence();
 
     // If Scratch is expanded, pre-load its metadata quietly (without opening a second SSE stream).
     if (store.hubEnabled && store.scratchExpanded && targetProject !== SCRATCH_PROJECT_ID) {
@@ -398,6 +401,7 @@ export async function pollBackgroundProjectStatuses(this: WorkbenchStore): Promi
 
 function pauseForBackground(store: WorkbenchStore) {
   store.flushDrafts();
+  store[workbenchInternals].stage.pausePresence();
   store[workbenchInternals].connection.pausedForBackground = true;
   clearBackgroundStatusPoll(store);
   clearReconnectTimer(store);
@@ -419,6 +423,7 @@ async function resumeFromBackground(store: WorkbenchStore) {
     return;
   }
   await resyncAndReconnectActiveProject(store);
+  store[workbenchInternals].stage.syncPresence();
   void store.pollBackgroundProjectStatuses().finally(() => scheduleBackgroundStatusPoll(store));
 }
 

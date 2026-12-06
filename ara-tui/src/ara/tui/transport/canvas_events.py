@@ -60,26 +60,36 @@ class RemoteCanvasJournal:
         self.available = False
         self._runtime_id: str | None = None
         self._seq = 0
+        self._gap_floor = 0
 
     def initialize(self, health: dict[str, Any]) -> None:
         seq, runtime_id = health.get("lastSeq"), health.get("runtimeId")
         if not self.available and isinstance(seq, int) and isinstance(runtime_id, str):
             self.available = True
             self._seq = seq
+            self._gap_floor = seq
             self._runtime_id = runtime_id
 
     def _receive(self, data: dict[str, Any], on_event: Callable[[BaseEvent], Any]) -> None:
         name = data.get("name")
         if name == JOURNAL_GAP_EVENT_NAME:
             value = data.get("value") or {}
-            self._seq = value["lastSeq"]
-            self._runtime_id = value["runtimeId"]
+            restarted = bool(value.get("restarted"))
+            requested_after = value.get("requestedAfter")
+            last_seq = value.get("lastSeq")
+            self._runtime_id = value.get("runtimeId")
+            # Keep `_seq` below the retained replay records the server emits right after the gap,
+            # while tracking `lastSeq` as a reconnect floor if no retained records follow.
+            self._seq = 0 if restarted else (requested_after if isinstance(requested_after, int) else self._seq)
+            self._gap_floor = last_seq if isinstance(last_seq, int) else self._seq
             on_event(CustomEvent.model_validate(data))
             return
         seq = data.get("seq")
         if not isinstance(seq, int) or seq <= self._seq:
             return
         self._seq = seq
+        if seq > self._gap_floor:
+            self._gap_floor = seq
         if name in CANVAS_EVENTS:
             on_event(CustomEvent.model_validate(data))
 
@@ -89,7 +99,7 @@ class RemoteCanvasJournal:
     ) -> None:
         backoff = 0.5
         while self.available:
-            query = urlencode({"after": self._seq, "runtimeId": self._runtime_id})
+            query = urlencode({"after": max(self._seq, self._gap_floor), "runtimeId": self._runtime_id})
             url = urljoin(base_url, f"threads/{quote(thread_id, safe='')}/events?{query}")
             try:
                 async with client.stream("GET", url, headers={"Accept": "text/event-stream", **headers}) as response:
@@ -104,5 +114,6 @@ class RemoteCanvasJournal:
                             backoff = 0.5
             except Exception as exc:
                 logger.debug("Canvas journal interrupted (%s)", type(exc).__name__)
+            self._seq = max(self._seq, self._gap_floor)
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 5)

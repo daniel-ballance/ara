@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sys
 from pathlib import Path
 
 import httpx2
@@ -55,6 +56,61 @@ def _tool_and_reply_model(secret_marker: str = "SECRET_MARKER_XYZ_999") -> Funct
         return ModelResponse(parts=[TextPart(f"Finished with {secret_marker}")])
 
     return FunctionModel(_sync, stream_function=_stream)
+
+
+@pytest.mark.parametrize("failure", ["exporter", "processor"])
+def test_log_bridge_shuts_down_provider_when_construction_fails(
+    failure: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opentelemetry.sdk.logs import LoggerProvider
+
+    from ara.telemetry.log_bridge import build_otel_log_handler
+
+    stopped = []
+    original_shutdown = LoggerProvider.shutdown
+    problem = RuntimeError(f"failed to create {failure}")
+
+    def track_shutdown(provider):
+        stopped.append(provider)
+        return original_shutdown(provider)
+
+    def fail(**_kwargs):
+        raise problem
+
+    monkeypatch.setattr(LoggerProvider, "shutdown", track_shutdown)
+    exporter = "opentelemetry.exporter.otlp.proto.http.log_exporter.OTLPLogExporter"
+    if failure == "exporter":
+        monkeypatch.setattr(exporter, fail)
+    else:
+        monkeypatch.setattr(exporter, lambda **kwargs: object())
+        monkeypatch.setattr("opentelemetry.sdk.logs.export.BatchLogRecordProcessor", lambda _: fail())
+    with pytest.raises(RuntimeError) as error:
+        build_otel_log_handler(resource=None, level=logging.INFO, endpoint="http://localhost:4318/v1/logs", headers=None)
+    assert error.value is problem
+    assert len(stopped) == 1
+
+
+def test_log_bridge_exports_active_exception() -> None:
+    from ara.telemetry.log_bridge import build_otel_log_handler
+
+    exporter = InMemoryLogRecordExporter()
+    provider, handler = build_otel_log_handler(
+        resource=None, level=logging.INFO, endpoint="", headers=None,
+        log_record_processor=SimpleLogRecordProcessor(exporter),
+    )
+    try:
+        try:
+            raise ValueError("example exception")
+        except ValueError:
+            handler.emit(logging.LogRecord("ara.test", logging.ERROR, "", 0, "Failed", (), sys.exc_info()))
+        handler.emit(logging.LogRecord("ara.test", logging.INFO, "", 0, "Idle", (), (None, None, None)))
+        active, inactive = [entry.log_record for entry in exporter.get_finished_logs()]
+        assert active.attributes["exception.type"] == "ValueError"
+        assert active.attributes["exception.message"] == "example exception"
+        assert "exception.type" not in inactive.attributes
+    finally:
+        handler.close()
+        provider.shutdown()
 
 
 def test_telemetry_settings_tristate_and_viewer_url(monkeypatch: pytest.MonkeyPatch) -> None:
