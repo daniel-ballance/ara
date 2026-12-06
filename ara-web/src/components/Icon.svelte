@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { ICONS, type IconName } from '../lib/icons';
+  import type { IconName } from '../lib/icons';
+  import { iconMarkup, loadLazyIcons } from '../lib/iconRegistry.svelte';
 
   interface Props {
     name: IconName;
@@ -10,6 +11,13 @@
 
   let { name, size = 16, strokeWidth, class: className = '' }: Props = $props();
   const resolvedStroke = $derived(strokeWidth ?? (size <= 12 ? 2 : 1.75));
+  // Shell icons resolve synchronously; lazy ones are pre-registered by the chunk that renders them.
+  // A miss keeps the fixed-size <svg> box (no layout shift) and fills in once the table arrives.
+  const markup = $derived(iconMarkup(name));
+
+  $effect(() => {
+    if (markup === undefined) loadLazyIcons().catch(() => {});
+  });
 </script>
 
 <svg
@@ -24,7 +32,7 @@
   stroke-linejoin="round"
   aria-hidden="true"
 >
-  {@html ICONS[name]}
+  {@html markup ?? ''}
 </svg>
 
 <style>

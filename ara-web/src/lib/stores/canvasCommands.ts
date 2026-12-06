@@ -1,12 +1,11 @@
+import { HttpStatusError, UnauthorizedError, type AGUIRequestOptions } from '../agui';
 import {
-  HttpStatusError, UnauthorizedError, type AGUIRequestOptions,
   applyThreadCanvasTemplate, arrangeThreadSurfaces, createThreadCanvasPage, deleteCanvasTemplate, dismissThreadSurface,
-  fetchCanvasTemplates, fetchThreadSurfaces, moveThreadSurfaceToPage, promoteThreadSurface, removeThreadCanvasPage,
+  fetchCanvasTemplates, moveThreadSurfaceToPage, promoteThreadSurface, removeThreadCanvasPage,
   renameThreadCanvasPage, reorderThreadCanvasPages, resetThreadSurfacesLayout, restoreThreadSurface, saveThreadCanvasTemplate,
-} from '../agui';
+} from '../api/canvas';
 import { CANVAS_COMMIT_EVENT_NAME } from '../protocol';
 import type { CanvasCommitValue, CanvasTemplateSummary, SaveCanvasTemplateInput, TileSize } from '../types';
-import { threadKey } from './threadRegistry.svelte';
 import type { ThreadStore } from './thread.svelte';
 
 interface CanvasMutationTarget {
@@ -86,6 +85,7 @@ interface CanvasCommandsPort {
   isForeground(thread: ThreadStore): boolean;
   getThread(projectId: string, threadId: string): ThreadStore | undefined;
   ensureThread(projectId: string, threadId: string): ThreadStore;
+  resyncThreadSurfaces(projectId: string, threadId: string): Promise<void>;
   onCommit(projectId: string, threadId: string, commit: CanvasCommitValue, status: 'applied' | 'duplicate' | 'gap'): void;
   showToast(message: string, tone: 'info' | 'warning' | 'error'): void;
   requireAuth(): void;
@@ -103,35 +103,6 @@ export class CanvasCommands {
     private readonly port: CanvasCommandsPort,
   ) {}
 
-  private canvasResyncs = new Map<string, Promise<void>>();
-
-  async resyncThreadSurfaces(projectId: string, threadId: string) {
-    const key = threadKey(projectId, threadId);
-    const inflight = this.canvasResyncs.get(key);
-    if (inflight) return inflight;
-    const thread = this.port.ensureThread(projectId, threadId);
-    const resync = (async () => {
-      try {
-        for (let attempt = 0; attempt < 2; attempt += 1) {
-          const proj = await fetchThreadSurfaces(this.port.requestOptions(projectId), threadId);
-          if (this.port.getThread(projectId, threadId) !== thread) return;
-          if (proj.canvasRev >= thread.canvasRev) {
-            thread.applySurfacesProjection(proj);
-            return;
-          }
-        }
-      } catch {
-        // Keep the gap pending so the next commit retries the fetch.
-      }
-    })();
-    this.canvasResyncs.set(key, resync);
-    try {
-      await resync;
-    } finally {
-      this.canvasResyncs.delete(key);
-    }
-  }
-
   capture(thread = this.port.activeThread(), undo = false) {
     const { projectId, id: threadId } = thread;
     return {
@@ -140,7 +111,7 @@ export class CanvasCommands {
       isForeground: () => this.port.isForeground(thread),
       onCommit: (commit: CanvasCommitValue, status: 'applied' | 'duplicate' | 'gap') =>
         this.port.getThread(projectId, threadId) === thread && this.port.onCommit(projectId, threadId, commit, status),
-      onConflict: () => this.resyncThreadSurfaces(projectId, threadId),
+      onConflict: () => this.port.resyncThreadSurfaces(projectId, threadId),
       onError: (error: unknown) => this.port.showToast(
         error instanceof Error ? error.message : undo ? 'Undo window expired.' : String(error),
         undo ? 'warning' : 'error',
@@ -249,7 +220,7 @@ export class CanvasCommands {
       { afterCommit: (result, foreground) => {
         // `skipped: not_pristine` means the thread already has server tiles: hydrate them now.
         if (result.skipped) {
-          void this.resyncThreadSurfaces(target.thread.projectId, target.thread.id);
+          void this.port.resyncThreadSurfaces(target.thread.projectId, target.thread.id);
           return;
         }
         if (foreground) this.port.openStage();

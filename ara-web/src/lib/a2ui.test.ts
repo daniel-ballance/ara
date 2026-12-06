@@ -12,7 +12,8 @@ import {
   safeHref,
   setJsonPointer,
 } from './a2ui';
-import { A2UI_ICON_MAP, ICONS, resolveA2UIIconName } from './icons';
+import { iconMarkup } from './iconRegistry.svelte';
+import { A2UI_ICON_MAP, resolveA2UIIconName } from './iconsLazy';
 
 describe('A2UI v1.0 processor & Basic Catalog evaluator', () => {
   it('applies createSurface, updateComponents, updateDataModel, and deleteSurface', () => {
@@ -386,7 +387,7 @@ it('maps every official A2UI v1.0 Basic Catalog icon name to a valid SVG icon', 
   expect(Object.keys(A2UI_ICON_MAP).sort()).toEqual([...catalogIcons].sort());
   for (const name of catalogIcons) {
     const resolved = resolveA2UIIconName(name);
-    expect(ICONS[resolved]).toMatch(/^<(?:path|circle|rect|line|polyline)\b/);
+    expect(iconMarkup(resolved)).toMatch(/^<(?:path|circle|rect|line|polyline)\b/);
   }
   expect(resolveA2UIIconName('unknownIcon')).toBe('diamond');
   expect(resolveA2UIIconName('constructor')).toBe('diamond');

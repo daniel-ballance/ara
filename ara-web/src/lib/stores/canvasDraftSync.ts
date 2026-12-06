@@ -4,7 +4,8 @@
  * 5xx, 408/429) are re-queued with bounded backoff; permanent 4xx rejections are rolled back and the
  * tile is resynced so stale dirty pointers never mask future server/agent updates.
  */
-import { HttpStatusError, UnauthorizedError, patchThreadSurfaceData } from '../agui';
+import { HttpStatusError, UnauthorizedError } from '../agui';
+import { patchThreadSurfaceData } from '../api/canvas';
 import { reqOptsFor } from './connection.svelte';
 import { DraftSyncQueue, diffPaths, type DraftFailureDisposition, type DraftTarget } from './canvasCoDrive';
 import {

@@ -116,8 +116,9 @@ describe('ComposerHost markup and accessibility', () => {
     // Only the visible attach button should carry the accessible name, not the hidden <input type="file">.
     expect(body.match(/aria-label="Attach images or files"/g)).toHaveLength(1);
     expect(body).toMatch(/<input[^>]*type="file"[^>]*hidden/);
-    // Effort & permission menus expose explicit role="menu" parent for menuitemradio children.
-    expect(body.match(/role="menu"/g)).toHaveLength(2);
+    // Effort & permission pills ship only their triggers; each menu mounts lazily on first open.
+    expect(body.match(/aria-haspopup="menu"/g)).toHaveLength(2);
+    expect(body).not.toContain('role="menu"');
   });
 
   it('renders enterkeyhint="enter" and omits keyboard shortcut hints on touch-only devices', () => {

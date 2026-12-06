@@ -549,7 +549,7 @@ export function disconnect(this: WorkbenchStore) {
   const connection = this[workbenchInternals].connection;
   const runCommands = this[workbenchInternals].runCommands;
   this.flushDrafts();
-  this[workbenchInternals].draftSyncQueue.clear();
+  this[workbenchInternals].canvas.current?.draftSyncQueue.clear();
   this[workbenchInternals].stage.dispose();
   clearBackgroundStatusPoll(this);
   clearReconnectTimer(this);

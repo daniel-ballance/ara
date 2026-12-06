@@ -3,7 +3,6 @@
 </script>
 
 <script lang="ts">
-  import { ingestComposerFiles } from '../lib/composerAttachments';
   import { decideComposerEnterAction } from '../lib/composerKeyboard';
   import { createComposerCaret } from '../lib/composerCaret';
   import {
@@ -224,10 +223,17 @@
     });
   }
 
+  // File reading/encoding is a lazy module, fetched on the first paste/drop/attach (or a hover/drag
+  // that precedes one). Snapshot the FileList now: DataTransfer and <input> lists empty after the event.
+  const loadIngest = () => import('../lib/attachmentIngest');
+
   function ingestFiles(files: FileList | File[]) {
-    return ingestComposerFiles(files, () => attachedFiles.length, (attachment) => {
-      attachedFiles = [...attachedFiles, attachment];
-    }, onNotify);
+    const incoming = Array.from(files);
+    return loadIngest().then(({ ingestComposerFiles }) =>
+      ingestComposerFiles(incoming, () => attachedFiles.length, (attachment) => {
+        attachedFiles = [...attachedFiles, attachment];
+      }, onNotify),
+    );
   }
 
   function handleClipboardPaste(event: ClipboardEvent): boolean {
@@ -280,6 +286,7 @@
     if (!connected) return;
     if (event.dataTransfer?.types && Array.from(event.dataTransfer.types).includes('Files')) {
       event.preventDefault();
+      if (!isDragOver) void loadIngest().catch(() => {});
       event.dataTransfer.dropEffect = 'copy';
       isDragOver = true;
     }
@@ -573,8 +580,8 @@
         const el = e.currentTarget as HTMLTextAreaElement;
         fileMentionDismissed = false;
         cursorPos = el.selectionStart ?? el.value.length;
+        // The `draft` effect schedules the (rAF-deferred) caret check once per change.
         onDraftChange(el.value);
-        caret.schedule();
       }}
       onpaste={handleTextareaPaste}
       onclick={syncCursor}
@@ -590,7 +597,7 @@
       {contextMetrics} {contextWindow} {usage} {statusChips}
       {coarsePointer} {touchOnly} {touchKeyboardPrimary} hasInput={Boolean(draft.trim() || attachedFiles.length)}
       {onOpenModelPicker} {onSetReasoningEffort} {onSetPermissionMode}
-      onAttach={() => fileInputEl?.click()} onSteer={() => submitComposer('steer')} {onCancel}
+      onAttach={() => { void loadIngest().catch(() => {}); fileInputEl?.click(); }} onSteer={() => submitComposer('steer')} {onCancel}
     />
   </form>
 </div>

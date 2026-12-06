@@ -1,19 +1,9 @@
-import type { CanvasCommitValue, CanvasPage, CanvasTemplateLoadError, CanvasTemplateSummary, PermissionMode, ReasoningEffort, SaveCanvasTemplateInput, ThreadSurfacesProjection, TileSize } from '../types';
+import type { CanvasCommitValue, CanvasPage, CanvasTemplateLoadError, CanvasTemplateSummary, PermissionMode, ReasoningEffort, SaveCanvasTemplateInput, TileSize } from '../types';
 import { type AGUIRequestOptions, request, requireAuthorization, requireSuccess } from './http';
 
 // ── Dynamic Canvas APIs ───────────────────────────────────────────────────
-
-export async function fetchThreadSurfaces(
-  opts: AGUIRequestOptions,
-  threadId: string,
-): Promise<ThreadSurfacesProjection> {
-  const resp = await request(opts, `/threads/${encodeURIComponent(threadId)}/surfaces`, {
-    headers: { Accept: 'application/json' },
-  });
-  requireAuthorization(resp);
-  await requireSuccess(resp, true);
-  return (await resp.json()) as ThreadSurfacesProjection;
-}
+// Page/tile/template mutations, draft PATCHes, and surface actions: imported directly (not via
+// `agui.ts`) by the lazy Canvas runtime chunk. Always-loaded reads live in `canvasSync.ts`.
 
 export async function promoteThreadSurface(
   opts: AGUIRequestOptions,
@@ -372,28 +362,6 @@ export async function triggerThreadSurfaceAction(
     dataModel?: Record<string, unknown> | null;
     confirmation?: import('../types').ToolConfirmationPayload;
   };
-}
-
-export async function postCanvasPresence(
-  opts: AGUIRequestOptions,
-  threadId: string,
-  body: {
-    activePageId?: string | null;
-    focusedInstanceId?: string | null;
-    clientId: string;
-    clientKind: 'web' | 'tui' | 'other';
-    leaving?: boolean;
-  },
-): Promise<void> {
-  const resp = await request(opts, `/threads/${encodeURIComponent(threadId)}/canvas/presence`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
-    body: JSON.stringify(body),
-  });
-  requireAuthorization(resp);
 }
 
 export async function patchThreadSurfaceData(

@@ -11,7 +11,7 @@ import { workbenchInternals } from './workbenchInternals';
 import type { WorkbenchStore } from './workbench.svelte';
 import { isBrowserOffline, isPageVisible } from './browserLifecycle';
 import { UnauthorizedError, fetchHealth, wakeProject } from '../agui';
-import { parseWebLayoutOverrides } from './canvasCoDrive';
+import { parseWebLayoutOverrides } from './canvasLayoutOverrides';
 import type { HealthResponse } from '../types';
 import { threadKey } from './threadRegistry.svelte';
 

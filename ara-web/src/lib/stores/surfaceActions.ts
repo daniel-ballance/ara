@@ -6,20 +6,10 @@ import { ensureProjectExpanded, ensureThreadInProjectSessions } from './projectS
 import type { WorkbenchStore } from './workbench.svelte';
 import type { ThreadStore } from './thread.svelte';
 import type { A2UIActionMessage } from '../a2ui';
-import { HttpStatusError, UnauthorizedError, dispatchA2UIAction, triggerThreadSurfaceAction } from '../agui';
-import { markCanvasDraftSubmitted, rebaseCanvasDraft, updateCanvasDraft } from './reducer';
-
-export function updateManagedSurfaceDataModel(this: WorkbenchStore, instanceId: string, nextDataModel: Record<string, unknown>) {
-  const thread = this.activeThread;
-  const prevRec = thread.surfacesById[instanceId];
-  const diff = updateCanvasDraft(thread, instanceId, nextDataModel);
-  if (prevRec && prevRec.placement === 'canvas' && this.connected) {
-    this[workbenchInternals].draftSyncQueue.enqueue(
-      { threadKey: threadKey(thread.projectId, thread.id), projectId: thread.projectId, threadId: thread.id, instanceId },
-      diff,
-    );
-  }
-}
+import { HttpStatusError, UnauthorizedError, dispatchA2UIAction } from '../agui';
+import { triggerThreadSurfaceAction } from '../api/canvas';
+import { markCanvasDraftSubmitted, rebaseCanvasDraft } from './reducer';
+import { loadedCanvasRuntime } from './canvasRuntimeHandle';
 
 /**
  * Submit ONLY action identity + the captured server challenge token, with an empty event context and
@@ -39,10 +29,6 @@ export async function confirmPendingToolAction(this: WorkbenchStore) {
   });
 }
 
-export function cancelPendingToolAction(this: WorkbenchStore) {
-  this[workbenchInternals].stage.confirmations.clear();
-}
-
 export async function triggerSurfaceAction(this: WorkbenchStore,
   instanceId: string | null,
   actionMsg: A2UIActionMessage,
@@ -53,7 +39,7 @@ export async function triggerSurfaceAction(this: WorkbenchStore,
     return;
   }
   const requestGen = this[workbenchInternals].stage.confirmations.begin();
-  await this[workbenchInternals].draftSyncQueue.flush(threadKey(thread.projectId, thread.id), instanceId);
+  await loadedCanvasRuntime(this).draftSyncQueue.flush(threadKey(thread.projectId, thread.id), instanceId);
   const currentRec = thread.surfacesById[instanceId];
   const currentDataModel =
     currentRec?.payload.kind === 'a2ui' ? currentRec.payload.dataModel : undefined;
@@ -70,7 +56,7 @@ async function sendSurfaceAction(
   requestGen: number,
   confirm?: { confirmed: true; confirmationToken: string },
 ) {
-  const target = store[workbenchInternals].canvasCommands.capture(thread);
+  const target = loadedCanvasRuntime(store).commands.capture(thread);
   const { action, dataModel } = payload;
   const projectId = thread.projectId;
   if (target.isForeground()) startMultiplexedStream(store, projectId);
@@ -119,14 +105,6 @@ async function sendSurfaceAction(
       return;
     }
     store.showToast(err instanceof Error ? err.message : String(err), 'error');
-  }
-}
-
-export function updateA2UIDataModel(this: WorkbenchStore, surfaceId: string, nextDataModel: Record<string, unknown>) {
-  const thread = this.activeThread;
-  const item = thread.items.find((it) => it.kind === 'a2ui' && it.id === surfaceId);
-  if (item && item.kind === 'a2ui') {
-    item.surface = { ...item.surface, dataModel: nextDataModel };
   }
 }
 

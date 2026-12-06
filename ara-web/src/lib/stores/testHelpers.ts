@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, vi } from 'vitest';
 import type { AGUIEvent } from '../types';
+import { preloadCanvasRuntime } from './canvasRuntimeHandle';
 import { WorkbenchStore } from './workbench.svelte';
+
+// Store tests drive Canvas co-driving with fake timers, so start from a warm (already fetched) lazy
+// Canvas runtime chunk; the cold path is covered in `workbench.canvasSync.test.ts`.
+await preloadCanvasRuntime();
 
 function stream(events: object[]) {
   return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''));

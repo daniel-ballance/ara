@@ -2,7 +2,8 @@
   import Icon from '../Icon.svelte';
   import ThreadRename from './ThreadRename.svelte';
   import ThreadSwipeActions from './ThreadSwipeActions.svelte';
-  import ThreadRowMenu from './ThreadRowMenu.svelte';
+  import LazyMount from '../LazyMount.svelte';
+  import { lazyThreadRowMenu } from '../../lib/lazyComponents';
   import { canTriage, compactAge, rowRecedes, snoozeRemaining, workingDuration, type SidebarRow } from '../../lib/threadLifecycle';
   import { swipeActionsFor, type createThreadSwipe, type SwipeState } from '../../lib/threadSwipe';
   import { makeMonogram } from '../../lib/format';
@@ -66,6 +67,11 @@
   const editing = $derived(editingKey === rowKey);
   const status = $derived(row.status);
   const title = $derived(s.title || 'New thread');
+
+  /** Fetch the lazy actions menu while the pointer/focus is on its toggle, so opening is instant. */
+  function warmMenu() {
+    lazyThreadRowMenu.load().catch(() => {});
+  }
 
 </script>
 
@@ -235,6 +241,8 @@
           class="icon-btn thread-actions-toggle"
           aria-label="Thread actions for {title}"
           aria-expanded={actionMenuKey === rowKey && actionMenuMode === 'actions'}
+          onpointerenter={warmMenu}
+          onfocus={warmMenu}
           onclick={() => toggleMenu(rowKey)}
         >
           <Icon name="ellipsis" size={14} />
@@ -242,12 +250,16 @@
       </div>
 
       {#if actionMenuKey === rowKey}
-        <ThreadRowMenu
-          {row} bind:actionMenuMode bind:customSnooze bind:customSnoozeInvalid
-          {lifecycleNow} {closeMenu} {onSnooze} {submitCustomSnooze}
-          {onTogglePin} {onUnsettle} {onSettle} {onWake} {startRename}
-          {canMarkUnread} {onMarkUnread} {onToggleArchive} {requestDelete}
-        />
+        <LazyMount component={lazyThreadRowMenu}>
+          {#snippet children(ThreadRowMenu)}
+            <ThreadRowMenu
+              {row} bind:actionMenuMode bind:customSnooze bind:customSnoozeInvalid
+              {lifecycleNow} {closeMenu} {onSnooze} {submitCustomSnooze}
+              {onTogglePin} {onUnsettle} {onSettle} {onWake} {startRename}
+              {canMarkUnread} {onMarkUnread} {onToggleArchive} {requestDelete}
+            />
+          {/snippet}
+        </LazyMount>
       {/if}
     {/if}
   {/if}

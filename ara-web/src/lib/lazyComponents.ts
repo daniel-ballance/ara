@@ -9,6 +9,7 @@ import { lazyImport } from './lazyImport.svelte';
 const overlays = () => import('../components/chunks/overlays');
 const canvas = () => import('../components/chunks/canvas');
 const transcript = () => import('../components/chunks/transcript');
+const menus = () => import('../components/chunks/menus');
 
 // Overlays, modals & side drawers (ShellOverlays, App)
 export const lazyCommandPalette = lazyImport(() => overlays().then((m) => m.CommandPalette));
@@ -30,6 +31,10 @@ export const lazyProjectContextDrawer = lazyImport(
 export const lazyCanvasAppShell = lazyImport(() => canvas().then((m) => m.CanvasAppShell));
 export const lazyCanvasStage = lazyImport(() => canvas().then((m) => m.CanvasStage));
 export const lazyA2UISurface = lazyImport(() => canvas().then((m) => m.A2UISurface));
+
+// Menus that exist only while open (ComposerChoiceMenu, ThreadRow)
+export const lazyComposerChoiceSheet = lazyImport(() => menus().then((m) => m.ComposerChoiceSheet));
+export const lazyThreadRowMenu = lazyImport(() => menus().then((m) => m.ThreadRowMenu));
 
 // Transcript rows, composer cards & the row-grouping pipeline (editDiff/toolIntent/toolStep)
 export const lazyMessageRow = lazyImport(() => transcript().then((m) => m.MessageRow));

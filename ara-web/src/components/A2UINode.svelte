@@ -31,7 +31,7 @@
     resolveDynamicValue,
   } from '../lib/a2ui';
   import type { CustomA2UIRenderer } from '../lib/customizations.svelte';
-  import { resolveA2UIIconName } from '../lib/icons';
+  import { resolveA2UIIconName } from '../lib/iconsLazy';
   import { safeMarkdown } from '../lib/markdown';
 
   interface Props {

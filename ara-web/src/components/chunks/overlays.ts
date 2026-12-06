@@ -1,4 +1,6 @@
 // Lazy chunk: modal overlays and side drawers, fetched together the first time any one opens.
+// Registers the non-shell icon table so this chunk's icons render synchronously on first mount.
+import '../../lib/iconsLazy';
 export { default as AddProjectDialog } from '../AddProjectDialog.svelte';
 export { default as CanvasToolConfirmDialog } from '../CanvasToolConfirmDialog.svelte';
 export { default as CommandPalette } from '../CommandPalette.svelte';

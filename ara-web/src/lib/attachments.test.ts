@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import { readFileToComposerAttachment } from './attachmentIngest';
 import {
   MAX_BINARY_ATTACHMENT_BYTES,
   buildUserWireContent,
   extractClipboardFiles,
   parseWireUserContent,
-  readFileToComposerAttachment,
 } from './attachments';
 import { applyAguiEvent, createReducerState } from './stores/reducer';
 

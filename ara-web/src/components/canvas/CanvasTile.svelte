@@ -17,6 +17,8 @@
     activePage?: CanvasPage;
     idx?: number;
     tileCount?: number;
+    /** Roving tabindex for the title button: only the current tile header is in the Tab order. */
+    headerTabIndex?: number;
     getCustomRenderer?: (kind: string) => CustomA2UIRenderer | undefined;
     customVersion: number;
     onFocusTile: (instanceId: string | null) => void;
@@ -35,7 +37,7 @@
 
   let {
     tile, focused = false, highlightedId, tileAct, draggingId, dragOverId,
-    effectivePages = [], activePage, idx = 0, tileCount = 1,
+    effectivePages = [], activePage, idx = 0, tileCount = 1, headerTabIndex = 0,
     getCustomRenderer, customVersion, onFocusTile, onDismissTile, onAction, onDataChange, onCopied,
     onMoveTileToPage, onResizeTile, moveBy, handleDragOver, handleDragStart, handleDrop, handleDragEnd,
   }: Props = $props();
@@ -63,6 +65,24 @@
   }
 </script>
 
+<!-- Keyboard entry point for the tile (see `canvasKeyboard.ts`): Enter/Space toggles maximize. -->
+{#snippet titleButton()}
+  <button
+    type="button"
+    class="stage-tile-focus"
+    data-tile-focus={tile.instanceId}
+    data-tile-index={focused ? undefined : idx}
+    tabindex={headerTabIndex}
+    aria-pressed={focused}
+    title={focused
+      ? 'Enter or Esc: back to all tiles · [ ]: switch page'
+      : 'Enter: maximize · ←/→ or j/k: next tile · [ ]: switch page'}
+    onclick={() => onFocusTile(focused ? null : tile.instanceId)}
+  >
+    {tile.payload.title || tile.surfaceId}
+  </button>
+{/snippet}
+
 {#if focused}
   <article
     class="stage-tile stage-tile-focused"
@@ -73,9 +93,7 @@
     data-activity-actor={tileAct?.actor}
   >
     <div class="stage-tile-header">
-      <h3 class="stage-tile-title">
-        {tile.payload.title || tile.surfaceId}
-      </h3>
+      <h3 class="stage-tile-title">{@render titleButton()}</h3>
       {#if tileAct}
         <span
           class="stage-activity-pill"
@@ -161,9 +179,7 @@
       <span class="stage-drag-handle" aria-hidden="true" title="Drag to reorder">
         <Icon name="grip-vertical" size={12} />
       </span>
-      <h3 class="stage-tile-title">
-        {tile.payload.title || tile.surfaceId}
-      </h3>
+      <h3 class="stage-tile-title">{@render titleButton()}</h3>
       {#if tileAct}
         <span
           class="stage-activity-pill"
@@ -358,6 +374,28 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .stage-tile-focus {
+    display: block;
+    max-inline-size: 100%;
+    padding: 0.1rem 0.2rem;
+    border: 0;
+    border-radius: var(--r-sm);
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: start;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  /* Inset ring: the title and tile clip overflow, so an outset outline would be cut off. */
+  .stage-tile-focus:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: -2px;
   }
 
   .stage-badge {
