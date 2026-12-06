@@ -28,7 +28,8 @@ pages:
           - id: count_metric
             component: Metric
             label: Saved Notes
-            value: "${/notes/total}"
+            value:
+              "@path": /notes/total
             tone: accent
           - id: refresh_btn
             component: Button
@@ -70,7 +71,7 @@ pages:
 
       - id: note_editor
         title: Note Editor
-        size: normal
+        size: wide
         components:
           - id: root
             component: Column
@@ -119,7 +120,8 @@ pages:
           - id: status_txt
             component: Text
             variant: caption
-            text: "${/status}"
+            text:
+              "@path": /status
         data_model:
           form:
             note_id: ""
@@ -167,7 +169,7 @@ pages:
     tiles:
       - id: job_runner
         title: Run Background Job
-        size: normal
+        size: wide
         components:
           - id: root
             component: Column
@@ -197,7 +199,8 @@ pages:
           - id: job_status
             component: Text
             variant: caption
-            text: "${/status}"
+            text:
+              "@path": /status
         data_model:
           form:
             name: sample-job
@@ -240,7 +243,8 @@ pages:
           - id: jobs_metric
             component: Metric
             label: Total Jobs
-            value: "${/jobs/total}"
+            value:
+              "@path": /jobs/total
             tone: neutral
           - id: refresh_btn
             component: Button
