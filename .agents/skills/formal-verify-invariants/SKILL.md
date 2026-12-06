@@ -30,14 +30,14 @@ Ensure dev dependencies are synced (`uv sync --extra all` and `pnpm install --fr
 
 ## Coverage and synchronization
 
-Synced to commit `5814526`.
+Synced to commit `41a0944`.
 
 - **Python session & runtime:** [sessions.py](../../../ara-core/src/ara/core/sessions.py), [session_transforms.py](../../../ara-core/src/ara/core/session_transforms.py), [runtime/session_ops.py](../../../ara-core/src/ara/core/runtime/session_ops.py), [runtime/surface_actions.py](../../../ara-core/src/ara/core/runtime/surface_actions.py).
-- **Python Canvas state:** [canvas/state.py](../../../ara-core/src/ara/core/canvas/state.py), [canvas/surfaces.py](../../../ara-core/src/ara/core/canvas/surfaces.py), [canvas/layout.py](../../../ara-core/src/ara/core/canvas/layout.py), [canvas/lifecycle.py](../../../ara-core/src/ara/core/canvas/lifecycle.py).
+- **Python Canvas state:** [canvas/models.py](../../../ara-core/src/ara/core/canvas/models.py), [canvas/state.py](../../../ara-core/src/ara/core/canvas/state.py), [canvas/surfaces.py](../../../ara-core/src/ara/core/canvas/surfaces.py), [canvas/layout.py](../../../ara-core/src/ara/core/canvas/layout.py), [canvas/lifecycle.py](../../../ara-core/src/ara/core/canvas/lifecycle.py).
 - **Canvas co-driving and templates:** [canvas/pointers.py](../../../ara-core/src/ara/core/canvas/pointers.py), [canvas/templates_apply.py](../../../ara-core/src/ara/core/canvas/templates_apply.py), [canvas_presence.py](../../../ara-core/src/ara/core/canvas_presence.py), [codrive/policy.py](../../../ara-core/src/ara/core/codrive/policy.py), [codrive/args.py](../../../ara-core/src/ara/core/codrive/args.py), [template_library/storage.py](../../../ara-core/src/ara/core/template_library/storage.py), [template_library/validation.py](../../../ara-core/src/ara/core/template_library/validation.py), [template_library/export.py](../../../ara-core/src/ara/core/template_library/export.py).
 - **Web reducer, hydration, co-drive & lifecycle:** [reducer.ts](../../../ara-web/src/lib/stores/reducer.ts), [canvasReducer.ts](../../../ara-web/src/lib/stores/canvasReducer.ts), [canvasCoDrive.ts](../../../ara-web/src/lib/stores/canvasCoDrive.ts), [canvasDiff.ts](../../../ara-ui/src/canvas/canvasDiff.ts), [canvasConfirmation.svelte.ts](../../../ara-ui/src/canvas/canvasConfirmation.svelte.ts), [canvasPresence.svelte.ts](../../../ara-web/src/lib/stores/canvasPresence.svelte.ts), [canvasDraftSync.ts](../../../ara-web/src/lib/stores/canvasDraftSync.ts), [wireHistory.ts](../../../ara-web/src/lib/stores/wireHistory.ts), [thread.svelte.ts](../../../ara-web/src/lib/stores/thread.svelte.ts), [threadLifecycle.ts](../../../ara-web/src/lib/threadLifecycle.ts).
 
-- **Console runtime boundaries:** [test_canvas_console_contracts.py](../../../ara-core/tests/test_canvas_console_contracts.py) checks disjoint module and session sidecars, request-only CoDriver context, and snapshot export round-trips.
+- **Console runtime boundaries:** [test_canvas_console_contracts.py](../../../ara-core/tests/test_canvas_console_contracts.py) checks disjoint module and session sidecars, request-only CoDriver context, snapshot export round-trips, and the persisted frozen flag on mounted tiles.
 
 See [verification/README.md](../../../verification/README.md#session-and-ag-ui-property-invariants) for the full record of 11 baseline counterexamples discovered and fixed, plus mutation-check coverage.
 

@@ -31,7 +31,7 @@ TLC checked **2,336,025 generated states**, **1,044,908 distinct states**, and d
 
 ## Coverage and synchronization
 
-Synced to commit `f8c957c`.
+Synced to commit `41a0944`.
 
 - **Admission and outcomes:** [codrive/execution.py](../../../ara-core/src/ara/core/codrive/execution.py), [codrive/policy.py](../../../ara-core/src/ara/core/codrive/policy.py), [codrive/args.py](../../../ara-core/src/ara/core/codrive/args.py), [codrive/outcomes.py](../../../ara-core/src/ara/core/codrive/outcomes.py), [codrive/mirroring.py](../../../ara-core/src/ara/core/codrive/mirroring.py).
 - **Read-only Query Recipes:** [recipes/spec.py](../../../ara-core/src/ara/core/recipes/spec.py), [recipes/runtime.py](../../../ara-core/src/ara/core/recipes/runtime.py), [recipes/executor.py](../../../ara-core/src/ara/core/recipes/executor.py).
@@ -39,7 +39,7 @@ Synced to commit `f8c957c`.
 - **Canvas state and wire:** [canvas/pointers.py](../../../ara-core/src/ara/core/canvas/pointers.py), [canvas/data_patch.py](../../../ara-core/src/ara/core/canvas/data_patch.py), [canvas/binding_spec.py](../../../ara-core/src/ara/core/canvas/binding_spec.py), [canvas/surfaces.py](../../../ara-core/src/ara/core/canvas/surfaces.py), [canvas_presence.py](../../../ara-core/src/ara/core/canvas_presence.py), [runtime/canvas_service.py](../../../ara-core/src/ara/core/runtime/canvas_service.py), [runtime/surface_actions.py](../../../ara-core/src/ara/core/runtime/surface_actions.py), [http/canvas_actions.py](../../../ara-core/src/ara/core/http/canvas_actions.py).
 - **Template trust, parsing, storage, and apply:** [runtime/template_service.py](../../../ara-core/src/ara/core/runtime/template_service.py), [canvas/templates_apply.py](../../../ara-core/src/ara/core/canvas/templates_apply.py), [template_library/spec.py](../../../ara-core/src/ara/core/template_library/spec.py), [template_library/files.py](../../../ara-core/src/ara/core/template_library/files.py), [template_library/storage.py](../../../ara-core/src/ara/core/template_library/storage.py), [template_library/validation.py](../../../ara-core/src/ara/core/template_library/validation.py), [template_library/resolution.py](../../../ara-core/src/ara/core/template_library/resolution.py), [template_library/export.py](../../../ara-core/src/ara/core/template_library/export.py), [http/canvas_templates.py](../../../ara-core/src/ara/core/http/canvas_templates.py).
 
-- **CoDriver and frozen exports:** [runtime/codriver.py](../../../ara-core/src/ara/core/runtime/codriver.py) and [test_canvas_console_contracts.py](../../../ara-core/tests/test_canvas_console_contracts.py). A run mirrors matching module bindings through activity only. Snapshot exports keep display data and omit executable bindings, recipes, and handlers.
+- **CoDriver and frozen exports:** [runtime/codriver.py](../../../ara-core/src/ara/core/runtime/codriver.py) and [test_canvas_console_contracts.py](../../../ara-core/tests/test_canvas_console_contracts.py). A run mirrors matching module bindings through activity only. Snapshot exports keep display data and render action controls as static content. Loading rejects executable bindings, recipes, and handlers. Mounting also strips actions from older snapshot files. The HTTP replays verify that persisted frozen tiles refuse direct and confirmed module actions and that extension-owned snapshot tiles refuse renderer actions.
 
 ## Bounds and omissions
 

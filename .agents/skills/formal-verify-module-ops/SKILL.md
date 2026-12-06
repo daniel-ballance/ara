@@ -30,14 +30,14 @@ TLC checked **11,033,459 generated states**, **1,285,236 distinct states**, and 
 
 ## Coverage and synchronization
 
-Synced to commit `f8c957c`.
+Synced to commit `41a0944`.
 
 - **Module state, PageState, policy & reactive graph:** [modules/state.py](../../../ara-core/src/ara/core/modules/state.py), [modules/page_state.py](../../../ara-core/src/ara/core/modules/page_state.py), [modules/policy.py](../../../ara-core/src/ara/core/modules/policy.py), [modules/reactive.py](../../../ara-core/src/ara/core/modules/reactive.py).
 - **Phase 4 audit ledger, transient log streams & durable triage:** [modules/audit.py](../../../ara-core/src/ara/core/modules/audit.py), [modules/log_stream.py](../../../ara-core/src/ara/core/modules/log_stream.py), [modules/triage.py](../../../ara-core/src/ara/core/modules/triage.py), [http/routes_ops.py](../../../ara-core/src/ara/core/http/routes_ops.py).
 - **Module HTTP surface & runtime wiring:** [http/canvas_modules.py](../../../ara-core/src/ara/core/http/canvas_modules.py), [runtime/canvas_codrive.py](../../../ara-core/src/ara/core/runtime/canvas_codrive.py).
 - **Operational A2UI schemas:** [a2ui/operational_components.py](../../../ara-core/src/ara/core/a2ui/operational_components.py).
 
-- **Scoped CoDriver reads and activity:** [runtime/codriver.py](../../../ara-core/src/ara/core/runtime/codriver.py), [codrive/mirroring.py](../../../ara-core/src/ara/core/codrive/mirroring.py), [sessions.py](../../../ara-core/src/ara/core/sessions.py) (module sidecars), and [test_canvas_console_contracts.py](../../../ara-core/tests/test_canvas_console_contracts.py). The HTTP replay checks exact view identity, stale revision rejection, ephemeral activity, and unchanged module data.
+- **Scoped CoDriver reads and activity:** [runtime/codriver.py](../../../ara-core/src/ara/core/runtime/codriver.py), [codrive/mirroring.py](../../../ara-core/src/ara/core/codrive/mirroring.py), [sessions.py](../../../ara-core/src/ara/core/sessions.py) (module sidecars), and [test_canvas_console_contracts.py](../../../ara-core/tests/test_canvas_console_contracts.py). The HTTP replay checks exact view identity and stale revision rejection at admission. It also patches PageState during a tool call and confirms the next model request sees the newer revision for that view, while keeping context and activity out of durable history.
 
 ## Bounds and omissions
 
