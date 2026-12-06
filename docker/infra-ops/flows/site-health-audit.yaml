@@ -1,0 +1,56 @@
+id: site-health-audit
+namespace: ops
+description: >
+  Audits a NetBox site against live API health and records immutable site_id
+  labels for cross-service correlation.
+
+labels:
+  service: netbox
+  category: health-audit
+
+inputs:
+  - id: site_id
+    type: INT
+    displayName: NetBox Site ID
+    description: Immutable integer NetBox site ID being audited.
+  - id: site_slug
+    type: STRING
+    displayName: NetBox Site Slug
+    description: Human-readable site slug for log readability.
+  - id: simulate_failure
+    type: BOOL
+    defaults: false
+    displayName: Simulate Audit Failure
+    description: Force a deterministic audit failure for lab correlation testing.
+  - id: netbox_token
+    type: STRING
+    defaults: ""
+    displayName: NetBox API Token (optional)
+    description: Optional NetBox API token used to verify authenticated site reads.
+
+tasks:
+  - id: tag_execution
+    type: io.kestra.plugin.core.execution.Labels
+    labels:
+      site_id: "{{ inputs.site_id }}"
+      site_slug: "{{ inputs.site_slug }}"
+
+  - id: fetch_netbox_site
+    type: io.kestra.plugin.core.http.Request
+    uri: "http://netbox:8080/api/dcim/sites/{{ inputs.site_id }}/"
+    method: GET
+    headers:
+      Accept: application/json
+      Authorization: "{{ inputs.netbox_token != '' ? 'Token ' ~ inputs.netbox_token : '' }}"
+
+  - id: log_audit_summary
+    type: io.kestra.plugin.core.log.Log
+    message: "Audited NetBox site_id={{ inputs.site_id }} ({{ inputs.site_slug }}): HTTP {{ outputs.fetch_netbox_site.code }}"
+
+  - id: evaluate_health
+    type: io.kestra.plugin.core.flow.If
+    condition: "{{ inputs.simulate_failure }}"
+    then:
+      - id: fail_audit
+        type: io.kestra.plugin.core.execution.Fail
+        errorMessage: "Site health audit failed for site_id={{ inputs.site_id }} ({{ inputs.site_slug }}): high prefix pressure and BGP flap threshold exceeded."

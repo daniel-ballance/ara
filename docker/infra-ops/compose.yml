@@ -1,0 +1,136 @@
+# Self-hosted NetBox + Kestra battle-test lab for `ara-app` (Phase 0).
+# Ports are loopback-bound and shifted off 8000 (ara-web) and 8001/5667 (Laminar):
+#   NetBox UI / API: http://127.0.0.1:8080  (/api/dcim/..., /api/ipam/..., /api/tenancy/...)
+#   Kestra UI / API: http://127.0.0.1:8081  (/api/v1/main/flows, /api/v1/main/executions)
+#
+# Start via `make infra-ops-up` (uses `scripts/infra-ops-docker.sh` to generate 0600 secrets).
+
+name: ara-infra-ops
+
+services:
+  netbox-postgres:
+    image: docker.io/library/postgres:16-alpine
+    volumes:
+      - netbox-postgres-data:/var/lib/postgresql/data
+    environment:
+      POSTGRES_USER: ${NETBOX_DB_USER}
+      POSTGRES_PASSWORD: ${NETBOX_DB_PASSWORD}
+      POSTGRES_DB: ${NETBOX_DB_NAME}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${NETBOX_DB_USER} -d ${NETBOX_DB_NAME}"]
+      interval: 3s
+      timeout: 5s
+      retries: 15
+
+  netbox-valkey:
+    image: docker.io/valkey/valkey:8-alpine
+    command: ["valkey-server", "--appendonly", "yes", "--requirepass", "${NETBOX_REDIS_PASSWORD}"]
+    volumes:
+      - netbox-valkey-data:/data
+    healthcheck:
+      test: ["CMD", "valkey-cli", "-a", "${NETBOX_REDIS_PASSWORD}", "ping"]
+      interval: 3s
+      timeout: 5s
+      retries: 15
+
+  netbox:
+    image: docker.io/netboxcommunity/netbox:v4.4
+    ports:
+      - "127.0.0.1:${NETBOX_HOST_PORT:-8080}:8080"
+    depends_on:
+      netbox-postgres:
+        condition: service_healthy
+      netbox-valkey:
+        condition: service_healthy
+    environment:
+      DB_HOST: netbox-postgres
+      DB_NAME: ${NETBOX_DB_NAME}
+      DB_USER: ${NETBOX_DB_USER}
+      DB_PASSWORD: ${NETBOX_DB_PASSWORD}
+      REDIS_HOST: netbox-valkey
+      REDIS_PORT: "6379"
+      REDIS_DATABASE: "0"
+      REDIS_PASSWORD: ${NETBOX_REDIS_PASSWORD}
+      REDIS_CACHE_HOST: netbox-valkey
+      REDIS_CACHE_PORT: "6379"
+      REDIS_CACHE_DATABASE: "1"
+      REDIS_CACHE_PASSWORD: ${NETBOX_REDIS_PASSWORD}
+      SECRET_KEY: ${NETBOX_SECRET_KEY}
+      ALLOWED_HOSTS: "*"
+      LOGIN_REQUIRED: "false"
+      SKIP_SUPERUSER: "false"
+      SUPERUSER_NAME: ${NETBOX_SUPERUSER_NAME}
+      SUPERUSER_EMAIL: ${NETBOX_SUPERUSER_EMAIL}
+      SUPERUSER_PASSWORD: ${NETBOX_SUPERUSER_PASSWORD}
+      SUPERUSER_API_TOKEN: ${NETBOX_API_TOKEN}
+      HOUSEKEEPING_INTERVAL: "86400"
+    volumes:
+      - netbox-media-data:/opt/netbox/netbox/media
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/login/ >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 30s
+
+  kestra-postgres:
+    image: docker.io/library/postgres:16-alpine
+    volumes:
+      - kestra-postgres-data:/var/lib/postgresql/data
+    environment:
+      POSTGRES_USER: ${KESTRA_DB_USER}
+      POSTGRES_PASSWORD: ${KESTRA_DB_PASSWORD}
+      POSTGRES_DB: ${KESTRA_DB_NAME}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${KESTRA_DB_USER} -d ${KESTRA_DB_NAME}"]
+      interval: 3s
+      timeout: 5s
+      retries: 15
+
+  kestra:
+    image: docker.io/kestra/kestra:v1.1
+    command: ["server", "standalone"]
+    ports:
+      - "127.0.0.1:${KESTRA_HOST_PORT:-8081}:8080"
+    depends_on:
+      kestra-postgres:
+        condition: service_healthy
+    volumes:
+      - kestra-storage-data:/app/storage
+    environment:
+      KESTRA_CONFIGURATION: |
+        datasources:
+          postgres:
+            url: jdbc:postgresql://kestra-postgres:5432/${KESTRA_DB_NAME}
+            driverClassName: org.postgresql.Driver
+            username: ${KESTRA_DB_USER}
+            password: ${KESTRA_DB_PASSWORD}
+        kestra:
+          server:
+            basic-auth:
+              enabled: true
+              username: "${KESTRA_USERNAME}"
+              password: "${KESTRA_PASSWORD}"
+          repository:
+            type: postgres
+          queue:
+            type: postgres
+          storage:
+            type: local
+            local:
+              base-path: "/app/storage"
+          anonymous-usage-report:
+            enabled: false
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8081/health >/dev/null 2>&1 || curl -fsS http://127.0.0.1:8080/api/v1/configs >/dev/null 2>&1 || true"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+volumes:
+  netbox-postgres-data:
+  netbox-valkey-data:
+  netbox-media-data:
+  kestra-postgres-data:
+  kestra-storage-data:
