@@ -160,3 +160,27 @@ it.each([false, true])('settles an expired prompt without a snapshot (stream ope
     store.disconnect();
   }
 });
+
+it('keeps Canvas drafts and blocks the prompt when the Canvas chunk fails to load', async () => {
+  const fetchMock = vi.fn<typeof fetch>(async () => Response.json({}));
+  vi.stubGlobal('fetch', fetchMock);
+  const store = new WorkbenchStore({
+    canvasRuntimeLoader: { current: null, load: () => Promise.reject(new Error('chunk 404')) },
+  });
+  const thread = store.activeThread;
+  thread.applySurfacesProjection({
+    schemaVersion: 1, threadId: thread.id, canvasRev: 1, layout: { order: ['sf_1'], layoutRev: 1, userArranged: false },
+    surfaces: [{
+      instanceId: 'sf_1', surfaceId: 'tile', ownerKind: 'model', placement: 'canvas', contentRev: 1, size: 'normal',
+      payload: { kind: 'a2ui', components: [], dataModel: { a: 1 } }, stale: false, createdAt: '', updatedAt: '',
+    }],
+  });
+  store.connected = true;
+  store.updateManagedSurfaceDataModel('sf_1', { a: 2 });
+  await store.sendPrompt('ship it');
+
+  expect(fetchMock.mock.calls.some(([path]) => String(path).endsWith('/runs'))).toBe(false);
+  expect(store.toast?.tone).toBe('warning');
+  expect(store.toast?.text).toContain('Canvas edits');
+  store.disconnect();
+});

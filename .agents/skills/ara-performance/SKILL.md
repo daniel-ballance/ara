@@ -95,11 +95,11 @@ uv sync --extra telemetry
 make laminar-up  # UI http://127.0.0.1:5667 | OTLP/API http://127.0.0.1:8001 (avoids Ara :8000)
 
 # Create a project API key in the Laminar UI, then start Ara:
-ARA_OTEL_ENABLED=true ARA_OTEL_ENDPOINT=http://127.0.0.1:8001 \
-  ARA_OTEL_VIEWER_URL=http://127.0.0.1:5667/project/<project-id> \
-  LMNR_PROJECT_API_KEY=<key> ARA_OTEL_CLIENT_PERF=true uv run ara serve
+ARA_OTEL_ENABLED=true LMNR_BASE_URL=http://127.0.0.1:8001 \
+  ARA_OTEL_VIEWER_URL='http://127.0.0.1:5667/project/<project-id>' \
+  LMNR_PROJECT_API_KEY='<key>' ARA_OTEL_CLIENT_PERF=true uv run ara serve
 ```
-Use `make laminar-status` / `make laminar-down` to manage the local stack (`docker/laminar/compose.yml`, secrets in `~/.config/ara/laminar.env`). For Laminar Cloud, omit `ARA_OTEL_ENDPOINT` (defaults to `https://api.lmnr.ai` when `LMNR_PROJECT_API_KEY` is set). For a generic collector supporting OTLP HTTP metrics, set `ARA_OTEL_ENDPOINT` and `ARA_OTEL_EXPORT_METRICS=true`.
+Use `make laminar-status` or `make laminar-down` to manage the local stack. The Compose file is `docker/laminar/compose.yml`, and the generated secrets are in `~/.config/ara/laminar.env`. For Laminar Cloud, set `ARA_OTEL_ENABLED=true`, the project key, and the frontend URL `https://laminar.sh/project/<project-id>` in the host environment. The cloud API defaults to `https://api.lmnr.ai`. For a generic collector supporting OTLP HTTP metrics, set `ARA_OTEL_ENDPOINT` and `ARA_OTEL_EXPORT_METRICS=true`.
 
 ### Compare Models / Agents With `ara eval`
 ```bash

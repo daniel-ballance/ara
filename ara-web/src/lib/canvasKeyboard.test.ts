@@ -37,6 +37,8 @@ describe('Canvas tile keyboard navigation', () => {
     expect(canvasKeyAction(key(']'), { ...grid, activePageId: 'notes' })).toEqual({ kind: 'page', pageId: 'main' });
     expect(canvasKeyAction(key(']', null), { ...grid, tileIndex: null })).toEqual({ kind: 'page', pageId: 'ops' });
     expect(canvasKeyAction(key(']'), { ...grid, pageIds: ['main'] })).toBeNull();
+    // The stage passes no page ids when it cannot select pages, so `[`/`]` are left alone (no preventDefault).
+    expect(canvasKeyAction(key(']'), { ...grid, pageIds: [] })).toBeNull();
   });
 
   it('exits the maximized tile on Escape, and leaves Escape alone in the grid', () => {

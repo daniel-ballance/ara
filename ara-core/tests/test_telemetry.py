@@ -37,7 +37,6 @@ from ara.telemetry import (
     sanitize_text,
     shutdown_telemetry,
 )
-from ara.telemetry.laminar_sql import query_laminar_sql
 
 
 def _tool_and_reply_model(secret_marker: str = "SECRET_MARKER_XYZ_999") -> FunctionModel:
@@ -122,8 +121,7 @@ def test_telemetry_settings_tristate_and_viewer_url(monkeypatch: pytest.MonkeyPa
     auto_on = TelemetrySettings()
     assert auto_on.resolved_enabled is True
     assert auto_on.resolved_traces_endpoint == "http://user:pass@127.0.0.1:6006/v1/traces"
-    # Viewer URL strips embedded credentials & path
-    assert auto_on.resolved_viewer_url == "http://127.0.0.1:6006"
+    assert auto_on.resolved_viewer_url is None
 
     # Explicit enabled=False must win even when OTEL_EXPORTER_OTLP_ENDPOINT is set
     monkeypatch.setenv("ARA_OTEL_ENABLED", "false")
@@ -135,16 +133,17 @@ def test_telemetry_settings_tristate_and_viewer_url(monkeypatch: pytest.MonkeyPa
 def test_laminar_settings_and_worker_projection(monkeypatch: pytest.MonkeyPatch) -> None:
     local = TelemetrySettings(enabled=True, endpoint="", api_key=None)
     assert local.resolved_endpoint == "http://127.0.0.1:8001"
-    assert local.resolved_viewer_url == local.resolved_endpoint
+    assert local.resolved_viewer_url is None
 
     monkeypatch.setenv("LMNR_PROJECT_API_KEY", "laminar-test-key")
-    settings = TelemetrySettings(endpoint=None, enabled=None, headers=None, viewer_url=None)
+    assert not TelemetrySettings().resolved_enabled
+    settings = TelemetrySettings(enabled=True)
     assert settings.resolved_enabled
     assert settings.resolved_endpoint == "https://api.lmnr.ai"
     assert settings.resolved_traces_endpoint == "https://api.lmnr.ai/v1/traces"
     assert settings.resolved_logs_endpoint == "https://api.lmnr.ai/v1/logs"
     assert settings.resolved_metrics_endpoint == "https://api.lmnr.ai/v1/metrics"
-    assert settings.resolved_viewer_url == "https://laminar.sh"
+    assert settings.resolved_viewer_url is None
     assert settings.resolved_headers == {"Authorization": "Bearer laminar-test-key"}
     assert "laminar-test-key" not in settings.model_dump_json()
     assert settings.worker_env(log_file=Path("worker.jsonl"))["ARA_OTEL_API_KEY"] == "laminar-test-key"
@@ -152,66 +151,13 @@ def test_laminar_settings_and_worker_projection(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setenv("LMNR_BASE_URL", "http://127.0.0.1:8001/v1/traces/")
     monkeypatch.setenv("ARA_OTEL_API_KEY", "ara-key")
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_HEADERS", "authorization=Bearer%20explicit,x-tenant=example")
-    settings = TelemetrySettings(enabled=False, viewer_url="http://127.0.0.1:5667/")
+    settings = TelemetrySettings(enabled=False, viewer_url="http://127.0.0.1:5667/project/example/")
     assert not settings.resolved_enabled
     assert settings.resolved_api_base_url == "http://127.0.0.1:8001"
-    assert settings.resolved_viewer_url == "http://127.0.0.1:5667"
+    assert settings.resolved_viewer_url == "http://127.0.0.1:5667/project/example"
     assert settings.api_key.get_secret_value() == "ara-key"
     assert settings.resolved_headers == {"authorization": "Bearer explicit", "x-tenant": "example"}
     assert settings.worker_env(log_file=Path("worker.jsonl"))["ARA_OTEL_API_KEY"] == ""
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("sql", [
-    "", "DROP TABLE spans", "SELECT 1; SELECT 2", "WITH x AS (SELECT 1) DELETE FROM spans",
-    "SELECT 1 INTO OUTFILE 'result.txt'",
-])
-async def test_laminar_sql_rejects_non_select_before_sending(sql: str) -> None:
-    def request(_request: httpx2.Request) -> httpx2.Response:
-        pytest.fail("Invalid SQL reached the transport")
-
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(request)) as client:
-        with pytest.raises(ValueError, match="single read-only SELECT"):
-            await query_laminar_sql(sql, base_url="http://laminar.local", api_key="test", client=client)
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("uses_query_field", [False, True])
-async def test_laminar_sql_queries_read_only_rows(uses_query_field: bool) -> None:
-    sql = "WITH sample AS (SELECT 'a;b' AS name) SELECT * FROM sample;"
-    payloads = []
-
-    def request(request: httpx2.Request) -> httpx2.Response:
-        assert str(request.url) == "http://laminar.local/v1/sql/query"
-        assert request.method == "POST" and request.headers["Authorization"] == "Bearer test"
-        body = json.loads(request.content)
-        payloads.append(body)
-        if uses_query_field and "sql" in body:
-            return httpx2.Response(400, text="Json deserialize error: missing field `query`")
-        return httpx2.Response(200, json={"data": [{"name": "a;b"}]})
-
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(request)) as client:
-        rows = await query_laminar_sql(sql, base_url="http://laminar.local/", api_key="test", client=client)
-    assert rows == [{"name": "a;b"}]
-    assert payloads == ([{"sql": sql}, {"query": sql}] if uses_query_field else [{"sql": sql}])
-
-
-def test_perf_cli_sql_and_existing_local_options(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LMNR_PROJECT_API_KEY", "test")
-    monkeypatch.setenv("ARA_OTEL_ENDPOINT", "http://laminar.local/v1/traces")
-
-    async def query(sql: str, *, base_url: str, api_key: str) -> list[dict[str, int]]:
-        assert (sql, base_url, api_key) == ("SELECT 1 AS count", "http://laminar.local", "test")
-        return [{"count": 1}]
-
-    monkeypatch.setattr("ara.telemetry.laminar_sql.query_laminar_sql", query)
-    runner = CliRunner()
-    help_result = runner.invoke(cli_app, ["perf", "--help"])
-    assert help_result.exit_code == 0 and "--sql" in help_result.output
-    result = runner.invoke(cli_app, ["perf", "--sql", "SELECT 1 AS count", "--json"])
-    assert result.exit_code == 0 and json.loads(result.output) == [{"count": 1}]
-    local = runner.invoke(cli_app, ["perf", "--since", "24h", "--json"])
-    assert local.exit_code == 0 and json.loads(local.output)["source"] == "jsonl"
 
 
 def test_authoritative_genai_content_capture_and_version_6(
@@ -320,7 +266,7 @@ def test_review_regressions_redaction_otlp_logs_cli_markup_rollover_and_env_coer
     cfg = TelemetrySettings()
     assert cfg.genai_version == 5
     assert cfg.log_level == "DEBUG"
-    assert cfg.resolved_viewer_url == "http://[::1]:6006"
+    assert cfg.resolved_viewer_url is None
     assert "tok123" not in repr(cfg)
     assert _parse_otlp_headers(cfg.headers) == {"Authorization": "Bearer tok123"}
 

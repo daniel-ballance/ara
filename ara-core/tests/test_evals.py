@@ -220,6 +220,95 @@ async def test_eval_retains_id_when_datapoint_upload_fails() -> None:
     assert report.laminar_error == "Laminar datapoint upload failed (HTTP 503)."
 
 
+def test_eval_rejects_duplicate_case_ids_before_filtering(tmp_path: Path) -> None:
+    path = tmp_path / "cases.yaml"
+    path.write_text("cases:\n  - {id: same, prompt: first}\n  - {id: same, prompt: second}\n")
+    with pytest.raises(ValueError, match="Duplicate eval case ID 'same'"):
+        evals.load_eval_cases(path, case_ids=["other"], read_only_only=True)
+
+
+@pytest.mark.anyio
+async def test_laminar_eval_publish_rejects_duplicate_case_ids() -> None:
+    def request(_request: httpx2.Request) -> httpx2.Response:
+        pytest.fail("Duplicate case IDs reached Laminar")
+
+    report = evals.EvalRunReport(dataset_name="test")
+    duplicate = [EvalCase(id="same", prompt=prompt) for prompt in ("first", "second")]
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(request)) as client:
+        with pytest.raises(ValueError, match="Duplicate eval case ID 'same'"):
+            await evals.publish_eval_to_laminar(
+                report, duplicate, base_url="https://laminar.example", api_key="test", client=client,
+            )
+
+
+@pytest.mark.anyio
+async def test_eval_retains_report_after_unexpected_publish_failure() -> None:
+    def request(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/v1/evals":
+            return httpx2.Response(201, json={"id": "partial"})
+        raise TypeError("serialization failed with opaque-credential and password=private")
+
+    case = EvalCase(id="case", prompt="test")
+    result = evals.EvalCaseResult(case_id=case.id, agent="a", model="m", passed=True, score=1, duration_ms=0)
+    report = evals.EvalRunReport(dataset_name="test", results=[result])
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(request)) as client:
+        returned = await evals.publish_eval_to_laminar(
+            report, [case], base_url="https://laminar.example", api_key="opaque-credential", client=client,
+        )
+    assert returned is report and returned.results == [result]
+    assert report.laminar_eval_id == "partial"
+    assert report.laminar_error == "serialization failed with [REDACTED] and password=[REDACTED]"
+
+
+@pytest.mark.anyio
+async def test_eval_publish_override_does_not_reuse_configured_key(monkeypatch) -> None:
+    monkeypatch.setenv("LMNR_PROJECT_API_KEY", "host-key")
+    monkeypatch.setenv("LMNR_BASE_URL", "https://laminar.example")
+    with pytest.raises(ValueError, match="project key for this origin"):
+        await run_eval_suite(
+            agents=["py"], models=[None], publish_laminar=True, laminar_url="https://other.example",
+            configure_otel=False,
+        )
+
+
+@pytest.mark.anyio
+async def test_pydantic_eval_adapter_redacts_payload_and_includes_failures() -> None:
+    class CustomInput:
+        def __str__(self):
+            return "Bearer secret-from-object"
+
+    case = SimpleNamespace(
+        name="success", inputs={"items": [CustomInput()], "api_key": "secret-in-dict"},
+        expected_output="expected token=sensitive-target", output={"reply": "Bearer sensitive-output"},
+        assertions={}, scores={},
+    )
+    failure = SimpleNamespace(
+        name="failure", inputs={"text": "token=sensitive-input"}, expected_output=None,
+        error_message="upstream password=sensitive-error", trace_id="ff" * 16,
+    )
+    calls = []
+
+    def request(request: httpx2.Request) -> httpx2.Response:
+        calls.append(json.loads(request.content))
+        return httpx2.Response(201, json={"id": "report"})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(request)) as client:
+        assert await publish_pydantic_eval_report_to_laminar(
+            SimpleNamespace(cases=[case], failures=[failure]), name="report", base_url="https://laminar.example",
+            api_key="test", client=client,
+        ) == "report"
+    completed, failed = calls[1]["points"]
+    assert completed["data"] == {"items": ["Bearer [REDACTED]"], "api_key": "[REDACTED]"}
+    assert completed["target"] == "expected token=[REDACTED]"
+    assert completed["executorOutput"] == {"reply": "Bearer [REDACTED]"}
+    assert failed["taskId"] == "failure"
+    assert failed["data"] == {"text": "token=[REDACTED]"}
+    assert failed["metadata"] == {"error": "upstream password=[REDACTED]"}
+    assert failed["scores"] == {"overall": 0.0}
+    assert failed["executorOutput"] is None
+    assert failed["traceId"] == "ffffffff-ffff-ffff-ffff-ffffffffffff"
+
+
 def test_python_check_requires_truthy_return_and_workspace_confinement(tmp_path: Path) -> None:
     """Subprocess `python_check` passes only on a truthy return and never escapes the workspace."""
     (tmp_path / "check_false.py").write_text("def verify():\n    return False\n", encoding="utf-8")

@@ -5,6 +5,7 @@
 -->
 <script lang="ts" generics="OptionValue extends string | null">
   import { tick } from 'svelte';
+  import { LatestIntent } from '../lib/latestIntent';
   import { lazyComposerChoiceSheet } from '../lib/lazyComponents';
   import Icon from './Icon.svelte';
   import LazyMount from './LazyMount.svelte';
@@ -53,16 +54,27 @@
     lazyComposerChoiceSheet.load().catch(() => {});
   }
 
+  interface SheetIntent {
+    fn: (api: SheetApi) => void;
+    viaKeyboard: boolean;
+  }
+
+  // While the sheet chunk loads, only the latest press counts (two quick clicks must not queue an
+  // open-then-close), and a keyboard open only lands if the trigger still has focus.
+  const deferredIntent = new LatestIntent<SheetIntent>(
+    () => lazyComposerChoiceSheet.load().then(tick),
+    (intent) => { if (sheet && !disabled) intent.fn(sheet); },
+    (intent) => !intent.viaKeyboard || document.activeElement === triggerEl,
+  );
+
   /** Run `fn` against the mounted sheet, mounting it first (one chunk fetch) on the very first use. */
-  function withSheet(fn: (api: SheetApi) => void) {
+  function withSheet(fn: (api: SheetApi) => void, viaKeyboard = false) {
     requested = true;
     if (sheet) {
       fn(sheet);
       return;
     }
-    lazyComposerChoiceSheet.load().then(tick).then(() => {
-      if (sheet && !disabled) fn(sheet);
-    }, () => {});
+    deferredIntent.request({ fn, viaKeyboard });
   }
 
   function handleTriggerClick() {
@@ -70,7 +82,7 @@
     const target = keyboardOpenTarget;
     openViaKeyboard = false;
     keyboardOpenTarget = 'checked';
-    withSheet((api) => api.toggle(viaKeyboard, target));
+    withSheet((api) => api.toggle(viaKeyboard, target), viaKeyboard);
   }
 
   function handleTriggerPointerDown() {
@@ -87,7 +99,7 @@
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
       const target = event.key === 'ArrowUp' ? 'last' : 'first';
-      withSheet((api) => (api.isOpen() ? api.focusItem(target) : api.toggle(true, target)));
+      withSheet((api) => (api.isOpen() ? api.focusItem(target) : api.toggle(true, target)), true);
     }
   }
 </script>

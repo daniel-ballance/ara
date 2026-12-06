@@ -3,21 +3,9 @@ import { lazyGroupTimelineRows, preloadTranscript } from './lazyComponents';
 import type { WorkbenchStore } from './stores/workbench.svelte';
 import type { EditIndexEntry, TimelineRow } from './timelineRows';
 import { buildTurnMeta } from './transcriptTurns';
+import { createTypingPauseTrigger } from './typingPause';
 
 const TYPING_PAUSE_MS = 350;
-
-/** Run `fn` in idle time after `TYPING_PAUSE_MS` without a reschedule; returns a canceller. */
-function afterTypingPause(fn: () => void): () => void {
-  let idleId: number | null = null;
-  const timer = setTimeout(() => {
-    if (typeof requestIdleCallback === 'function') idleId = requestIdleCallback(fn, { timeout: 1000 });
-    else fn();
-  }, TYPING_PAUSE_MS);
-  return () => {
-    clearTimeout(timer);
-    if (idleId !== null) cancelIdleCallback(idleId);
-  };
-}
 
 /**
  * Reactive timeline projection for the shell. The row-grouping pipeline (editDiff/toolIntent/
@@ -42,19 +30,30 @@ export function createTimelineView(store: WorkbenchStore) {
   const hasWorkGroups = $derived(rows.some((r) => r.rowKind === 'work'));
   const turnMeta = $derived(buildTurnMeta(rows));
 
+  // Typing a first draft: warm the chunk once typing pauses, never on a keystroke frame (fetching,
+  // compiling, and injecting its CSS mid-typing caused WebKit frame spikes). Keystrokes only stamp
+  // the time (no per-keystroke timer churn); a submit before the pause warms at once (`warmForSend`).
+  const typingPause = createTypingPauseTrigger(preloadTranscript, TYPING_PAUSE_MS);
+  $effect(() => () => typingPause.cancel());
+
   $effect(() => {
-    if (lazyGroupTimelineRows.current) return;
+    if (lazyGroupTimelineRows.current) {
+      typingPause.cancel();
+      return;
+    }
     if (hasContent) {
+      typingPause.cancel();
       preloadTranscript();
       return;
     }
-    // Typing a first draft: warm the chunk once typing pauses, never on a keystroke frame (fetching,
-    // compiling, and injecting its CSS mid-typing caused WebKit frame spikes). Re-runs per keystroke,
-    // so the pending warm-up is pushed back until the user pauses.
-    if (store.composerDraft) return afterTypingPause(preloadTranscript);
+    if (store.composerDraft) typingPause.poke();
   });
 
   return {
+    /** Send intent: warm the transcript chunk now (a fast typist may submit before the pause). */
+    warmForSend() {
+      if (!lazyGroupTimelineRows.current) typingPause.now();
+    },
     /** Content exists but the grouping chunk has not landed yet: keep the transcript hidden. */
     get pending() { return hasContent && !lazyGroupTimelineRows.current; },
     get rows() { return rows; },

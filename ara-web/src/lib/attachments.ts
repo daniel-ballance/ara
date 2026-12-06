@@ -250,3 +250,15 @@ export function parseWireUserContent(
 
   return { text: texts.join('\n\n'), attachments };
 }
+
+type Notify = (msg: string, tone?: 'info' | 'warning' | 'error') => void;
+
+/**
+ * Report a failed lazy attachment ingest (chunk load or file read) instead of silently dropping the
+ * pasted/dropped files. Never rethrows, so `void ingestFiles(...)` callers stay rejection-free.
+ */
+export function reportIngestFailure(error: unknown, fileCount: number, notify: Notify | undefined): void {
+  const what = fileCount === 1 ? 'the file' : `${fileCount} files`;
+  const detail = error instanceof Error && error.message ? ` (${error.message})` : '';
+  notify?.(`Couldn’t attach ${what}${detail}. Try again.`, 'error');
+}

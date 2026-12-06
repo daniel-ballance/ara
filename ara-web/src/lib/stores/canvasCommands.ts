@@ -103,6 +103,11 @@ export class CanvasCommands {
     private readonly port: CanvasCommandsPort,
   ) {}
 
+  /** These commands pinned to `thread` (captured when the user acted, not when the chunk loaded). */
+  forThread(thread: ThreadStore): CanvasCommands {
+    return new CanvasCommands(this.templates, { ...this.port, activeThread: () => thread, activeProjectId: () => thread.projectId });
+  }
+
   capture(thread = this.port.activeThread(), undo = false) {
     const { projectId, id: threadId } = thread;
     return {

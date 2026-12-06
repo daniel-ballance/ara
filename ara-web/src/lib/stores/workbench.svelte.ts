@@ -105,7 +105,10 @@ import {
   applyThemeAttribute,
 } from './workbenchAppearance';
 import type { confirmPendingToolAction, triggerA2UIAction, triggerSurfaceAction } from './surfaceActions';
-import { CanvasRuntimeHandle, cancelPendingToolAction, updateA2UIDataModel, updateManagedSurfaceDataModel } from './canvasRuntimeHandle';
+import {
+  CanvasRuntimeHandle, cancelPendingToolAction, runCanvasCommand, runSurfaceAction, updateA2UIDataModel, updateManagedSurfaceDataModel,
+  type CanvasRuntimeLoader,
+} from './canvasRuntimeHandle';
 import { CanvasResync } from './canvasResync';
 import type { AGUIRequestOptions } from '../agui';
 import { CustomizationManager } from '../customizations.svelte';
@@ -161,6 +164,7 @@ export interface WorkbenchStoreOptions {
   streamStallTimeoutMs?: number;
   initialBackoffMs?: number;
   draftDebounceMs?: number;
+  canvasRuntimeLoader?: CanvasRuntimeLoader;
 }
 
 export class WorkbenchStore {
@@ -418,7 +422,7 @@ export class WorkbenchStore {
         getUndo: () => this.undoDismiss,
         dismissUndo: () => this.dismissUndo(),
         announce: (text) => this.announce(text),
-      }) })),
+      }) }), { loader: opts?.canvasRuntimeLoader, onLoadError: () => this.showToast('Couldn’t load Canvas tools — check your connection and try again.', 'error') }),
       drafts: new DraftPersistence(opts?.draftDebounceMs),
       runCommands: new RunCommands({
         workerStopped: (id) => this.hubEnabled && this.projectHealth[id]?.workerStatus === 'stopped',
@@ -696,19 +700,12 @@ export class WorkbenchStore {
   selectPermissionMode(...args: Parameters<typeof selectPermissionMode>) { return selectPermissionMode.call(this, ...args); }
 
   loadExtensionsSnapshot(projectId?: string) { return this.extensionCommands.loadSnapshot(projectId); }
-
   togglePluginEnabled(name: string, enabled: boolean, scope?: 'user' | 'workspace') { return this.extensionCommands.togglePlugin(name, enabled, scope); }
-
   toggleMcpServerEnabled(name: string, enabled: boolean, scope?: 'user' | 'workspace') { return this.extensionCommands.toggleMcpServer(name, enabled, scope); }
-
   connectMcp(name: string, reconnect?: boolean) { return this.extensionCommands.connectMcp(name, reconnect); }
-
   reconnectAllMcp() { return this.extensionCommands.reconnectAllMcp(); }
-
   trustActiveWorkspace(scope?: 'workspace' | 'mcp') { return this.extensionCommands.trustWorkspace(scope); }
-
   revokeActiveWorkspaceTrust() { return this.extensionCommands.revokeTrust(); }
-
   reloadServerPlugins() { return this.extensionCommands.reloadPlugins(); }
 
   sendPrompt(...args: Parameters<typeof sendPrompt>) { return sendPrompt.call(this, ...args); }
@@ -733,25 +730,25 @@ export class WorkbenchStore {
   jumpToCanvasTile(instanceId: string) { return this[workbenchInternals].stage.jumpToCanvasTile(instanceId); }
   selectCanvasPage(pageId: string) { return this[workbenchInternals].stage.selectCanvasPage(pageId); }
   resyncThreadSurfaces(...args: Parameters<CanvasResync['resyncThreadSurfaces']>) { return this[workbenchInternals].canvasResync.resyncThreadSurfaces(...args); }
-  createCanvasPage(...args: Parameters<CanvasCommands['createCanvasPage']>) { return this[workbenchInternals].canvas.run((rt) => rt.commands.createCanvasPage(...args)); }
-  renameCanvasPage(...args: Parameters<CanvasCommands['renameCanvasPage']>) { return this[workbenchInternals].canvas.run((rt) => rt.commands.renameCanvasPage(...args)); }
-  reorderCanvasPages(...args: Parameters<CanvasCommands['reorderCanvasPages']>) { return this[workbenchInternals].canvas.run((rt) => rt.commands.reorderCanvasPages(...args)); }
-  removeCanvasPage(...args: Parameters<CanvasCommands['removeCanvasPage']>) { return this[workbenchInternals].canvas.run((rt) => rt.commands.removeCanvasPage(...args)); }
-  moveCanvasTileToPage(...args: Parameters<CanvasCommands['moveCanvasTileToPage']>) { return this[workbenchInternals].canvas.run((rt) => rt.commands.moveCanvasTileToPage(...args)); }
-  promoteSurface(...args: Parameters<CanvasCommands['promoteSurface']>) { return this[workbenchInternals].canvas.run((rt) => rt.commands.promoteSurface(...args)); }
-  arrangeCanvas(...args: Parameters<CanvasCommands['arrangeCanvas']>) { return this[workbenchInternals].canvas.run((rt) => rt.commands.arrangeCanvas(...args)); }
-  resetCanvasLayout(...args: Parameters<CanvasCommands['resetCanvasLayout']>) { return this[workbenchInternals].canvas.run((rt) => rt.commands.resetCanvasLayout(...args)); }
-  refreshCanvasTemplates(...args: Parameters<CanvasCommands['refreshCanvasTemplates']>) { return this[workbenchInternals].canvas.run((rt) => rt.commands.refreshCanvasTemplates(...args)); }
-  applyCanvasTemplate(...args: Parameters<CanvasCommands['applyCanvasTemplate']>) { return this[workbenchInternals].canvas.run((rt) => rt.commands.applyCanvasTemplate(...args)); }
-  saveCanvasTemplate(...args: Parameters<CanvasCommands['saveCanvasTemplate']>) { return this[workbenchInternals].canvas.run((rt) => rt.commands.saveCanvasTemplate(...args)); }
-  deleteSavedCanvasTemplate(...args: Parameters<CanvasCommands['deleteSavedCanvasTemplate']>) { return this[workbenchInternals].canvas.run((rt) => rt.commands.deleteSavedCanvasTemplate(...args)); }
-  dismissSurface(...args: Parameters<CanvasCommands['dismissSurface']>) { return this[workbenchInternals].canvas.run((rt) => rt.commands.dismissSurface(...args)); }
-  restoreDismissedSurface(...args: Parameters<CanvasCommands['restoreDismissedSurface']>) { return this[workbenchInternals].canvas.run((rt) => rt.commands.restoreDismissedSurface(...args)); }
+  createCanvasPage(...args: Parameters<CanvasCommands['createCanvasPage']>) { return runCanvasCommand(this, (c) => c.createCanvasPage(...args)); }
+  renameCanvasPage(...args: Parameters<CanvasCommands['renameCanvasPage']>) { return runCanvasCommand(this, (c) => c.renameCanvasPage(...args)); }
+  reorderCanvasPages(...args: Parameters<CanvasCommands['reorderCanvasPages']>) { return runCanvasCommand(this, (c) => c.reorderCanvasPages(...args)); }
+  removeCanvasPage(...args: Parameters<CanvasCommands['removeCanvasPage']>) { return runCanvasCommand(this, (c) => c.removeCanvasPage(...args)); }
+  moveCanvasTileToPage(...args: Parameters<CanvasCommands['moveCanvasTileToPage']>) { return runCanvasCommand(this, (c) => c.moveCanvasTileToPage(...args)); }
+  promoteSurface(...args: Parameters<CanvasCommands['promoteSurface']>) { return runCanvasCommand(this, (c) => c.promoteSurface(...args)); }
+  arrangeCanvas(...args: Parameters<CanvasCommands['arrangeCanvas']>) { return runCanvasCommand(this, (c) => c.arrangeCanvas(...args)); }
+  resetCanvasLayout(...args: Parameters<CanvasCommands['resetCanvasLayout']>) { return runCanvasCommand(this, (c) => c.resetCanvasLayout(...args)); }
+  refreshCanvasTemplates(...args: Parameters<CanvasCommands['refreshCanvasTemplates']>) { return runCanvasCommand(this, (c) => c.refreshCanvasTemplates(...args)); }
+  applyCanvasTemplate(...args: Parameters<CanvasCommands['applyCanvasTemplate']>) { return runCanvasCommand(this, (c) => c.applyCanvasTemplate(...args)); }
+  saveCanvasTemplate(...args: Parameters<CanvasCommands['saveCanvasTemplate']>) { return runCanvasCommand(this, (c) => c.saveCanvasTemplate(...args)).then(Boolean); }
+  deleteSavedCanvasTemplate(...args: Parameters<CanvasCommands['deleteSavedCanvasTemplate']>) { return runCanvasCommand(this, (c) => c.deleteSavedCanvasTemplate(...args)); }
+  dismissSurface(...args: Parameters<CanvasCommands['dismissSurface']>) { return runCanvasCommand(this, (c) => c.dismissSurface(...args)); }
+  restoreDismissedSurface(...args: Parameters<CanvasCommands['restoreDismissedSurface']>) { return runCanvasCommand(this, (c) => c.restoreDismissedSurface(...args)); }
 
   updateManagedSurfaceDataModel(...args: Parameters<typeof updateManagedSurfaceDataModel>) { return updateManagedSurfaceDataModel.call(this, ...args); }
   confirmPendingToolAction(...args: Parameters<typeof confirmPendingToolAction>) { return this[workbenchInternals].canvas.run((rt) => rt.module.confirmPendingToolAction.call(this, ...args)); }
   cancelPendingToolAction(...args: Parameters<typeof cancelPendingToolAction>) { return cancelPendingToolAction.call(this, ...args); }
-  triggerSurfaceAction(...args: Parameters<typeof triggerSurfaceAction>) { return this[workbenchInternals].canvas.run((rt) => rt.module.triggerSurfaceAction.call(this, ...args)); }
+  triggerSurfaceAction(...args: Parameters<typeof triggerSurfaceAction>) { return runSurfaceAction(this, ...args); }
   updateA2UIDataModel(...args: Parameters<typeof updateA2UIDataModel>) { return updateA2UIDataModel.call(this, ...args); }
-  triggerA2UIAction(...args: Parameters<typeof triggerA2UIAction>) { return this[workbenchInternals].canvas.run((rt) => rt.module.triggerA2UIAction.call(this, ...args)); }
+  triggerA2UIAction(actionMsg: Parameters<typeof triggerA2UIAction>[0]) { return runSurfaceAction(this, null, actionMsg); }
 }

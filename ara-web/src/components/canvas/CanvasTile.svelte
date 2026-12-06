@@ -86,6 +86,7 @@
 {#if focused}
   <article
     class="stage-tile stage-tile-focused"
+    data-tile-id={tile.instanceId}
     data-size="wide"
     data-highlighted={highlightedId === tile.instanceId || undefined}
     data-stale={tile.stale || undefined}
@@ -159,6 +160,8 @@
 {:else}
   <article
     class="stage-tile"
+    data-tile-id={tile.instanceId}
+    data-tile-index={idx}
     data-size={tile.size}
     data-highlighted={highlightedId === tile.instanceId || undefined}
     data-stale={tile.stale || undefined}

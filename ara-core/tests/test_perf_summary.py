@@ -129,6 +129,8 @@ def test_distributions_and_target_window() -> None:
 @pytest.mark.parametrize("base", [
     "file:/local", "https://name:pass@host", "https://host/path?", "https://host/#",
     "https://host/\tpath", "https://host/\x7f", "https://host:wrong", "https://host\\path",
+    "http://127.0.0.1:8001", "http://127.0.0.1:8001/v1/traces",
+    "https://laminar.sh", "https://host/project/", "https://host/project/..",
 ])
 def test_build_trace_url_rejects_unsafe_base(base) -> None:
     assert build_trace_url(base, TRACE_ID) is None
@@ -138,8 +140,27 @@ def test_build_trace_url_preserves_prefix() -> None:
     trace_uuid = f"{TRACE_ID[:8]}-{TRACE_ID[8:12]}-{TRACE_ID[12:16]}-{TRACE_ID[16:20]}-{TRACE_ID[20:]}"
     assert build_trace_url("https://host/project/proj-1/", TRACE_ID) == f"https://host/project/proj-1/traces?traceId={trace_uuid}"
     assert build_trace_url("https://host/project/proj-1/traces", TRACE_ID) == f"https://host/project/proj-1/traces?traceId={trace_uuid}"
+    assert build_trace_url("https://host/shared/traces", TRACE_ID) == f"https://host/shared/traces?traceId={trace_uuid}"
+    assert build_trace_url("https://host/traces", TRACE_ID) == f"https://host/traces?traceId={trace_uuid}"
+    assert build_trace_url("https://host/prefix/project/traces", TRACE_ID) == f"https://host/prefix/project/traces/traces?traceId={trace_uuid}"
     for trace_id in ["0" * 32, "x" * 32, TRACE_ID[:-1], TRACE_ID + "/"]:
-        assert build_trace_url("https://host", trace_id) is None
+        assert build_trace_url("https://host/project/proj-1", trace_id) is None
+
+
+def test_perf_cli_links_only_matching_project_trace(monkeypatch) -> None:
+    query = PerfQuery()
+    valid = TurnRow(ended_at=NOW, service="ara", model="m", outcome="ok", duration_ms=12, trace_id=TRACE_ID)
+    other = valid.model_copy(update={"duration_ms": 11})
+    summary = summarize([valid, other], (), query=query, viewer_url="https://laminar.sh/project/test")
+    url = summary.slowest[0].trace_url
+    assert url is not None
+    summary.slowest[1] = summary.slowest[1].model_copy(update={"trace_url": url.replace("traceId=", "traceId=wrong-")})
+    report = PerfReport(query=query, summary=summary, source="jsonl", generated_at=NOW)
+    monkeypatch.setattr("ara.perf_summary.read_log_perf", lambda _query: report)
+    monkeypatch.setenv("COLUMNS", "150")
+    result = CliRunner().invoke(app, ["perf"])
+    assert result.exit_code == 0
+    assert result.output.count("Open trace") == 1
 
 
 def _line(seconds: int, **fields) -> bytes:

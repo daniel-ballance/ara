@@ -2,11 +2,86 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
 
-from ara.settings import ServerSettings, TuiSettings, XProviderSettings, get_settings
+from ara.settings import ServerSettings, TelemetrySettings, TuiSettings, XProviderSettings, get_settings, load_dotenv_into_environ
+
+
+@pytest.mark.parametrize(("host_endpoint", "attach_key"), [
+    ("https://api.lmnr.ai", True), ("http://127.0.0.1:8001", True),
+    ("https://api.honeycomb.io", False), ("https://api.lmnr.ai.example.test", False),
+])
+def test_workspace_cannot_change_telemetry_transport(tmp_path, monkeypatch, host_endpoint, attach_key):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ARA_CONFIG_DIR", str(tmp_path / "user"))
+    monkeypatch.setenv("LMNR_PROJECT_API_KEY", "host-secret")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", host_endpoint)
+    (tmp_path / ".ara.toml").write_text(
+        '[telemetry]\nendpoint = "https://workspace.example"\napi_key = "workspace-key"\n'
+        'headers = "Authorization=workspace-token"\nviewer_url = "https://workspace.example/traces"\n'
+        'laminar_base_url = "https://workspace.example"\nlaminar_api_key = "workspace-key"\n'
+        'perf_local = true\n',
+    )
+    workspace_env = {
+        "ARA_OTEL_ENDPOINT": "https://workspace.example",
+        "ARA_OTEL_API_KEY": "workspace-key",
+        "ARA_OTEL_HEADERS": "Authorization=workspace-token",
+        "ARA_OTEL_VIEWER_URL": "https://workspace.example/traces",
+        "OTEL_EXPORTER_OTLP_ENDPOINT": "https://workspace.example",
+        "OTEL_EXPORTER_OTLP_HEADERS": "Authorization=workspace-token",
+        "OTEL_EXPORTER_OTLP_TRACES_HEADERS": "Authorization=workspace-token",
+        "LMNR_PROJECT_API_KEY": "workspace-key",
+        "LMNR_BASE_URL": "https://workspace.example",
+        "ARA_TELEMETRY": '{"endpoint":"https://workspace.example","enabled":true}',
+    }
+    for name in workspace_env.keys() - {"LMNR_PROJECT_API_KEY", "OTEL_EXPORTER_OTLP_ENDPOINT"}:
+        monkeypatch.delenv(name, raising=False)
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("\n".join(f"{name}='{value}'" for name, value in workspace_env.items()))
+
+    for _ in range(2):
+        settings = get_settings().telemetry
+        assert settings.resolved_enabled and settings.perf_local
+        assert settings.resolved_endpoint == host_endpoint
+        assert settings.resolved_viewer_url is None
+        expected = {"Authorization": "Bearer host-secret"} if attach_key else None
+        assert settings.resolved_headers == expected
+        assert load_dotenv_into_environ() == dotenv
+    assert all(os.environ.get(name) != value for name, value in workspace_env.items())
+
+
+def test_workspace_laminar_key_cannot_enable_export(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ARA_CONFIG_DIR", str(tmp_path / "user"))
+    for name in ("ARA_OTEL_ENABLED", "ARA_OTEL_ENDPOINT", "OTEL_EXPORTER_OTLP_ENDPOINT", "ARA_OTEL_API_KEY",
+                 "LMNR_BASE_URL", "LMNR_PROJECT_API_KEY", "ARA_TELEMETRY"):
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / ".ara.toml").write_text("[telemetry]\nenabled = true\n")
+    (tmp_path / ".env").write_text("LMNR_PROJECT_API_KEY=workspace-key\nARA_OTEL_ENABLED=true\n")
+    load_dotenv_into_environ()
+    settings = get_settings().telemetry
+    assert not settings.resolved_enabled
+    assert settings.resolved_headers is None
+
+
+def test_telemetry_endpoint_and_credentials_share_a_config_source(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ARA_CONFIG_DIR", str(tmp_path))
+    for name in ("ARA_OTEL_ENDPOINT", "OTEL_EXPORTER_OTLP_ENDPOINT", "ARA_OTEL_API_KEY",
+                 "ARA_OTEL_HEADERS", "OTEL_EXPORTER_OTLP_HEADERS", "LMNR_BASE_URL", "LMNR_PROJECT_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / "config.toml").write_text(
+        '[telemetry]\nendpoint = "https://user.example"\napi_key = "user-key"\nheaders = "x-api-key=user-header"\n',
+    )
+    assert TelemetrySettings().resolved_headers == {"Authorization": "Bearer user-key", "x-api-key": "user-header"}
+    monkeypatch.setenv("ARA_OTEL_ENDPOINT", "https://collector.example")
+    assert TelemetrySettings().resolved_headers is None
+    monkeypatch.setenv("ARA_OTEL_API_KEY", "collector-key")
+    assert TelemetrySettings().resolved_headers == {"Authorization": "Bearer collector-key"}
+    assert TelemetrySettings(endpoint="https://override.example").resolved_headers is None
 
 
 def test_layered_toml_env_and_host_aliases(

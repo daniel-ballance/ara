@@ -8,6 +8,7 @@ from contextvars import copy_context
 from types import SimpleNamespace
 
 import pytest
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelRequest, ToolReturnPart, UserPromptPart
 from pydantic_ai.models import ModelProfile, ModelRequestParameters
 from pydantic_ai.tools import ToolDefinition
@@ -166,7 +167,7 @@ def _provider(name):
     )
 
 
-def _mock_backend(monkeypatch, name, *, block_start=False):
+def _mock_backend(monkeypatch, name, *, block_start=False, complete_prompt=False, cancel_gate=None):
     """Replace the subprocess transport while keeping the real session, queue and bridge."""
     started, closed, prompt, reply, failed = (asyncio.Event() for _ in range(5))
     callbacks = []
@@ -214,7 +215,19 @@ def _mock_backend(monkeypatch, name, *, block_start=False):
 
             async def prompt(self, **kwargs):
                 prompt.set()
-                await reply.wait()
+                try:
+                    await reply.wait()
+                except asyncio.CancelledError:
+                    if cancel_gate is not None:
+                        entered, release = cancel_gate
+                        entered.set()
+                        await release.wait()
+                    raise
+                if complete_prompt:
+                    await callbacks[-1].session_update(
+                        "session", schema.AgentMessageChunk(content=kwargs["prompt"][-1]),
+                    )
+                    return SimpleNamespace(usage=None)
                 await callbacks[-1].session_update(
                     "session",
                     schema.ToolCallStart(
@@ -300,6 +313,76 @@ async def test_abandoned_stream_resets_running_provider(monkeypatch, name):
             await prompt.wait()
     assert closed.is_set()
     assert model._session.bridge._serve_task is None
+
+
+async def test_acp_reset_propagates_caller_cancellation_after_cleanup(monkeypatch):
+    pending, release = asyncio.Event(), asyncio.Event()
+    model, _, closed, prompt, *_ = _mock_backend(monkeypatch, "google-ai", cancel_gate=(pending, release))
+    session = model._session
+    async with asyncio.timeout(5):
+        await session.start_or_resume_step(
+            messages=[ModelRequest(parts=[UserPromptPart("first")])],
+            model_settings=None,
+            model_request_parameters=PARAMETERS,
+        )
+        await prompt.wait()
+        reset = asyncio.create_task(session.reset())
+        await pending.wait()
+        reset.cancel()
+        await asyncio.sleep(0)
+        assert not closed.is_set()
+        reset.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await reset
+    assert closed.is_set()
+    assert session.bridge._serve_task is None
+    assert not session.prompt_pending
+    assert session._queue.empty()
+
+
+async def test_acp_model_serializes_concurrent_conversation_streams(monkeypatch):
+    model, _, _, prompt, reply, _, callbacks = _mock_backend(monkeypatch, "google-ai", complete_prompt=True)
+    second_entered = asyncio.Event()
+
+    async def run(text, entered=None):
+        if entered is not None:
+            entered.set()
+        request = ModelRequest(parts=[UserPromptPart(text)], conversation_id=text, run_id=text)
+        return await model.request([request], None, PARAMETERS)
+
+    async with asyncio.timeout(5):
+        try:
+            first = asyncio.create_task(run("first"))
+            await prompt.wait()
+            second = asyncio.create_task(run("second", second_entered))
+            await second_entered.wait()
+            assert len(callbacks) == 1
+            reply.set()
+            first_result, second_result = await asyncio.gather(first, second)
+            assert "first" in first_result.parts[0].content
+            assert "second" in second_result.parts[0].content
+            assert len(callbacks) == 2
+        finally:
+            await model.__aexit__()
+
+
+async def test_acp_model_keeps_suspended_tool_call_with_its_run(monkeypatch):
+    model, _, closed, _, reply, _, callbacks = _mock_backend(monkeypatch, "google-ai")
+    first = ModelRequest(parts=[UserPromptPart("first")], conversation_id="first", run_id="first")
+    second = ModelRequest(parts=[UserPromptPart("second")], conversation_id="second", run_id="second")
+    async with asyncio.timeout(5):
+        try:
+            reply.set()
+            response = await model.request([first], None, PARAMETERS)
+            assert response.parts[0].tool_call_id == "a"
+            competing = asyncio.create_task(model.request([second], None, PARAMETERS))
+            with pytest.raises(UserError, match="waiting for tools from another run"):
+                await competing
+            assert len(callbacks) == 1 and not closed.is_set()
+            assert model._session.prompt_pending
+        finally:
+            await model.__aexit__()
 
 
 async def test_claude_eof_publishes_error_instead_of_leaving_the_stream_waiting():

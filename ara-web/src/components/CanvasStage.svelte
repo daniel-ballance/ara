@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import { type A2UIActionMessage } from '../lib/a2ui';
+  import { neighbourTileIndex, stageFocusTarget, tileIdFromTarget, tileIndexFromTarget } from '../lib/canvasFocus';
   import { canvasKeyAction } from '../lib/canvasKeyboard';
   import type { CustomA2UIRenderer } from '../lib/customizations.svelte';
   import type { CanvasActivityEntry } from '../lib/stores/canvasCoDrive';
@@ -147,6 +148,45 @@
     return sectionEl?.querySelector<HTMLButtonElement>(`[data-tile-focus]${selector}`) ?? null;
   }
 
+  /** Focus the tile header at `index`, else the selected page tab, else the stage (never `<body>`). */
+  function focusStage(index: number | null) {
+    if (!sectionEl) return;
+    const target = stageFocusTarget(sectionEl, index);
+    if (target.dataset?.tileIndex !== undefined) currentTileIdx = Number(target.dataset.tileIndex);
+    target.focus?.();
+  }
+
+  /** A keyboard-focused tile that is being dismissed / moved away, to refocus its neighbour. */
+  let pendingRefocus: { instanceId: string; index: number } | null = null;
+
+  function trackFocusedRemoval(instanceId: string) {
+    if (tileIdFromTarget(document.activeElement) !== instanceId) return;
+    pendingRefocus = { instanceId, index: Math.max(0, tiles.findIndex((t) => t.instanceId === instanceId)) };
+  }
+
+  function dismissTile(instanceId: string) {
+    trackFocusedRemoval(instanceId);
+    onDismissTile(instanceId);
+  }
+
+  function moveTileToPage(instanceId: string, targetPageId: string) {
+    trackFocusedRemoval(instanceId);
+    onMoveTileToPage?.(instanceId, targetPageId);
+  }
+
+  // The removal lands with the server commit, so restore focus when the tile actually leaves.
+  $effect(() => {
+    const ids = tiles.map((t) => t.instanceId);
+    const pending = pendingRefocus;
+    if (!pending || ids.includes(pending.instanceId)) return;
+    pendingRefocus = null;
+    void tick().then(() => {
+      const active = document.activeElement;
+      if (active && active !== document.body) return;
+      focusStage(neighbourTileIndex(pending.index, ids.length));
+    });
+  });
+
   /** Toggle the maximized tile; keeps keyboard focus on that tile's header across the view swap. */
   function setFocusedTile(instanceId: string | null) {
     const target = instanceId ?? focusedId;
@@ -167,7 +207,8 @@
       tileIndex: index === undefined ? null : Number(index),
       tileCount: tiles.length,
       focusedView: focusedTile !== null,
-      pageIds: effectivePages.map((p) => p.id),
+      // Without a page selector `[`/`]` map to nothing, so they are not swallowed (no preventDefault).
+      pageIds: onSelectPage ? effectivePages.map((p) => p.id) : [],
       activePageId: activePage?.id ?? 'main',
     });
     if (!action) return;
@@ -178,17 +219,20 @@
       tileHeaderButton(`[data-tile-index="${action.index}"]`)?.focus();
     } else if (action.kind === 'exit-focus') {
       setFocusedTile(null);
-    } else if (onSelectPage) {
-      onSelectPage(action.pageId);
+    } else {
+      onSelectPage?.(action.pageId);
+      // An empty page has no tile 0: fall back to its page tab (or the stage) so `[`/`]` keep working.
       void tick().then(() => {
-        if (!sectionEl?.contains(document.activeElement)) tileHeaderButton('[data-tile-index="0"]')?.focus();
+        if (!sectionEl?.contains(document.activeElement)) focusStage(0);
       });
     }
   }
 
   function handleStageFocusIn(event: FocusEvent) {
-    const index = (event.target as HTMLElement | null)?.dataset?.tileIndex;
-    if (index !== undefined) currentTileIdx = Number(index);
+    // Any control inside a tile (not just its header) makes that tile the roving Tab target.
+    const index = tileIndexFromTarget(event.target);
+    if (index !== null) currentTileIdx = index;
+    if (pendingRefocus && tileIdFromTarget(event.target) !== pendingRefocus.instanceId) pendingRefocus = null;
   }
 
   $effect(() => {
@@ -257,6 +301,7 @@
   data-has-header={showStageHeader}
   data-has-page-bar={showPageBar}
   aria-label="Canvas workspace"
+  tabindex="-1"
 >
   {#if showStageHeader}
   <header class="stage-header">
@@ -398,7 +443,7 @@
       {@const focusedAct = activityByInstance[focusedTile.instanceId]}
       <CanvasTile
         focused tile={focusedTile} tileAct={focusedAct} {highlightedId}
-        {getCustomRenderer} {customVersion} onFocusTile={setFocusedTile} {onDismissTile}
+        {getCustomRenderer} {customVersion} onFocusTile={setFocusedTile} onDismissTile={dismissTile}
         {onAction} {onDataChange} {onCopied}
       />
     {:else}
@@ -409,8 +454,8 @@
             {tile} {tileAct} {highlightedId} {draggingId} {dragOverId}
             {effectivePages} {activePage} {idx} tileCount={tiles.length}
             headerTabIndex={idx === rovingTileIdx ? 0 : -1}
-            {getCustomRenderer} {customVersion} onFocusTile={setFocusedTile} {onDismissTile}
-            {onAction} {onDataChange} {onCopied} {onMoveTileToPage} {onResizeTile}
+            {getCustomRenderer} {customVersion} onFocusTile={setFocusedTile} onDismissTile={dismissTile}
+            {onAction} {onDataChange} {onCopied} onMoveTileToPage={onMoveTileToPage ? moveTileToPage : undefined} {onResizeTile}
             {moveBy} {handleDragOver} {handleDragStart} {handleDrop} {handleDragEnd}
           />
         {/each}

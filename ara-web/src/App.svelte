@@ -317,6 +317,7 @@
     attachments?: UserAttachmentPreview[],
   ) {
     isFollowingBottom = true;
+    timeline.warmForSend();
     void store.sendPrompt(text, queueMode, contentParts, attachments);
   }
 

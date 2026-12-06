@@ -29,11 +29,9 @@ def _show_laminar_sql(sql: str, *, url: str | None, api_key: str | None, json_ou
     from ara.settings import get_settings
     from ara.telemetry.laminar_sql import query_laminar_sql
 
-    settings = get_settings().telemetry
-    key = api_key if api_key is not None else (settings.api_key.get_secret_value() if settings.api_key else "")
-    base = settings.resolved_api_base_url if settings.endpoint else settings.CLOUD_ENDPOINT
     try:
-        rows = asyncio.run(query_laminar_sql(sql, base_url=url if url is not None else base, api_key=key))
+        base, key = get_settings().telemetry.laminar_connection(url=url, api_key=api_key)
+        rows = asyncio.run(query_laminar_sql(sql, base_url=base, api_key=key))
     except (ValueError, RuntimeError) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from None
@@ -190,7 +188,7 @@ def _print_perf_report(report: PerfReport) -> None:
         for turn in report.summary.slowest:
             link = Text("—")
             if turn.trace_url:
-                prefix, separator, _ = turn.trace_url.rpartition("/redirects/traces/")
+                prefix, separator, _ = turn.trace_url.partition("?traceId=")
                 if separator and build_trace_url(prefix, turn.trace_id) == turn.trace_url:
                     link = Text("Open trace", style=Style(link=turn.trace_url))
             slowest.add_row(

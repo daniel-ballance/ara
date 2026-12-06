@@ -1,10 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { readFileToComposerAttachment } from './attachmentIngest';
 import {
   MAX_BINARY_ATTACHMENT_BYTES,
   buildUserWireContent,
   extractClipboardFiles,
   parseWireUserContent,
+  reportIngestFailure,
 } from './attachments';
 import { applyAguiEvent, createReducerState } from './stores/reducer';
 
@@ -183,5 +184,16 @@ describe('readFileToComposerAttachment and wire round-trip', () => {
       expect(state.items[0].attachments).toHaveLength(1);
       expect(state.items[0].attachments?.[0].dataUrl).toBe('data:image/png;base64,iVBORw0KGgo=');
     }
+  });
+});
+
+describe('reportIngestFailure', () => {
+  it('tells the user when pasted or dropped files could not be ingested', () => {
+    const notify = vi.fn();
+    reportIngestFailure(new Error('Failed to fetch dynamically imported module'), 2, notify);
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining('Couldn’t attach 2 files'), 'error');
+    reportIngestFailure('boom', 1, notify);
+    expect(notify).toHaveBeenLastCalledWith('Couldn’t attach the file. Try again.', 'error');
+    expect(() => reportIngestFailure(new Error('x'), 1, undefined)).not.toThrow();
   });
 });

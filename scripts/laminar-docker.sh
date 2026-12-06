@@ -99,7 +99,7 @@ case "$CMD" in
     echo "  HTTP/OTLP: http://127.0.0.1:${API_PORT}  (/v1/traces, /v1/evals, /v1/sql/query)"
     echo ""
     echo "Create a project API key in the UI, then point Ara at it:"
-    echo "  ARA_OTEL_ENABLED=true ARA_OTEL_ENDPOINT=http://127.0.0.1:${API_PORT} LMNR_PROJECT_API_KEY=<key> uv run ara serve"
+    echo "  ARA_OTEL_ENABLED=true LMNR_BASE_URL=http://127.0.0.1:${API_PORT} ARA_OTEL_VIEWER_URL='http://127.0.0.1:${UI_PORT}/project/<project-id>' LMNR_PROJECT_API_KEY='<key>' uv run ara serve"
     ;;
   down)
     if [ -f "$ENV_FILE" ]; then
@@ -122,7 +122,8 @@ case "$CMD" in
     ;;
   logs)
     ensure_env_file
-    "${COMPOSE_CMD[@]}" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" logs -f --tail=100 "${@:-app-server frontend}"
+    if [ "$#" -eq 0 ]; then set -- app-server frontend; fi
+    "${COMPOSE_CMD[@]}" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" logs -f --tail=100 "$@"
     ;;
   *)
     echo "Usage: $0 {up|down|status|logs}" >&2

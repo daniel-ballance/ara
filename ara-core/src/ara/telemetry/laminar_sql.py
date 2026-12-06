@@ -5,38 +5,65 @@ from __future__ import annotations
 import re
 from typing import Any
 
-_SQL_LITERALS = re.compile(
-    r"(?P<comment>--[^\r\n]*|\#[^\r\n]*|/\*.*?\*/)"
-    r"|'(?:''|\\.|[^'\\])*'|\"(?:\"\"|\\.|[^\"\\])*\"|`(?:``|\\.|[^`\\])*`",
+_SQL_TOKENS = re.compile(
+    r"(?P<comment>--[^\r\n]*|\#[^\r\n]*|/\*.*?\*/)|(?P<string>'(?:''|\\.|[^'\\])*')"
+    r"|(?P<quoted>\"(?:\"\"|\\.|[^\"\\])*\"|`(?:``|\\.|[^`\\])*`)"
+    r"|\w[\w$]*|\s+|/\*|\*/|.",
     re.DOTALL,
 )
-_WRITE_VERBS = {"ALTER", "CREATE", "DELETE", "DROP", "INSERT", "REPLACE", "TRUNCATE", "UPDATE"}
+_FORBIDDEN_WORDS = {
+    "ALTER", "ATTACH", "COPY", "CREATE", "DELETE", "DETACH", "DROP", "EXCHANGE", "GRANT",
+    "INSERT", "INTO", "KILL", "OPTIMIZE", "RENAME", "REVOKE", "SET", "SETTINGS", "SYSTEM",
+    "TRUNCATE", "UPDATE",
+}
+_EXTERNAL_FUNCTIONS = {
+    "FILE", "HDFS", "INPUT", "JDBC", "MYSQL", "ODBC", "POSTGRESQL", "REMOTE", "REMOTESECURE", "S3", "URL",
+}
 
 
-def _with_select(sql: str) -> bool:
+def _validate_select(sql: str) -> None:
+    invalid = ValueError("Expected a single read-only SELECT or WITH … SELECT statement.")
+    tokens: list[tuple[str, str | None]] = []
+    for match in _SQL_TOKENS.finditer(sql):
+        token, kind = match[0], match.lastgroup
+        if kind == "comment":
+            if token.startswith("/*") and "/*" in token[2:]:
+                raise invalid
+        elif not token.isspace():
+            tokens.append((token, kind))
+
+    if tokens and tokens[-1][0] == ";":
+        tokens.pop()
+    if len(tokens) < 2 or tokens[0][0].upper() not in {"SELECT", "WITH"}:
+        raise invalid
+
     depth = 0
-    for token in re.findall(r"[()]|[A-Z_][A-Z_0-9]*", sql):
+    has_select = False
+    for index, (token, kind) in enumerate(tokens):
+        next_token = tokens[index + 1][0] if index + 1 < len(tokens) else None
+        if kind == "quoted" and next_token == "(":
+            identifier = token[1:-1]
+            if not re.fullmatch(r"\w+", identifier) or identifier.upper() in _EXTERNAL_FUNCTIONS:
+                raise invalid
+        if kind is not None:
+            continue
+        word = token.upper()
+        if word in _FORBIDDEN_WORDS or word in {";", "'", '"', "`", "/*", "*/"}:
+            raise invalid
+        if token.startswith("$") or re.search(r"\$\w*\$", token):
+            raise invalid
+        if (word == "REPLACE" and next_token != "(") or (word in _EXTERNAL_FUNCTIONS and next_token == "("):
+            raise invalid
+        if word == "SELECT" and depth == 0:
+            has_select = True
         if token == "(":
             depth += 1
         elif token == ")":
             depth -= 1
-        elif depth == 0:
-            if token == "SELECT":
-                return True
-            if token in _WRITE_VERBS:
-                return False
-    return False
-
-
-def _validate_select(sql: str) -> None:
-    structure = _SQL_LITERALS.sub(lambda match: " " if match["comment"] else " ? ", sql).strip().upper()
-    statement = re.fullmatch(r"(SELECT|WITH)\b[^;'\"`]+;?", structure)
-    if (
-        statement is None
-        or re.search(r"\bINTO\s+OUTFILE\b", structure)
-        or (statement[1] == "WITH" and not _with_select(structure))
-    ):
-        raise ValueError("Expected a single read-only SELECT or WITH … SELECT statement.")
+            if depth < 0:
+                raise invalid
+    if depth or not has_select:
+        raise invalid
 
 
 async def query_laminar_sql(
@@ -47,16 +74,15 @@ async def query_laminar_sql(
     if not api_key:
         raise ValueError("Set LMNR_PROJECT_API_KEY or pass --api-key to query Laminar.")
 
-    from ara.perf_summary import http_base_url
     from ara.providers._http import managed_async_http_client
+    from ara.telemetry_urls import http_base_url
 
     endpoint = f"{http_base_url(base_url.strip())}/v1/sql/query"
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     async with managed_async_http_client(client) as http:
-        response = await http.post(endpoint, json={"sql": sql}, headers=headers, follow_redirects=False)
-        # Laminar's current public API calls the field `query`.
-        if response.status_code in (400, 422) and "missing field `query`" in response.text:
-            response = await http.post(endpoint, json={"query": sql}, headers=headers, follow_redirects=False)
+        response = await http.post(endpoint, json={"query": sql}, headers=headers, follow_redirects=False)
+        if response.status_code == 400 and "missing field `sql`" in response.text:
+            response = await http.post(endpoint, json={"sql": sql}, headers=headers, follow_redirects=False)
     if not 200 <= response.status_code < 300:
         raise RuntimeError(f"Laminar SQL query failed (HTTP {response.status_code}).")
     try:

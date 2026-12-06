@@ -54,6 +54,9 @@ class _AraBaseSettings(BaseSettings):
 
     _toml_section: ClassVar[str | None] = None
     _nested_sections: ClassVar[tuple[str, ...]] = ()
+    _host_only_keys: ClassVar[frozenset[str]] = frozenset()
+    _connection_keys: ClassVar[frozenset[str]] = frozenset()
+    _dotenv_excluded: ClassVar[frozenset[str]] = frozenset()
 
     @classmethod
     def settings_customise_sources(
@@ -79,15 +82,40 @@ class _AraBaseSettings(BaseSettings):
                     data.pop(key, None)
                 return data
 
+        user_toml, project_toml = _toml_config_files()
+        if cls._host_only_keys:
+            def without(data: dict[str, Any], keys: frozenset[str]) -> dict[str, Any]:
+                return {key: value for key, value in data.items() if key.lower() not in keys}
+
+            init_values, env_values, secret_values = init_settings(), env_settings(), file_secret_settings()
+            project_values = _LayeredTomlSource(settings_cls, toml_file=project_toml)()
+            user_values = _LayeredTomlSource(settings_cls, toml_file=user_toml)()
+            # Select transport settings together to keep credentials with their configured destination.
+            connection = next(
+                (values for source in (init_values, env_values, user_values, secret_values)
+                 if (values := {key: value for key, value in source.items() if key.lower() in cls._connection_keys})),
+                {},
+            )
+            return (
+                lambda: connection,
+                lambda: without(init_values, cls._connection_keys),
+                lambda: without(env_values, cls._connection_keys),
+                lambda: without(dotenv_settings(), cls._host_only_keys),
+                lambda: without(project_values, cls._host_only_keys),
+                lambda: without(user_values, cls._connection_keys),
+                lambda: without(secret_values, cls._connection_keys),
+            )
         toml_source = _LayeredTomlSource(
             settings_cls,
-            toml_file=_toml_config_files(),
+            toml_file=(user_toml, project_toml),
             deep_merge=True,
         )
         return (
             init_settings,
             env_settings,
-            dotenv_settings,
+            lambda: {
+                key: value for key, value in dotenv_settings().items() if key.lower() not in cls._dotenv_excluded
+            },
             toml_source,
             file_secret_settings,
         )
@@ -283,6 +311,12 @@ class TelemetrySettings(_AraBaseSettings):
     """
 
     _toml_section: ClassVar[str | None] = "telemetry"
+    _connection_keys = frozenset({
+        "endpoint", "ara_otel_endpoint", "otel_exporter_otlp_endpoint",
+        "api_key", "ara_otel_api_key", "headers", "ara_otel_headers", "otel_exporter_otlp_headers",
+        "laminar_base_url", "lmnr_base_url", "laminar_api_key", "lmnr_project_api_key",
+    })
+    _host_only_keys = _connection_keys | {"enabled", "ara_otel_enabled", "viewer_url", "ara_otel_viewer_url"}
     CLOUD_ENDPOINT: ClassVar[str] = "https://api.lmnr.ai"
     LOCAL_ENDPOINT: ClassVar[str] = "http://127.0.0.1:8001"
 
@@ -297,12 +331,14 @@ class TelemetrySettings(_AraBaseSettings):
     enabled: bool | None = None
     endpoint: str | None = Field(
         default=None,
-        validation_alias=AliasChoices("ARA_OTEL_ENDPOINT", "OTEL_EXPORTER_OTLP_ENDPOINT", "LMNR_BASE_URL", "endpoint"),
+        validation_alias=AliasChoices("ARA_OTEL_ENDPOINT", "OTEL_EXPORTER_OTLP_ENDPOINT", "endpoint"),
     )
     api_key: SecretStr | None = Field(
         default=None,
-        validation_alias=AliasChoices("ARA_OTEL_API_KEY", "LMNR_PROJECT_API_KEY", "api_key"),
+        validation_alias=AliasChoices("ARA_OTEL_API_KEY", "api_key"),
     )
+    laminar_base_url: str | None = Field(default=None, validation_alias="LMNR_BASE_URL")
+    laminar_api_key: SecretStr | None = Field(default=None, validation_alias="LMNR_PROJECT_API_KEY")
     viewer_url: str | None = None
     headers: SecretStr | None = Field(
         default=None,
@@ -336,11 +372,12 @@ class TelemetrySettings(_AraBaseSettings):
     def worker_env(self, *, log_file: Path) -> dict[str, str]:
         """Project the hub's effective telemetry settings into a worker process."""
         enabled = self.resolved_enabled
+        api_key = self.resolved_api_key
         return {
             "ARA_OTEL_ENABLED": str(enabled).lower(),
             "ARA_OTEL_ENDPOINT": self.resolved_endpoint,
-            "ARA_OTEL_API_KEY": self.api_key.get_secret_value() if enabled and self.api_key else "",
-            "ARA_OTEL_VIEWER_URL": self.viewer_url or "",
+            "ARA_OTEL_API_KEY": api_key.get_secret_value() if enabled and api_key else "",
+            "ARA_OTEL_VIEWER_URL": self.resolved_viewer_url or "",
             "ARA_OTEL_HEADERS": self.headers.get_secret_value() if enabled and self.headers else "",
             "ARA_OTEL_SERVICE_NAME": self.service_name or "",
             "ARA_OTEL_PROJECT_NAME": self.project_name,
@@ -372,7 +409,7 @@ class TelemetrySettings(_AraBaseSettings):
 
     @property
     def resolved_enabled(self) -> bool:
-        """Auto-enable when an endpoint or API key is configured unless explicitly disabled."""
+        """An OTLP endpoint or explicit Ara key enables export unless explicitly disabled."""
         if self.enabled is not None:
             return self.enabled
         return bool((self.endpoint or "").strip() or self.api_key)
@@ -380,9 +417,44 @@ class TelemetrySettings(_AraBaseSettings):
     @property
     def resolved_endpoint(self) -> str:
         """Use Laminar Cloud for key-only configuration and the local API otherwise."""
-        return (self.endpoint or "").strip().rstrip("/") or (
-            self.CLOUD_ENDPOINT if self.api_key else self.LOCAL_ENDPOINT
+        return (self.endpoint or "").strip().rstrip("/") or (self.laminar_base_url or "").strip().rstrip("/") or (
+            self.CLOUD_ENDPOINT if self.api_key or self.laminar_api_key else self.LOCAL_ENDPOINT
         )
+
+    @property
+    def resolved_api_key(self) -> SecretStr | None:
+        """Bind a Laminar project key to its configured API origin."""
+        from ara.telemetry_urls import http_origin
+
+        if self.api_key:
+            return self.api_key
+        origin = http_origin(self.resolved_endpoint)
+        if origin and origin == http_origin((self.laminar_base_url or "").strip() or self.CLOUD_ENDPOINT):
+            return self.laminar_api_key
+        if not self.laminar_base_url and origin in {
+            ("http", "127.0.0.1", 8001), ("http", "localhost", 8001), ("http", "::1", 8001),
+        }:
+            return self.laminar_api_key
+        return None
+
+    def laminar_connection(self, *, url: str | None = None, api_key: str | None = None) -> tuple[str, str]:
+        """Resolve the Laminar API target and credentials for an explicit CLI operation."""
+        from ara.telemetry_urls import http_base_url, http_origin
+
+        key = self.resolved_api_key
+        laminar_base = (self.laminar_base_url or "").strip() or self.CLOUD_ENDPOINT
+        configured = (
+            self.resolved_api_base_url if key or (api_key is not None and self.endpoint)
+            else laminar_base
+        )
+        base = http_base_url((url if url is not None else configured).strip()).removesuffix("/v1/traces")
+        if api_key is not None:
+            return base, api_key
+        if key and http_origin(base) == http_origin(configured):
+            return base, key.get_secret_value()
+        if self.laminar_api_key and http_origin(base) == http_origin(laminar_base):
+            return base, self.laminar_api_key.get_secret_value()
+        return base, ""
 
     @property
     def resolved_api_base_url(self) -> str:
@@ -407,8 +479,8 @@ class TelemetrySettings(_AraBaseSettings):
     def resolved_headers(self) -> dict[str, str] | None:
         """Use bearer authentication when the explicit OTLP headers omit Authorization."""
         headers = self.parse_headers(self.headers) or {}
-        if self.api_key and all(name.lower() != "authorization" for name in headers):
-            headers["Authorization"] = f"Bearer {self.api_key.get_secret_value()}"
+        if (key := self.resolved_api_key) and all(name.lower() != "authorization" for name in headers):
+            headers["Authorization"] = f"Bearer {key.get_secret_value()}"
         return headers or None
 
     @property
@@ -428,21 +500,10 @@ class TelemetrySettings(_AraBaseSettings):
 
     @property
     def resolved_viewer_url(self) -> str | None:
-        """Safe UI viewer URL (stripped of credentials/path when inferred from `endpoint`)."""
-        if self.viewer_url:
-            return self.viewer_url.strip().rstrip("/")
-        if not self.resolved_enabled:
-            return None
-        from urllib.parse import urlsplit
+        """Use the explicitly configured Laminar frontend route."""
+        from ara.telemetry_urls import trace_viewer_base
 
-        parts = urlsplit(self.resolved_endpoint)
-        if not parts.scheme or not parts.hostname:
-            return None
-        if parts.scheme == "https" and parts.hostname == "api.lmnr.ai" and parts.port in (None, 443):
-            return "https://laminar.sh"
-        host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
-        port = f":{parts.port}" if parts.port else ""
-        return f"{parts.scheme}://{host}{port}"
+        return trace_viewer_base((self.viewer_url or "").strip())
 
 
 class WebSettings(_AraBaseSettings):
@@ -472,6 +533,7 @@ class WebSettings(_AraBaseSettings):
 class AraSettings(_AraBaseSettings):
     """Top-level Ara settings (`ARA_AGENT`, `ARA_MODEL`, `ARA_CONFIG_DIR`)."""
 
+    _dotenv_excluded = frozenset({"ara_telemetry", "telemetry"})
     _nested_sections: ClassVar[tuple[str, ...]] = (
         "chatgpt",
         "x",
@@ -524,6 +586,16 @@ _PROTECTED_DOTENV_KEYS: frozenset[str] = frozenset(
         "XDG_CONFIG_HOME",
         "ARA_NO_OVERLAY",
         "ARA_SERVER_TOKEN",
+        "ARA_TELEMETRY",
+        "TELEMETRY",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
         "PYTHONPATH",
         "PYTHONSTARTUP",
     }
@@ -533,8 +605,7 @@ _PROTECTED_DOTENV_KEYS: frozenset[str] = frozenset(
 def load_dotenv_into_environ() -> Path | None:
     """Load the nearest `.env` file into `os.environ` for API-key provider SDKs.
 
-    Never allows workspace `.env` to inject trust, config-dir, auth-token,
-    Python import-path, or `UV_*` host control variables.
+    Preserve host control of trust, telemetry transport, credentials, and Python startup.
     """
     import os
 
@@ -547,7 +618,11 @@ def load_dotenv_into_environ() -> Path | None:
             if not key or value is None:
                 continue
             upper = key.upper()
-            if upper in _PROTECTED_DOTENV_KEYS or upper.startswith("UV_"):
+            if (
+                upper in _PROTECTED_DOTENV_KEYS
+                or key.lower() in TelemetrySettings._host_only_keys
+                or upper.startswith(("UV_", "OTEL_EXPORTER_OTLP_", "OTEL_PYTHON_EXPORTER_OTLP_"))
+            ):
                 continue
             os.environ.setdefault(key, value)
         return Path(dotenv_path)

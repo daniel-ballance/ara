@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import mimetypes
 import os
 import shutil
 import stat
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,7 +19,7 @@ from typing import BinaryIO, Literal
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel
 from pydantic_ai.capabilities import AbstractCapability
 
@@ -240,9 +241,25 @@ def _instructions(layout: StateLayout) -> tuple[str, str]:
     return raw.decode("utf-8"), hashlib.sha256(raw).hexdigest() if raw else "empty"
 
 
+_FileIdentity = tuple[int, int]
+
+
 class _MirrorManifest(BaseModel):
-    owned_dir: bool = True
-    mirrored_files: list[str] = []
+    owned_dir: bool = False
+    directory_id: _FileIdentity | None = None
+    file_ids: dict[str, _FileIdentity] = Field(default_factory=dict)
+
+
+def _identity(info: os.stat_result) -> _FileIdentity:
+    return info.st_dev, info.st_ino
+
+
+def _regular_identity(dir_fd: int, name: str) -> _FileIdentity | None:
+    try:
+        info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    return _identity(info) if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 else None
 
 
 def _mirror_manifest_path(canonical_dir: Path) -> Path:
@@ -254,7 +271,10 @@ def _load_mirror_manifest(canonical_dir: Path) -> _MirrorManifest | None:
     if not path.is_file():
         return None
     try:
-        return _MirrorManifest.model_validate_json(path.read_text(encoding="utf-8"))
+        manifest = _MirrorManifest.model_validate_json(path.read_text(encoding="utf-8"))
+        for name in manifest.file_ids:
+            _safe_filename(name)
+        return manifest
     except Exception:
         return None
 
@@ -321,168 +341,173 @@ def remove_readonly_tree(path: Path) -> None:
 _remove_readonly = remove_readonly_tree
 
 
-def _open_or_create_mirror_dir(workspace_uploads_dir: Path, manifest: _MirrorManifest | None) -> tuple[int, bool]:
-    """Open `workspace_uploads_dir` via `O_NOFOLLOW` from its parent; return `(dir_fd, owned_dir)`."""
-    parent = workspace_uploads_dir.parent
-    name = workspace_uploads_dir.name
+def _open_or_create_mirror_dir(workspace_uploads_dir: Path) -> tuple[int, bool] | None:
+    """Open the mirror without following symlinks or removing a user file."""
+    parent, name = workspace_uploads_dir.parent, workspace_uploads_dir.name
     parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     parent_fd = os.open(parent, _DIRECTORY)
     try:
-        created = False
         try:
             info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
-            os.mkdir(name, 0o700, dir_fd=parent_fd)
-            created = True
-        else:
-            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-                os.unlink(name, dir_fd=parent_fd)
+            info = None
+        if info is not None and stat.S_ISLNK(info.st_mode):
+            os.unlink(name, dir_fd=parent_fd)
+            info = None
+        created = False
+        if info is None:
+            try:
                 os.mkdir(name, 0o700, dir_fd=parent_fd)
                 created = True
-        dir_fd = os.open(name, _DIRECTORY, dir_fd=parent_fd)
-        if manifest is not None:
-            owned_dir = manifest.owned_dir
-        elif created:
-            owned_dir = True
-        else:
-            # Never claim ownership of a pre-existing non-empty user `uploads/` directory.
-            owned_dir = len(os.listdir(dir_fd)) == 0
-        return dir_fd, owned_dir
+            except FileExistsError:
+                pass
+        try:
+            return os.open(name, _DIRECTORY, dir_fd=parent_fd), created
+        except (FileNotFoundError, NotADirectoryError):
+            return None
     finally:
         os.close(parent_fd)
 
 
-def _mirror_file_matches(dir_fd: int, name: str, source: BinaryIO, source_size: int) -> bool:
-    same = False
+def _mirror_file_matches(
+    dir_fd: int, name: str, source: BinaryIO, source_size: int, expected_id: _FileIdentity,
+) -> bool:
     try:
         dest_fd = os.open(name, _REGULAR, dir_fd=dir_fd)
-        try:
-            target_info = os.fstat(dest_fd)
-            if not stat.S_ISREG(target_info.st_mode):
+        with os.fdopen(dest_fd, "rb") as dest:
+            info = os.fstat(dest.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or _identity(info) != expected_id or info.st_size != source_size
+            ):
                 return False
-            with os.fdopen(dest_fd, "rb") as dest:
-                dest_fd = -1
-                same = (
-                    target_info.st_nlink == 1
-                    and target_info.st_size == source_size
-                    and hashlib.file_digest(source, "sha256").digest()
-                    == hashlib.file_digest(dest, "sha256").digest()
-                )
-                if same:
-                    os.fchmod(dest.fileno(), 0o400)
-        finally:
-            if dest_fd >= 0:
-                os.close(dest_fd)
+            if hashlib.file_digest(source, "sha256").digest() != hashlib.file_digest(dest, "sha256").digest():
+                return False
+            os.fchmod(dest.fileno(), 0o400)
+            return True
     except OSError:
-        pass
-    return same
+        return False
 
 
-def _replace_mirror_file(dir_fd: int, name: str, source: BinaryIO, *, owned_dir: bool) -> bool:
+def _copy_mirror_file_exclusively(dir_fd: int, name: str, source: BinaryIO) -> _FileIdentity:
+    """Fallback for filesystems that cannot publish a completed temporary file by hard link."""
+    source.seek(0)
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+    identity = _identity(os.fstat(fd))
+    try:
+        with os.fdopen(fd, "wb") as copy:
+            shutil.copyfileobj(source, copy)
+            copy.flush()
+            os.fchmod(copy.fileno(), 0o400)
+    except BaseException:
+        if _regular_identity(dir_fd, name) == identity:
+            os.unlink(name, dir_fd=dir_fd)
+        raise
+    return identity
+
+
+def _publish_mirror_file(
+    dir_fd: int, name: str, source: BinaryIO, *, previous_id: _FileIdentity | None,
+) -> _FileIdentity | None:
     source.seek(0)
     tmp_name = f".ara-mirror-{uuid4().hex[:8]}.tmp"
-    tmp_fd = os.open(
-        tmp_name,
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-        0o600,
-        dir_fd=dir_fd,
-    )
+    tmp_fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
     try:
         with os.fdopen(tmp_fd, "wb") as copy:
             shutil.copyfileobj(source, copy)
             copy.flush()
             os.fchmod(copy.fileno(), 0o400)
+            identity = _identity(os.fstat(copy.fileno()))
+        if previous_id is not None and _regular_identity(dir_fd, name) == previous_id:
+            os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            return identity
         try:
-            existing_info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-            if stat.S_ISDIR(existing_info.st_mode):
-                if not owned_dir:
-                    os.unlink(tmp_name, dir_fd=dir_fd)
-                    return False
-                _remove_readonly_fd(dir_fd, name)
-        except FileNotFoundError:
-            pass
-        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        return True
-    except Exception:
+            os.link(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
+        except FileExistsError:
+            return None
+        except OSError as exc:
+            if exc.errno not in {errno.EXDEV, errno.ENOSYS, errno.ENOTSUP, errno.EPERM}:
+                raise
+            try:
+                return _copy_mirror_file_exclusively(dir_fd, name, source)
+            except FileExistsError:
+                return None
+        return identity
+    finally:
         try:
             os.unlink(tmp_name, dir_fd=dir_fd)
         except FileNotFoundError:
             pass
-        raise
 
 
 def _sync_mirror_file(
-    canonical_dir: Path,
-    dir_fd: int,
-    name: str,
-    *,
-    owned_dir: bool,
-    previously_mirrored: set[str],
-) -> bool:
+    canonical_dir: Path, dir_fd: int, name: str, previous_id: _FileIdentity | None,
+) -> _FileIdentity | None:
+    try:
+        existing = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(existing.st_mode) or existing.st_nlink != 1 or _identity(existing) != previous_id:
+            return None
     try:
         fd, info = _open_file(canonical_dir, name, nested=False)
     except OSError:
-        return False
+        return None
     with os.fdopen(fd, "rb") as source:
-        # Preserve pre-existing user files and directories that Ara did not mirror.
-        if not owned_dir and name not in previously_mirrored:
-            try:
-                os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-                return False
-            except FileNotFoundError:
-                pass
-        return _mirror_file_matches(dir_fd, name, source, info.st_size) or _replace_mirror_file(
-            dir_fd, name, source, owned_dir=owned_dir
-        )
+        if previous_id is not None and _mirror_file_matches(dir_fd, name, source, info.st_size, previous_id):
+            return previous_id
+        return _publish_mirror_file(dir_fd, name, source, previous_id=previous_id)
+
+
+def _sync_mirror_contents(
+    canonical_dir: Path, dir_fd: int, names: set[str], manifest: _MirrorManifest, previous: dict[str, _FileIdentity],
+) -> None:
+    if manifest.owned_dir:
+        os.fchmod(dir_fd, 0o700)
+        for stale in set(os.listdir(dir_fd)) - names:
+            with suppress(FileNotFoundError, IsADirectoryError):
+                if stat.S_ISLNK(os.stat(stale, dir_fd=dir_fd, follow_symlinks=False).st_mode):
+                    os.unlink(stale, dir_fd=dir_fd)
+    for stale in previous.keys() - names:
+        if _regular_identity(dir_fd, stale) == previous[stale]:
+            with suppress(FileNotFoundError, IsADirectoryError):
+                os.unlink(stale, dir_fd=dir_fd)
+    for name in sorted(names):
+        previous_id = previous.get(name)
+        try:
+            identity = _sync_mirror_file(canonical_dir, dir_fd, name, previous_id)
+        except PermissionError:
+            if manifest.owned_dir:
+                raise
+            identity = None
+        if identity is None and previous_id is not None and _regular_identity(dir_fd, name) == previous_id:
+            identity = previous_id
+        if identity is not None:
+            manifest.file_ids[name] = identity
 
 
 def sync_uploads_mirror(canonical_dir: Path, workspace_uploads_dir: Path) -> None:
-    """Repair the workspace mirror from canonical uploads before a chat turn.
-
-    Operates exclusively through a symlink-free directory descriptor (`dir_fd`) and tracks
-    ownership via `<state_dir>/uploads-mirror.json` so pre-existing user `uploads/` folders
-    are never wiped or overwritten.
-    """
+    """Repair the read-only uploads mirror while preserving pre-existing user entries."""
     with _mirror_lock(workspace_uploads_dir):
         manifest = _load_mirror_manifest(canonical_dir)
-        canonical_entries = _inventory(canonical_dir)
-        # Fast path: if an existing user directory isn't Ara-owned and there are no canonical
-        # uploads (nor previously mirrored files to clean up), leave the user's folder untouched.
-        if manifest is not None and not manifest.owned_dir and not canonical_entries and not manifest.mirrored_files:
+        names = {entry.name for entry in _inventory(canonical_dir)}
+        if manifest is not None and not manifest.owned_dir and not names and not manifest.file_ids:
             return
-        dir_fd, owned_dir = _open_or_create_mirror_dir(workspace_uploads_dir, manifest)
-        previously_mirrored = set(manifest.mirrored_files) if manifest is not None else set()
+        opened = _open_or_create_mirror_dir(workspace_uploads_dir)
+        if opened is None:
+            return
+        dir_fd, created = opened
+        directory_id = _identity(os.fstat(dir_fd))
+        # Old manifests lack an identity, so they cannot authorize destructive cleanup.
+        previous = manifest if not created and manifest is not None and manifest.directory_id == directory_id else None
+        current = _MirrorManifest(owned_dir=created or bool(previous and previous.owned_dir), directory_id=directory_id)
         try:
-            if not owned_dir and not canonical_entries and not previously_mirrored:
-                if manifest is None:
-                    _save_mirror_manifest(canonical_dir, _MirrorManifest(owned_dir=False, mirrored_files=[]))
-                return
-            if owned_dir:
-                os.fchmod(dir_fd, 0o700)
-            mirrored: set[str] = set()
-            for entry in canonical_entries:
-                if _sync_mirror_file(
-                    canonical_dir,
-                    dir_fd,
-                    entry.name,
-                    owned_dir=owned_dir,
-                    previously_mirrored=previously_mirrored,
-                ):
-                    mirrored.add(entry.name)
-            if owned_dir:
-                for existing_name in os.listdir(dir_fd):
-                    if existing_name not in mirrored:
-                        _remove_readonly_fd(dir_fd, existing_name)
-            else:
-                for stale_name in previously_mirrored - mirrored:
-                    _remove_readonly_fd(dir_fd, stale_name)
-            _save_mirror_manifest(
-                canonical_dir,
-                _MirrorManifest(owned_dir=owned_dir, mirrored_files=sorted(mirrored)),
-            )
+            _sync_mirror_contents(canonical_dir, dir_fd, names, current, previous.file_ids if previous else {})
+            _save_mirror_manifest(canonical_dir, current)
         finally:
             try:
-                if owned_dir:
+                if current.owned_dir:
                     os.fchmod(dir_fd, 0o500)
             finally:
                 os.close(dir_fd)

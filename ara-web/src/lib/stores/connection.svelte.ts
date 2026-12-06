@@ -549,7 +549,8 @@ export function disconnect(this: WorkbenchStore) {
   const connection = this[workbenchInternals].connection;
   const runCommands = this[workbenchInternals].runCommands;
   this.flushDrafts();
-  this[workbenchInternals].canvas.current?.draftSyncQueue.clear();
+  // Synchronously invalidate Canvas work still queued behind the lazy chunk (no PATCH after disconnect).
+  this[workbenchInternals].canvas.reset();
   this[workbenchInternals].stage.dispose();
   clearBackgroundStatusPoll(this);
   clearReconnectTimer(this);

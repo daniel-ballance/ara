@@ -32,11 +32,11 @@ from pydantic import BaseModel, Field, SecretStr
 from pydantic_ai.models import Model
 from pydantic_ai_harness.permissions import PermissionMode
 
-from ara.core.evals_laminar import publish_eval_to_laminar, publish_pydantic_eval_report_to_laminar
+from ara.core.evals_laminar import index_eval_cases, publish_eval_to_laminar, publish_pydantic_eval_report_to_laminar
 from ara.core.plugins import PluginRegistry
 from ara.core.session import AraRuntime
 from ara.perf import TurnPerfSample
-from ara.perf_summary import distribution, http_base_url
+from ara.perf_summary import distribution
 from ara.settings import get_settings, load_dotenv_into_environ
 from ara.telemetry import (
     configure_telemetry,
@@ -50,6 +50,7 @@ from ara.telemetry import (
     shutdown_telemetry,
     start_active_span,
 )
+from ara.telemetry_urls import http_origin
 
 _MAX_SNAPSHOT_FILE_BYTES = 2_000_000
 _SAMPLE_FIELDS = {
@@ -235,6 +236,7 @@ def load_eval_cases(
     else:
         cases = list(BUILTIN_EVAL_CASES)
 
+    index_eval_cases(cases)
     if read_only_only:
         cases = [c for c in cases if c.forbid_writes]
 
@@ -688,16 +690,11 @@ async def run_eval_suite(
     settings = get_settings()
     otel_cfg = settings.telemetry
     if publish_laminar:
-        laminar_cfg = otel_cfg.model_copy(update={
-            "endpoint": laminar_url if laminar_url is not None else otel_cfg.endpoint,
-            "api_key": SecretStr(laminar_api_key) if laminar_api_key is not None else otel_cfg.api_key,
-        })
-        if not laminar_cfg.api_key:
-            raise ValueError("Set LMNR_PROJECT_API_KEY or pass --laminar-api-key to publish evaluations.")
-        base_url = http_base_url(laminar_cfg.resolved_api_base_url)
-        api_key = laminar_cfg.api_key.get_secret_value()
-        if not otel_cfg.endpoint or otel_cfg.resolved_api_base_url == base_url:
-            otel_cfg = laminar_cfg
+        base_url, api_key = otel_cfg.laminar_connection(url=laminar_url, api_key=laminar_api_key)
+        if not api_key:
+            raise ValueError("Set a Laminar project key for this origin or pass --laminar-api-key.")
+        if http_origin(otel_cfg.resolved_api_base_url) == http_origin(base_url):
+            otel_cfg = otel_cfg.model_copy(update={"api_key": SecretStr(api_key)})
     if configure_otel:
         configure_telemetry(service_name="ara-eval", settings=otel_cfg)
 

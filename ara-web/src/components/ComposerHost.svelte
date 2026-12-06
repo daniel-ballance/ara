@@ -8,6 +8,7 @@
   import {
     buildUserWireContent,
     extractClipboardFiles,
+    reportIngestFailure,
     type ComposerAttachment,
   } from '../lib/attachments';
   import {
@@ -233,7 +234,7 @@
       ingestComposerFiles(incoming, () => attachedFiles.length, (attachment) => {
         attachedFiles = [...attachedFiles, attachment];
       }, onNotify),
-    );
+    ).catch((err: unknown) => reportIngestFailure(err, incoming.length, onNotify));
   }
 
   function handleClipboardPaste(event: ClipboardEvent): boolean {

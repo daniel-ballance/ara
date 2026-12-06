@@ -1,3 +1,4 @@
+import errno
 import os
 
 import httpx2
@@ -230,6 +231,93 @@ def test_sync_uploads_mirror_does_not_follow_child_symlink(tmp_path):
 
     assert not (workspace_uploads / "escape").exists()
     assert victim.read_text(encoding="utf-8") == "keep me"
+
+
+def test_uploads_file_blocks_mirroring_without_being_removed(tmp_path):
+    canonical = tmp_path / "state" / "uploads"
+    canonical.mkdir(parents=True)
+    (canonical / "reference").write_text("canonical")
+    mirror = tmp_path / "uploads"
+    mirror.write_text("user document")
+    sync_uploads_mirror(canonical, mirror)
+    assert mirror.read_text() == "user document"
+
+
+def test_replaced_uploads_directory_does_not_inherit_ownership(tmp_path):
+    canonical = tmp_path / "state" / "uploads"
+    canonical.mkdir(parents=True)
+    (canonical / "reference").write_text("canonical")
+    mirror = tmp_path / "uploads"
+    sync_uploads_mirror(canonical, mirror)
+    mirror.rename(tmp_path / "old-mirror")
+    mirror.mkdir(mode=0o700)
+    (mirror / "reference").write_text("user replacement")
+    (mirror / "notes").write_text("user file")
+
+    sync_uploads_mirror(canonical, mirror)
+
+    assert mirror.stat().st_mode & 0o777 == 0o700
+    assert (mirror / "notes").read_text() == "user file"
+    assert (mirror / "reference").read_text() == "user replacement"
+    assert (tmp_path / "old-mirror" / "reference").read_text() == "canonical"
+
+
+@pytest.mark.parametrize("replacement_is_dir", [True, False])
+@pytest.mark.parametrize("remove_canonical", [True, False])
+def test_unowned_mirror_relinquishes_replaced_entries(tmp_path, replacement_is_dir, remove_canonical):
+    canonical = tmp_path / "state" / "uploads"
+    canonical.mkdir(parents=True)
+    source = canonical / "reference"
+    source.write_text("canonical")
+    mirror = tmp_path / "uploads"
+    mirror.mkdir()
+    (mirror / "notes").write_text("user file")
+    sync_uploads_mirror(canonical, mirror)
+
+    replacement = mirror / "reference"
+    replacement.rename(tmp_path / "old-reference")
+    if replacement_is_dir:
+        replacement.mkdir()
+        replacement /= "user-document"
+    replacement.write_text("user replacement")
+    if remove_canonical:
+        source.unlink()
+    sync_uploads_mirror(canonical, mirror)
+    source.unlink(missing_ok=True)
+    sync_uploads_mirror(canonical, mirror)
+
+    assert replacement.read_text() == "user replacement"
+    assert (mirror / "notes").read_text() == "user file"
+
+
+@pytest.mark.parametrize(("hard_links", "raced"), [(True, True), (False, True), (False, False)])
+@pytest.mark.parametrize("owned_dir", [True, False])
+def test_mirror_first_publication_never_replaces_a_racing_user_file(tmp_path, monkeypatch, hard_links, raced, owned_dir):
+    canonical = tmp_path / "state" / "uploads"
+    canonical.mkdir(parents=True)
+    source = canonical / "reference"
+    source.write_text("canonical")
+    mirror = tmp_path / "uploads"
+    if not owned_dir:
+        mirror.mkdir()
+    link = os.link
+
+    def publish(src, dest, **kwargs):
+        if raced:
+            fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=kwargs["dst_dir_fd"])
+            with os.fdopen(fd, "w") as user_file:
+                user_file.write("user won")
+        if not hard_links:
+            raise OSError(errno.ENOTSUP, "hard links are unavailable")
+        return link(src, dest, **kwargs)
+
+    monkeypatch.setattr(os, "link", publish)
+    sync_uploads_mirror(canonical, mirror)
+    assert (mirror / "reference").read_text() == ("user won" if raced else "canonical")
+    assert {path.name for path in mirror.iterdir()} == {"reference"}
+    source.unlink()
+    sync_uploads_mirror(canonical, mirror)
+    assert (mirror / "reference").exists() == raced
 
 
 def test_bind_agent_spec_binds_bare_sqlite_capabilities_and_preserves_absolute(tmp_path):

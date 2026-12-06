@@ -12,11 +12,13 @@ Configured in [settings.py](../ara-core/src/ara/settings.py) via env vars, `.env
 |---|---|---|
 | **Default (off)** | *(none)* | Existing lightweight operational logs only. No loop sampler, no RSS reads, no per-event timers, no browser beacons. |
 | **Offline local perf** | `ARA_OTEL_PERF_LOCAL=true` | Full runtime timing, active-turn asyncio loop-lag sampler, RSS snapshots, enriched `turn.finish` JSONL, `GET /debug/perf`, `/perf`, `ara perf`, and TUI render metrics. Zero OTel SDK required. |
-| **Laminar GenAI traces** | `LMNR_PROJECT_API_KEY` | Enables OTLP HTTP to `https://api.lmnr.ai` with GenAI traces spanning the hub, worker, runtime, provider, and tools. Set `LMNR_BASE_URL` to your self-hosted API origin. |
+| **Laminar GenAI traces** | `ARA_OTEL_ENABLED=true` and `LMNR_PROJECT_API_KEY` | Exports GenAI traces to `https://api.lmnr.ai`. Set `LMNR_BASE_URL` to your self-hosted API origin. |
 | **Browser root spans** | `ARA_OTEL_CLIENT_PERF=true` with OTLP enabled | Adds W3C `traceparent` from `ara-web` and exports sampled `ara.web.turn` root spans (`Browser → Hub → Worker → Turn`) plus `client.perf` JSONL records. |
 | **Generic OTLP HTTP** | `ARA_OTEL_ENDPOINT=http://127.0.0.1:4318` | Exports to `/v1/traces`. Enable `ARA_OTEL_EXPORT_LOGS` or `ARA_OTEL_EXPORT_METRICS` to also export to `/v1/logs` or `/v1/metrics` on compatible collectors. |
 
-Ara uses `http://127.0.0.1:8001` when OTLP is explicitly enabled without an endpoint or key. Set `ARA_OTEL_VIEWER_URL` if the frontend is served on a different origin from the API. `ARA_OTEL_ENABLED=false` disables export even when an endpoint or project key is configured. Span input and output require `ARA_OTEL_INCLUDE_CONTENT=true`.
+Set the exporter endpoint and credentials together in the host environment or your user configuration. An explicit `ARA_OTEL_ENDPOINT` or `ARA_OTEL_API_KEY` also enables export. `ARA_OTEL_ENABLED=false` disables export, and enabling export without an endpoint or key selects `http://127.0.0.1:8001`. Span input and output require `ARA_OTEL_INCLUDE_CONTENT=true`.
+
+Set `ARA_OTEL_VIEWER_URL` to the Laminar frontend project URL to enable **Open trace** links. For Docker, use `http://127.0.0.1:5667/project/<project-id>`. For Laminar Cloud, use `https://laminar.sh/project/<project-id>`.
 
 Additional knobs:
 - `ARA_OTEL_LOOP_LAG_INTERVAL_MS` (default `100`, range `10..10000`): sampling interval for the active-turn asyncio event-loop lag detector.
@@ -97,7 +99,7 @@ uv run ara eval -a py -m chatgpt:gpt-6.2-sol --json
 
 With `--laminar`, Ara publishes one evaluation per run. Each datapoint includes the benchmark input and output, overall and individual check scores, any available trace ID, and `metadata.perf` with per-case timing and token usage. Evaluation metadata includes per-target latency, TTFT, and throughput summaries. Use `--laminar-url` and `--laminar-api-key` to override the configured publishing destination and credential. Set `--group` to compare runs together.
 
-To publish an existing Pydantic Evals `EvaluationReport`, await `publish_pydantic_eval_report_to_laminar(report, name=..., base_url=..., api_key=...)` from `ara.core.evals`. The helper sends completed cases with their structured inputs, expected and actual outputs, scores, and assertions.
+To publish an existing Pydantic Evals `EvaluationReport`, await `publish_pydantic_eval_report_to_laminar(report, name=..., base_url=..., api_key=...)` from `ara.core.evals`. The helper preserves structured inputs and outputs with credential redaction. Failed cases are uploaded with an overall score of zero and a redacted error message.
 
 ### Query Laminar SQL
 
@@ -105,7 +107,7 @@ To publish an existing Pydantic Evals `EvaluationReport`, await `publish_pydanti
 uv run ara perf --sql 'SELECT count(*) AS trace_count FROM traces' --json
 ```
 
-SQL accepts a single read-only `SELECT`, including `WITH` expressions. `--url` and `--api-key` override the configured Laminar API base and project key. For available tables and columns, see the [Laminar SQL reference](https://laminar.sh/docs/platform/sql-editor).
+SQL accepts a single read-only `SELECT`, including `WITH` expressions. Use `--url` and an explicit `--api-key` to query a different Laminar origin. For available tables and columns, see the [Laminar SQL reference](https://laminar.sh/docs/platform/sql-editor).
 
 ---
 

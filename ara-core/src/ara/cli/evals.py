@@ -49,7 +49,7 @@ def run_evals(
     laminar: Annotated[bool, typer.Option("--laminar", help="Publish scores and trace IDs to Laminar.")] = False,
     laminar_url: Annotated[
         str | None,
-        typer.Option("--laminar-url", help="Laminar API base URL (implies --laminar)."),
+        typer.Option("--laminar-url", help="Laminar API base URL. A different origin requires --laminar-api-key."),
     ] = None,
     laminar_api_key: Annotated[
         str | None,

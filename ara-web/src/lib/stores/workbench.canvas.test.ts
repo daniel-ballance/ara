@@ -1,7 +1,7 @@
 import { CANVAS_COMMIT_EVENT_NAME } from '../protocol';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { fakeServer } from './testHelpers';
-import type { WorkbenchStore } from './workbench.svelte';
+import { WorkbenchStore } from './workbench.svelte';
 
 const harness = fakeServer();
 const { server, fetchMock, enableJournal, publish } = harness;
@@ -101,4 +101,31 @@ it('applies a delayed page creation to its original thread without opening Canva
   expect(other.canvasPages).not.toContainEqual(page);
   expect(workbench.activeThread).toBe(other);
   expect(workbench.stageOpen).toBe(false);
+});
+
+it('pins cold Canvas commands and surface actions to the thread the user acted on', async () => {
+  let resolveChunk!: () => void;
+  const chunk = new Promise<void>((resolve) => { resolveChunk = resolve; });
+  const cold = new WorkbenchStore({
+    canvasRuntimeLoader: { current: null, load: () => chunk.then(() => import('./canvasRuntime')) },
+  });
+  const origin = cold.activeThread;
+  origin.applySurfacesProjection({
+    schemaVersion: 1, threadId: origin.id, canvasRev: 1, surfaces: [],
+    layout: { order: [], layoutRev: 3, userArranged: false },
+  });
+  const arranged = cold.arrangeCanvas(['sf_1']);
+  const action = cold.triggerSurfaceAction('sf_1', {
+    version: '1.0', action: { name: 'go', surfaceId: 'tile', sourceComponentId: 'b', timestamp: '', context: {} },
+  });
+  const other = cold.ensureThread(cold.activeProjectId, 'thread-b');
+  cold.activeThreadId = other.id;
+  resolveChunk();
+  await Promise.all([arranged, action]);
+
+  const paths = fetchMock.mock.calls.map(([path]) => String(path)).filter((p) => p.includes('/threads/'));
+  expect(paths.some((p) => p.includes(`/threads/${origin.id}/surfaces/arrange`))).toBe(true);
+  expect(paths.some((p) => p.includes(`/threads/${origin.id}/surface-action`))).toBe(true);
+  expect(paths.some((p) => p.includes(`/threads/${other.id}/`))).toBe(false);
+  cold.disconnect();
 });

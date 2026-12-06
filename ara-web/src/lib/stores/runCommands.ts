@@ -236,7 +236,13 @@ export async function sendPrompt(this: WorkbenchStore,
 
   const projectId = this.activeProjectId;
   const thread = this.activeThread;
-  await this[workbenchInternals].canvas.flushDrafts();
+  try {
+    await this[workbenchInternals].canvas.flushDrafts();
+  } catch {
+    // Unsent Canvas edits stay queued; never let the agent act on stale server state.
+    this.showToast('Canvas edits haven’t synced yet, so the prompt wasn’t sent. Try again.', 'warning');
+    return;
+  }
   const opts = reqOptsFor(this, projectId);
   const health = this.projectHealth[projectId];
 

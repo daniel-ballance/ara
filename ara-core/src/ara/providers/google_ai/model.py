@@ -20,21 +20,24 @@ Mirrors the exact queue-suspended FastMCP bridge architecture used by `ClaudeMod
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import acp
 from acp import Client, schema
-from pydantic_ai.exceptions import ModelAPIError
-from pydantic_ai.messages import ModelResponseStreamEvent, NativeToolCallPart, NativeToolReturnPart
+from pydantic_ai.exceptions import ModelAPIError, UserError
+from pydantic_ai.messages import ModelMessage, ModelResponseStreamEvent, NativeToolCallPart, NativeToolReturnPart
 from pydantic_ai.models import ModelRequestParameters, StreamedResponse
 from pydantic_ai.native_tools import AbstractNativeTool, WebSearchTool
 from pydantic_ai.profiles import ModelProfileSpec
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai.tools import RunContext
 
 from ara.providers._bridged_model import BridgedAgentModel
 from ara.providers.google_ai.acp_config import acp_command_args, extract_model_options
@@ -174,6 +177,43 @@ class GoogleAIModel(BridgedAgentModel):
             profile=profile,
             settings=settings,
         )
+        self._step_lock = asyncio.Lock()
+        self._prompt_owner: asyncio.Task[Any] | None = None
+        self._prompt_run_id: str | None = None
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[Any] | None = None,
+    ) -> AsyncIterator[StreamedResponse]:
+        owner = asyncio.current_task()
+        run_id = run_context.run_id if run_context is not None else (messages[-1].run_id if messages else None)
+        async with self._step_lock:
+            # A stream can yield a tool call while ACP is still waiting for its return.
+            previous = self._prompt_owner
+            same_run = run_id is not None and run_id == self._prompt_run_id
+            if (
+                self._session.prompt_pending and previous is not None and previous is not owner
+                and not previous.done() and not same_run
+            ):
+                raise UserError("Google Antigravity is waiting for tools from another run.")
+            try:
+                async with super().request_stream(messages, model_settings, model_request_parameters, run_context) as stream:
+                    yield stream
+            finally:
+                self._prompt_owner = owner if self._session.prompt_pending else None
+                self._prompt_run_id = run_id if self._session.prompt_pending else None
+
+    async def __aexit__(self, *exc: object) -> None:
+        async with self._step_lock:
+            try:
+                await super().__aexit__(*exc)
+            finally:
+                self._prompt_owner = None
+                self._prompt_run_id = None
 
     def _build_streamed_response(
         self, model_request_parameters: ModelRequestParameters

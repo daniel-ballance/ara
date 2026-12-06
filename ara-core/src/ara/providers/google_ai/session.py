@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import acp
+import anyio
 from acp import schema
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage
@@ -69,6 +70,10 @@ class AntigravityACPSession:
     async def enqueue(self, item: QueueItem) -> None:
         await self._queue.put(item)
 
+    @property
+    def prompt_pending(self) -> bool:
+        return self._turn_in_progress
+
     def needs_reset(self, messages: Sequence[ModelMessage], instructions: str) -> bool:
         if self._conn is None or self._acp_session_id is None or self._needs_reconnect:
             return True
@@ -89,14 +94,25 @@ class AntigravityACPSession:
                 break
 
     async def reset(self) -> None:
+        """Finish teardown before propagating cancellation of the caller."""
+        cleanup = asyncio.create_task(self._reset())
+        cancelled: asyncio.CancelledError | None = None
+        with anyio.CancelScope(shield=True):
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError as exc:
+                    cancelled = exc
+            cleanup.result()
+        if cancelled is not None:
+            raise cancelled
+
+    async def _reset(self) -> None:
         self.bridge.cancel_pending("Session reset.")
         self._client = None
-        if self._prompt_task is not None and not self._prompt_task.done():
+        if self._prompt_task is not None:
             self._prompt_task.cancel()
-            try:
-                await self._prompt_task
-            except (asyncio.CancelledError, Exception):
-                pass
+            await asyncio.gather(self._prompt_task, return_exceptions=True)
         self._prompt_task = None
         self._turn_in_progress = False
         self._drain_queue()

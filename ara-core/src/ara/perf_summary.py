@@ -10,12 +10,13 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Literal, get_args
-from urllib.parse import urlsplit
 
 from pydantic import AfterValidator, AwareDatetime, BaseModel, BeforeValidator, Field, ValidationError
 
 from ara.perf import Outcome, RuntimePerfSnapshot, TurnPerfSample
 from ara.telemetry import LogEntry, discover_log_files, get_settings
+from ara.telemetry_urls import http_base_url as http_base_url
+from ara.telemetry_urls import trace_viewer_base
 
 
 def _iso_timestamp(value: object) -> object:
@@ -217,21 +218,6 @@ def distribution(values: Iterable[float | int | None]) -> Distribution:
     )
 
 
-def http_base_url(url: str) -> str:
-    """Accept only an HTTP(S) base without userinfo, query, or fragment."""
-    if any(c.isspace() or ord(c) < 32 or 127 <= ord(c) <= 159 for c in url) or any(
-        c in url for c in ("\\", "?", "#")
-    ):
-        raise ValueError("Expected an HTTP(S) base URL without credentials, query, or fragment")
-    parts = urlsplit(url)
-    if parts.scheme not in ("http", "https") or not parts.hostname or "@" in parts.netloc:
-        raise ValueError("Expected an HTTP(S) base URL without credentials, query, or fragment")
-    # Accessing port triggers urllib's syntax and range validation.
-    if parts.port == 0:
-        raise ValueError("Expected a nonzero port")
-    return url.rstrip("/")
-
-
 def build_trace_url(viewer_url: str | None, trace_id: str | None) -> str | None:
     if not viewer_url or not trace_id or not re.fullmatch(r"[0-9a-fA-F]{32}", trace_id):
         return None
@@ -239,11 +225,8 @@ def build_trace_url(viewer_url: str | None, trace_id: str | None) -> str | None:
         return None
     h = trace_id.lower()
     trace_uuid = f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"
-    try:
-        base = http_base_url(viewer_url)
-        return f"{base}?traceId={trace_uuid}" if base.endswith("/traces") else f"{base}/traces?traceId={trace_uuid}"
-    except ValueError:
-        return None
+    route = trace_viewer_base(viewer_url, include_trace_route=True)
+    return f"{route}?traceId={trace_uuid}" if route else None
 
 
 def _matches(row: TurnRow | SpawnRow, query: PerfQuery) -> bool:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from math import isfinite
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
@@ -11,9 +11,9 @@ from uuid import UUID, uuid4
 from httpx2 import HTTPError
 from pydantic_core import to_jsonable_python
 
-from ara.perf_summary import http_base_url
 from ara.providers._http import managed_async_http_client
 from ara.telemetry import sanitize_text
+from ara.telemetry_urls import http_base_url
 
 if TYPE_CHECKING:
     from ara.core.evals import EvalCase, EvalCaseResult, EvalRunReport
@@ -26,6 +26,16 @@ _CASE_PERF_FIELDS = {
 
 class _PublishError(RuntimeError):
     pass
+
+
+def index_eval_cases(cases: Sequence[EvalCase]) -> dict[str, EvalCase]:
+    """Index cases without silently dropping duplicate IDs."""
+    indexed: dict[str, EvalCase] = {}
+    for case in cases:
+        if case.id in indexed:
+            raise ValueError(f"Duplicate eval case ID {case.id!r}.")
+        indexed[case.id] = case
+    return indexed
 
 
 async def _post(client: Any, url: str, payload: dict[str, Any], api_key: str, action: str) -> Any:
@@ -109,25 +119,26 @@ async def publish_eval_to_laminar(
     client: Any | None = None,
 ) -> EvalRunReport:
     """Publish an Ara run and record its Laminar ID, including on a partial upload."""
-    base = http_base_url(base_url.strip())
-    cases_by_id = {case.id: case for case in cases}
-    points = [_ara_point(cases_by_id[result.case_id], result) for result in report.results]
-    report.laminar_url = base
+    cases_by_id = index_eval_cases(cases)
+    report.laminar_url = None
     report.laminar_eval_id = None
     report.laminar_error = None
     for summary in report.summaries:
         summary.laminar_eval_id = None
-    metadata = {
-        "created_at": report.created_at.isoformat(),
-        "targets": [summary.model_dump(mode="json", exclude={"laminar_eval_id"}) for summary in report.summaries],
-    }
     try:
+        report.laminar_url = base = http_base_url(base_url.strip())
+        points = [_ara_point(cases_by_id[result.case_id], result) for result in report.results]
+        metadata = {
+            "created_at": report.created_at.isoformat(),
+            "targets": [summary.model_dump(mode="json", exclude={"laminar_eval_id"}) for summary in report.summaries],
+        }
         async with managed_async_http_client(client) as http:
             eval_id = await _create_eval(http, base, api_key, report.dataset_name, group_name, metadata)
             report.laminar_eval_id = eval_id
             await _upload_points(http, base, api_key, eval_id, group_name, points)
-    except _PublishError as exc:
-        report.laminar_error = str(exc)
+    except Exception as exc:
+        error = str(exc)
+        report.laminar_error = sanitize_text(error.replace(api_key, "[REDACTED]") if api_key else error)
     else:
         for summary in report.summaries:
             if summary.cases_total:
@@ -135,9 +146,22 @@ async def publish_eval_to_laminar(
     return report
 
 
-def _pydantic_point(case: Any) -> dict[str, Any]:
+def _sanitize_json(value: Any) -> Any:
+    if isinstance(value, str):
+        return sanitize_text(value, max_chars=None)
+    if isinstance(value, list):
+        return [_sanitize_json(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            _sanitize_json(key): "[REDACTED]" if sanitize_text(f"{key}=value") != f"{key}=value" else _sanitize_json(item)
+            for key, item in value.items()
+        }
+    return value
+
+
+def _pydantic_point(case: Any, *, failed: bool = False) -> dict[str, Any]:
     scores: dict[str, float] = {}
-    for results in (case.assertions, case.scores):
+    for results in (() if failed else (case.assertions, case.scores)):
         for name, result in results.items():
             value = getattr(result, "value", result)
             if isinstance(value, (float, int)) and isfinite(value):
@@ -145,16 +169,21 @@ def _pydantic_point(case: Any) -> dict[str, Any]:
     if scores:
         scores.setdefault("overall", sum(scores.values()) / len(scores))
 
-    metadata = to_jsonable_python(getattr(case, "metadata", None))
+    metadata = _sanitize_json(to_jsonable_python(getattr(case, "metadata", None), fallback=str))
     if metadata is None:
         metadata = {}
+    elif not isinstance(metadata, dict):
+        metadata = {"case_metadata": metadata}
+    if failed:
+        metadata["error"] = sanitize_text(case.error_message)
+        scores["overall"] = 0.0
     point = {
         "id": str(uuid4()),
         "taskId": getattr(case, "source_case_name", None) or case.name,
-        "data": to_jsonable_python(case.inputs),
-        "target": to_jsonable_python(case.expected_output),
-        "metadata": metadata if isinstance(metadata, Mapping) else {"case_metadata": metadata},
-        "executorOutput": to_jsonable_python(case.output),
+        "data": _sanitize_json(to_jsonable_python(case.inputs, fallback=str)),
+        "target": _sanitize_json(to_jsonable_python(case.expected_output, fallback=str)),
+        "metadata": metadata,
+        "executorOutput": _sanitize_json(to_jsonable_python(None if failed else case.output, fallback=str)),
         "scores": scores,
     }
     _add_trace_id(point, getattr(case, "trace_id", None))
@@ -170,10 +199,11 @@ async def publish_pydantic_eval_report_to_laminar(
     group_name: str = "default",
     client: Any | None = None,
 ) -> str:
-    """Publish completed Pydantic Evals cases and return the Laminar evaluation ID."""
+    """Publish completed and failed Pydantic Evals cases and return the evaluation ID."""
     base = http_base_url(base_url.strip())
     points = [_pydantic_point(case) for case in report.cases]
-    metadata = to_jsonable_python(getattr(report, "experiment_metadata", None)) or {}
+    points.extend(_pydantic_point(case, failed=True) for case in getattr(report, "failures", ()))
+    metadata = _sanitize_json(to_jsonable_python(getattr(report, "experiment_metadata", None), fallback=str)) or {}
     async with managed_async_http_client(client) as http:
         eval_id = await _create_eval(http, base, api_key, name, group_name, metadata)
         await _upload_points(http, base, api_key, eval_id, group_name, points)

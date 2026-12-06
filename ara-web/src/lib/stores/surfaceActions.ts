@@ -1,6 +1,6 @@
 import { workbenchInternals } from './workbenchInternals';
 import { startMultiplexedStream } from './projectStream';
-import { activeRequestOptions, reqOptsFor } from './connection.svelte';
+import { reqOptsFor } from './connection.svelte';
 import { syncThreadStatus, threadKey } from './threadRegistry.svelte';
 import { ensureProjectExpanded, ensureThreadInProjectSessions } from './projectSessions';
 import type { WorkbenchStore } from './workbench.svelte';
@@ -35,7 +35,7 @@ export async function triggerSurfaceAction(this: WorkbenchStore,
   thread = this.activeThread,
 ) {
   if (!instanceId) {
-    await this.triggerA2UIAction(actionMsg);
+    await triggerA2UIAction.call(this, actionMsg, thread);
     return;
   }
   const requestGen = this[workbenchInternals].stage.confirmations.begin();
@@ -108,28 +108,19 @@ async function sendSurfaceAction(
   }
 }
 
-export async function triggerA2UIAction(this: WorkbenchStore, actionMsg: {
-  version: '1.0';
-  action: {
-    name: string;
-    surfaceId: string;
-    sourceComponentId: string;
-    timestamp: string;
-    context: Record<string, unknown>;
-    userMessage?: string;
-  };
-}) {
+/** `thread` is the thread the user acted on (captured before the lazy chunk loaded), not `activeThread` now. */
+export async function triggerA2UIAction(this: WorkbenchStore, actionMsg: A2UIActionMessage, thread: ThreadStore = this.activeThread) {
   const { action } = actionMsg;
+  const projectId = thread.projectId;
   // Plugin-owned namespaced surfaces (`<plugin>:<local>`) dispatch directly (0 LLM tokens).
   if (action.surfaceId.includes(':')) {
-    const thread = this.activeThread;
     try {
-      for await (const ev of dispatchA2UIAction(activeRequestOptions(this), {
+      for await (const ev of dispatchA2UIAction(reqOptsFor(this, projectId), {
         version: '1.0',
         action,
         threadId: thread.id,
       })) {
-        thread.applyEvent(ev, { isActive: true });
+        thread.applyEvent(ev, { isActive: projectId === this.activeProjectId && thread.id === this.activeThreadId });
         syncThreadStatus(this, thread.projectId, thread.id, thread.status);
       }
     } catch (err) {
@@ -148,8 +139,6 @@ export async function triggerA2UIAction(this: WorkbenchStore, actionMsg: {
 
   // Model-authored surface action: NEVER route through `sendPrompt` / `handleSlashCommand`
   // (a model-controlled `userMessage` starting with `/` must not invoke local commands!).
-  const projectId = this.activeProjectId;
-  const thread = this.activeThread;
   if (thread.isRunning) {
     this.showToast('Wait for the current turn to finish before triggering this action.', 'warning');
     return;
