@@ -3,7 +3,8 @@
 - **Run dir:** `<ARA_QA_RUN_DIR>`
 - **Commit under test:** `<git rev-parse --short HEAD>` (+ dirty? y/n)
 - **Model under test:** `<ARA_QA_MODEL>` @ `<ARA_QA_EFFORT>`, agent `<ARA_QA_AGENT>`
-- **Tooling:** iOS Simulator host (`<macOS / Xcode / iOS ver>`, `agent-device <ver>`), Playwright `<version>` / WebKit & Chromium `<version>`, tmux `<version>`, terminal size(s)
+- **Tooling:** iOS Simulator host (`<macOS / Xcode / iOS ver>`, `agent-device <ver>`), Playwright `<version>` / WebKit & Chromium `<version>`, TUI tier (`A1` | `A2` | `B`), input path (`cua-ghostty` | `omarchy-ssh-attached-pty` | `send-keys-k` | `local-fixture-pty` | `local-clean-pty`), host (`<omarchy/local>`), tmux `<version>`, Ghostty `<version>`, terminal size(s), root-table detector (`pass` | `fail` | `not run`)
+- **Uncovered layers:** <explicitly list e.g. `Tier A1 Ghostty/Hyprland (cua unavailable)` or `none`>
 - **Time spent:** <minutes>, Ara turns used: <n>
 
 ## Summary
@@ -20,7 +21,9 @@
 
 - **Severity:** critical | major | minor | cosmetic
 - **Surface:** web | tui | both. **Charter:** <name>
-- **Environment:** device, orientation/pose, theme, permission mode, and **verification tier** (for Apple devices, explicitly state `real iOS Simulator (<iOS ver>, Safari tab | standalone PWA)` or `emulation only (Playwright WebKit | Chromium)`)
+- **Environment:** device/terminal size, orientation/pose, theme, permission mode, and **verification tier + input path**:
+  - Web Apple devices: `real iOS Simulator (<iOS ver>, Safari tab | standalone PWA)` or `emulation only (Playwright WebKit | Chromium)`
+  - TUI: `Tier A1 (Omarchy Cua + Ghostty <ver>, bare | nested tmux)` | `Tier A2 (Omarchy SSH attached-client tmux <ver>, pty | send-keys-k)` | `Tier B (local private tmux <ver>, omarchy-fixture | clean)` + host/remote SHA & any uncovered layers
 - **Reproducibility:** always | n/m attempts | once (say which)
 
 **Steps to reproduce**

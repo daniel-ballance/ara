@@ -80,13 +80,18 @@ UI bug unless the UI misrepresents it.
 
 ## Shared infrastructure etiquette
 
-Multiple QA agents or sessions often share the same host, QA server, reverse SSH tunnel, or
-macOS simulator host. Breaking shared infrastructure corrupts everyone's run:
+Multiple QA agents or sessions often share the same host, QA server, reverse SSH tunnels,
+macOS simulator host, or Omarchy desktop (`100.81.54.68`). Breaking shared infrastructure
+corrupts everyone's run:
 
 - **Never kill processes by name or pattern** (`pkill`, `killall`, `pkill -f "ara serve"`,
-  `pkill -f ssh`, etc.). To stop your own run's server, use `$SHARED/scripts/stop-ara.sh "$RUN"`,
-  which targets only that run's systemd scope / PID. To stop your own run's reverse tunnel, use
-  `sim-tunnel.sh stop "$RUN"`.
+  `pkill -f ssh`, etc.). To stop your own run's server, tunnels, private tmux sockets, and QA
+  windows, use `$SHARED/scripts/stop-ara.sh "$RUN"`, which targets only that run's systemd scope,
+  PID, and `$RUN/omarchy-manifest.json` entries. To stop only a reverse tunnel, use
+  `sim-tunnel.sh stop "$RUN"` (web) or `omarchy-host.sh tunnel stop "$RUN"` (TUI).
+- **Never touch the user's default tmux server or Omarchy foreground desktop.** TUI QA always
+  uses a per-run private tmux socket (`tmux -L ara-qa-<id>`), and Tier A1 Cua Driver refuses to
+  run unless an isolated background seat is verified (never hijacking active Hyprland focus).
 - **Never start a second `ara serve` for an existing run.** `start-ara.sh "$RUN"` is locked and
   idempotent and reuses any healthy server for that run dir. If you are joining an already-running
   shared QA server, reuse its run dir / URL rather than starting another instance.
@@ -103,7 +108,10 @@ One bullet per action, so the gate can count them and anyone can replay the sess
 
 ```
 - 14:02 [web iPhone 18 Pro portrait] sent big.log prompt -> settled, no problems; shot evidence/x.png
-- 14:05 [tui 40x12] resize storm mid-stream -> footer overlaps composer (QA-3 candidate)
+- 14:05 [tui tier=A2 omarchy-ssh-attached-pty 100x30] Ctrl+G with draft -> Canvas opened (0 editor calls), draft preserved; shot evidence/main-canvas.txt
+- 14:08 [tui tier=B local-fixture-pty 40x12] resize storm mid-stream -> footer overlaps composer (QA-3 candidate)
 ```
 
-Record confirmed bugs as `QA-<n>` and keep the numbering unique within the run.
+Record confirmed bugs as `QA-<n>` and keep the numbering unique within the run. For TUI entries,
+always tag the tier (`A1`, `A2`, `B`) and input path (`cua-ghostty`, `omarchy-ssh-attached-pty`,
+`send-keys-k`, `local-fixture-pty`, `local-clean-pty`).

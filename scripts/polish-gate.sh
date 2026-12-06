@@ -3,12 +3,13 @@
 #   Stage 0: Deps, Vulns & Shims (inventory_deps.py OSV + GA check, npm audit, SHIM( count)
 #   Stage 1: Code Tests          (hygiene, linters, pytest, svelte-check, vitest, vite build)
 #   Stage 2: Formal Verification (check-sync.sh, run-tla.sh, Hypothesis + fast-check)
-#   Stage 3: UI Browser Gate     (Playwright WebKit/Chromium health, overflow, chrome budget)
+#   Stage 3: UI Gate             (Playwright WebKit/Chromium + TUI smoke Tier B/A2/A1)
 #   Stage 4: Performance Gate    (benchmarks/run.py + real-browser perf summary)
 #
 # Usage:
 #   ./scripts/polish-gate.sh [--url http://127.0.0.1:8000] [--compare-t3]
-#                            [--fail-on-vulns] [--skip-deps] [--strict-sync] [--skip-browser]
+#                            [--fail-on-vulns] [--skip-deps] [--strict-sync]
+#                            [--skip-browser] [--skip-tui] [--tui-tier b|a2|a1|auto] [--require-tui-tier]
 #                            [--bench-compare FILE.json] [--bench-output FILE.json]
 #                            [--stage 0|1|2|3|4|all]
 set -euo pipefail
@@ -22,6 +23,9 @@ FAIL_ON_VULNS=0
 SKIP_DEPS=0
 STRICT_SYNC=0
 SKIP_BROWSER=0
+SKIP_TUI=0
+TUI_TIER="b"
+REQUIRE_TUI_TIER=0
 BENCH_COMPARE=""
 BENCH_OUTPUT=""
 STAGE="all"
@@ -34,11 +38,14 @@ while [ $# -gt 0 ]; do
     --skip-deps) SKIP_DEPS=1; shift ;;
     --strict-sync) STRICT_SYNC=1; shift ;;
     --skip-browser) SKIP_BROWSER=1; shift ;;
+    --skip-tui) SKIP_TUI=1; shift ;;
+    --tui-tier) TUI_TIER="${2:?missing value for --tui-tier}"; shift 2 ;;
+    --require-tui-tier) REQUIRE_TUI_TIER=1; shift ;;
     --bench-compare) BENCH_COMPARE="${2:?missing value for --bench-compare}"; shift 2 ;;
     --bench-output) BENCH_OUTPUT="${2:?missing value for --bench-output}"; shift 2 ;;
     --stage) STAGE="${2:?missing value for --stage}"; shift 2 ;;
     -h|--help)
-      sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) echo "Unknown flag: $1" >&2; exit 2 ;;
@@ -49,7 +56,7 @@ run_stage() {
   [ "$STAGE" = "all" ] || [ "$STAGE" = "$1" ]
 }
 
-S0="SKIP"; S1="SKIP"; S2="SKIP"; S3="SKIP"; S4="SKIP"
+S0="SKIP"; S1="SKIP"; S2="SKIP"; S3="SKIP"; S3_TUI="SKIP"; S4="SKIP"
 SYNC_NOTE=""
 
 if run_stage 0; then
@@ -128,18 +135,26 @@ if run_stage 2; then
   uv run pytest -q \
     ara-core/tests/test_sessions_properties.py \
     ara-core/tests/test_canvas.py \
+    ara-core/tests/test_canvas_codrive_properties.py \
+    ara-core/tests/test_canvas_codrive_replay.py \
+    ara-core/tests/test_canvas_template_properties.py \
+    ara-core/tests/test_canvas_template_storage.py \
     ara-core/tests/test_extensions_properties.py
-  (cd ara-web && npm test -- src/lib/stores/reducer.property.test.ts src/lib/threadLifecycle.property.test.ts)
+  (cd ara-web && npm test -- \
+    src/lib/stores/reducer.property.test.ts \
+    src/lib/stores/canvasCoDrive.property.test.ts \
+    src/lib/stores/canvasConfirmation.test.ts \
+    src/lib/threadLifecycle.property.test.ts)
   S2="PASS (${SYNC_NOTE})"
 fi
 
 if run_stage 3; then
   echo ""
   echo "================================================================"
-  echo "STAGE 3: UI BROWSER GATE (Real WebKit/Chromium)"
+  echo "STAGE 3: UI GATE (Real WebKit/Chromium + TUI Smoke)"
   echo "================================================================"
   if [ "$SKIP_BROWSER" -eq 1 ]; then
-    echo "Skipped (--skip-browser)."
+    echo "Browser gate skipped (--skip-browser)."
     S3="SKIP"
   elif ! curl -fsS --max-time 3 "${URL}/health" >/dev/null 2>&1; then
     echo "WARN: ${URL}/health is not reachable; skipping Stage 3 live browser check (start ara serve or pass --url)." >&2
@@ -151,6 +166,23 @@ if run_stage 3; then
     fi
     node .agents/skills/ui-qa-web/scripts/browser-perf.mjs "${BP_ARGS[@]}"
     S3="PASS"
+  fi
+  if [ "$SKIP_TUI" -eq 1 ]; then
+    echo "TUI smoke skipped (--skip-tui)."
+    S3_TUI="SKIP"
+  elif ! curl -fsS --max-time 3 "${URL}/health" >/dev/null 2>&1; then
+    echo "WARN: ${URL}/health is not reachable; skipping Stage 3 live TUI smoke." >&2
+    S3_TUI="SKIP (server unreachable)"
+  else
+    TUI_ARGS=(--url "$URL" --tier "$TUI_TIER")
+    if [ "$REQUIRE_TUI_TIER" -eq 1 ]; then
+      TUI_ARGS+=(--require-tier)
+    fi
+    if [ "$TUI_TIER" = "b" ]; then
+      TUI_ARGS+=(--local-omarchy-fixture)
+    fi
+    python3 .agents/skills/ui-qa-tui/scripts/tui-smoke.py "${TUI_ARGS[@]}"
+    S3_TUI="PASS (tier=${TUI_TIER})"
   fi
 fi
 
@@ -177,5 +209,6 @@ echo "  0. Deps/Vulns/Shims:    ${S0}"
 echo "  1. Code Tests:          ${S1}"
 echo "  2. Formal Verification: ${S2}"
 echo "  3. UI Browser Gate:     ${S3}"
+echo "  3b. UI TUI Smoke:       ${S3_TUI}"
 echo "  4. Performance Gate:    ${S4}"
 echo "================================================================"

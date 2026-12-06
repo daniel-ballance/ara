@@ -54,11 +54,15 @@ Do not proceed to Stage 2 while Stage 1 is red.
 - Run each skill's Hypothesis / `fast-check` property suites when covered files changed.
 - If `check-sync.sh` reports `DRIFTED`, run `maintain-formal-verification-skill` to audit diffs, reconcile models/harnesses, replay failures live, mutation-check passes, and advance sync commits. Use [create-formal-verification-skill](../create-formal-verification-skill/SKILL.md) for new uncovered races/invariants.
 
-## Stage 3 — UI (Deterministic Check -> Adversarial QA -> Comparative Craft)
+## Stage 3 — UI (Deterministic Smoke -> Adversarial QA -> Comparative Craft)
 Keep bug oracles strictly separate from subjective design benchmarks:
 
-1. **Deterministic browser smoke (zero LLM):** `node .agents/skills/ui-qa-web/scripts/browser-perf.mjs --url http://127.0.0.1:8000 --devices iphone-18-pro,desktop-1440 --fail-on-errors`
-2. **Adversarial QA:** [ui-qa-web](../ui-qa-web/SKILL.md) (real iOS Simulators + Playwright matrix) and [ui-qa-tui](../ui-qa-tui/SKILL.md) (real Textual TUI in tmux). Use T3 Code Web only as a Safari WebKit sanity-check oracle, never for subjective bug filings.
+1. **Deterministic browser & TUI smoke (zero LLM):**
+   - Web: `node .agents/skills/ui-qa-web/scripts/browser-perf.mjs --url http://127.0.0.1:8000 --devices iphone-18-pro,desktop-1440 --fail-on-errors`
+   - TUI (`--tier b|a2|a1|auto`, add `--require-tier` to gate on Omarchy Tier A2/A1 or `--local-omarchy-fixture` for offline root-table verification):
+     `python3 .agents/skills/ui-qa-tui/scripts/tui-smoke.py --url http://127.0.0.1:8000 --tier auto`
+     (When invoked via `./scripts/polish-gate.sh`, pair with `--tui-tier b|a2|a1|auto` once wired into the gate runner.)
+2. **Adversarial QA:** [ui-qa-web](../ui-qa-web/SKILL.md) (real iOS Simulators + Playwright matrix) and [ui-qa-tui](../ui-qa-tui/SKILL.md) (real Omarchy Tier A2 attached-client tmux + Tier A1 Cua/Ghostty when isolated background seat is available + Tier B local private tmux; see `ui-qa-tui/references/omarchy-tiers.md`). Use T3 Code Web only as a Safari WebKit sanity-check oracle, never for subjective bug filings.
 3. **Comparative UX & Craft:** [ui-benchmark-t3](../ui-benchmark-t3/SKILL.md) (`ADOPT` / `ADAPT` / `KEEP ARA` / `WEBKIT LIMIT`). Consult [modern-web-guidance](../modern-web-guidance/SKILL.md) before implementing web-native patterns, and [browser-demo-reel](../browser-demo-reel/SKILL.md) for walkthrough recordings.
 
 ## Stage 4 — Performance (Offline -> Real Browser -> Live Telemetry)

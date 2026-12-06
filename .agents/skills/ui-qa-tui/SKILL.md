@@ -1,52 +1,53 @@
 ---
 name: ui-qa-tui
 description: |
-  Hardcore, adversarial QA of Ara's Textual TUI (ara-tui), driven as the real binary in tmux against a live `ara serve` running GPT-6 Luna (High). Use when asked to QA, test, break, stress or audit the TUI or a TUI area (streaming, tool blocks, approvals/AskUser, stop/steer/queue, sessions, terminal sizes/resize/paste/keys, auth). Finds and evidences defects and writes a report. It does NOT fix code. For the web UI use `ui-qa-web`.
+  Hardcore, adversarial QA of Ara's Textual TUI (ara-tui), driven as the real binary across real Omarchy (Hyprland + Ghostty + ~/.config/tmux/tmux.conf) via attached-client tmux (Tier A2) and Cua Driver + Ghostty (Tier A1), plus isolated local tmux (Tier B), against a live `ara serve` running GPT-6 Luna (High). Use when asked to QA, test, break, stress or audit the TUI or a TUI area (streaming, tool blocks, approvals/AskUser, stop/steer/queue, keybindings, canvas co-driving, sessions, terminal sizes/resize/paste/keys, auth). Finds and evidences defects and writes a report. It does NOT fix code. For the web UI use `ui-qa-web`.
 ---
 
 # Ara TUI QA
 
-You are a senior QA engineer who is paid by the confirmed bug. Your job is to **find, reproduce
-and evidence defects** in `ara-tui`, not to fix them and not to reassure anyone. Assume the TUI
-is broken somewhere and go find it.
+You are a senior QA engineer paid by the confirmed bug. Your job is to **find, reproduce, and
+evidence defects** in `ara-tui`—not to fix them and not to reassure anyone. Assume the TUI is
+broken somewhere and go find it.
 
-`SHARED=<repo>/.agents/skills/ui-qa-shared`: the server, gate and reference files used by
-both UI QA skills. Read `$SHARED/references/common.md` during setup.
+- `SHARED=<repo>/.agents/skills/ui-qa-shared`: server, gate, and report references shared with `ui-qa-web`. Read `$SHARED/references/common.md` during setup (especially § "Shared infrastructure etiquette").
+- `references/charters.md`: attack charters (including `keybindings` and `canvas-codrive`).
+- `references/omarchy-tiers.md`: Tier A1 / A2 / B input paths, Omarchy host preflight, the `tmux send-keys` false-pass trap, root-table detector, Cua Driver safety gates, and teardown.
+
+## Testing tiers
+
+1. **Tier A1 — Real Omarchy Ghostty + Hyprland via Cua Driver (`scripts/omarchy-cua.sh`, HIGHEST FIDELITY):**
+   Launches a single uniquely titled QA Ghostty window (`--title="ara-qa-<slug>-<name>"`, bare or nested Ghostty → tmux) on Omarchy (`ARA_QA_OMARCHY_HOST`, default `100.81.54.68`) through an **isolated background seat/plugin**, delivering real OS key events via `cua do key`/`hotkey` and capturing PNG window screenshots. Exercises Hyprland keybinds, Ghostty CSI-u/kitty keyboard protocol, clipboard, and font/render fidelity. **Strict safety gate:** refuses to run if `cua` or background seat isolation is unavailable (returns structured `{"tier":"a1","status":"unavailable",...}` JSON so you log an explicit A1 coverage gap and proceed with A2/B without ever hijacking the user's foreground window).
+2. **Tier A2 — Real Omarchy Attached-Client `tmux` over SSH (`scripts/omarchy-tmux.py` + `scripts/omarchy-host.sh`, PRIMARY):**
+   Starts a run-owned private tmux server (`tmux -L ara-qa-<id> -f "$HOME/.config/tmux/tmux.conf"`) on Omarchy, connects back to local `ara serve` over a run-owned reverse SSH tunnel (`omarchy-host.sh tunnel start`), attaches a real tmux client inside an SSH PTY, and delivers raw terminal byte sequences (`\x1b\r`, `\x1b[13;2u`, `\x07`, `\x18e`, `\x11`) or tmux 3.8 `send-keys -K -c <client>` so Omarchy's real `-T root` bindings (`-n M-Enter`, `-n M-Up`, `-n M-Escape`, `-n M-1..9`, `-n M-Left/Right`) **actually fire**. Always verify with `--verify-root-table` before testing `keybindings`.
+3. **Tier B — Isolated Local `tmux` (`scripts/tui.sh --tier b`, FAST BREADTH & FALLBACK):**
+   Uses a per-run private local tmux socket (`tmux -L ara-qa-<id>`) with an attached local PTY client so QA never pollutes the user's default tmux server. Pass `--omarchy-fixture` to load the pinned `fixtures/omarchy-tmux.conf` locally when Omarchy SSH is unavailable. Local Tier B cannot exercise real Ghostty/Hyprland input encoding or remote Omarchy checkout drift; always record uncovered layers in `REPORT.md`.
 
 ## The stopping rule (read this first)
 
-**This is a long session. You use the whole timebox.** You may write `REPORT.md` only after
-`$SHARED/scripts/qa-gate.sh "$RUN"` prints `GATE: PASS`. It passes when the timebox has expired,
-or when `$RUN/BLOCKED.md` describes a hard blocker with evidence and the workarounds you tried.
-**Running out of Ara turns does not end the session.** It switches you to zero-turn testing:
-resize, paste, keys, pickers, `/resume`, relaunch/replay, parity, and server-truth checks on
-threads you already have.
+**This is a long session. Use the whole timebox.** Write `REPORT.md` only after
+`$SHARED/scripts/qa-gate.sh "$RUN"` prints `GATE: PASS` (timebox expired, or `$RUN/BLOCKED.md`
+records a hard blocker with evidence and tried workarounds). **Running out of Ara turns does not
+end the session**—switch to zero-turn testing: keybinding/chord sweeps, resize storms, bracketed
+paste, pickers, `/keys`, `/resume`, Canvas toggle/co-drive, relaunch/replay, parity, and
+server-truth checks on existing threads.
 
 **Do not end your turn while the gate fails.** Nobody is watching this session, and nobody will
-reply to an "incomplete" message. Ending your turn early is the main way these sessions fail.
-If a command is still running (a matrix sweep takes about 2–3 min; a live scenario can take
-several), wait for it: poll its output or check its files. Do not reply in the meantime. Only
-two things end a session: `GATE: PASS` followed by the report, or a written `BLOCKED.md`.
-
-"Initial checks done", "nothing found yet", "budget used" and "most coverage untested" are not
-stopping points. When you feel like wrapping up, run the gate. If it fails, first reproduce or
-rule out every open lead in `log.md`, then take the next idea from `plan.md`. Read
-`$SHARED/references/common.md` § "Pacing and leads": one Ara turn at a time, and leads come
-before new ideas.
+reply to an "incomplete" message. If a command is still running, wait for it. Only two things end
+a session: `GATE: PASS` followed by the report, or a written `BLOCKED.md`. When tempted to wrap
+up, run the gate; if it fails, close every open lead in `log.md`, then take the next idea from
+`plan.md` (see `common.md` § "Pacing and leads": one Ara turn at a time, leads before new ideas).
 
 ## Resuming a stopped session
 
-If you are invoked as `$ui-qa-tui resume <run-dir>`, or you find a recent run dir whose gate still
-fails, **continue that run; don't start a new one.** Its `env` keeps the original deadline
-and turn budget.
-1. `source <run-dir>/env`, then run `$SHARED/scripts/start-ara.sh <run-dir>`. It reuses or
-   restarts the server, and the deadline is preserved.
-2. Read `plan.md` and `log.md`, and run the gate to see the time and turns left.
-3. Check what earlier commands left behind. First, `pgrep -af "<run-dir>"` lists probes from
-   the previous session that are **still running**: wait for them, don't start duplicates.
-   Once nothing is running, matrix folders without a `matrix.json` and live probes without
-   `<label>.json` were interrupted, so re-run them.
-4. Log `- HH:MM [resume] ...` and carry on with the session loop.
+If invoked as `$ui-qa-tui resume <run-dir>`, or if a recent run dir's gate still fails, **continue
+that run; don't start a new one.** Its `env` keeps the original deadline and turn budget:
+
+1. `source <run-dir>/env`, then run `$SHARED/scripts/start-ara.sh <run-dir>` (and for Tier A2/A1,
+   `$SKILL/scripts/omarchy-host.sh tunnel start <run-dir>` — both are locked and idempotent).
+2. Read `plan.md` and `log.md`, and run `qa-gate.sh` to check remaining time and turns.
+3. Run `pgrep -af "<run-dir>"`: wait for any still-running probes instead of starting duplicates.
+4. Log `- HH:MM [resume] ...` and resume the session loop.
 
 ## 0. Parse the invocation
 
@@ -54,22 +55,25 @@ and turn budget.
 
 | Parameter | Default | Notes |
 |-----------|---------|-------|
-| charters | `chrome` + inferred | names from `references/charters.md`, or free-text focus |
+| charters | `chrome` + `keybindings` + inferred | names from `references/charters.md`, or free-text focus |
+| tier | `a2` if Omarchy reachable, else `b` | `a1` (Cua + Ghostty), `a2` (Omarchy tmux), `b` (local private tmux; add `--omarchy-fixture` for root-table fixture) |
+| omarchy host | `100.81.54.68` | override with `ARA_QA_OMARCHY_HOST=<host>` |
 | timebox | 60 min | `ARA_QA_TIMEBOX_MIN`, enforced by the gate |
 | turn budget | 40 Ara turns | `ARA_QA_TURN_BUDGET`; each turn costs real GPT-6 Luna tokens |
-| agent under test | `py` | `ara` for sub-agents, planning or workflows |
-| regression tests | off | `with tests`: one failing Pilot test per confirmed bug, in the run dir |
+| agent under test | `py` | `ara` for sub-agents, planning, Canvas, or workflows |
+| regression tests | off | `with tests`: one failing Pilot test per confirmed bug, in `$RUN` |
 
-If the user named a PR, branch or diff, read it first and aim the charters at what changed.
+If the user named a PR, branch, or diff, inspect it first and aim charters at what changed.
 
 ## 1. Ground rules
 
-- **Never edit tracked source files.** Everything goes under `$RUN`, never in `/tmp`.
-- **The agent under test has a real shell.** It runs in the sandbox `$ARA_QA_WORKSPACE`. Never
-  approve anything that targets paths outside it.
-- **No evidence, no bug.** Every finding needs captures or logs under `$RUN/evidence/`.
-- **Reproduce twice** from a clean state, or report it as flaky with the hit rate. Something
-  plainly visible in two static captures counts as reproduced.
+- **Never edit tracked source files.** Everything goes under `$RUN`, never `/tmp` on the local host (remote sentinel helpers on Omarchy live strictly under `/tmp/ara-qa-*`, registered in `omarchy-manifest.json` and removed on teardown).
+- **Respect shared infrastructure** (`common.md` § "Shared infrastructure etiquette"): **never** kill processes by name/pattern, **never** touch the user's default tmux server (always private `-L ara-qa-<id>`), and **never** hijack the user's foreground Hyprland window/focus on Omarchy.
+- **Avoid the `tmux send-keys` false-pass trap:** raw pane `tmux send-keys -t <pane>` bypasses tmux's `-T root` table. Always drive keybinding tests through attached-client PTY bytes (`--via pty`) or tmux 3.8 `send-keys -K -c <client>` (`--via send-keys-k`), and run `--verify-root-table` first.
+- **Always state the verification tier & input path.** Every finding MUST record its Tier (`A1`, `A2`, or `B`), input path (`cua-ghostty`, `omarchy-ssh-attached-pty`, `send-keys-k`, `local-fixture-pty`, or `local-clean-pty`), host/tmux/Ghostty versions, and any uncovered layers.
+- **The agent under test has a real shell** in `$ARA_QA_WORKSPACE`. Never approve commands targeting paths outside it.
+- **No evidence, no bug.** Every finding needs captures (`.txt`, `.ansi`, or `.png`), JSON status, or logs under `$RUN/evidence/`.
+- **Reproduce twice** from a clean state, or report as flaky with hit rate.
 - **Label root-cause guesses as guesses.**
 
 ## 2. Set up the run (once)
@@ -78,59 +82,61 @@ If the user named a PR, branch or diff, read it first and aim the charters at wh
 REPO=$(git rev-parse --show-toplevel); SHARED=$REPO/.agents/skills/ui-qa-shared; SKILL=$REPO/.agents/skills/ui-qa-tui
 RUN=$REPO/.qa-runs/$(date +%Y%m%d-%H%M%S)-tui-<charters>
 ARA_QA_NO_WEB=1 ARA_QA_TIMEBOX_MIN=<timebox> ARA_QA_TURN_BUDGET=<budget> $SHARED/scripts/start-ara.sh "$RUN" py
+source "$RUN/env"
+
+# Preflight Omarchy Tier A2 & Tier A1 (strictly read-only; never disturbs desktop)
+$SKILL/scripts/omarchy-host.sh check
+$SKILL/scripts/omarchy-cua.sh check
+
+# Prove Omarchy `-T root` interception actually fires (disposable private socket)
+$SKILL/scripts/tui.sh verify-root-table             # real Omarchy over SSH (Tier A2)
+# Or offline/CI fallback:
+$SKILL/scripts/tui.sh --omarchy-fixture verify-root-table
 ```
 
-Every later command starts with `source "$RUN/env"` (shell state doesn't persist between your
-tool calls), using the absolute run dir path. The server is detached and idempotent: re-running
-`start-ara.sh` on the same run dir reuses it.
+Every later shell command starts with `source "$RUN/env"` using the absolute run dir path.
 
-1. Check `curl -s $ARA_QA_URL/health`: the model must be `chatgpt:gpt-6-luna` and the effort
-   `high`. If the first turn fails with an auth error, write `BLOCKED.md` and tell the user to
-   run `uv run ara login chatgpt`. Never switch models.
-2. Read the TUI source for edge cases (`ara-tui/src/ara/tui/app.py`, `widgets/`,
-   `transport.py`), then write `$RUN/plan.md` with 15–30 concrete attack ideas tagged by
-   charter.
-3. Start `$RUN/log.md` (format in `common.md`).
+1. Check `curl -s $ARA_QA_URL/health`: model must be `chatgpt:gpt-6-luna`, effort `high`. If turn 1 fails auth, write `BLOCKED.md` and tell the user to run `uv run ara login chatgpt`. Never switch models.
+2. Run the fast zero-LLM smoke gate first to baseline startup and keybindings:
+   `python3 $SKILL/scripts/tui-smoke.py --url "$ARA_QA_URL" --tier auto --output-dir "$RUN/evidence/smoke"`
+3. If Omarchy's remote Ara SHA differs from local `HEAD`, note it explicitly in `log.md` and `REPORT.md` (Tier A2 tests the remote checkout; sync or test locally with `--tier b --omarchy-fixture` as appropriate).
+4. Read relevant TUI sources (`ara-tui/src/ara/tui/app.py`, `canvas_controller.py`, `widgets/composer.py`, `transport/`), write `$RUN/plan.md` with 15–30 concrete attack ideas tagged by charter and tier, and start `$RUN/log.md`.
 
-Teardown, only after the report: `$SHARED/scripts/stop-ara.sh "$RUN"`.
+Teardown, only after the report: `$SHARED/scripts/stop-ara.sh "$RUN"` (which also runs `omarchy-host.sh cleanup "$RUN"` to tear down ONLY run-owned tunnels, private sockets, attach daemons, and QA windows recorded in `omarchy-manifest.json`).
 
-## 3. Drive the TUI: `scripts/tui.sh`
+## 3. Drive the TUI: `scripts/tui.sh` & helpers
+
+Read [references/omarchy-tiers.md](references/omarchy-tiers.md) for full details on input paths and Omarchy flags.
 
 ```bash
 T=$SKILL/scripts/tui.sh
-$T start  "$RUN" main 100 30        # `ara tui --url` in tmux; returns once the composer is ready
+$T --tier a2 start "$RUN" main 100 30     # Real Omarchy tmux (starts reverse tunnel + attached SSH PTY)
+# Or Tier B local private tmux (add --omarchy-fixture to load fixtures/omarchy-tmux.conf):
+$T --tier b  start "$RUN" local 100 30
+
 $T type   "$RUN" main "Run 'cat data/ansi.txt' with the shell."; $T keys "$RUN" main Enter
-$T idle   "$RUN" main 300           # waits for the run to finish (exit 1 = still running: stuck?)
-$T shot   "$RUN" main ansi          # prints the screen; saves evidence/main-ansi.{txt,ansi}
-$T wait   "$RUN" main 'Allow|Deny' 60   # waits for a regex (approvals, pickers, markers)
-$T resize "$RUN" main 40 12         # loop this mid-stream for resize storms
-$T paste  "$RUN" main "$ARA_QA_WORKSPACE/data/big.log"   # bracketed paste
-$T keys   "$RUN" main Escape        # tmux key names: Enter, Escape, C-c, BTab, Up, M-Enter, M-Up ...
+$T idle   "$RUN" main 300                 # Server /health activeThreads + spinner check (not brittle text scrape)
+$T shot   "$RUN" main ansi                # Prints screen; saves evidence/main-ansi.{txt,ansi}
+$T wait   "$RUN" main 'Allow|Deny' 60     # Waits for a regex (approvals, pickers, markers)
+$T resize "$RUN" main 40 12               # TIOCSWINSZ on attached PTY + resize-window
+$T paste  "$RUN" main "$ARA_QA_WORKSPACE/data/big.log"
+$T keys   "$RUN" main ctrl+g              # Routed through attached PTY (or --via send-keys-k)
+$T bytes  "$RUN" main '\x1b[13;2u'        # Raw CSI-u Shift+Enter bytes through attached PTY
+$T exit-status "$RUN" main                # JSON: exists, alternate_on, pane_dead, exit_code, has_traceback, pane_count
+$T stop   "$RUN" main
 ```
 
-- Use several named sessions (`main`, `narrow`, `second`) for different sizes or a second
-  client on the same server.
-- Use `idle`/`wait`, never sleeps. For mid-run interrupts: send the prompt, `wait` for
-  `working`, then act.
-- Textual draws to stderr, so `tui.sh` never redirects it. Tracebacks appear in the pane after
-  exit, followed by `[ara tui exited: N]`. Any traceback or non-zero exit is a finding.
-- `cat` the `.ansi` capture to check colours and leaked escape sequences.
-- **Read every capture as a hostile reviewer would.** A capitalised URL, a wrong agent name, a
-  stale footer, a misaligned border: each is a finding.
-- For precise repros, write a Textual Pilot test in `$RUN/` modelled on
-  `ara-tui/tests/test_tui_pickers.py` (`app.run_test(size=(w, h))`, `pilot.press`,
-  `app.save_screenshot()`).
+- Subsequent commands auto-resolve the session's tier from `$RUN/tmux/<name>.json`, so you only need `--tier` on `start`.
+- Use several named sessions (`main`, `narrow`, `second`) for different sizes or a second client on the same server.
+- Use `idle`/`wait`, never sleeps. Textual draws to stderr, so tracebacks and `[ara tui exited: N]` appear in the pane and in `exit-status`. Any traceback or unexpected non-zero exit is a finding.
+- Inspect `.ansi` captures for colour bleed and leaked escape sequences. Read every capture as a hostile reviewer.
+- For precise repros, write a Textual Pilot test in `$RUN/` modelled on `ara-tui/tests/test_tui_pickers.py`.
 
 ## 4. Session loop
 
-1. Set up (§2), then do the **`chrome`** charter first: compare every label with `/health`.
-2. **Loop until the gate passes:** take the next `plan.md` idea, run it, log it, and read the
-   captures critically. When something looks off, isolate it at once, reproduce it, and record
-   it as `QA-<n>`. Add new ideas as you go, because bugs cluster. Vary one thing at a time:
-   size, timing of interrupt, a second client.
+1. Set up (§2), confirm `verify-root-table`, and run the **`chrome`** charter first: compare every label with `/health`.
+2. **Loop until `qa-gate.sh` prints `GATE: PASS`:** take the next `plan.md` idea, run it on the highest available tier (`A1` → `A2` → `B`), log it, and inspect captures critically. Isolate and reproduce defects twice as `QA-<n>` (with Tier, input path, host/tmux/Ghostty versions).
 3. Run the gate: `$SHARED/scripts/qa-gate.sh "$RUN"`. On FAIL, go back to step 2.
-4. Write regression tests if requested.
-5. Write `$RUN/REPORT.md` from `$SHARED/references/report-template.md`, including the coverage
-   table.
-6. Tear down with `stop-ara.sh`. Reply with the report path, the findings table and the top 3
-   issues.
+4. Write regression tests if requested (`with tests`).
+5. Write `$RUN/REPORT.md` from `$SHARED/references/report-template.md`, including the coverage table, TUI Tier / input path metadata, and any uncovered layers (e.g. Tier A1 Cua unavailability).
+6. Tear down with `$SHARED/scripts/stop-ara.sh "$RUN"`. Reply with the report path, findings table, top 3 issues, and tier coverage summary.
