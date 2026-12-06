@@ -21,6 +21,7 @@ from ara.core import (
 )
 from ara.core.attachments import UserMessageContent
 from ara.core.protocol import ASK_USER_EVENT_NAME
+from ara.tui.transport.protocol import CanvasDefaults
 from ara.tui.transport import UnsubscribeFn
 
 if TYPE_CHECKING:
@@ -241,13 +242,29 @@ class FakeAGUITransport:
     async def reload_plugins(self) -> ReloadResult:
         raise NotImplementedError("reload_plugins is not supported on FakeAGUITransport")
 
+    canvas_defaults = CanvasDefaults()
+
+    async def patch_surface_data(
+        self, instance_id: str, *, patch: dict[str, Any], deletes: Sequence[str] = (),
+        client_mutation_id: str | None = None,
+    ) -> dict[str, Any]:
+        return {"ok": True}
+
+    async def report_canvas_presence(self, **kwargs: Any) -> dict[str, Any]:
+        return {"ok": True, "peers": []}
+
+    async def apply_canvas_template(self, name: str, *, only_if_pristine: bool = False) -> dict[str, Any] | None:
+        return None
+
     async def get_surfaces(self) -> dict[str, Any] | None:
         return None
 
     async def promote_surface(self, instance_id: str) -> dict[str, Any] | None:
         return None
 
-    async def arrange_canvas(self, order: list[str]) -> dict[str, Any] | None:
+    async def arrange_canvas(
+        self, order: list[str], *, page_id: str | None = None, expected_layout_rev: int | None = None,
+    ) -> dict[str, Any] | None:
         return None
 
     async def dismiss_surface(self, instance_id: str) -> dict[str, Any] | None:
@@ -265,6 +282,8 @@ class FakeAGUITransport:
         source_component_id: str = "root",
         timestamp: str | None = None,
         user_message: str | None = None,
+        confirmed: bool = False,
+        confirmation_token: str | None = None,
     ) -> dict[str, Any] | None:
         return None
 
@@ -315,3 +334,77 @@ class FakeAGUITransport:
 
     def pop_next_queued(self) -> UserMessageContent | None:
         return None
+
+
+def canvas_tile(instance_id: str, page_id: str = "main", *, revision: int = 1) -> dict[str, Any]:
+    return {
+        "instanceId": instance_id,
+        "surfaceId": instance_id,
+        "placement": "canvas",
+        "pageId": page_id,
+        "contentRev": revision,
+        "payload": {
+            "components": [
+                {"id": "root", "component": "Column", "children": ["field", "run"]},
+                {"id": "field", "component": "TextField", "label": "Name", "value": {"@path": "/name"}},
+                {"id": "run", "component": "Button", "child": "label", "action": {"event": {"name": "run"}}},
+                {"id": "label", "component": "Text", "text": "Run tool"},
+            ],
+            "dataModel": {"name": "initial"},
+        },
+    }
+
+
+def canvas_projection(*tiles: dict[str, Any], revision: int = 1, layout_rev: int = 1) -> dict[str, Any]:
+    pages = [
+        {"id": "main", "title": "Main", "order": []},
+        {"id": "other", "title": "[bold]Other[/bold]", "order": []},
+    ]
+    for tile in tiles:
+        next(page for page in pages if page["id"] == tile["pageId"])["order"].append(tile["instanceId"])
+    return {
+        "canvasRev": revision,
+        "layout": {"layoutRev": layout_rev, "order": [iid for page in pages for iid in page["order"]], "pages": pages},
+        "surfaces": list(tiles),
+    }
+
+
+class CanvasTestTransport(FakeAGUITransport):
+    """Script responses and deliver journal events to a mounted Pilot."""
+
+    def __init__(self, *tiles: dict[str, Any]) -> None:
+        super().__init__([])
+        self.projection = canvas_projection(*tiles)
+        self.tid = self.thread_id
+        self.on_event: Callable[[BaseEvent], Any] | None = None
+        self.presence_reports: list[dict[str, Any]] = []
+
+    @property
+    def thread_id(self) -> str:
+        return getattr(self, "tid", "thread-test")
+
+    def reset(self) -> None:
+        super().reset()
+        self.tid += "-next"
+        self.projection = canvas_projection(revision=0, layout_rev=0)
+
+    async def get_surfaces(self) -> dict[str, Any] | None:
+        return self.projection
+
+    def subscribe_events(
+        self, on_event: Callable[[BaseEvent], Any], on_wakeup: Callable[[str], Any],
+    ) -> UnsubscribeFn:
+        self.on_event = on_event
+
+        async def unsubscribe() -> None:
+            self.on_event = None
+
+        return unsubscribe
+
+    def emit(self, name: str, **value: Any) -> None:
+        assert self.on_event is not None
+        self.on_event(CustomEvent(name=name, value={"threadId": self.thread_id, **value}))
+
+    async def report_canvas_presence(self, **kwargs: Any) -> dict[str, Any]:
+        self.presence_reports.append(kwargs)
+        return await super().report_canvas_presence(**kwargs)

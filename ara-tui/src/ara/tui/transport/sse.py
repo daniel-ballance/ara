@@ -54,8 +54,8 @@ def _iter_response_lines(response: Any) -> AsyncIterator[str]:
         return response.aiter_lines()
 
 
-async def iter_sse_events(response: Any) -> AsyncIterator[BaseEvent]:
-    """Parse an `httpx2` streaming SSE response into validated AG-UI `BaseEvent` objects."""
+async def iter_sse_payloads(response: Any) -> AsyncIterator[str]:
+    """Yield each complete SSE data payload."""
     data_lines: list[str] = []
     async for raw_line in _iter_response_lines(response):
         line = raw_line.rstrip("\r")
@@ -64,7 +64,7 @@ async def iter_sse_events(response: Any) -> AsyncIterator[BaseEvent]:
                 payload = "\n".join(data_lines).strip()
                 data_lines.clear()
                 if payload and payload != "[DONE]":
-                    yield _AGUI_EVENT_ADAPTER.validate_json(payload)
+                    yield payload
             continue
         if line.startswith(":"):
             continue
@@ -73,7 +73,13 @@ async def iter_sse_events(response: Any) -> AsyncIterator[BaseEvent]:
     if data_lines:
         payload = "\n".join(data_lines).strip()
         if payload and payload != "[DONE]":
-            yield _AGUI_EVENT_ADAPTER.validate_json(payload)
+            yield payload
+
+
+async def iter_sse_events(response: Any) -> AsyncIterator[BaseEvent]:
+    """Parse an HTTP streaming response into validated AG-UI events."""
+    async for payload in iter_sse_payloads(response):
+        yield _AGUI_EVENT_ADAPTER.validate_json(payload)
 
 
 async def listen_background_events(

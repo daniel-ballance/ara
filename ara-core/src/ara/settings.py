@@ -238,7 +238,8 @@ class TuiSettings(_AraBaseSettings):
 
     Environment variables: `ARA_TUI_THEME`, `ARA_TUI_EXPAND_TOOLS`,
     `ARA_TUI_SHOW_THINKING`, `ARA_TUI_PERMISSION_MODE`, `ARA_TUI_URL`,
-    `ARA_TUI_TOKEN` (falls back to `ARA_SERVER_TOKEN`), `ARA_TUI_KEYMAP` (JSON object).
+    `ARA_TUI_LAYOUT`, `ARA_TUI_TOKEN` (falls back to `ARA_SERVER_TOKEN`),
+    `ARA_TUI_KEYMAP` (JSON object).
     TOML section: `[tui]`; keybinding overrides in `[tui.keymap]`, mapping stable action IDs
     to keys (`"canvas.toggle" = "f5"`), lists (`["ctrl+g", "ctrl+x c"]`), or `[]` to unbind.
     Validated by the TUI keymap builder (`ara.tui.keymap`), which keeps the last valid keymap.
@@ -254,6 +255,7 @@ class TuiSettings(_AraBaseSettings):
         populate_by_name=True,
     )
 
+    layout: Literal["auto", "chat-first", "canvas-first"] = "auto"
     theme: str = "ara"
     expand_tools: bool = False
     show_thinking: bool = False

@@ -21,7 +21,9 @@ from ara.core import (
     StatusChip,
 )
 from ara.core.attachments import UserMessageContent
-from ara.tui.transport.protocol import UnsubscribeFn
+from ara.settings import get_settings
+from ara.tui.transport.canvas_events import is_canvas_event, subscribe_local_canvas
+from ara.tui.transport.protocol import CanvasClientKind, CanvasDefaults, UnsubscribeFn
 
 if TYPE_CHECKING:
     from pydantic_ai import Agent
@@ -108,6 +110,11 @@ class InProcessAGUITransport:
         return self.runtime.is_read_only_agent
 
     @property
+    def canvas_defaults(self) -> CanvasDefaults:
+        web = get_settings().web
+        return CanvasDefaults(web.layout, web.default_canvas, web.follow_agent)
+
+    @property
     def is_remote(self) -> bool:
         return False
 
@@ -141,12 +148,18 @@ class InProcessAGUITransport:
         on_event: Callable[[BaseEvent], Any],
         on_wakeup: Callable[[str], Any],
     ) -> UnsubscribeFn:
-        self.runtime.add_event_listener(on_event)
+        def background(event: BaseEvent) -> None:
+            if not is_canvas_event(event):
+                on_event(event)
+
+        unsubscribe_canvas = subscribe_local_canvas(self.runtime, on_event)
+        self.runtime.add_event_listener(background)
         self.runtime.add_wakeup_listener(on_wakeup)
 
         async def _unsubscribe() -> None:
-            self.runtime.remove_event_listener(on_event)
+            self.runtime.remove_event_listener(background)
             self.runtime.remove_wakeup_listener(on_wakeup)
+            await unsubscribe_canvas()
 
         return _unsubscribe
 
@@ -297,8 +310,12 @@ class InProcessAGUITransport:
         commit, _rec = await self.runtime.user_promote_surface(self.runtime.thread_id, instance_id)
         return commit.to_wire_value() if commit is not None else None
 
-    async def arrange_canvas(self, order: list[str]) -> dict[str, Any] | None:
-        commit = await self.runtime.user_arrange_canvas(self.runtime.thread_id, order=order)
+    async def arrange_canvas(
+        self, order: list[str], *, page_id: str | None = None, expected_layout_rev: int | None = None,
+    ) -> dict[str, Any] | None:
+        commit = await self.runtime.user_arrange_canvas(
+            self.thread_id, order=order, page_id=page_id, expected_layout_rev=expected_layout_rev,
+        )
         return commit.to_wire_value() if commit is not None else None
 
     async def dismiss_surface(self, instance_id: str) -> dict[str, Any] | None:
@@ -317,6 +334,8 @@ class InProcessAGUITransport:
         source_component_id: str = "root",
         timestamp: str | None = None,
         user_message: str | None = None,
+        confirmed: bool = False,
+        confirmation_token: str | None = None,
     ) -> dict[str, Any]:
         return await self.runtime.dispatch_model_surface_action(
             self.runtime.thread_id,
@@ -329,7 +348,41 @@ class InProcessAGUITransport:
             surface_id=surface_id,
             source_component_id=source_component_id,
             timestamp=timestamp,
+            confirmed=confirmed,
+            confirmation_token=confirmation_token,
         )
+
+    async def patch_surface_data(
+        self, instance_id: str, *, patch: dict[str, Any], deletes: Sequence[str] = (),
+        client_mutation_id: str | None = None,
+    ) -> dict[str, Any]:
+        commit, record = await self.runtime.user_patch_surface_data(
+            self.thread_id, instance_id, patch=patch, deletes=deletes,
+        )
+        return {
+            "ok": True, "instanceId": record.instance_id, "contentRev": record.content_rev,
+            "clientMutationId": client_mutation_id, "commit": commit.to_wire_value(),
+        }
+
+    async def report_canvas_presence(
+        self, *, active_page_id: str | None, focused_instance_id: str | None,
+        client_id: str, client_kind: CanvasClientKind = "tui", leaving: bool = False,
+        thread_id: str | None = None,
+    ) -> dict[str, Any]:
+        snapshot = self.runtime.update_canvas_presence(
+            thread_id or self.thread_id, active_page_id=active_page_id,
+            focused_instance_id=focused_instance_id, client_id=client_id,
+            client_kind=client_kind, leaving=leaving,
+        )
+        return {"ok": True, **snapshot}
+
+    async def apply_canvas_template(
+        self, name: str, *, only_if_pristine: bool = False,
+    ) -> dict[str, Any] | None:
+        commit, _, _ = await self.runtime.apply_canvas_template(
+            self.thread_id, name=name, only_if_pristine=only_if_pristine, reveal_hint="user",
+        )
+        return commit.to_wire_value() if commit is not None else None
 
     async def aclose(self) -> None:
         await self.runtime.aclose()

@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import AsyncIterator, Callable, Sequence
-from datetime import datetime, UTC
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlencode, urljoin
 from uuid import uuid4
@@ -23,7 +22,9 @@ from ara.core import (
 from ara.core.attachments import UserMessageContent
 from ara.providers._http import create_async_http_client
 from ara.telemetry import inject_trace_headers
-from ara.tui.transport.protocol import UnsubscribeFn
+from ara.tui.transport.canvas_events import RemoteCanvasJournal, is_canvas_event
+from ara.tui.transport.canvas_http import CanvasHttpRoutes, utc_iso_now
+from ara.tui.transport.protocol import CanvasDefaults, UnsubscribeFn
 from ara.tui.transport.sse import iter_sse_events, listen_background_events, stream_sse_post
 
 if TYPE_CHECKING:
@@ -36,11 +37,7 @@ def _dump_json(payload: Any) -> str:
     return to_json(payload).decode("utf-8")
 
 
-def _utc_iso_now() -> str:
-    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
-
-
-class HttpAGUITransport:
+class HttpAGUITransport(CanvasHttpRoutes):
     """Connect `ara-tui` to `ara serve` or any external AG-UI 1.0 HTTP SSE endpoint via `httpx2`."""
 
     def __init__(
@@ -76,6 +73,8 @@ class HttpAGUITransport:
         self._remote_plugins: list[PluginSummary] = []
         self._remote_chips: list[StatusChip] = []
         self._remote_surfaces: dict[str, Any] | None = None
+        self.canvas_defaults = CanvasDefaults()
+        self._canvas_journal = RemoteCanvasJournal()
 
     @property
     def thread_id(self) -> str: return self._thread_id
@@ -160,6 +159,8 @@ class HttpAGUITransport:
         if isinstance(data.get("isReadOnlyAgent"), bool):
             self._remote_read_only = data["isReadOnlyAgent"]
         self._apply_model_metadata(data)
+        self.canvas_defaults = CanvasDefaults.from_health(data)
+        self._canvas_journal.initialize(data)
         self.apply_runtime_settings(data)
         self._remote_commands = [
             CommandSpec.model_validate(c) for c in (data.get("commands") or []) if isinstance(c, dict)
@@ -190,6 +191,7 @@ class HttpAGUITransport:
     async def start(self) -> None: return None
     def reset(self) -> None:
         self._messages.clear()
+        self._remote_surfaces = None
         self._thread_id = str(uuid4())
 
     async def switch_model(self, model_ref: str) -> str:
@@ -268,55 +270,6 @@ class HttpAGUITransport:
     ) -> tuple[SessionSummary, MessagesSnapshotEvent] | None:
         sessions = await self.list_sessions(all_workspaces=all_workspaces, limit=1)
         return await self.resume_session(sessions[0].session_id) if sessions else None
-
-    async def get_surfaces(self) -> dict[str, Any] | None:
-        if self._remote_surfaces is not None:
-            cached, self._remote_surfaces = self._remote_surfaces, None
-            return cached
-        data = await self._get_json(f"threads/{quote(self._thread_id, safe='')}/surfaces")
-        return data if isinstance(data, dict) else None
-
-    async def promote_surface(self, instance_id: str) -> dict[str, Any] | None:
-        tid, iid = quote(self._thread_id, safe=""), quote(instance_id, safe="")
-        data = await self._request_json(
-            "POST", f"threads/{tid}/surfaces/{iid}/promote", payload={}, error_label="Promote", trace=False
-        )
-        return data.get("commit") if isinstance(data, dict) else None
-
-    async def arrange_canvas(self, order: list[str]) -> dict[str, Any] | None:
-        tid = quote(self._thread_id, safe="")
-        data = await self._request_json(
-            "POST", f"threads/{tid}/surfaces/arrange", payload={"order": order}, error_label="Arrange", trace=False
-        )
-        return data.get("commit") if isinstance(data, dict) else None
-
-    async def dismiss_surface(self, instance_id: str) -> dict[str, Any] | None:
-        tid, iid = quote(self._thread_id, safe=""), quote(instance_id, safe="")
-        data = await self._request_json(
-            "DELETE", f"threads/{tid}/surfaces/{iid}", error_label="Dismiss", trace=False
-        )
-        return data.get("commit") if isinstance(data, dict) else None
-
-    async def trigger_surface_action(
-        self, instance_id: str, surface_id: str, action_id: str, *, label: str = "",
-        payload: dict[str, Any] | None = None, data_model: dict[str, Any] | None = None,
-        source_component_id: str = "root", timestamp: str | None = None, user_message: str | None = None,
-    ) -> dict[str, Any]:
-        action_obj: dict[str, Any] = {
-            "name": action_id, "surfaceId": surface_id, "sourceComponentId": source_component_id,
-            "timestamp": timestamp or _utc_iso_now(), "context": dict(payload or {}),
-            **({"userMessage": user_message} if user_message else {}),
-        }
-        req_payload: dict[str, Any] = {
-            "instanceId": instance_id, "surfaceId": surface_id, "action": action_obj,
-            "actionId": action_id, "label": label or user_message or action_id,
-            "payload": payload or {}, "startRun": False,
-            **({"dataModel": data_model} if data_model is not None else {}),
-        }
-        return await self._request_json(
-            "POST", f"threads/{quote(self._thread_id, safe='')}/surface-action",
-            payload=req_payload, error_label="Surface action", trace=False,
-        )
 
     async def enqueue_prompt(
         self, text: str = "", *, kind: str = "steer", content: Sequence[InputContent] | None = None
@@ -457,11 +410,21 @@ class HttpAGUITransport:
         on_event: Callable[[BaseEvent], Any],
         on_wakeup: Callable[[str], Any],
     ) -> UnsubscribeFn:
+        def background(event: BaseEvent) -> None:
+            if not self._canvas_journal.available or not is_canvas_event(event):
+                on_event(event)
+
+        journal_task = asyncio.create_task(
+            self._canvas_journal.listen(self._client, self._base_url, self._headers, self.thread_id, on_event),
+            name="ara-tui-remote-canvas-events",
+        )
+        self._aux_tasks.add(journal_task)
+        journal_task.add_done_callback(self._aux_tasks.discard)
         task = asyncio.create_task(
             listen_background_events(
                 self.stream_background_events,
                 get_thread_id=lambda: self._thread_id,
-                on_event=on_event,
+                on_event=background,
                 on_wakeup=on_wakeup,
             ),
             name="ara-tui-remote-events",
@@ -469,12 +432,9 @@ class HttpAGUITransport:
         self._bg_events_task = task
 
         async def _unsubscribe() -> None:
-            if not task.done():
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
+            task.cancel()
+            journal_task.cancel()
+            await asyncio.gather(task, journal_task, return_exceptions=True)
             if self._bg_events_task is task:
                 self._bg_events_task = None
 
@@ -513,7 +473,7 @@ class HttpAGUITransport:
             "name": action_name,
             "surfaceId": surface_id,
             "sourceComponentId": source_component_id,
-            "timestamp": timestamp or _utc_iso_now(),
+            "timestamp": timestamp or utc_iso_now(),
             "context": dict(context or {}),
         }
         if user_message:

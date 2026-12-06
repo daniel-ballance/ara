@@ -13,6 +13,7 @@ from rich.markup import escape
 from textual.command import DiscoveryHit, Hit, Hits, Provider
 
 from ara.telemetry import read_recent_logs, telemetry_status
+from ara.tui.canvas_commands import execute_canvas_command
 from ara.tui.keymap import Keymap
 from ara.tui.keymap_commands import KEYMAP_COMMAND_HANDLERS, render_keys_help
 from ara.tui.launch import VALID_PERMISSION_MODES
@@ -64,6 +65,7 @@ BUILTIN_COMMANDS: tuple[BuiltinCommand, ...] = (
     BuiltinCommand("/keys", "Show effective keymap, sources, and tmux conflicts", help_desc="Show effective keymap ([tui.keymap]) and tmux root-table conflicts"),
     BuiltinCommand("/edit", "Edit draft in external $VISUAL / $EDITOR", help_desc="Edit the composer draft in external $VISUAL / $EDITOR"),
     BuiltinCommand("/queue", "Queue a follow-up (/queue <text>) or show queue", "[text]", "Queue a follow-up after the current turn (or show queue)"),
+    BuiltinCommand("/canvas", "Toggle Canvas or select its page, follow, or layout", "[page|follow|layout]", "Toggle Canvas or select its page, follow, or layout"),
     BuiltinCommand("/clear-view", "Clear visual transcript (keeps history)", help_desc="Clear visual transcript (keeps history & active cards)"),
     BuiltinCommand("/actions", "Open command palette (draft, Canvas, layout, editor, queue)", help_desc="Open the command palette with keymap actions"),
     BuiltinCommand("/plugins", "List core plugins, prompts, and TUI customizations", help_desc="List core plugins, prompt templates & TUI customizations"),
@@ -119,10 +121,10 @@ class AraSlashCommandsProvider(Provider):
     """Command palette provider merging built-in TUI commands and `ara-core` plugin commands."""
 
     def _all_commands(self, app: AraTuiApp) -> list[tuple[str, str]]:
-        combined = [(c.name, c.description) for c in BUILTIN_COMMANDS]
+        combined = {c.name: c.description for c in BUILTIN_COMMANDS}
         for spec in app.core_commands():
-            combined.append((spec.name, spec.description))
-        return combined
+            combined.setdefault(spec.name, spec.description)
+        return list(combined.items())
 
     async def discover(self) -> Hits:
         app = cast("AraTuiApp", self.app)
@@ -186,7 +188,7 @@ async def _dispatch_slash_command(app: AraTuiApp, raw: str) -> None:
     if handler is not None:
         await handler(app, arg)
         return
-    if cmd == "/canvas" and await _cmd_canvas(app, arg):
+    if cmd == "/canvas" and await execute_canvas_command(app._canvas, arg):
         return
 
     # Delegate unknown slash commands (including core `/plugins`, `/perf`, `/trust`) to `ara-core`.
@@ -216,6 +218,7 @@ async def _cmd_clear(app: AraTuiApp, _arg: str) -> None:
     app._turns.queued_prompts.clear()
     app.query_one(Composer).set_queue_count(0)
     await app._cancel_active_run()
+    await app._canvas.reset_thread()
     app.transport.reset()
     app.state.active_thread_id = app.transport.thread_id
     app._reset_usage()
@@ -234,24 +237,6 @@ async def _cmd_thinking(app: AraTuiApp, _arg: str) -> None:
     app.action_toggle_thinking()
     label = "expanded" if app._thinking_expanded else "collapsed"
     await app._apply_actions(app.state.add_notice(f"Thinking blocks: {label}"))
-
-
-async def _cmd_canvas(app: AraTuiApp, arg: str) -> bool:
-    """Toggle Canvas or select `/canvas page <id>`; `False` defers other args to `ara-core`."""
-    if not arg:
-        await app.action_toggle_canvas()
-        return True
-    arg_parts = arg.strip().split()
-    if (
-        len(arg_parts) == 2
-        and arg_parts[0].lower() == "page"
-        and arg_parts[1].lower() not in ("new", "add", "create", "rename", "rm", "remove", "delete")
-        and app.state.select_canvas_page(arg_parts[1])
-    ):
-        app._canvas.set_canvas_open(True)
-        await app._canvas.refresh_canvas_pane()
-        return True
-    return False
 
 
 async def _cmd_copy(app: AraTuiApp, _arg: str) -> None:
@@ -383,14 +368,11 @@ async def _cmd_fork(app: AraTuiApp, arg: str) -> None:
     except Exception as exc:
         await app._apply_actions(app.state.add_notice(f"Could not fork session: {exc}", level="error"))
         return
+    await app._canvas.reset_thread()
     app.state.active_thread_id = app.transport.thread_id
     await app._apply_actions(app.state.hydrate_surfaces(None))
     await app._resubscribe_events()
-    try:
-        proj = await app.transport.get_surfaces()
-        await app._apply_actions(app.state.hydrate_surfaces(proj))
-    except Exception:
-        pass
+    await app._canvas.hydrate()
     await app._apply_actions(
         app.state.add_notice(
             f"Forked into new session {summary.session_id[:8]} "

@@ -36,6 +36,7 @@ def _start_tui(
     prompt: str | None,
     continue_session: bool,
     resume: str | None,
+    canvas: bool | None,
 ) -> None:
     try:
         from ara.tui.app import launch_tui
@@ -56,6 +57,7 @@ def _start_tui(
             initial_prompt=prompt,
             continue_session=continue_session,
             resume_session=resume,
+            layout=None if canvas is None else ("canvas-first" if canvas else "chat-first"),
         )
     except (FileNotFoundError, ValueError) as exc:
         console.print(f"[bold red]{escape(str(exc))}[/bold red]")
@@ -125,6 +127,9 @@ def launch(
             help="Resume a persisted session by ID (or prefix).",
         ),
     ] = None,
+    canvas: Annotated[
+        bool | None, typer.Option("--canvas/--chat", help="Open the TUI in Canvas or Chat mode."),
+    ] = None,
 ) -> None:
     """Launch Ara's Pi-inspired Textual TUI powered by `ara-core` and AG-UI 1.0."""
     if ctx.invoked_subcommand is not None:
@@ -139,6 +144,7 @@ def launch(
         prompt=prompt,
         continue_session=continue_session,
         resume=resume,
+        canvas=canvas,
     )
 
 
@@ -204,6 +210,9 @@ def run_tui(
             help="Resume a persisted session by ID (or prefix).",
         ),
     ] = None,
+    canvas: Annotated[
+        bool | None, typer.Option("--canvas/--chat", help="Open the TUI in Canvas or Chat mode."),
+    ] = None,
 ) -> None:
     """Alias for launching Ara's Textual AG-UI TUI."""
     _start_tui(
@@ -215,6 +224,7 @@ def run_tui(
         prompt=prompt,
         continue_session=continue_session,
         resume=resume,
+        canvas=canvas,
     )
 
 

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, cast
 from ara.settings import get_settings, load_dotenv_into_environ
 from ara.telemetry import configure_telemetry, shutdown_telemetry
 from ara.tui.transport import AGUITransport, HttpAGUITransport, InProcessAGUITransport
+from ara.tui.transport.protocol import CanvasLayoutMode
 
 if TYPE_CHECKING:
     from pydantic_ai_harness.permissions import PermissionMode
@@ -26,6 +27,7 @@ def launch_tui(
     initial_prompt: str | None = None,
     continue_session: bool = False,
     resume_session: str | None = None,
+    layout: CanvasLayoutMode | None = None,
 ) -> None:
     """Entrypoint invoked by `ara` / `ara tui`."""
     from ara.tui.app import AraTuiApp
@@ -65,13 +67,13 @@ def launch_tui(
 
             spec_path = resolve_agent_spec(resolved_agent, workspace_dir=workspace_dir)
             selected_model = model_override or settings.model
-            layout = resolve_project_state_layout(workspace_dir)
+            state_layout = resolve_project_state_layout(workspace_dir)
             project_mode = ProjectRegistry().mode_for_workspace(workspace_dir)
-            migrate_legacy_dbs(workspace_dir, layout)
+            migrate_legacy_dbs(workspace_dir, state_layout)
             agent = load_bound_agent(
                 spec_path,
                 workspace_dir=workspace_dir,
-                state_dir=layout.state_dir,
+                state_dir=state_layout.state_dir,
                 mode=project_mode,
                 model=selected_model,
             )
@@ -82,7 +84,7 @@ def launch_tui(
                 permission_mode=resolved_mode,
                 enable_persistence=True,
                 project_mode=project_mode,
-                state_dir=layout.state_dir,
+                state_dir=state_layout.state_dir,
                 default_agent_spec_path=spec_path,
             )
 
@@ -96,6 +98,7 @@ def launch_tui(
             initial_prompt=initial_prompt,
             continue_session=continue_session,
             resume_session=resume_session,
+            layout=layout or tui_cfg.layout,
         )
         app.run()
     finally:

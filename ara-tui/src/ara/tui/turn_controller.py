@@ -536,7 +536,7 @@ class TurnController:
                 if turn_perf is None:
                     await self.finalize_streaming_markdown()
                 if not self._app.state.pending_interrupts and self._app.state.pending_ask_user is None:
-                    await self._app._remove_active_card()
+                    await self._app.remove_turn_card()
                 self._app._sync_composer_mode()
                 await self._app._drain_queue_if_ready()
 
@@ -547,7 +547,7 @@ class TurnController:
             self._app.transport.answer_ask_user(pending.request_id, {}, {}, cancelled=True)
         self._app.state.clear_pending_ask_user()
         self._app.state.clear_pending_interrupts()
-        await self._app._remove_active_card()
+        await self._app.remove_turn_card()
 
         task = self.active_run_task
         if task is not None and not task.done():

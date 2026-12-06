@@ -134,6 +134,15 @@ class CanvasStateMixin:
                 return True
         return False
 
+    def canvas_page_for(self, instance_id: str) -> str | None:
+        record = self.surfaces_by_id.get(instance_id)
+        if record is None or record.get("placement") != "canvas":
+            return None
+        stored_page = record.get("pageId")
+        if isinstance(stored_page, str) and any(page["id"] == stored_page for page in self.canvas_pages):
+            return stored_page
+        return next((page["id"] for page in self.canvas_pages if instance_id in page["order"]), None)
+
     def active_page_canvas_tiles(self) -> list[A2UISurfaceItem]:
         """Return ordered live Canvas tiles for the currently selected page."""
         pid = self.resolved_active_page_id()
@@ -282,8 +291,7 @@ class CanvasStateMixin:
             self._sync_pages_from_layout(layout)
 
         reveal_page_id = value.get("revealPageId")
-        if isinstance(reveal_page_id, str) and reveal_page_id:
-            self.select_canvas_page(reveal_page_id)
+        page_id = reveal_page_id if isinstance(reveal_page_id, str) and reveal_page_id else None
 
         changed: list[dict[str, Any]] = []
         if isinstance(value.get("surface"), dict):
@@ -294,6 +302,7 @@ class CanvasStateMixin:
                     changed.append(rec)
 
         actions: list[UIAction] = []
+        instance_id = None
         op = str(value.get("op") or "")
         for rec in changed:
             iid = str(rec.get("instanceId") or "")
@@ -301,6 +310,10 @@ class CanvasStateMixin:
                 continue
             self.surfaces_by_id[iid] = deepcopy(rec)
             placement = str(rec.get("placement") or "")
+            if placement == "canvas" and instance_id is None:
+                tile_page = self.canvas_page_for(iid)
+                if tile_page is not None and (page_id is None or page_id == tile_page):
+                    page_id, instance_id = tile_page, iid
             if placement == "inline":
                 item = try_surface_record_to_item(rec)
                 if item is not None:
@@ -321,6 +334,9 @@ class CanvasStateMixin:
                 tile_count=self.canvas_tile_count(),
                 reveal_hint=reveal_hint,
                 needs_resync=self.canvas_needs_resync,
+                actor=str(value.get("actor") or ""),
+                page_id=page_id,
+                instance_id=instance_id,
             )
         )
         return actions

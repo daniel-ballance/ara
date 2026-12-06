@@ -284,6 +284,9 @@ class CanvasUpdatedAction:
     tile_count: int
     reveal_hint: str = "none"
     needs_resync: bool = False
+    actor: str = ""
+    page_id: str | None = None
+    instance_id: str | None = None
 
 
 UIAction = (

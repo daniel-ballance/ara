@@ -452,18 +452,15 @@ class PickerController:
         await self.apply_resumed_snapshot(summary, snapshot)
 
     async def apply_resumed_snapshot(self, summary: Any, snapshot: Any) -> None:
+        await self._app._canvas.reset_thread()
         self._app.state.active_thread_id = self._app.transport.thread_id
         await self._app._apply_actions(self._app.state.hydrate_surfaces(None))
         await self._app._dismiss_welcome()
         self._app._reset_usage()
         actions = self._app.state.apply(snapshot)
         await self._app._apply_actions(actions)
-        try:
-            proj = await self._app.transport.get_surfaces()
-            await self._app._apply_actions(self._app.state.hydrate_surfaces(proj))
-        except Exception:
-            pass
         await self._app._resubscribe_events()
+        await self._app._canvas.hydrate()
         footers = self._app.query(StatusFooter)
         if footers:
             footer = footers.first()

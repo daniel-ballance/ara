@@ -30,13 +30,15 @@ from ara.tui.widgets import (
     SuggestionPopup,
 )
 
+from ara.tui.widgets.canvas_confirm import CanvasConfirmCard
+
 if TYPE_CHECKING:
     from ara.tui.app import AraTuiApp
 
 logger = logging.getLogger("ara.tui.keys")
 Origin = Literal["key", "leader", "palette", "command"]
 KeymapLoader = Callable[[], Mapping[str, Any]]
-_ESCAPE_OWNERS = (ApprovalCard, AskUserCard, InlinePickerPanel, ComposerContextMenu)
+_ESCAPE_OWNERS = (ApprovalCard, AskUserCard, CanvasConfirmCard, InlinePickerPanel, ComposerContextMenu)
 
 
 def event_keys(event: events.Key) -> list[str]:
@@ -144,7 +146,7 @@ class KeymapController:
                 self._app._canvas.canvas_open
                 and focused is not None
                 and not isinstance(focused, (Input, TextArea))
-                and any(node.id == "canvas-pane" for node in focused.ancestors_with_self)
+                and any(node.id == "canvas-view" for node in focused.ancestors_with_self)
             )
         return True
 
@@ -249,7 +251,9 @@ class KeymapController:
             return True
         if await self._dismiss_interrupt_card():
             return True
-        if app._canvas.canvas_open:
+        if await app._canvas.actions.interrupt():
+            return True
+        if app._canvas.canvas_open and not app._canvas.layout.canvas_first:
             app._canvas.set_canvas_open(False)
             editor.focus()
             return True
@@ -258,7 +262,7 @@ class KeymapController:
     async def _dismiss_interrupt_card(self) -> bool:
         app = self._app
         card = app._active_interrupt_card
-        if isinstance(card, AskUserCard):
+        if isinstance(card, (AskUserCard, CanvasConfirmCard)):
             card.action_cancel()
             return True
         if not (isinstance(card, ApprovalCard) and app.state.pending_interrupts):

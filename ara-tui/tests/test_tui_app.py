@@ -1000,7 +1000,7 @@ def test_managed_surface_action_respects_interrupt_and_shell_but_can_steer(tmp_p
     async def run() -> None:
         transport = Transport([])
         app = AraTuiApp(transport, workspace_dir=tmp_path)
-        async with app.run_test():
+        async with app.run_test() as pilot:
             message = A2UIActionTriggered(name="go", surface_id="model", instance_id="sf_1")
             app._active_interrupt_card = ApprovalCard([])
             await app._handle_a2ui_action(message)
@@ -1013,13 +1013,13 @@ def test_managed_surface_action_respects_interrupt_and_shell_but_can_steer(tmp_p
                 app._inline_shell_task = None
                 app._active_run_task = task
                 await app._handle_a2ui_action(message)
+                await pilot.pause()
                 assert transport.clicks == 1
                 assert transport.received_prompts == []
             finally:
                 app._active_run_task = None
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
-
     asyncio.run(run())
 
 

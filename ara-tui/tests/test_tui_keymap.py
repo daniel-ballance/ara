@@ -21,6 +21,7 @@ from ara.tui.clipboard import ClipboardAttachment
 from ara.tui.keymap import build_keymap, detect_tmux_root_conflicts, normalize_key, tmux_key_to_textual
 from ara.tui.models import InterruptDecision
 from ara.tui.widgets import ActivityBar, AskUserCard, Composer, SuggestionPopup
+from ara.tui.widgets.canvas_header import CanvasPageTab
 
 # Real `tmux list-keys -T root` output from Omarchy's default `~/.config/tmux/tmux.conf`.
 OMARCHY_ROOT_KEYS = """\
@@ -111,8 +112,8 @@ def test_ctrl_g_toggles_canvas_without_editor_and_preserves_draft(tmp_path: Path
             composer.add_attachments([ClipboardAttachment(name="a.txt", mime_type="text/plain", kind="text", size_bytes=2, text_content="hi")])
             await pilot.press("ctrl+g")
             await wait_for_ui(pilot, lambda: app._canvas_open)
-            header = str(app.query_one(".canvas-header", Static).render())
-            assert header.startswith("Canvas (0 tiles)") and "Ctrl+G" in header
+            header = str(app.query_one(".canvas-status", Static).render())
+            assert app.query_one("#canvas-empty").display and "Ctrl+G" in header
             assert _calls(log) == 0
             assert composer.editor.text == "ara-smoke-draft-42" and len(composer.attachments) == 1
             await pilot.press("ctrl+g")
@@ -282,8 +283,9 @@ def test_canvas_pages_leader_digits_brackets_and_escaped_titles(tmp_path: Path) 
             await pilot.press("ctrl+x", "2")
             await wait_for_ui(pilot, lambda: app._canvas_open)
             assert app.state.resolved_active_page_id() == "ops"
-            header = str(app.query_one(".canvas-header", Static).render())
-            assert "[bold]Ops[/bold] [x" in header and "[/] pages" in header
+            header = str(app.query_one(".canvas-status", Static).render())
+            assert "[bold]Ops[/bold] [x" in str(app.query_one(".canvas-current-page", CanvasPageTab).label)
+            assert "[/] pages" in header
             editor = app.query_one(Composer).editor
             await pilot.press("left_square_bracket")  # Composer focused: `[` types, never pages.
             assert editor.text == "[" and app.state.resolved_active_page_id() == "ops"
@@ -296,7 +298,7 @@ def test_canvas_pages_leader_digits_brackets_and_escaped_titles(tmp_path: Path) 
             assert app.state.resolved_active_page_id() == "ops"
             await pilot.press("ctrl+x", "f", "ctrl+x", "l")
             await pilot.pause()
-            assert app._canvas.follow_agent is False and app._canvas.layout_mode == "focus"
+            assert app._canvas.follow_agent is False and app._canvas.layout_mode == "canvas-first"
 
     asyncio.run(_run())
 
@@ -350,7 +352,7 @@ def test_config_override_reload_keeps_last_valid_and_keys_reports_tmux(tmp_path:
             assert app.keymap.labels("canvas.toggle") == ["F6", "Ctrl+X c"]
             await pilot.press("f6")
             await wait_for_ui(pilot, lambda: app._canvas_open)
-            assert "F6" in str(app.query_one(".canvas-header", Static).render())
+            assert "F6" in str(app.query_one(".canvas-status", Static).render())
             await app.execute_slash_command("/keys")
             keys_text = next(str(i.text) for i in reversed(app.state.items) if "Effective keymap" in str(getattr(i, "text", "")))
             assert "canvas.toggle" in keys_text and "[config]" in keys_text and "F6, Ctrl+X c" in keys_text

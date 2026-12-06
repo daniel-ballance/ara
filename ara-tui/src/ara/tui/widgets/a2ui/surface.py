@@ -24,11 +24,13 @@ from rich.syntax import Syntax
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.css.query import NoMatches
+from textual.events import DescendantBlur
 from textual.message import Message
 from textual.widget import Widget
 from textual.widgets import Button, Checkbox, Input, Markdown, Static, TextArea
 
 from ara.core.a2ui import MAX_SURFACE_DEPTH, MAX_SURFACE_NODES, get_supported_catalogs
+from ara.tui.canvas_drafts import CanvasDrafts, pointer_delta
 from ara.tui.customizations import PROTECTED_A2UI_KINDS
 from ara.tui.models import A2UISurfaceItem
 from ara.tui.terminal import sanitize_terminal
@@ -97,9 +99,11 @@ class A2UISurfaceBlock(Vertical):
         *,
         custom_renderers: Mapping[str, Callable[[dict[str, Any]], Widget]] | None = None,
         widget_id: str | None = None,
+        canvas_drafts: CanvasDrafts | None = None,
     ) -> None:
         super().__init__(id=widget_id)
         self._item = item
+        self._canvas_drafts = canvas_drafts
         self._custom_renderers: dict[str, Callable[[dict[str, Any]], Widget]] = self._filter_custom(
             custom_renderers
         )
@@ -138,6 +142,14 @@ class A2UISurfaceBlock(Vertical):
             for k, v in (custom_renderers or {}).items()
             if k.lower() not in PROTECTED_A2UI_KINDS
         }
+
+    @property
+    def instance_id(self) -> str | None:
+        return self._item.instance_id
+
+    def _schedule_draft(self) -> None:
+        if self._canvas_drafts is not None and self.instance_id is not None and not self._item.stale:
+            self._canvas_drafts.schedule(self.instance_id)
 
     @property
     def _effective_surface_id(self) -> str:
@@ -203,7 +215,10 @@ class A2UISurfaceBlock(Vertical):
                 server_model = DataModel(raw_root_dm)
                 # Incoming snapshots carry the server's data. Keep local edits on
                 # paths whose server value did not change.
-                if self._server_model is not None:
+                if self._canvas_drafts is not None and self.instance_id is not None:
+                    root = raw_root_dm if isinstance(raw_root_dm, dict) else {}
+                    surface.data_model.set("/", self._canvas_drafts.overlay(self.instance_id, root))
+                elif self._server_model is not None:
                     self._drafts = {
                         path: value
                         for path, value in self._drafts.items()
@@ -293,7 +308,11 @@ class A2UISurfaceBlock(Vertical):
 
     def _write_binding(self, binding: Any, value: Any) -> None:
         if hasattr(binding, "set") and _unwrap(binding) != value:
-            self._drafts[binding.path] = value
+            if self._canvas_drafts is not None and self.instance_id is not None:
+                path = "/" + binding.path.lstrip("/")
+                self._canvas_drafts.stage(self.instance_id, {path: value})
+            else:
+                self._drafts[binding.path] = value
             binding.set(value)
 
     def _clear_bindings(self) -> None:
@@ -429,13 +448,30 @@ class A2UISurfaceBlock(Vertical):
         surface = self._processor.model.get_surface(self._effective_surface_id)
         if surface is None:
             return False, None
-        return apply_client_function_call(
+        before = copy.deepcopy(surface.data_model.get("/")) if self._canvas_drafts is not None else None
+        changed, url = apply_client_function_call(
             surface,
             node,
             fn_call,
             drafts=self._drafts,
             initial_data_model=self._initial_data_model,
         )
+        if changed and self._canvas_drafts is not None and self.instance_id is not None:
+            after = surface.data_model.get("/")
+            if isinstance(after, dict):
+                patch, deletes = pointer_delta(before if isinstance(before, dict) else {}, after)
+                self._canvas_drafts.stage(self.instance_id, patch, deletes)
+                self._schedule_draft()
+        return changed, url
+
+    async def show_inline_result(self, model: dict[str, Any]) -> None:
+        if (
+            self._item.placement == "inline" and self._processor is not None
+            and (surface := self._processor.model.get_surface(self._effective_surface_id)) is not None
+        ):
+            self._drafts.clear()
+            surface.data_model.set("/", model)
+            await self._rerender()
 
     def _render_node(
         self, node: ComponentNode, *, path: str, ancestors: frozenset[str], depth: int, budget: list[int]
@@ -482,6 +518,15 @@ class A2UISurfaceBlock(Vertical):
 
     def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
         self._on_bound_value(event.checkbox.id, bool(event.value))
+        self._schedule_draft()
+
+    def on_descendant_blur(self, event: DescendantBlur) -> None:
+        if isinstance(event.widget, (Input, TextArea)):
+            self._schedule_draft()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id in self._input_bindings:
+            self._schedule_draft()
 
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         btn_id = event.button.id
@@ -539,6 +584,7 @@ class A2UISurfaceBlock(Vertical):
                 else:
                     next_val = [v for v in cur if v != opt_val] if opt_val in cur else [*cur, opt_val]
                 self._write_binding(binding, next_val)
+                self._schedule_draft()
                 if self._has_conditional_nodes:
                     await self._rerender()
                 else:
@@ -560,6 +606,7 @@ class A2UISurfaceBlock(Vertical):
                 cur = _safe_float(_unwrap(binding), min_v)
                 nxt = max(min_v, min(max_v, cur + delta))
                 self._write_binding(binding, int(nxt) if nxt.is_integer() else round(nxt, 6))
+                self._schedule_draft()
                 if self._has_conditional_nodes:
                     await self._rerender()
                 else:

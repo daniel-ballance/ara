@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from typing import TYPE_CHECKING, Any, Protocol
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from ag_ui.core import BaseEvent, InputContent, MessagesSnapshotEvent
 
@@ -24,8 +25,31 @@ if TYPE_CHECKING:
 UnsubscribeFn = Callable[[], Awaitable[None]]
 
 
+CanvasLayoutMode = Literal["auto", "chat-first", "canvas-first"]
+CanvasClientKind = Literal["web", "tui", "other"]
+
+
+@dataclass(frozen=True, slots=True)
+class CanvasDefaults:
+    web_layout: Literal["chat-first", "canvas-first"] = "chat-first"
+    default_canvas: str | None = None
+    follow_agent: bool = True
+
+    @classmethod
+    def from_health(cls, data: dict[str, Any]) -> CanvasDefaults:
+        template, follow = data.get("defaultCanvas"), data.get("followAgent")
+        return cls(
+            web_layout="canvas-first" if data.get("webLayout") == "canvas-first" else "chat-first",
+            default_canvas=template if isinstance(template, str) else None,
+            follow_agent=follow if isinstance(follow, bool) else True,
+        )
+
+
 class AGUITransport(Protocol):
     """Unified async protocol consumed by `ara-tui` for both in-process and HTTP `ara-core` runtimes."""
+
+    @property
+    def canvas_defaults(self) -> CanvasDefaults: ...
 
     @property
     def thread_id(self) -> str: ...
@@ -133,7 +157,9 @@ class AGUITransport(Protocol):
 
     async def promote_surface(self, instance_id: str) -> dict[str, Any] | None: ...
 
-    async def arrange_canvas(self, order: list[str]) -> dict[str, Any] | None: ...
+    async def arrange_canvas(
+        self, order: list[str], *, page_id: str | None = None, expected_layout_rev: int | None = None,
+    ) -> dict[str, Any] | None: ...
 
     async def dismiss_surface(self, instance_id: str) -> dict[str, Any] | None: ...
 
@@ -149,6 +175,23 @@ class AGUITransport(Protocol):
         source_component_id: str = "root",
         timestamp: str | None = None,
         user_message: str | None = None,
+        confirmed: bool = False,
+        confirmation_token: str | None = None,
+    ) -> dict[str, Any] | None: ...
+
+    async def patch_surface_data(
+        self, instance_id: str, *, patch: dict[str, Any], deletes: Sequence[str] = (),
+        client_mutation_id: str | None = None,
+    ) -> dict[str, Any]: ...
+
+    async def report_canvas_presence(
+        self, *, active_page_id: str | None, focused_instance_id: str | None,
+        client_id: str, client_kind: CanvasClientKind = "tui", leaving: bool = False,
+        thread_id: str | None = None,
+    ) -> dict[str, Any]: ...
+
+    async def apply_canvas_template(
+        self, name: str, *, only_if_pristine: bool = False,
     ) -> dict[str, Any] | None: ...
 
     async def list_sessions(

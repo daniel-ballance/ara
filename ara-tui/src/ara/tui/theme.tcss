@@ -15,7 +15,8 @@ Screen {
 }
 
 #transcript,
-#canvas-pane {
+#canvas-pane,
+#canvas-view {
     height: 1fr;
     padding: 1 2 0 2;
     scrollbar-size-vertical: 1;
@@ -28,6 +29,21 @@ Screen {
     scrollbar-background-active: $background;
 }
 
+#canvas-view {
+    padding: 1 2 0 2;
+}
+
+#canvas-pane {
+    padding: 0;
+}
+
+#interrupt-host {
+    height: auto;
+    max-height: 55%;
+    padding: 0 2;
+    scrollbar-size-vertical: 1;
+}
+
 .hidden {
     display: none;
 }
@@ -37,6 +53,36 @@ Screen {
     padding: 0 0 1 0;
     color: $accent;
     text-style: bold;
+}
+
+.canvas-tabs {
+    height: 1;
+    scrollbar-size-horizontal: 0;
+}
+
+.canvas-page-tab {
+    margin-right: 1;
+}
+
+.canvas-current-page {
+    background: $accent 22%;
+}
+
+.canvas-agent-page {
+    color: $accent;
+    text-style: bold underline;
+}
+
+.canvas-status,
+.canvas-activity,
+.canvas-notice,
+#canvas-empty {
+    height: auto;
+}
+
+.canvas-status,
+#canvas-empty {
+    color: $text-muted;
 }
 
 /* Transient empty-state welcome */

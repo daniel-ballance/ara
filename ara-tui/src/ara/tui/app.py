@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from textual import events, on
 from textual.actions import SkipAction
 from textual.app import App, ComposeResult
-from textual.containers import VerticalScroll
+from textual.containers import Vertical, VerticalScroll
 from textual.events import Click, MouseDown
 from textual.theme import Theme
 from textual.widget import Widget
@@ -48,7 +48,10 @@ from ara.tui.perf_probe import TurnRenderPerf
 from ara.tui.picker_controller import PickerController
 from ara.tui.state import TranscriptState
 from ara.tui.transport import AGUITransport, UnsubscribeFn
+from ara.tui.transport.protocol import CanvasLayoutMode
 from ara.tui.turn_controller import QueuedEntry, TurnController
+from ara.tui.widgets.canvas_confirm import CanvasConfirmCard
+from ara.tui.widgets.canvas_header import CanvasHeader
 from ara.tui.widgets.footer import short_project_name
 
 if TYPE_CHECKING:
@@ -76,7 +79,7 @@ class AraTuiApp(App[None], inherit_bindings=False):
         show_thinking: bool = False, permission_mode: PermissionMode = "auto",
         theme_name: str = "ara", initial_prompt: str | None = None,
         continue_session: bool = False, resume_session: str | None = None,
-        keymap_loader: KeymapLoader | None = None,
+        keymap_loader: KeymapLoader | None = None, layout: CanvasLayoutMode = "auto",
     ) -> None:
         super().__init__()
         self.register_theme(ARA_THEME)
@@ -104,7 +107,7 @@ class AraTuiApp(App[None], inherit_bindings=False):
 
         self._turns = TurnController(self)
         self._pickers = PickerController(self)
-        self._canvas = CanvasController(self)
+        self._canvas = CanvasController(self, layout)
         self._clipboard = ClipboardController(self)
         self._keys = KeymapController(self, loader=keymap_loader)
 
@@ -145,10 +148,15 @@ class AraTuiApp(App[None], inherit_bindings=False):
                 hints=self._keys.welcome_hints(),
             )
             yield self._welcome
-        yield VerticalScroll(Static(classes="canvas-header"), id="canvas-pane", classes="hidden")
+        with Vertical(id="canvas-view", classes="hidden"):
+            yield CanvasHeader()
+            yield VerticalScroll(Static(
+                "Canvas is empty. Ask Ara to create a tile, or pin a surface from Chat.", id="canvas-empty",
+            ), id="canvas-pane")
         yield w.InlinePickerPanel()
         yield w.SuggestionPopup()
         yield w.ActivityBar()
+        yield VerticalScroll(id="interrupt-host", classes="hidden")
         yield w.Composer()
         yield w.StatusFooter(
             workspace_dir=self.workspace_dir,
@@ -198,6 +206,10 @@ class AraTuiApp(App[None], inherit_bindings=False):
             await self._pickers.perform_resume(self._resume_session)
         elif self._continue_session:
             await self._pickers.perform_resume_latest()
+        else:
+            await self._canvas.hydrate()
+        await self._canvas.layout.start()
+        self.set_interval(1, self._canvas.tick)
 
         self.query_one(w.Composer).editor.focus()
         if self._initial_prompt:
@@ -205,6 +217,7 @@ class AraTuiApp(App[None], inherit_bindings=False):
 
     async def on_unmount(self) -> None:
         self._unmounting = True
+        await self._canvas.close()
         self.customizations.unapply_from_app(self)
         await self._turns.cancel_extension_streams()
         if self._unsubscribe_events is not None:
@@ -233,12 +246,19 @@ class AraTuiApp(App[None], inherit_bindings=False):
         if self._unsubscribe_events is not None:
             await self._unsubscribe_events()
             self._unsubscribe_events = None
+        thread = self.transport.thread_id
         self._unsubscribe_events = self.transport.subscribe_events(
-            self._on_background_event, self._on_background_wakeup
+            partial(self._on_background_event, thread_id=thread), self._on_background_wakeup,
         )
 
-    def _on_background_event(self, event: Any) -> None:
+    def _on_background_event(self, event: Any, *, thread_id: str | None = None) -> None:
+        thread = thread_id or self.transport.thread_id
+
         async def _deliver() -> None:
+            if self._unmounting or thread != self.state.active_thread_id:
+                return
+            if await self._canvas.handle_event(event):
+                return
             ev_name = getattr(event, "name", None)
             if ev_name == RUNTIME_SETTINGS_EVENT_NAME:
                 if self.transport.is_remote:
@@ -358,7 +378,7 @@ class AraTuiApp(App[None], inherit_bindings=False):
         await self._clipboard.handle_files_pasted(message)
     @on(w.A2UIPinRequested)
     async def _handle_a2ui_pin(self, message: w.A2UIPinRequested) -> None:
-        await self._canvas.handle_pin(message)
+        await self._canvas.handle_pin(message.instance_id)
     @on(w.A2UICanvasControlRequested)
     async def _handle_a2ui_canvas_control(self, message: w.A2UICanvasControlRequested) -> None:
         await self._canvas.handle_canvas_control(message)
@@ -367,7 +387,25 @@ class AraTuiApp(App[None], inherit_bindings=False):
         await self._canvas.handle_a2ui_action(message)
     @on(w.PickerSelected)
     async def _on_picker_selected(self, message: w.PickerSelected) -> None:
-        await self._pickers.handle_picker_selected(message)
+        if message.kind == "canvas-page":
+            await self._canvas.show_page(message.value)
+            self.query_one(w.Composer).editor.focus()
+        else:
+            await self._pickers.handle_picker_selected(message)
+
+    @on(CanvasConfirmCard.Decided)
+    async def _on_canvas_confirm_decided(self, message: CanvasConfirmCard.Decided) -> None:
+        await self._canvas.actions.decide(message)
+
+    @on(CanvasHeader.PageSelected)
+    async def _on_canvas_page_selected(self, message: CanvasHeader.PageSelected) -> None:
+        await self._canvas.show_page(message.page_id)
+
+    @on(events.DescendantFocus)
+    @on(events.DescendantBlur)
+    def _on_canvas_focus_changed(self) -> None:
+        self.call_later(self._canvas.update_viewport)
+        self.call_later(self._canvas.follow_deferred)
     @on(w.PickerCancelled)
     def _on_picker_cancelled(self, _message: w.PickerCancelled) -> None:
         self.query_one(w.Composer).editor.focus()
@@ -445,13 +483,12 @@ class AraTuiApp(App[None], inherit_bindings=False):
                     self._canvas.base_status_chips = chips
                     self._canvas.sync_footer_chips(footer)
                 case m.CanvasUpdatedAction():
-                    if await self._canvas.handle_canvas_updated(action, footer):
-                        continue
+                    await self._canvas.handle_canvas_updated(action, footer)
                 case m.InterruptRequestedAction(interrupts=interrupts):
                     await self._mount_interrupt_card(w.ApprovalCard(interrupts))
                 case m.AskUserResolvedAction():
-                    await self._remove_active_card()
-                    self.query_one(w.Composer).editor.focus()
+                    if await self.remove_turn_card():
+                        self.query_one(w.Composer).editor.focus()
                 case m.AskUserRequestedAction(prompt=prompt):
                     if prompt.approval_tool:
                         detail = prompt.questions[0].question.strip() if prompt.questions else ""
@@ -465,14 +502,12 @@ class AraTuiApp(App[None], inherit_bindings=False):
                         await self._mount_interrupt_card(w.AskUserCard(prompt))
                 case m.ClearTranscriptAction(keep_active_card=keep_active_card):
                     for child in list(transcript.children):
-                        if keep_active_card and child is self._active_interrupt_card:
-                            continue
                         await child.remove()
                     self._widgets_by_id.clear()
                     self._turns.clear_tracked_markdown()
                     self._welcome = None
                     if not keep_active_card:
-                        self._active_interrupt_card = None
+                        await self._remove_active_card()
 
     def _make_widget(self, item: m.TranscriptItem) -> Widget:
         match item:
@@ -497,20 +532,34 @@ class AraTuiApp(App[None], inherit_bindings=False):
             case m.NoticeItem():
                 return w.NoticeBlock(item)
 
+    async def show_inline_surface_result(self, instance_id: str, model: dict[str, Any]) -> None:
+        if isinstance(widget := self._widgets_by_id.get(instance_id), w.A2UISurfaceBlock):
+            await widget.show_inline_result(model)
+
     async def _mount_interrupt_card(self, card: Widget) -> None:
-        transcript = self.query_one("#transcript", VerticalScroll)
+        host = self.query_one("#interrupt-host", VerticalScroll)
         await self._remove_active_card()
         self._active_interrupt_card = card
-        await transcript.mount(card)
+        host.remove_class("hidden")
+        await host.mount(card)
         self._sync_composer_mode()
-        transcript.scroll_end(animate=False)
+
+    async def remove_turn_card(self) -> bool:
+        if isinstance(self._active_interrupt_card, (w.ApprovalCard, w.AskUserCard)):
+            await self._remove_active_card()
+            return True
+        return False
 
     async def _remove_active_card(self) -> None:
         if self._active_interrupt_card is not None:
             card = self._active_interrupt_card
             self._active_interrupt_card = None
+            self._canvas.actions.forget_card(card)
             await card.remove()
+            if self._active_interrupt_card is None and (hosts := self.query("#interrupt-host")):
+                hosts.first().add_class("hidden")
             self._sync_composer_mode()
+            self.call_later(self._canvas.follow_deferred)
 
     # --- Keybinding Actions ---
 
@@ -530,8 +579,13 @@ class AraTuiApp(App[None], inherit_bindings=False):
     async def action_clear_view(self) -> None:
         await self._apply_actions(self.state.clear(keep_pending=True, keep_active_text=True))
 
-    def action_canvas_follow_toggle(self) -> None: self._canvas.toggle_follow()
-    def action_canvas_layout_cycle(self) -> None: self._canvas.cycle_layout()
+    async def action_canvas_follow_toggle(self) -> None:
+        await self._canvas.set_follow(not self._canvas.follow_agent)
+        self.notify(f"Canvas follow: {'on' if self._canvas.follow_agent else 'off'}", timeout=1.5)
+
+    async def action_canvas_layout_cycle(self) -> None:
+        await self._canvas.layout.cycle()
+        self.notify(f"Canvas layout: {self._canvas.layout_mode}", timeout=1.5)
 
     def action_command_palette(self) -> None:
         # Textual's auto-added priority palette binding defers to the keymap (`app.palette`).
