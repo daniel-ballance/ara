@@ -1,5 +1,16 @@
-"""Operational module state, per-window `PageState`, reactive subscriptions, and host `tool_policy`."""
+"""Operational module state, per-window `PageState`, reactive subscriptions, host `tool_policy`,
+append-only `AuditLedger`, transient `LogStreamRing`, and durable Flow C triage."""
 
+from ara.core.modules.audit import AuditActor, AuditEntry, AuditLedger, AuditPhase, canonical_args_digest
+from ara.core.modules.log_stream import (
+    LOG_STREAM_MAX_BYTES,
+    LOG_STREAM_MAX_LINES,
+    LogGap,
+    LogLine,
+    LogReadBatch,
+    LogStreamRegistry,
+    LogStreamRing,
+)
 from ara.core.modules.page_state import (
     MAX_PAGE_STATE_BYTES,
     MAX_PAGE_STATE_DEPTH,
@@ -33,16 +44,34 @@ from ara.core.modules.state import (
     module_scope_id,
     normalize_module_id,
 )
+from ara.core.modules.triage import (
+    DurableTriageCoordinator,
+    TriageCase,
+    TriageDecision,
+    TriageRule,
+)
 
 __all__ = [
+    "LOG_STREAM_MAX_BYTES",
+    "LOG_STREAM_MAX_LINES",
     "MAX_PAGE_STATE_BYTES",
     "MAX_PAGE_STATE_DEPTH",
     "MAX_PAGE_STATE_SCALAR_CHARS",
     "MAX_SELECTION_IDS",
     "MODULE_SCOPE_PREFIX",
+    "AuditActor",
+    "AuditEntry",
+    "AuditLedger",
+    "AuditPhase",
     "AutonomyMode",
     "AutonomyPolicyController",
     "ChangeLogCursorPoller",
+    "DurableTriageCoordinator",
+    "LogGap",
+    "LogLine",
+    "LogReadBatch",
+    "LogStreamRegistry",
+    "LogStreamRing",
     "ModuleDescriptor",
     "OnChangeController",
     "PageStateDelta",
@@ -55,6 +84,10 @@ __all__ = [
     "ToolPolicyAction",
     "ToolPolicyDecision",
     "ToolPolicyRule",
+    "TriageCase",
+    "TriageDecision",
+    "TriageRule",
+    "canonical_args_digest",
     "is_module_scope",
     "module_scope_id",
     "normalize_module_id",

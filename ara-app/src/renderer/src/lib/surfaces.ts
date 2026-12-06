@@ -1,13 +1,20 @@
 import type { A2UIComponentDef, A2UISurfaceState } from '@ara/ui/a2ui';
 import type { SurfaceRecord } from '@ara/ui/protocol/canvas';
 
+export interface McpAppTileMeta {
+  serverName: string;
+  resourceUri: string;
+}
+
 export interface MountedTile {
   instanceId: string;
   surfaceId: string;
   title: string;
   size: 'compact' | 'normal' | 'wide';
   role: 'master' | 'detail';
-  surface: A2UISurfaceState;
+  kind: 'a2ui' | 'mcp-app';
+  surface: A2UISurfaceState | null;
+  mcpApp?: McpAppTileMeta;
 }
 
 function classifyTileRole(components: A2UIComponentDef[]): 'master' | 'detail' {
@@ -20,7 +27,25 @@ function classifyTileRole(components: A2UIComponentDef[]): 'master' | 'detail' {
 }
 
 export function surfaceRecordToMountedTile(rec: SurfaceRecord): MountedTile | null {
-  if (rec.placement === 'removed' || rec.payload.kind !== 'a2ui') return null;
+  if (rec.placement === 'removed') return null;
+
+  if (rec.payload.kind === 'mcp-app') {
+    return {
+      instanceId: rec.instanceId,
+      surfaceId: rec.surfaceId,
+      title: rec.payload.title || rec.surfaceId,
+      size: rec.size || 'normal',
+      role: 'detail',
+      kind: 'mcp-app',
+      surface: null,
+      mcpApp: {
+        serverName: rec.payload.server_name,
+        resourceUri: rec.payload.resource_uri,
+      },
+    };
+  }
+
+  if (rec.payload.kind !== 'a2ui') return null;
   const components: Record<string, A2UIComponentDef> = {};
   for (const comp of rec.payload.components) {
     if (comp && typeof comp.id === 'string') {
@@ -42,6 +67,7 @@ export function surfaceRecordToMountedTile(rec: SurfaceRecord): MountedTile | nu
     title: rec.payload.title || rec.surfaceId,
     size: rec.size || 'normal',
     role: classifyTileRole(rec.payload.components),
+    kind: 'a2ui',
     surface: {
       surfaceId: rec.surfaceId,
       catalogId: rec.payload.catalogId ?? 'https://ara.dev/specification/v1_0/ara_catalog.json',
@@ -74,4 +100,33 @@ export function normalizeMountedTiles(records: SurfaceRecord[], order?: string[]
     ordered.push(remaining);
   }
   return ordered;
+}
+
+export function extractLogStreamIds(tiles: MountedTile[]): string[] {
+  const ids = new Set<string>();
+  for (const tile of tiles) {
+    if (!tile.surface) continue;
+    for (const comp of Object.values(tile.surface.components)) {
+      if (comp.component !== 'LogStream') continue;
+      if (typeof comp.streamId === 'string' && comp.streamId.trim()) {
+        ids.add(comp.streamId.trim());
+      } else if (comp.streamId && typeof comp.streamId === 'object' && '@path' in comp.streamId) {
+        const ptr = String((comp.streamId as Record<string, unknown>)['@path'] || '');
+        const segs = ptr.replace(/^\//, '').split('/').filter(Boolean);
+        let cur: unknown = tile.surface.dataModel;
+        for (const seg of segs) {
+          if (cur && typeof cur === 'object' && seg in (cur as Record<string, unknown>)) {
+            cur = (cur as Record<string, unknown>)[seg];
+          } else {
+            cur = undefined;
+            break;
+          }
+        }
+        if (typeof cur === 'string' && cur.trim() && cur !== 'none') {
+          ids.add(cur.trim());
+        }
+      }
+    }
+  }
+  return [...ids];
 }

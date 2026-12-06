@@ -2,29 +2,26 @@
   import OperationalConfirmDialog from '@ara/ui/operational/confirm-dialog';
   import OperationalSurface from '@ara/ui/operational/surface';
   import type { AraAppStore } from '../lib/appStore.svelte';
+  import type { MountedTile } from '../lib/surfaces';
+  import AuditDrawer from './AuditDrawer.svelte';
   import CopilotDrawer from './CopilotDrawer.svelte';
+  import McpAppFrame from './McpAppFrame.svelte';
+  import ModuleSidebar from './ModuleSidebar.svelte';
   import OmnibarDialog, { type OmnibarCommand } from './OmnibarDialog.svelte';
+  import ShellHeader from './ShellHeader.svelte';
 
   interface Props {
     store: AraAppStore;
   }
 
   let { store }: Props = $props();
-  let showConnectForm = $state(false);
-  let urlDraft = $state('');
-  let tokenDraft = $state('');
-
-  $effect(() => {
-    if (store.status?.serverUrl && !urlDraft) {
-      urlDraft = store.status.serverUrl;
-    }
-  });
 
   const masterTiles = $derived(store.tiles.filter((t) => t.role === 'master'));
   const detailTiles = $derived(store.tiles.filter((t) => t.role === 'detail'));
   const useSplitMasterDetail = $derived(
     store.layoutMode === 'master-detail' && masterTiles.length > 0 && detailTiles.length > 0,
   );
+  const sideDrawerOpen = $derived(store.copilotOpen || store.auditOpen);
 
   const omnibarCommands = $derived.by<OmnibarCommand[]>(() => {
     const cmds: OmnibarCommand[] = [];
@@ -37,7 +34,23 @@
         run: () => void store.openModule(tpl.name),
       });
     }
+    for (const env of store.status?.environments ?? []) {
+      cmds.push({
+        id: `env:${env.name}`,
+        group: 'Env',
+        label: `Switch to ${env.label}`,
+        hint: env.name === store.status?.activeEnv ? 'active' : env.serverUrl,
+        run: () => void store.switchEnvironment(env.name),
+      });
+    }
     cmds.push(
+      {
+        id: 'window:tearout',
+        group: 'Window',
+        label: 'Tear out active module into new window',
+        hint: store.viewId,
+        run: () => void store.tearOutModule(),
+      },
       {
         id: 'layout:dashboard',
         group: 'Layout',
@@ -73,6 +86,12 @@
         run: () => void store.refreshSurfaces(),
       },
       {
+        id: 'audit:toggle',
+        group: 'Audit',
+        label: store.auditOpen ? 'Hide Audit Ledger' : 'Open Audit Ledger',
+        run: () => store.toggleAudit(),
+      },
+      {
         id: 'copilot:toggle',
         group: 'Copilot',
         label: store.copilotOpen ? 'Hide Copilot drawer' : 'Open Copilot drawer',
@@ -81,148 +100,35 @@
     );
     return cmds;
   });
-
-  function submitConnection(e: SubmitEvent) {
-    e.preventDefault();
-    void store.connect(urlDraft, tokenDraft);
-    tokenDraft = '';
-    showConnectForm = false;
-  }
 </script>
 
-<div class="shell-grid" data-copilot={store.copilotOpen ? 'open' : 'closed'}>
-  <header class="shell-header">
-    <div class="header-left">
-      <strong class="brand">Ara Console</strong>
-      <code class="route-pill" data-testid="active-route">{store.activeRoute}</code>
-    </div>
+{#snippet tileBody(tile: MountedTile)}
+  {#if tile.kind === 'mcp-app' && tile.mcpApp}
+    <McpAppFrame
+      title={tile.title}
+      serverName={tile.mcpApp.serverName}
+      resourceUri={tile.mcpApp.resourceUri}
+    />
+  {:else if tile.surface}
+    <OperationalSurface
+      surface={tile.surface}
+      disabled={store.actionBusy}
+      pageState={store.pageState}
+      logBuffers={store.logBuffers}
+      onAction={(msg) => void store.dispatchSurfaceAction(tile, msg)}
+      onDataChange={(dm) => store.updateTileDataModel(tile.instanceId, dm)}
+      onPageStatePatch={(patch) => void store.patchPageState(patch)}
+      onSelectionMirror={(ids) => store.mirrorSelection(ids)}
+      onRowActivate={(id) => store.activateRecord(id)}
+      onLogRefresh={(sid) => void store.loadLogStream(sid, 0)}
+      onLogBackfill={(sid) => void store.loadLogStream(sid, 0)}
+    />
+  {/if}
+{/snippet}
 
-    <div class="header-controls">
-      {#if store.status}
-        <span
-          class="security-badge"
-          data-mode={store.status.storageMode}
-          data-testid="storage-mode"
-          title={`Token storage backend: ${store.status.backend}`}
-        >
-          {store.status.storageMode === 'keychain' ? 'Keychain' : 'Session Memory'}
-        </span>
-      {/if}
-
-      <div class="segmented" role="group" aria-label="Autonomy mode">
-        <button
-          type="button"
-          class="seg-btn"
-          aria-pressed={store.autonomyMode === 'observe'}
-          data-testid="autonomy-observe"
-          onclick={() => void store.setAutonomyMode('observe')}
-        >
-          Observe
-        </button>
-        <button
-          type="button"
-          class="seg-btn"
-          aria-pressed={store.autonomyMode === 'assist'}
-          data-testid="autonomy-assist"
-          onclick={() => void store.setAutonomyMode('assist')}
-        >
-          Assist
-        </button>
-      </div>
-
-      <div class="segmented" role="group" aria-label="Workspace layout">
-        <button
-          type="button"
-          class="seg-btn"
-          aria-pressed={store.layoutMode === 'dashboard'}
-          data-testid="layout-dashboard"
-          onclick={() => store.setLayoutMode('dashboard')}
-        >
-          Dashboard
-        </button>
-        <button
-          type="button"
-          class="seg-btn"
-          aria-pressed={store.layoutMode === 'master-detail'}
-          data-testid="layout-master-detail"
-          onclick={() => store.setLayoutMode('master-detail')}
-        >
-          Master-Detail
-        </button>
-      </div>
-
-      <button
-        type="button"
-        class="toolbar-btn"
-        data-testid="omnibar-trigger"
-        onclick={() => (store.omnibarOpen = true)}
-      >
-        Interact <kbd>Ctrl+K</kbd>
-      </button>
-
-      <button
-        type="button"
-        class="toolbar-btn"
-        data-testid="copilot-trigger"
-        aria-pressed={store.copilotOpen}
-        onclick={() => store.toggleCopilot()}
-      >
-        Copilot
-      </button>
-    </div>
-  </header>
-
-  <nav class="shell-sidebar" aria-label="Live modules">
-    <div class="sidebar-section">
-      <div class="sidebar-heading-row">
-        <h2 class="sidebar-heading">Modules</h2>
-        <button type="button" class="link-btn" onclick={() => void store.refreshSurfaces()}>
-          Refresh
-        </button>
-      </div>
-      <ul class="module-list">
-        {#each store.templates as tpl (tpl.name)}
-          <li>
-            <button
-              type="button"
-              class="module-item"
-              data-active={store.activeModuleId === tpl.name ? 'true' : undefined}
-              data-testid={`module-nav-${tpl.name}`}
-              onclick={() => void store.openModule(tpl.name)}
-            >
-              <span class="module-title">{tpl.title || tpl.name}</span>
-              <span class="module-slug">{tpl.name}</span>
-            </button>
-          </li>
-        {:else}
-          <li class="sidebar-empty">No saved modules found.</li>
-        {/each}
-      </ul>
-    </div>
-
-    <div class="sidebar-footer">
-      <div class="conn-row">
-        <span class="conn-dot" data-connected={store.connected ? 'true' : 'false'}></span>
-        <span class="conn-url">{store.status?.serverUrl || 'Disconnected'}</span>
-      </div>
-      <button type="button" class="link-btn" onclick={() => (showConnectForm = !showConnectForm)}>
-        {showConnectForm ? 'Hide Server' : 'Server Settings'}
-      </button>
-      {#if showConnectForm}
-        <form class="conn-form" onsubmit={submitConnection}>
-          <label class="conn-field">
-            <span>Server URL</span>
-            <input type="url" bind:value={urlDraft} required />
-          </label>
-          <label class="conn-field">
-            <span>Bearer Token (stored in main only)</span>
-            <input type="password" bind:value={tokenDraft} placeholder="Leave blank to keep" />
-          </label>
-          <button type="submit" class="toolbar-btn">Reconnect</button>
-        </form>
-      {/if}
-    </div>
-  </nav>
+<div class="shell-grid" data-copilot={sideDrawerOpen ? 'open' : 'closed'}>
+  <ShellHeader {store} />
+  <ModuleSidebar {store} />
 
   <main class="shell-main" data-layout={store.layoutMode}>
     {#if store.notice}
@@ -244,16 +150,7 @@
               <header class="tile-head">
                 <h3 class="tile-title">{tile.title}</h3>
               </header>
-              <OperationalSurface
-                surface={tile.surface}
-                disabled={store.actionBusy}
-                pageState={store.pageState}
-                onAction={(msg) => void store.dispatchSurfaceAction(tile, msg)}
-                onDataChange={(dm) => store.updateTileDataModel(tile.instanceId, dm)}
-                onPageStatePatch={(patch) => void store.patchPageState(patch)}
-                onSelectionMirror={(ids) => store.mirrorSelection(ids)}
-                onRowActivate={(id) => store.activateRecord(id)}
-              />
+              {@render tileBody(tile)}
             </article>
           {/each}
         </section>
@@ -264,16 +161,7 @@
               <header class="tile-head">
                 <h3 class="tile-title">{tile.title}</h3>
               </header>
-              <OperationalSurface
-                surface={tile.surface}
-                disabled={store.actionBusy}
-                pageState={store.pageState}
-                onAction={(msg) => void store.dispatchSurfaceAction(tile, msg)}
-                onDataChange={(dm) => store.updateTileDataModel(tile.instanceId, dm)}
-                onPageStatePatch={(patch) => void store.patchPageState(patch)}
-                onSelectionMirror={(ids) => store.mirrorSelection(ids)}
-                onRowActivate={(id) => store.activateRecord(id)}
-              />
+              {@render tileBody(tile)}
             </article>
           {/each}
         </section>
@@ -285,16 +173,7 @@
             <header class="tile-head">
               <h3 class="tile-title">{tile.title}</h3>
             </header>
-            <OperationalSurface
-              surface={tile.surface}
-              disabled={store.actionBusy}
-              pageState={store.pageState}
-              onAction={(msg) => void store.dispatchSurfaceAction(tile, msg)}
-              onDataChange={(dm) => store.updateTileDataModel(tile.instanceId, dm)}
-              onPageStatePatch={(patch) => void store.patchPageState(patch)}
-              onSelectionMirror={(ids) => store.mirrorSelection(ids)}
-              onRowActivate={(id) => store.activateRecord(id)}
-            />
+            {@render tileBody(tile)}
           </article>
         {/each}
       </div>
@@ -310,6 +189,12 @@
       streaming={store.copilotStreaming}
       onSend={(text) => void store.sendCopilotPrompt(text)}
       onClose={() => (store.copilotOpen = false)}
+    />
+  {:else if store.auditOpen}
+    <AuditDrawer
+      entries={store.auditEntries}
+      onRefresh={() => void store.refreshAudit()}
+      onClose={() => (store.auditOpen = false)}
     />
   {/if}
 </div>
@@ -344,243 +229,6 @@
     grid-template-areas:
       'header header header'
       'sidebar main copilot';
-  }
-
-  .shell-header {
-    grid-area: header;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--sp-2h);
-    padding: var(--sp-2) var(--sp-4);
-    border-block-end: 1px solid var(--border-faint);
-    background: var(--surface);
-  }
-
-  .header-left,
-  .header-controls {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--sp-2);
-  }
-
-  .brand {
-    font-size: var(--text-sm);
-    letter-spacing: 0.01em;
-  }
-
-  .route-pill {
-    font-family: var(--font-mono);
-    font-size: var(--text-2xs);
-    padding: 2px var(--sp-2);
-    border-radius: var(--r-sm);
-    background: var(--surface-raised);
-    border: 1px solid var(--border-faint);
-    color: var(--text-muted);
-  }
-
-  .security-badge {
-    font-size: var(--text-2xs);
-    font-weight: 600;
-    padding: 2px var(--sp-2);
-    border-radius: var(--r-full);
-    background: var(--success-surface);
-    color: var(--ok);
-  }
-
-  .security-badge[data-mode='session-memory'] {
-    background: var(--warning-surface);
-    color: var(--warn);
-  }
-
-  .segmented {
-    display: inline-flex;
-    border: 1px solid var(--border);
-    border-radius: var(--r-md);
-    overflow: hidden;
-  }
-
-  .seg-btn {
-    padding: var(--sp-1) var(--sp-2h);
-    border: 0;
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-xs);
-    cursor: pointer;
-  }
-
-  .seg-btn[aria-pressed='true'] {
-    background: var(--accent-surface);
-    color: var(--accent);
-    font-weight: 600;
-  }
-
-  .toolbar-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--sp-1h);
-    padding: var(--sp-1) var(--sp-2h);
-    border-radius: var(--r-md);
-    border: 1px solid var(--border);
-    background: var(--surface-raised);
-    color: var(--text);
-    font-size: var(--text-xs);
-    cursor: pointer;
-  }
-
-  .toolbar-btn kbd {
-    font-family: var(--font-mono);
-    font-size: var(--text-2xs);
-    color: var(--text-muted);
-  }
-
-  .shell-sidebar {
-    grid-area: sidebar;
-    display: flex;
-    flex-direction: column;
-    justify-content: space-between;
-    min-block-size: 0;
-    border-inline-end: 1px solid var(--border-faint);
-    background: var(--surface);
-    padding: var(--sp-3);
-    gap: var(--sp-3);
-  }
-
-  .sidebar-section {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-2);
-    min-block-size: 0;
-    overflow-y: auto;
-    scrollbar-gutter: stable;
-    overscroll-behavior: contain;
-  }
-
-  .sidebar-heading-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-  }
-
-  .sidebar-heading {
-    margin: 0;
-    font-size: var(--text-2xs);
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    color: var(--text-muted);
-  }
-
-  .module-list {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-1);
-  }
-
-  .module-item {
-    inline-size: 100%;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    padding: var(--sp-2);
-    border-radius: var(--r-md);
-    border: 1px solid transparent;
-    background: transparent;
-    text-align: start;
-    cursor: pointer;
-  }
-
-  .module-item[data-active='true'] {
-    background: var(--accent-surface);
-    border-color: var(--accent-border);
-  }
-
-  .module-title {
-    font-size: var(--text-sm);
-    font-weight: 500;
-  }
-
-  .module-slug {
-    font-family: var(--font-mono);
-    font-size: var(--text-2xs);
-    color: var(--text-muted);
-  }
-
-  .sidebar-empty {
-    font-size: var(--text-xs);
-    color: var(--text-muted);
-  }
-
-  .sidebar-footer {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-1h);
-    padding-block-start: var(--sp-2h);
-    border-block-start: 1px solid var(--border-faint);
-  }
-
-  .conn-row {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-1h);
-    font-size: var(--text-2xs);
-    color: var(--text-muted);
-  }
-
-  .conn-dot {
-    inline-size: 8px;
-    block-size: 8px;
-    border-radius: var(--r-full);
-    background: var(--err);
-    flex-shrink: 0;
-  }
-
-  .conn-dot[data-connected='true'] {
-    background: var(--ok);
-  }
-
-  .conn-url {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .conn-form {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-2);
-    padding-block-start: var(--sp-1);
-  }
-
-  .conn-field {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    font-size: var(--text-2xs);
-    color: var(--text-muted);
-  }
-
-  .conn-field input {
-    padding: var(--sp-1) var(--sp-2);
-    border-radius: var(--r-sm);
-    border: 1px solid var(--border);
-    background: var(--bg);
-    color: var(--text);
-    font-size: var(--text-xs);
-  }
-
-  .link-btn {
-    border: 0;
-    background: transparent;
-    color: var(--accent);
-    font-size: var(--text-xs);
-    cursor: pointer;
-    padding: 0;
-    align-self: flex-start;
   }
 
   .shell-main {
@@ -622,6 +270,15 @@
   .notice-bar[data-tone='err'] {
     border-color: var(--err);
     background: var(--error-surface);
+  }
+
+  .link-btn {
+    border: 0;
+    background: transparent;
+    color: var(--accent);
+    font-size: var(--text-xs);
+    cursor: pointer;
+    padding: 0;
   }
 
   .empty-stage {

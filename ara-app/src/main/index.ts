@@ -1,21 +1,22 @@
 import { join } from 'node:path';
-import { app, BrowserWindow, ipcMain, safeStorage, session } from 'electron';
+import { app, ipcMain, safeStorage, session } from 'electron';
 import type {
   AraConnectionInput,
   AraRequestInput,
   AraStreamEvent,
+  DeepLinkTarget,
+  OpenWindowInput,
 } from '../shared/ipc';
 import { CredentialVault } from './credentials';
+import { extractDeepLinkFromArgv, parseAraDeepLink } from './deeplink';
 import { AraMainTransport, validateServerUrl } from './transport';
+import { WindowManager } from './windows';
 
 const DEFAULT_SERVER_URL = 'http://127.0.0.1:8000';
 
-let mainWindow: BrowserWindow | null = null;
-const activeStreams = new Map<string, () => void>();
-
-function isTrustedSender(senderFrame: Electron.WebFrameMain | null): boolean {
-  return Boolean(mainWindow && senderFrame && senderFrame === mainWindow.webContents.mainFrame);
-}
+const windows = new WindowManager();
+const streamsByOwner = new Map<number, Map<string, () => void>>();
+let pendingDeepLink: DeepLinkTarget | null = null;
 
 function configureCsp(isDev: boolean): void {
   const csp = isDev
@@ -32,62 +33,80 @@ function configureCsp(isDev: boolean): void {
   });
 }
 
-function closeAllStreams(): void {
-  for (const stop of activeStreams.values()) {
+function closeOwnerStreams(ownerId: number): void {
+  const map = streamsByOwner.get(ownerId);
+  if (!map) return;
+  for (const stop of map.values()) {
     try {
       stop();
     } catch {
-      // ignore stream cleanup errors during shutdown
+      // ignore stream cleanup errors
     }
   }
-  activeStreams.clear();
+  map.clear();
+  streamsByOwner.delete(ownerId);
 }
 
-function sendStreamEvent(payload: AraStreamEvent): void {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  mainWindow.webContents.send('ara:stream-event', payload);
-}
-
-function createWindow(): BrowserWindow {
-  const win = new BrowserWindow({
-    width: 1360,
-    height: 860,
-    minWidth: 920,
-    minHeight: 620,
-    title: 'Ara Console',
-    backgroundColor: '#121212',
-    show: true,
-    webPreferences: {
-      preload: join(__dirname, '../preload/index.js'),
-      contextIsolation: true,
-      sandbox: true,
-      nodeIntegration: false,
-      webSecurity: true,
-      webviewTag: false,
-    },
-  });
-
-  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  win.webContents.on('will-navigate', (event, targetUrl) => {
-    const devUrl = process.env.ELECTRON_RENDERER_URL;
-    if (devUrl && targetUrl.startsWith(devUrl)) return;
-    if (targetUrl.startsWith('file://')) return;
-    event.preventDefault();
-  });
-
-  const devUrl = process.env.ELECTRON_RENDERER_URL;
-  if (devUrl) {
-    void win.loadURL(devUrl);
-  } else {
-    void win.loadFile(join(__dirname, '../renderer/index.html'));
+function closeAllStreams(): void {
+  for (const ownerId of streamsByOwner.keys()) {
+    closeOwnerStreams(ownerId);
   }
-
-  win.on('closed', () => {
-    closeAllStreams();
-    mainWindow = null;
-  });
-  return win;
 }
+
+function registerStream(ownerId: number, streamId: string, stop: () => void): void {
+  let map = streamsByOwner.get(ownerId);
+  if (!map) {
+    map = new Map();
+    streamsByOwner.set(ownerId, map);
+  }
+  map.get(streamId)?.();
+  map.set(streamId, stop);
+}
+
+function removeStream(ownerId: number, streamId: string): void {
+  const map = streamsByOwner.get(ownerId);
+  if (!map) return;
+  const stop = map.get(streamId);
+  if (stop) {
+    map.delete(streamId);
+    stop();
+  }
+}
+
+function sendStreamEvent(ownerId: number, payload: AraStreamEvent): void {
+  windows.sendTo(ownerId, 'ara:stream-event', payload);
+}
+
+// Register `ara://` protocol client (best-effort across dev/packaged environments).
+try {
+  app.setAsDefaultProtocolClient('ara');
+} catch {
+  // ignore in non-packaged or restricted environments
+}
+
+app.on('open-url', (event, rawUrl) => {
+  event.preventDefault();
+  const target = parseAraDeepLink(rawUrl);
+  if (!target) return;
+  if (app.isReady()) {
+    windows.dispatchDeepLink(target);
+  } else {
+    pendingDeepLink = target;
+  }
+});
+
+app.on('second-instance', (_event, argv) => {
+  const target = extractDeepLinkFromArgv(argv);
+  if (target) {
+    windows.dispatchDeepLink(target);
+  } else {
+    const first = windows.list()[0];
+    if (first) {
+      if (first.win.isMinimized()) first.win.restore();
+      first.win.focus();
+    }
+  }
+});
 
 app.whenReady().then(() => {
   const isDev = Boolean(process.env.ELECTRON_RENDERER_URL);
@@ -103,6 +122,13 @@ app.whenReady().then(() => {
   const envUrl = process.env.ARA_APP_SERVER_URL?.trim();
   const envToken = process.env.ARA_APP_SERVER_TOKEN?.trim();
   const startModule = process.env.ARA_APP_START_MODULE?.trim() || null;
+  const envDeepLink = process.env.ARA_APP_DEEP_LINK?.trim()
+    ? parseAraDeepLink(process.env.ARA_APP_DEEP_LINK.trim())
+    : null;
+  const argvDeepLink = extractDeepLinkFromArgv(process.argv);
+  const initialDeepLink = pendingDeepLink ?? envDeepLink ?? argvDeepLink;
+  pendingDeepLink = null;
+
   if (envUrl || envToken) {
     const safeUrl = envUrl ? validateServerUrl(envUrl) : undefined;
     vault.applySessionOverride({
@@ -113,97 +139,133 @@ app.whenReady().then(() => {
 
   const transport = new AraMainTransport(vault);
 
+  const statusForSender = (senderId: number) => {
+    const managed = windows.getBySender(senderId);
+    return vault.getPublicStatus(managed?.startModule ?? startModule, {
+      windowId: managed?.windowId ?? `win-${senderId}`,
+      initialRecord: managed?.initialRecord ?? null,
+      initialDeepLink: managed?.initialDeepLink ?? null,
+    });
+  };
+
   ipcMain.handle('ara:status', (event) => {
-    if (!isTrustedSender(event.senderFrame)) {
+    if (!windows.isTrustedSender(event.senderFrame)) {
       throw new Error('Unauthorized IPC sender.');
     }
-    return vault.getPublicStatus(startModule);
+    return statusForSender(event.sender.id);
   });
 
   ipcMain.handle('ara:connect', (event, input: AraConnectionInput) => {
-    if (!isTrustedSender(event.senderFrame)) {
+    if (!windows.isTrustedSender(event.senderFrame)) {
       throw new Error('Unauthorized IPC sender.');
     }
     const safeUrl = validateServerUrl(input.serverUrl);
     vault.updateConnection({
+      envName: input.envName,
+      label: input.label,
       serverUrl: safeUrl,
       token: input.token,
       clearToken: input.clearToken,
     });
-    return vault.getPublicStatus(startModule);
+    const status = statusForSender(event.sender.id);
+    for (const w of windows.list()) {
+      windows.sendTo(w.win.webContents.id, 'ara:env-changed', statusForSender(w.win.webContents.id));
+    }
+    return status;
+  });
+
+  ipcMain.handle('ara:switch-env', (event, envName: string) => {
+    if (!windows.isTrustedSender(event.senderFrame)) {
+      throw new Error('Unauthorized IPC sender.');
+    }
+    vault.switchEnvironment(envName);
+    const status = statusForSender(event.sender.id);
+    for (const w of windows.list()) {
+      windows.sendTo(w.win.webContents.id, 'ara:env-changed', statusForSender(w.win.webContents.id));
+    }
+    return status;
+  });
+
+  ipcMain.handle('ara:open-window', (event, input?: OpenWindowInput) => {
+    if (!windows.isTrustedSender(event.senderFrame)) {
+      throw new Error('Unauthorized IPC sender.');
+    }
+    const created = windows.openTearOut(input, closeOwnerStreams);
+    return { ok: true, windowId: created.windowId };
   });
 
   ipcMain.handle('ara:request', (event, input: AraRequestInput) => {
-    if (!isTrustedSender(event.senderFrame)) {
+    if (!windows.isTrustedSender(event.senderFrame)) {
       throw new Error('Unauthorized IPC sender.');
     }
     return transport.request(input);
   });
 
   ipcMain.handle('ara:subscribe', (event, streamId: string, path: string) => {
-    if (!isTrustedSender(event.senderFrame)) {
+    if (!windows.isTrustedSender(event.senderFrame)) {
       throw new Error('Unauthorized IPC sender.');
     }
-    activeStreams.get(streamId)?.();
+    const ownerId = event.sender.id;
     const stop = transport.openSseStream({
       method: 'GET',
       path,
-      onOpen: () => sendStreamEvent({ streamId, kind: 'open' }),
-      onEvent: (data) => sendStreamEvent({ streamId, kind: 'event', data }),
+      onOpen: () => sendStreamEvent(ownerId, { streamId, kind: 'open' }),
+      onEvent: (data) => sendStreamEvent(ownerId, { streamId, kind: 'event', data }),
       onError: (error) => {
-        activeStreams.delete(streamId);
-        sendStreamEvent({ streamId, kind: 'error', error });
+        streamsByOwner.get(ownerId)?.delete(streamId);
+        sendStreamEvent(ownerId, { streamId, kind: 'error', error });
       },
       onDone: () => {
-        activeStreams.delete(streamId);
-        sendStreamEvent({ streamId, kind: 'done' });
+        streamsByOwner.get(ownerId)?.delete(streamId);
+        sendStreamEvent(ownerId, { streamId, kind: 'done' });
       },
     });
-    activeStreams.set(streamId, stop);
+    registerStream(ownerId, streamId, stop);
     return { ok: true };
   });
 
   ipcMain.handle('ara:stream-chat', (event, streamId: string, body: Record<string, unknown>) => {
-    if (!isTrustedSender(event.senderFrame)) {
+    if (!windows.isTrustedSender(event.senderFrame)) {
       throw new Error('Unauthorized IPC sender.');
     }
-    activeStreams.get(streamId)?.();
+    const ownerId = event.sender.id;
     const stop = transport.openSseStream({
       method: 'POST',
       path: '/ag-ui',
       body,
-      onOpen: () => sendStreamEvent({ streamId, kind: 'open' }),
-      onEvent: (data) => sendStreamEvent({ streamId, kind: 'event', data }),
+      onOpen: () => sendStreamEvent(ownerId, { streamId, kind: 'open' }),
+      onEvent: (data) => sendStreamEvent(ownerId, { streamId, kind: 'event', data }),
       onError: (error) => {
-        activeStreams.delete(streamId);
-        sendStreamEvent({ streamId, kind: 'error', error });
+        streamsByOwner.get(ownerId)?.delete(streamId);
+        sendStreamEvent(ownerId, { streamId, kind: 'error', error });
       },
       onDone: () => {
-        activeStreams.delete(streamId);
-        sendStreamEvent({ streamId, kind: 'done' });
+        streamsByOwner.get(ownerId)?.delete(streamId);
+        sendStreamEvent(ownerId, { streamId, kind: 'done' });
       },
     });
-    activeStreams.set(streamId, stop);
+    registerStream(ownerId, streamId, stop);
     return { ok: true };
   });
 
   ipcMain.handle('ara:unsubscribe', (event, streamId: string) => {
-    if (!isTrustedSender(event.senderFrame)) {
+    if (!windows.isTrustedSender(event.senderFrame)) {
       throw new Error('Unauthorized IPC sender.');
     }
-    const stop = activeStreams.get(streamId);
-    if (stop) {
-      activeStreams.delete(streamId);
-      stop();
-    }
+    removeStream(event.sender.id, streamId);
     return { ok: true };
   });
 
-  mainWindow = createWindow();
+  windows.create({
+    moduleId: initialDeepLink?.moduleId ?? startModule,
+    recordId: initialDeepLink?.recordId ?? null,
+    deepLink: initialDeepLink,
+    onClosed: closeOwnerStreams,
+  });
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      mainWindow = createWindow();
+    if (windows.list().length === 0) {
+      windows.create({ moduleId: startModule, onClosed: closeOwnerStreams });
     }
   });
 });

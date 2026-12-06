@@ -22,6 +22,7 @@ OPERATIONAL_COMPONENT_NAMES: frozenset[str] = frozenset(
         "DataGrid",
         "RecordView",
         "ActionForm",
+        "LogStream",
     }
 )
 
@@ -178,6 +179,38 @@ def _action_form() -> ComponentApi:
     )
 
 
+def _log_stream() -> ComponentApi:
+    return ComponentApi(
+        name="LogStream",
+        schema={
+            "type": "object",
+            "properties": {
+                "id": _COMP_ID,
+                "component": {"const": "LogStream"},
+                "title": _DYN_STR,
+                "streamId": _DYN_STR,
+                "lines": {
+                    "oneOf": [
+                        {"type": "array", "items": {"type": "object"}, "maxItems": 2000},
+                        _DATA_BINDING,
+                    ]
+                },
+                "gap": {
+                    "anyOf": [
+                        {"type": ["object", "null"]},
+                        _DATA_BINDING,
+                    ]
+                },
+                "follow": _DYN_BOOL,
+                "emptyMessage": _DYN_STR,
+                "weight": _WEIGHT,
+            },
+            "required": ["id", "component", "streamId"],
+            "additionalProperties": False,
+        },
+    )
+
+
 def build_operational_component_apis() -> tuple[Any, ...]:
-    """Return the three operational `ComponentApi` specs (`DataGrid`, `RecordView`, `ActionForm`)."""
-    return (_data_grid(), _record_view(), _action_form())
+    """Return the operational `ComponentApi` specs (`DataGrid`, `RecordView`, `ActionForm`, `LogStream`)."""
+    return (_data_grid(), _record_view(), _action_form(), _log_stream())

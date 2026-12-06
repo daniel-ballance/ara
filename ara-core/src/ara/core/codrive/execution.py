@@ -39,6 +39,7 @@ from ara.core.codrive.policy import (
     canonical_args_json,
     should_require_confirmation,
 )
+from ara.core.modules.audit import AuditLedger
 from ara.core.modules.page_state import PageStateStore
 from ara.core.modules.policy import AutonomyPolicyController
 from ara.core.modules.state import is_module_scope
@@ -80,6 +81,7 @@ class CanvasToolBindingExecutor:
         confirmations: ConfirmationStore | None = None,
         page_states: PageStateStore | None = None,
         autonomy: AutonomyPolicyController | None = None,
+        audit_ledger: AuditLedger | None = None,
     ) -> None:
         self._runtime_id = runtime_id
         self._is_workspace_trusted = is_workspace_trusted
@@ -89,6 +91,7 @@ class CanvasToolBindingExecutor:
         self._confirmations = confirmations if confirmations is not None else ConfirmationStore()
         self._page_states = page_states
         self._autonomy = autonomy
+        self._audit = audit_ledger
         self._inflight: set[asyncio.Task[Any]] = set()
         self._outcomes = BindingOutcomes(
             get_surface_lock=get_surface_lock, get_surface_state=get_surface_state,
@@ -162,7 +165,12 @@ class CanvasToolBindingExecutor:
         )
 
     def _check_policy(
-        self, tool: ResolvedMCPToolInfo, args: Mapping[str, Any],
+        self,
+        tool: ResolvedMCPToolInfo,
+        args: Mapping[str, Any],
+        *,
+        scope_id: str = "",
+        view_id: str = "",
     ) -> str | None:
         if self._autonomy is None:
             return None
@@ -175,7 +183,23 @@ class CanvasToolBindingExecutor:
             destructive=tool.destructive,
         )
         if decision.action == "deny":
-            raise PermissionError(decision.reason or f"Tool {tool.exposed_name!r} is denied by policy.")
+            reason = decision.reason or f"Tool {tool.exposed_name!r} is denied by policy."
+            if self._audit is not None:
+                self._audit.record(
+                    call_id=f"blk_{uuid4().hex[:10]}",
+                    phase="blocked",
+                    scope_id=scope_id,
+                    view_id=view_id,
+                    actor="user",
+                    server=tool.server_name,
+                    tool=tool.exposed_name,
+                    read_only=tool.read_only,
+                    destructive=tool.destructive,
+                    autonomy_mode=self._autonomy.mode,
+                    args=args,
+                    error=reason,
+                )
+            raise PermissionError(reason)
         if decision.action == "confirm" and decision.matched_rule is not None:
             return decision.reason
         return None
@@ -226,7 +250,9 @@ class CanvasToolBindingExecutor:
             )
 
         base_args, tainted = resolve_args_with_taint()
-        policy_confirm_reason = self._check_policy(tool, base_args)
+        policy_confirm_reason = self._check_policy(
+            tool, base_args, scope_id=click.thread_id, view_id=click.view_id,
+        )
         needs_confirmation, reason = should_require_confirmation(
             binding,
             tool_info=tool,
@@ -277,7 +303,7 @@ class CanvasToolBindingExecutor:
         submitted = submitted_args if click.event_context or click.client_data_model is not None else None
         approved = self._confirmations.consume(click.token, scope, resolve_submitted_args=submitted)
         if approved is not None:
-            self._check_policy(tool, approved)
+            self._check_policy(tool, approved, scope_id=click.thread_id, view_id=click.view_id)
             return approved, None
         if binding.preview_tool is not None and click.confirming:
             raise LookupError(
@@ -352,7 +378,7 @@ class CanvasToolBindingExecutor:
             preview_result: dict[str, Any] | None = None
             preview_digest = ""
             if original.preview_tool is not None and not click.confirming:
-                self._check_policy(tool, pre_base_args)
+                self._check_policy(tool, pre_base_args, scope_id=thread_id, view_id=click.view_id)
                 preview_result, preview_digest = await self._run_preview_tool(click, original, pre_base_args)
             with ExitStack() as lease:
                 async with self._outcomes.lock(thread_id):
@@ -383,7 +409,14 @@ class CanvasToolBindingExecutor:
                     if self._is_workspace_trusted() != workspace_trusted:
                         raise LookupError("Workspace trust changed. Retry the Canvas action.")
                 invoking = True
-                return await self._run_human(call, tool, click.component_id)
+                return await self._run_human(
+                    call,
+                    tool,
+                    click.component_id,
+                    view_id=click.view_id,
+                    confirmed=click.confirming,
+                    plan_digest=click.plan_digest,
+                )
         except (asyncio.CancelledError, Exception) as exc:
             if call is not None and not call.committed:
                 await settle_cancelled(self._outcomes, call)
@@ -404,15 +437,62 @@ class CanvasToolBindingExecutor:
         except Exception as exc:
             return None, str(exc).strip() or type(exc).__name__
 
+    def _audit_record(
+        self,
+        *,
+        call_id: str,
+        phase: Literal["intent", "completed", "failed", "blocked", "cancelled"],
+        call: BindingCall,
+        tool: ResolvedMCPToolInfo,
+        view_id: str,
+        confirmed: bool,
+        plan_digest: str | None,
+        summary: str | None = None,
+        error: str | None = None,
+        duration_ms: float | None = None,
+    ) -> None:
+        if self._audit is None:
+            return
+        self._audit.record(
+            call_id=call_id,
+            phase=phase,
+            scope_id=call.thread_id,
+            view_id=view_id,
+            actor="user",
+            server=tool.server_name,
+            tool=tool.exposed_name,
+            read_only=tool.read_only,
+            destructive=tool.destructive,
+            autonomy_mode=self._autonomy.mode if self._autonomy else "assist",
+            confirmed=confirmed,
+            plan_digest=plan_digest or (str(call.args.get("plan_digest")) if call.args.get("plan_digest") else None),
+            args=call.args,
+            summary=summary,
+            error=error,
+            duration_ms=duration_ms,
+        )
+
     async def _run_human(
-        self, call: BindingCall, tool: ResolvedMCPToolInfo, component_id: str,
+        self,
+        call: BindingCall,
+        tool: ResolvedMCPToolInfo,
+        component_id: str,
+        *,
+        view_id: str = "",
+        confirmed: bool = False,
+        plan_digest: str | None = None,
     ) -> dict[str, Any]:
         started = time.monotonic()
+        call_id = f"u_{uuid4().hex[:10]}"
         activity = CanvasActivityEvent(
-            call_id=f"u_{uuid4().hex[:10]}", thread_id=call.thread_id, instance_id=call.instance_id,
+            call_id=call_id, thread_id=call.thread_id, instance_id=call.instance_id,
             surface_id=call.record.surface_id, page_id=call.record.page_id, action_id=call.action_id,
             component_id=component_id, actor="user", tool=tool.exposed_name,
             phase="running", args_preview=compact_args_preview(call.args),
+        )
+        self._audit_record(
+            call_id=call_id, phase="intent", call=call, tool=tool,
+            view_id=view_id, confirmed=confirmed, plan_digest=plan_digest,
         )
         self._publish(call.thread_id, activity)
         try:
@@ -420,14 +500,34 @@ class CanvasToolBindingExecutor:
             data_model, message = await apply_binding_outcome(self._outcomes, call, result=result, error=error)
         except asyncio.CancelledError:
             if call.committed:
-                self._publish_human_outcome(call, tool, activity, started, result, error)
+                summary, duration = self._publish_human_outcome(call, tool, activity, started, result, error)
+                self._audit_record(
+                    call_id=call_id, phase="failed" if error else "completed", call=call, tool=tool,
+                    view_id=view_id, confirmed=confirmed, plan_digest=plan_digest,
+                    summary=summary, error=error, duration_ms=duration,
+                )
             else:
                 self._publish(call.thread_id, activity.model_copy(update={"phase": "cancelled", "summary": "cancelled"}))
+                self._audit_record(
+                    call_id=call_id, phase="cancelled", call=call, tool=tool,
+                    view_id=view_id, confirmed=confirmed, plan_digest=plan_digest,
+                    duration_ms=(time.monotonic() - started) * 1000.0,
+                )
             raise
         except Exception as exc:
             self._publish(call.thread_id, activity.model_copy(update={"phase": "failed", "summary": str(exc)}))
+            self._audit_record(
+                call_id=call_id, phase="failed", call=call, tool=tool,
+                view_id=view_id, confirmed=confirmed, plan_digest=plan_digest,
+                error=str(exc), duration_ms=(time.monotonic() - started) * 1000.0,
+            )
             raise
         summary, duration = self._publish_human_outcome(call, tool, activity, started, result, error)
+        self._audit_record(
+            call_id=call_id, phase="failed" if error else "completed", call=call, tool=tool,
+            view_id=view_id, confirmed=confirmed, plan_digest=plan_digest,
+            summary=summary, error=error, duration_ms=duration,
+        )
         response = {
             "ok": error is None, "mode": "mcp_tool", "tool": tool.exposed_name,
             "instanceId": call.instance_id, "durationMs": duration,

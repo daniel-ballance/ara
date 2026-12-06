@@ -1,5 +1,6 @@
 <script lang="ts">
   import Self from './OperationalSurface.svelte';
+  import A2UILogStream, { type LogStreamGap, type LogStreamLine } from './A2UILogStream.svelte';
   import A2UIOperationalHost from './A2UIOperationalHost.svelte';
   import {
     MAX_SURFACE_DEPTH,
@@ -29,6 +30,9 @@
     onPageStatePatch?: (patch: Record<string, unknown>) => void;
     onSelectionMirror?: (ids: Array<string | number>) => void;
     onRowActivate?: (rowId: string | number | null) => void;
+    onLogBackfill?: (streamId: string, skippedFrom: number) => void;
+    onLogRefresh?: (streamId: string) => void;
+    logBuffers?: Record<string, { lines: LogStreamLine[]; gap: LogStreamGap | null }>;
   }
 
   let {
@@ -45,6 +49,9 @@
     onPageStatePatch,
     onSelectionMirror,
     onRowActivate,
+    onLogBackfill,
+    onLogRefresh,
+    logBuffers,
   }: Props = $props();
 
   const comp = $derived<A2UIComponentDef | undefined>(
@@ -109,17 +116,33 @@
       {onRowActivate}
     />
 
+  {:else if kind === 'LogStream'}
+    {@const sid = resolveDynamicString(comp.streamId, surface.dataModel, basePath, itemIndex)}
+    {@const liveBuf = sid && logBuffers ? logBuffers[sid] : undefined}
+    {@const rawLines = liveBuf?.lines ?? resolveDynamicValue(comp.lines, surface.dataModel, basePath, itemIndex)}
+    {@const rawGap = liveBuf?.gap ?? resolveDynamicValue(comp.gap, surface.dataModel, basePath, itemIndex)}
+    <A2UILogStream
+      streamId={sid || 'default'}
+      title={resolveDynamicString(comp.title, surface.dataModel, basePath, itemIndex) || 'Live Log Stream'}
+      lines={Array.isArray(rawLines) ? (rawLines as LogStreamLine[]) : []}
+      gap={rawGap && typeof rawGap === 'object' ? (rawGap as LogStreamGap) : null}
+      follow={comp.follow === undefined ? true : Boolean(resolveDynamicValue(comp.follow, surface.dataModel, basePath, itemIndex))}
+      emptyMessage={resolveDynamicString(comp.emptyMessage, surface.dataModel, basePath, itemIndex) || undefined}
+      onBackfill={onLogBackfill}
+      onRefresh={onLogRefresh}
+    />
+
   {:else if kind === 'Show'}
     {@const showChild = Boolean(resolveDynamicValue(comp.when, surface.dataModel, basePath, itemIndex))}
     {@const targetId = showChild ? comp.child : comp.fallback}
     {#if typeof targetId === 'string' && targetId}
-      <Self {surface} componentId={targetId} {basePath} {itemIndex} depth={depth + 1} ancestors={nextAncestors} {disabled} {pageState} {onAction} {onDataChange} {onPageStatePatch} {onSelectionMirror} {onRowActivate} />
+      <Self {surface} componentId={targetId} {basePath} {itemIndex} depth={depth + 1} ancestors={nextAncestors} {disabled} {pageState} {onAction} {onDataChange} {onPageStatePatch} {onSelectionMirror} {onRowActivate} {onLogBackfill} {onLogRefresh} {logBuffers} />
     {/if}
 
   {:else if kind === 'Card'}
     <div class="op-card">
       {#if typeof comp.child === 'string'}
-        <Self {surface} componentId={comp.child} {basePath} {itemIndex} depth={depth + 1} ancestors={nextAncestors} {disabled} {pageState} {onAction} {onDataChange} {onPageStatePatch} {onSelectionMirror} {onRowActivate} />
+        <Self {surface} componentId={comp.child} {basePath} {itemIndex} depth={depth + 1} ancestors={nextAncestors} {disabled} {pageState} {onAction} {onDataChange} {onPageStatePatch} {onSelectionMirror} {onRowActivate} {onLogBackfill} {onLogRefresh} {logBuffers} />
       {/if}
     </div>
 
@@ -142,6 +165,9 @@
           {onPageStatePatch}
           {onSelectionMirror}
           {onRowActivate}
+          {onLogBackfill}
+          {onLogRefresh}
+          {logBuffers}
         />
       {/each}
     </div>

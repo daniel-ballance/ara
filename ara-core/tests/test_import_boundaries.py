@@ -48,6 +48,7 @@ LEAF_MODULES = (
     "ara.trust",
     "ara.plugin_config",
     "ara.packages",
+    "ara.apps",
     "ara.themes",
     "ara.fs_utils",
     "ara.git_utils",

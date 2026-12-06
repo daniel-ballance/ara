@@ -1,4 +1,4 @@
-import type { AraAppBridge, AraRequestInput } from '../../../shared/ipc';
+import type { AraAppBridge, AraRequestInput, OpenWindowInput } from '../../../shared/ipc';
 
 declare global {
   interface Window {
@@ -25,8 +25,12 @@ export function getAraBridge(): AraAppBridge {
   return {
     getStatus: () => raw.getStatus(),
     setConnection: (input) => raw.setConnection(toIpcPlain(input)),
+    switchEnvironment: (envName) => raw.switchEnvironment(envName),
+    openWindow: (input?: OpenWindowInput) => raw.openWindow(input ? toIpcPlain(input) : undefined),
     request: <T = unknown>(input: AraRequestInput) => raw.request<T>(toIpcPlain(input)),
     subscribe: (path, onEvent) => raw.subscribe(path, onEvent),
     streamChat: (body, onEvent) => raw.streamChat(toIpcPlain(body), onEvent),
+    onDeepLink: (handler) => raw.onDeepLink(handler),
+    onEnvironmentChanged: (handler) => raw.onEnvironmentChanged(handler),
   };
 }

@@ -15,6 +15,7 @@ dependencies = [
 ara-mcp-workbench = "ara.mcp.workbench:main"
 ara-mcp-netbox = "ara.mcp.netbox:main"
 ara-mcp-kestra = "ara.mcp.kestra:main"
+ara-mcp-fleet = "ara.mcp.fleet:main"
 
 [build-system]
 requires = ["uv_build>=0.11.0,<0.14.0"]

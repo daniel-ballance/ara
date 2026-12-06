@@ -52,13 +52,12 @@ describe('CredentialVault & Linux safeStorage guard', () => {
     // Token is kept in main memory, never written to disk, and never exposed in public status.
     expect(vault.getToken()).toBe('super-secret-bearer');
     const status = vault.getPublicStatus('fleet-ops');
-    expect(status).toEqual({
-      serverUrl: 'http://127.0.0.1:18099',
-      hasToken: true,
-      storageMode: 'session-memory',
-      backend: 'basic_text',
-      startModule: 'fleet-ops',
-    });
+    expect(status.serverUrl).toBe('http://127.0.0.1:18099');
+    expect(status.hasToken).toBe(true);
+    expect(status.storageMode).toBe('session-memory');
+    expect(status.backend).toBe('basic_text');
+    expect(status.startModule).toBe('fleet-ops');
+    expect(status.activeEnv).toBe('local');
     expect(JSON.stringify(status)).not.toContain('super-secret-bearer');
 
     const diskContent = readFileSync(storagePath, 'utf-8');
@@ -115,5 +114,45 @@ describe('CredentialVault & Linux safeStorage guard', () => {
     });
     expect(vault.getToken()).toBe('ephemeral-env-token');
     expect(vault.getServerUrl()).toBe('http://127.0.0.1:18099');
+  });
+
+  it('supports multiple named environments with independent URLs and tokens', () => {
+    const storagePath = makeTempFile('multi-env.json');
+    const libsecretStorage: SafeStorageLike = {
+      isEncryptionAvailable: () => true,
+      getSelectedStorageBackend: () => 'gnome_libsecret',
+      encryptString: (plain) => Buffer.from(`sealed::${plain}`, 'utf-8'),
+      decryptString: (buf) => buf.toString('utf-8').replace(/^sealed::/, ''),
+    };
+    const vault = new CredentialVault({
+      defaultServerUrl: 'http://127.0.0.1:8000',
+      storagePath,
+      safeStorage: libsecretStorage,
+      platform: 'linux',
+    });
+    vault.updateConnection({
+      envName: 'staging',
+      label: 'Staging',
+      serverUrl: 'https://staging.ara.example',
+      token: 'staging-secret',
+    });
+    expect(vault.getActiveEnvName()).toBe('staging');
+    expect(vault.getServerUrl()).toBe('https://staging.ara.example');
+    expect(vault.getToken()).toBe('staging-secret');
+
+    vault.switchEnvironment('local');
+    expect(vault.getActiveEnvName()).toBe('local');
+    expect(vault.getServerUrl()).toBe('http://127.0.0.1:8000');
+    expect(vault.getToken()).toBeNull();
+
+    const reloaded = new CredentialVault({
+      defaultServerUrl: 'http://127.0.0.1:8000',
+      storagePath,
+      safeStorage: libsecretStorage,
+      platform: 'linux',
+    });
+    expect(reloaded.listEnvironments().map((e) => e.name).sort()).toEqual(['local', 'staging']);
+    reloaded.switchEnvironment('staging');
+    expect(reloaded.getToken()).toBe('staging-secret');
   });
 });

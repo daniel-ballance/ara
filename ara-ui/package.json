@@ -57,6 +57,10 @@
       "svelte": "./src/operational/OperationalConfirmDialog.svelte",
       "default": "./src/operational/OperationalConfirmDialog.svelte"
     },
+    "./operational/log-stream": {
+      "svelte": "./src/operational/A2UILogStream.svelte",
+      "default": "./src/operational/A2UILogStream.svelte"
+    },
     "./tokens.css": "./src/tokens.css"
   },
   "peerDependencies": {

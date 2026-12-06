@@ -11,10 +11,13 @@ from ag_ui.core import CustomEvent
 from ara.core.canvas_presence import CanvasPresenceStore, ViewportPresence
 from ara.core.codrive.activity import CanvasActivityEvent
 from ara.core.codrive.execution import CanvasToolBindingExecutor
+from ara.core.modules.audit import AuditLedger
+from ara.core.modules.log_stream import LogStreamRegistry
 from ara.core.modules.page_state import PageStateStore
 from ara.core.modules.policy import AutonomyPolicyController
 from ara.core.modules.reactive import ChangeLogCursorPoller, OnChangeController, SubscriptionCoalescer
 from ara.core.modules.state import ModuleDescriptor
+from ara.core.modules.triage import DurableTriageCoordinator
 from ara.core.protocol import CANVAS_ACTIVITY_EVENT_NAME, CANVAS_PRESENCE_EVENT_NAME
 from ara.core.recipes.executor import RecipeExecutor
 from ara.core.surface_runtime import SurfaceHandlerRunner
@@ -26,12 +29,15 @@ if TYPE_CHECKING:
 
 @dataclass
 class ModuleRuntimeServices:
-    """Cohesive holder for Phase 2 module operational primitives on `AraRuntime`."""
+    """Cohesive holder for module operational primitives on `AraRuntime`."""
 
     page_states: PageStateStore
     autonomy: AutonomyPolicyController
     on_change: OnChangeController
     subscriptions: SubscriptionCoalescer
+    audit: AuditLedger
+    log_streams: LogStreamRegistry
+    triage: DurableTriageCoordinator
     pollers: dict[str, ChangeLogCursorPoller] = field(default_factory=dict)
     mounted: dict[str, ModuleDescriptor] = field(default_factory=dict)
 
@@ -45,6 +51,8 @@ class ModuleRuntimeServices:
         await self.drain()
         self.pollers.clear()
         self.page_states.clear()
+        self.log_streams.clear()
+        self.triage.clear()
         self.mounted.clear()
 
 
@@ -85,6 +93,9 @@ def create_canvas_codrive(
     presence = CanvasPresenceStore(on_change=publish_presence)
     page_states = PageStateStore()
     autonomy = AutonomyPolicyController(mode="assist")
+    audit = AuditLedger(runtime.workspace_dir)
+    log_streams = LogStreamRegistry()
+    triage = DurableTriageCoordinator()
     executor = CanvasToolBindingExecutor(
         runtime_id=runtime._runtime_id,
         get_surface_lock=runtime._canvas.surface_lock,
@@ -99,6 +110,7 @@ def create_canvas_codrive(
         spawn_bg_task=runtime._spawn_bg_task,
         page_states=page_states,
         autonomy=autonomy,
+        audit_ledger=audit,
     )
     recipes = RecipeExecutor(
         get_surface_lock=runtime._canvas.surface_lock,
@@ -129,5 +141,8 @@ def create_canvas_codrive(
         autonomy=autonomy,
         on_change=on_change,
         subscriptions=subscriptions,
+        audit=audit,
+        log_streams=log_streams,
+        triage=triage,
     )
     return handler, presence, executor, recipes, modules
