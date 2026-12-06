@@ -98,7 +98,7 @@ PY
 )"
     echo "$SUMMARY"
     NPM_VULN_RC=0
-    npm --prefix ara-web audit --audit-level=moderate --omit=dev >/dev/null 2>&1 || NPM_VULN_RC=$?
+    pnpm audit --audit-level=moderate --prod >/dev/null 2>&1 || NPM_VULN_RC=$?
     if [ "$DEP_RC" -ne 0 ] || { [ "$FAIL_ON_VULNS" -eq 1 ] && [ "$NPM_VULN_RC" -ne 0 ]; }; then
       echo "FAILED: Stage 0 detected security vulnerabilities (run ara-dependency-audit to roll fixes)." >&2
       exit 1
@@ -115,12 +115,16 @@ if run_stage 1; then
   echo "================================================================"
   uv run -- python3 scripts/hygiene-check.py
   uv run ruff check ara-core ara-tui ara-mcp
-  npm --prefix ara-web run lint
-  npm --prefix ara-web run deadcode
+  pnpm --filter ara-web run lint
+  pnpm --filter ara-web run deadcode
+  pnpm --filter ara-app run lint
   uv run pytest -q
-  npm --prefix ara-web run check
-  npm --prefix ara-web test
-  npm --prefix ara-web run build
+  pnpm --filter ara-web run check
+  pnpm --filter ara-web test
+  pnpm --filter ara-web run build
+  pnpm --filter ara-app run check
+  pnpm --filter ara-app test
+  pnpm --filter ara-app run build
   S1="PASS"
 fi
 

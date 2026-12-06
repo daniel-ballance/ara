@@ -13,6 +13,7 @@ from pydantic_ai.capabilities import AbstractCapability, Capability, Hooks
 from pydantic_ai.toolsets import FunctionToolset
 
 from ara.core.a2ui import StatusChip
+from ara.core.a2ui.custom_components import CustomUIComponentSpec
 from ara.core.plugins.contract import (
     ActionHandler,
     CommandSpec,
@@ -101,11 +102,13 @@ class PluginGeneration:
     _action_table: dict[tuple[str, str], tuple[LoadedExtension, ActionHandler]] = field(
         init=False, repr=False
     )
+    custom_ui_components: dict[str, CustomUIComponentSpec] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         self._by_name = {ext.name: ext for ext in self.extensions}
         self._command_table = self._build_command_table()
         self._action_table = self._build_action_table()
+        self.custom_ui_components = self._build_ui_component_table()
 
     def _build_command_table(self) -> dict[str, tuple[str, SlashCommand]]:
         table: dict[str, tuple[str, SlashCommand]] = {}
@@ -140,6 +143,16 @@ class PluginGeneration:
         for loaded in self.extensions:
             for action_id, handler in loaded.extension._actions.items():
                 table[(loaded.name, action_id)] = (loaded, handler)
+        return table
+
+    def _build_ui_component_table(self) -> dict[str, CustomUIComponentSpec]:
+        table: dict[str, CustomUIComponentSpec] = {}
+        for loaded in self.extensions:
+            for comp_name, spec in loaded.extension._ui_components.items():
+                stamped = spec if spec.extension_name == loaded.name else spec.model_copy(
+                    update={"extension_name": loaded.name}
+                )
+                table[comp_name] = stamped
         return table
 
     def get(self, name: str) -> LoadedExtension | None:

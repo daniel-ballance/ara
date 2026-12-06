@@ -25,6 +25,11 @@ from typing import Any
 lazy from a2ui.core.catalog.functions import FunctionApi, create_function_implementation
 from pydantic import BaseModel, Field
 
+from ara.core.a2ui.custom_components import (
+    CustomUIComponentSpec,
+    build_custom_component_api,
+    current_custom_ui_components,
+)
 from ara.core.a2ui.extended_components import build_extended_component_apis
 from ara.core.a2ui.operational_components import (
     OPERATIONAL_COMPONENT_NAMES,
@@ -196,8 +201,8 @@ def _build_extended_function_apis() -> tuple[Any, ...]:
 
 
 @lru_cache(maxsize=1)
-def get_ara_catalog() -> Any:
-    """Return the singleton Ara Extended A2UI v1.0 Catalog (`BasicCatalog` + viz/interactive extensions)."""
+def _get_base_ara_catalog() -> Any:
+    """Return the singleton Ara Extended A2UI v1.0 Catalog (`BasicCatalog` + viz/operational extensions)."""
     from ara.core.a2ui import get_basic_catalog
 
     basic = get_basic_catalog()
@@ -212,11 +217,56 @@ def get_ara_catalog() -> Any:
     )
 
 
-def get_supported_catalogs() -> list[Any]:
+_CUSTOM_CATALOG_CACHE: dict[tuple[tuple[str, str], ...], Any] = {}
+
+
+def _derive_catalog_with_custom(
+    key: tuple[tuple[str, str], ...],
+    specs: tuple[CustomUIComponentSpec, ...],
+) -> Any:
+    cached = _CUSTOM_CATALOG_CACHE.get(key)
+    if cached is not None:
+        return cached
+    base = _get_base_ara_catalog()
+    derived = base.derive(
+        catalog_id=ARA_CATALOG_ID,
+        components=[
+            *base.components.keys(),
+            *(build_custom_component_api(spec) for spec in specs),
+        ],
+        functions=list(base.functions.keys()),
+    )
+    if len(_CUSTOM_CATALOG_CACHE) >= 16:
+        _CUSTOM_CATALOG_CACHE.pop(next(iter(_CUSTOM_CATALOG_CACHE)))
+    _CUSTOM_CATALOG_CACHE[key] = derived
+    return derived
+
+
+def _resolve_extra_components(
+    extra_components: Mapping[str, CustomUIComponentSpec] | None = None,
+) -> Mapping[str, CustomUIComponentSpec]:
+    return extra_components if extra_components is not None else current_custom_ui_components()
+
+
+def get_ara_catalog(
+    extra_components: Mapping[str, CustomUIComponentSpec] | None = None,
+) -> Any:
+    """Return the Ara Extended A2UI v1.0 Catalog merged with any active plugin UI components."""
+    extras = _resolve_extra_components(extra_components)
+    if not extras:
+        return _get_base_ara_catalog()
+    ordered = tuple(extras[name] for name in sorted(extras))
+    cache_key = tuple((spec.name, spec.fingerprint()) for spec in ordered)
+    return _derive_catalog_with_custom(cache_key, ordered)
+
+
+def get_supported_catalogs(
+    extra_components: Mapping[str, CustomUIComponentSpec] | None = None,
+) -> list[Any]:
     """Return all A2UI v1.0 catalogs accepted by Ara validators and renderers."""
     from ara.core.a2ui import get_basic_catalog
 
-    return [get_basic_catalog(), get_ara_catalog()]
+    return [get_basic_catalog(), get_ara_catalog(extra_components)]
 
 
 def _value_uses_extended_function(value: Any) -> bool:
@@ -230,14 +280,20 @@ def _value_uses_extended_function(value: Any) -> bool:
     return False
 
 
-def uses_extended_components(components: Sequence[Mapping[str, Any]] | None) -> bool:
-    """Return True if any component dict uses an Ara extended component or function."""
+def uses_extended_components(
+    components: Sequence[Mapping[str, Any]] | None,
+    *,
+    extra_components: Mapping[str, CustomUIComponentSpec] | None = None,
+) -> bool:
+    """Return True if any component dict uses an Ara extended, operational, or plugin component."""
     if not components:
         return False
+    extras = _resolve_extra_components(extra_components)
     return any(
         isinstance(comp, Mapping)
         and (
             comp.get("component") in EXTENDED_COMPONENT_NAMES
+            or comp.get("component") in extras
             or _value_uses_extended_function(comp)
         )
         for comp in components
@@ -443,17 +499,40 @@ class UIComponentDescribeResult(BaseModel):
     unknown: list[str] = Field(default_factory=list)
 
 
+def _custom_component_docs(
+    extra_components: Mapping[str, CustomUIComponentSpec] | None = None,
+) -> list[_ComponentDoc]:
+    extras = _resolve_extra_components(extra_components)
+    docs: list[_ComponentDoc] = []
+    for name in sorted(extras):
+        spec = extras[name]
+        docs.append(
+            _ComponentDoc(
+                name=spec.name,
+                category=spec.category,
+                catalog=f"plugin:{spec.extension_name}" if spec.extension_name else "plugin",
+                summary=spec.description or f"Plugin-registered `{spec.name}` component.",
+                keywords=spec.keywords or (spec.name.lower(), spec.category, "plugin"),
+                notes=spec.notes,
+                example=spec.example,
+            )
+        )
+    return docs
+
+
 def search_ui_components(
     query: str = "",
     *,
     category: str | None = None,
+    extra_components: Mapping[str, CustomUIComponentSpec] | None = None,
 ) -> UIComponentSearchResult:
-    """Search available A2UI Basic + Ara extended components by intent or category."""
+    """Search available A2UI Basic + Ara extended + active plugin components by intent or category."""
     cat_filter = category.strip().lower() if isinstance(category, str) and category.strip() else None
     tokens = [tok for tok in query.lower().replace(",", " ").replace("-", " ").split() if tok]
+    all_docs = [*_COMPONENT_DOCS, *_custom_component_docs(extra_components)]
 
     scored: list[tuple[int, int, _ComponentDoc]] = []
-    for idx, doc in enumerate(_COMPONENT_DOCS):
+    for idx, doc in enumerate(all_docs):
         if cat_filter and doc.category != cat_filter:
             continue
         if not tokens:
@@ -500,9 +579,16 @@ def search_ui_components(
     )
 
 
-def describe_ui_components(names: Sequence[str]) -> UIComponentDescribeResult:
+def describe_ui_components(
+    names: Sequence[str],
+    *,
+    extra_components: Mapping[str, CustomUIComponentSpec] | None = None,
+) -> UIComponentDescribeResult:
     """Return exact machine-derived prop schemas and examples for named A2UI components."""
-    catalog = get_ara_catalog()
+    catalog = get_ara_catalog(extra_components)
+    custom_docs = _custom_component_docs(extra_components)
+    docs_by_name = {**_DOCS_BY_NAME, **{d.name: d for d in custom_docs}}
+    docs_by_lower = {**_DOCS_BY_LOWER, **{d.name.lower(): d for d in custom_docs}}
     details: list[UIComponentDetail] = []
     unknown: list[str] = []
     seen: set[str] = set()
@@ -511,7 +597,7 @@ def describe_ui_components(names: Sequence[str]) -> UIComponentDescribeResult:
         key = raw_name.strip()
         if not key:
             continue
-        doc = _DOCS_BY_NAME.get(key) or _DOCS_BY_LOWER.get(key.lower())
+        doc = docs_by_name.get(key) or docs_by_lower.get(key.lower())
         if doc is None:
             unknown.append(key)
             continue

@@ -1,0 +1,65 @@
+{
+  "name": "@ara/ui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./protocol": {
+      "types": "./src/protocol.ts",
+      "default": "./src/protocol.ts"
+    },
+    "./protocol/*": {
+      "types": "./src/protocol/*.ts",
+      "default": "./src/protocol/*.ts"
+    },
+    "./a2ui": {
+      "types": "./src/a2ui.ts",
+      "default": "./src/a2ui.ts"
+    },
+    "./a2ui/*": {
+      "types": "./src/a2ui/*.ts",
+      "default": "./src/a2ui/*.ts"
+    },
+    "./canvas-core": {
+      "types": "./src/canvas/canvasDiff.ts",
+      "default": "./src/canvas/canvasDiff.ts"
+    },
+    "./canvas-confirmation": {
+      "types": "./src/canvas/canvasConfirmation.svelte.ts",
+      "svelte": "./src/canvas/canvasConfirmation.svelte.ts",
+      "default": "./src/canvas/canvasConfirmation.svelte.ts"
+    },
+    "./operational/host": {
+      "svelte": "./src/operational/A2UIOperationalHost.svelte",
+      "default": "./src/operational/A2UIOperationalHost.svelte"
+    },
+    "./operational/grid": {
+      "svelte": "./src/operational/A2UIDataGrid.svelte",
+      "default": "./src/operational/A2UIDataGrid.svelte"
+    },
+    "./operational/record": {
+      "svelte": "./src/operational/A2UIRecordView.svelte",
+      "default": "./src/operational/A2UIRecordView.svelte"
+    },
+    "./operational/form": {
+      "svelte": "./src/operational/A2UIActionForm.svelte",
+      "default": "./src/operational/A2UIActionForm.svelte"
+    },
+    "./operational/format": {
+      "types": "./src/operational/operationalFormat.ts",
+      "default": "./src/operational/operationalFormat.ts"
+    },
+    "./operational/surface": {
+      "svelte": "./src/operational/OperationalSurface.svelte",
+      "default": "./src/operational/OperationalSurface.svelte"
+    },
+    "./operational/confirm-dialog": {
+      "svelte": "./src/operational/OperationalConfirmDialog.svelte",
+      "default": "./src/operational/OperationalConfirmDialog.svelte"
+    },
+    "./tokens.css": "./src/tokens.css"
+  },
+  "peerDependencies": {
+    "svelte": "^5.28.6"
+  }
+}

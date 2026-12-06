@@ -12,6 +12,7 @@ import anyio
 from ag_ui.core import ActivitySnapshotEvent, BaseEvent, CustomEvent
 
 from ara.core.a2ui import STATUS_ACTIVITY_TYPE, STATUS_MESSAGE_ID, StatusChip, active_surface_store
+from ara.core.a2ui.custom_components import active_custom_ui_components
 from ara.core.plugins import (
     CommandSpec,
     PluginGeneration,
@@ -93,8 +94,10 @@ class Commands:
             t_tok = set_thread_id_context(thread_id) if thread_id is not None else None
             s_tok = _ACTIVE_STREAM_VAR.set((thread_id, queue))
             try:
-                with bind_active_hosts(generation.hosts_map()), active_surface_store(
-                    rt._canvas.surface_store(thread_id or rt._thread_id)
+                with (
+                    bind_active_hosts(generation.hosts_map()),
+                    active_custom_ui_components(generation.custom_ui_components),
+                    active_surface_store(rt._canvas.surface_store(thread_id or rt._thread_id)),
                 ):
                     outcome = runner()
                     if inspect.isawaitable(outcome):

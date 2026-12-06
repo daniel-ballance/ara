@@ -2,7 +2,7 @@
   const loadA2UIChart = () => import('./a2ui/A2UIChart.svelte');
   const loadA2UIGeoMap = () => import('./a2ui/A2UIGeoMap.svelte');
   const loadA2UIDiagram = () => import('./a2ui/A2UIDiagram.svelte');
-  const loadA2UIOperational = () => import('./a2ui/A2UIOperationalHost.svelte');
+  const loadA2UIOperational = () => import('@ara/ui/operational/host');
 </script>
 
 <script lang="ts">
@@ -110,7 +110,7 @@
   function customRendererFor(name: string): CustomA2UIRenderer | undefined {
     void customVersion;
     const lower = name.toLowerCase();
-    if (!getCustomRenderer || lower === 'button' || lower === 'action') return undefined;
+    if (!getCustomRenderer || lower === 'button' || lower === 'action' || lower === 'actionform') return undefined;
     return getCustomRenderer(lower);
   }
 
@@ -187,7 +187,8 @@
 {#if comp && withinBudget && !a11yHidden}
   {@const customRenderer = customRendererFor(kind)}
   {#if customRenderer}
-    <CustomRendererHost renderer={customRenderer} {comp} surfaceId={surface.surfaceId}
+    <CustomRendererHost renderer={customRenderer} {comp} dataModel={surface.dataModel}
+      {basePath} {itemIndex} surfaceId={surface.surfaceId}
       {disabled} {weightStyle} {a11yLabel} {a11yLive} {onAction} />
 
   {:else if kind === 'Show'}

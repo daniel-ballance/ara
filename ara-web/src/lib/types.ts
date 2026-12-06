@@ -1,7 +1,7 @@
-export type * from './protocol/settings';
-export type * from './protocol/extensions';
-export type * from './protocol/projects';
-export type * from './protocol/sessions';
-export type * from './protocol/canvas';
-export type * from './protocol/events';
-export type * from './protocol/context';
+export type * from '@ara/ui/protocol/settings';
+export type * from '@ara/ui/protocol/extensions';
+export type * from '@ara/ui/protocol/projects';
+export type * from '@ara/ui/protocol/sessions';
+export type * from '@ara/ui/protocol/canvas';
+export type * from '@ara/ui/protocol/events';
+export type * from '@ara/ui/protocol/context';

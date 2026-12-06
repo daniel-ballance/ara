@@ -44,7 +44,7 @@ if not skill_files:
 
 SYNC_RE = re.compile(r"Synced to commit\s+`([0-9a-f]{7,40})`")
 LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)")
-SOURCE_PREFIXES = ("ara-core/src/", "ara-tui/src/", "ara-mcp/src/", "ara-web/src/")
+SOURCE_PREFIXES = ("ara-core/src/", "ara-tui/src/", "ara-mcp/src/", "ara-web/src/", "ara-ui/src/", "ara-app/src/")
 
 def git(*cmd: str) -> str:
     res = subprocess.run(

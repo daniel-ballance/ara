@@ -1,0 +1,15 @@
+appId: dev.ara.console
+productName: Ara Console
+directories:
+  output: dist-electron
+asar: true
+npmRebuild: false
+files:
+  - out/**
+  - package.json
+  - "!node_modules/**"
+linux:
+  target:
+    - dir
+  category: Utility
+  executableName: ara-app

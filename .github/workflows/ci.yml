@@ -28,20 +28,28 @@ jobs:
       - name: Sync Python dependencies
         run: uv sync --extra all
 
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: "npm"
-          cache-dependency-path: ara-web/package-lock.json
+          cache: "pnpm"
 
-      - name: Install & verify ara-web (svelte-check + vitest + vite build)
+      - name: Install pnpm workspace & verify ara-web + ara-app
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
         run: |
-          cd ara-web
-          npm ci
-          npm run check
-          npm test
-          npm run build
+          pnpm install --frozen-lockfile
+          pnpm --filter ara-web run check
+          pnpm --filter ara-web test
+          pnpm --filter ara-web run build
+          pnpm --filter ara-app run check
+          pnpm --filter ara-app test
+          pnpm --filter ara-app run build
 
       - name: Run Python test suite (core, TUI, MCP, HTTP, concurrency, properties)
         run: uv run pytest
@@ -60,8 +68,9 @@ jobs:
           fi
           uv run -- python3 scripts/hygiene-check.py "${ratchet_args[@]}"
           uv run ruff check ara-core ara-tui ara-mcp
-          npm --prefix ara-web run lint
-          npm --prefix ara-web run deadcode
+          pnpm --filter ara-web run lint
+          pnpm --filter ara-web run deadcode
+          pnpm --filter ara-app run lint
           ./verification/check-sync.sh
 
       - name: Set up Java for TLA+ checks

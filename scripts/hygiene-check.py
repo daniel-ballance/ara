@@ -18,6 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 RATCHET = ROOT / "scripts/hygiene-ratchet.json"
 PYTHON_PROJECTS = ("ara-core", "ara-tui", "ara-mcp")
+JS_PROJECTS = ("ara-ui", "ara-web", "ara-app")
 WEB = ROOT / "ara-web"
 CLI = "ara-core/src/ara/cli/app.py"
 SETTINGS = "ara-core/src/ara/settings.py"
@@ -49,7 +50,7 @@ TCSS_CLASS_METHODS = {"add_class", "remove_class", "set_class", "toggle_class", 
 SELECTOR = re.compile(r"[.#]-?[a-zA-Z_][\w-]*")
 STYLE_WORD = re.compile(r"-?[a-zA-Z_][\w-]*")
 WEB_TEST = re.compile(r"\.(?:test|spec|bench)\.[cm]?[jt]sx?$")
-SOURCE_PATH = re.compile(r"(?:^|/|[\s'\"])(?:ara-core|ara-tui|ara-mcp|ara-web)/src(?:/|$)")
+SOURCE_PATH = re.compile(r"(?:^|/|[\s'\"])(?:ara-core|ara-tui|ara-mcp|ara-web|ara-ui|ara-app)/src(?:/|$)")
 TS_STRING = r"""'(?:\\.|[^'\\\r\n])*'|"(?:\\.|[^"\\\r\n])*"|\x60(?:\\.|[^\x60\\])*\x60"""
 TS_TOKENS = re.compile(
     rf"//[^\n]*|/\*[\s\S]*?\*/|{TS_STRING}|[A-Za-z_$][\w$]*"
@@ -70,12 +71,16 @@ def file_cap(path: str) -> int:
 
 
 def source_files(skip_tests: bool):
-    for project in (*(ROOT / name for name in PYTHON_PROJECTS), WEB):
+    js_roots = tuple(ROOT / name for name in JS_PROJECTS if (ROOT / name).is_dir())
+    for project in (*(ROOT / name for name in PYTHON_PROJECTS), *js_roots):
         folders = ["src"]
         if not skip_tests:
-            folders += ["tests", "bench"] if project == WEB else ["tests"]
+            folders += ["tests", "bench"] if project in js_roots else ["tests"]
         for folder in folders:
-            for path in (project / folder).rglob("*"):
+            base = project / folder
+            if not base.is_dir():
+                continue
+            for path in base.rglob("*"):
                 if path.suffix not in FILE_CAPS and path.suffix not in SHIM_SUFFIXES:
                     continue
                 if path.is_file() and not (skip_tests and is_test(path.relative_to(ROOT).as_posix())):
@@ -449,7 +454,7 @@ def ts_constants(text: str) -> dict:
 
 
 def check_protocol(scan: Scan) -> None:
-    path = "ara-web/src/lib/protocol.ts"
+    path = "ara-ui/src/protocol.ts"
     if scan.protocol is None:
         scan.issue("ara-core/src/ara/core/protocol.py", 1, "missing or invalid Python wire protocol module")
         return
@@ -544,7 +549,7 @@ def scan_sources(skip_tests: bool) -> Scan:
         text = file.read_text(encoding="utf-8")
         lines = text.splitlines()
         testing = is_test(path)
-        web_test = testing and path.startswith("ara-web/") and file.suffix in WEB_CODE
+        web_test = testing and path.startswith(("ara-web/", "ara-ui/", "ara-app/")) and file.suffix in WEB_CODE
         if file.suffix in FILE_CAPS or web_test:
             scan.metrics["file_loc"][path] = len(lines)
         if not testing:

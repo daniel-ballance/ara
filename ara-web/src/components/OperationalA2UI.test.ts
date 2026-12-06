@@ -1,14 +1,14 @@
 import { render } from 'svelte/server';
 import { describe, expect, it } from 'vitest';
-import A2UIActionForm from './a2ui/A2UIActionForm.svelte';
-import A2UIDataGrid from './a2ui/A2UIDataGrid.svelte';
-import A2UIRecordView from './a2ui/A2UIRecordView.svelte';
+import A2UIActionForm from '@ara/ui/operational/form';
+import A2UIDataGrid from '@ara/ui/operational/grid';
+import A2UIRecordView from '@ara/ui/operational/record';
 import {
   badgeToneForValue,
   formatOperationalValue,
   normalizeRowId,
   readFieldValue,
-} from './a2ui/operationalFormat';
+} from '@ara/ui/operational/format';
 import CanvasToolConfirmDialog from './CanvasToolConfirmDialog.svelte';
 
 describe('A2UIDataGrid', () => {

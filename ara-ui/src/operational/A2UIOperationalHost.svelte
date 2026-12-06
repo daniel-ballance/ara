@@ -7,11 +7,12 @@
     resolveButtonAction,
     resolveDynamicString,
     resolveDynamicValue,
+    resolveJsonPointer,
     setJsonPointer,
     type A2UIActionMessage,
     type A2UIComponentDef,
     type A2UISurfaceState,
-  } from '../../lib/a2ui';
+  } from '../a2ui';
 
   interface Props {
     comp: A2UIComponentDef;
@@ -21,8 +22,12 @@
     disabled: boolean;
     a11yLabel?: string;
     weightStyle?: string;
+    pageState?: Record<string, unknown>;
     onAction: (msg: A2UIActionMessage) => void;
     onDataChange: (nextDataModel: Record<string, unknown>) => void;
+    onPageStatePatch?: (patch: Record<string, unknown>) => void;
+    onSelectionMirror?: (ids: Array<string | number>) => void;
+    onRowActivate?: (rowId: string | number | null) => void;
   }
 
   let {
@@ -33,13 +38,37 @@
     disabled,
     a11yLabel,
     weightStyle,
+    pageState,
     onAction,
     onDataChange,
+    onPageStatePatch,
+    onSelectionMirror,
+    onRowActivate,
   }: Props = $props();
 
   const kind = $derived(comp.component);
 
+  function pagePointerOf(bindingDef: unknown): string | null {
+    if (!isDataBinding(bindingDef)) return null;
+    const raw = bindingDef['@path'];
+    if (typeof raw !== 'string' || !raw.startsWith('@page/')) return null;
+    return `/${raw.slice(6)}`;
+  }
+
+  function readBinding(bindingDef: unknown): unknown {
+    const pagePtr = pagePointerOf(bindingDef);
+    if (pagePtr !== null) {
+      return resolveJsonPointer(pageState ?? {}, pagePtr, '');
+    }
+    return resolveDynamicValue(bindingDef, surface.dataModel, basePath, itemIndex);
+  }
+
   function writeBound(bindingDef: unknown, nextVal: unknown) {
+    const pagePtr = pagePointerOf(bindingDef);
+    if (pagePtr !== null) {
+      onPageStatePatch?.({ [pagePtr]: nextVal });
+      return;
+    }
     if (!isDataBinding(bindingDef)) return;
     onDataChange(setJsonPointer(surface.dataModel, bindingDef['@path'], nextVal, basePath));
   }
@@ -72,9 +101,9 @@
 </script>
 
 {#if kind === 'DataGrid'}
-  {@const rawRows = resolveDynamicValue(comp.rows, surface.dataModel, basePath, itemIndex)}
-  {@const rawSelected = resolveDynamicValue(comp.selectedIds, surface.dataModel, basePath, itemIndex)}
-  {@const rawActive = resolveDynamicValue(comp.activeRowId, surface.dataModel, basePath, itemIndex)}
+  {@const rawRows = readBinding(comp.rows)}
+  {@const rawSelected = readBinding(comp.selectedIds)}
+  {@const rawActive = readBinding(comp.activeRowId)}
   <A2UIDataGrid
     title={resolveDynamicString(comp.title, surface.dataModel, basePath, itemIndex)}
     rowKey={typeof comp.rowKey === 'string' ? comp.rowKey : 'id'}
@@ -89,11 +118,17 @@
     {disabled}
     style={weightStyle}
     ariaLabel={a11yLabel}
-    onSelectionChange={(nextIds) => writeBound(comp.selectedIds, nextIds)}
-    onActiveRowChange={(nextId) => writeBound(comp.activeRowId, nextId)}
+    onSelectionChange={(nextIds) => {
+      writeBound(comp.selectedIds, nextIds);
+      if (pagePointerOf(comp.selectedIds) === null) onSelectionMirror?.(nextIds);
+    }}
+    onActiveRowChange={(nextId) => {
+      writeBound(comp.activeRowId, nextId);
+      onRowActivate?.(nextId);
+    }}
   />
 {:else if kind === 'RecordView'}
-  {@const rawRecord = resolveDynamicValue(comp.record, surface.dataModel, basePath, itemIndex)}
+  {@const rawRecord = readBinding(comp.record)}
   <A2UIRecordView
     title={resolveDynamicString(comp.title, surface.dataModel, basePath, itemIndex)}
     subtitle={resolveDynamicString(comp.subtitle, surface.dataModel, basePath, itemIndex)}

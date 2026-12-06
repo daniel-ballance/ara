@@ -13,6 +13,7 @@ from ara.core.a2ui import (
     CanvasTemplateSaveResult,
     CanvasTemplateSearchResult,
 )
+from ara.core.a2ui.custom_components import active_custom_ui_components
 from ara.core.canvas import (
     A2UIPayload,
     CanvasCommit,
@@ -58,7 +59,8 @@ class CanvasTemplateService:
         )
 
         norm = normalize_template_name(name)
-        templates, _errors = discover_canvas_templates(self.template_workspace_dir())
+        with active_custom_ui_components(self._rt.plugins.current.custom_ui_components):
+            templates, _errors = discover_canvas_templates(self.template_workspace_dir())
         loaded = templates.get(norm)
         if loaded is None:
             raise CanvasTemplateError(
@@ -138,18 +140,19 @@ class CanvasTemplateService:
                 if effective_mode == "new_page" and not loaded.spec.is_multipage
                 else page_id
             )
-            next_state, commit, created = state.apply_template(
-                tiles=tile_inputs,
-                pages_spec=pages_spec,
-                recipes=loaded.spec.recipes,
-                owner_kind=owner_kind,
-                actor=actor,
-                mode=effective_mode,
-                on_conflict=on_conflict,
-                target_page_id=default_new_page_id,
-                target_page_title=default_new_page_title,
-                reveal_hint=reveal_hint,
-            )
+            with active_custom_ui_components(rt.plugins.current.custom_ui_components):
+                next_state, commit, created = state.apply_template(
+                    tiles=tile_inputs,
+                    pages_spec=pages_spec,
+                    recipes=loaded.spec.recipes,
+                    owner_kind=owner_kind,
+                    actor=actor,
+                    mode=effective_mode,
+                    on_conflict=on_conflict,
+                    target_page_id=default_new_page_id,
+                    target_page_title=default_new_page_title,
+                    reveal_hint=reveal_hint,
+                )
             await rt._commit_surface_state(
                 thread_id,
                 next_state,

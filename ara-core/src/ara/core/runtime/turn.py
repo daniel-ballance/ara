@@ -36,6 +36,7 @@ from ara.core.attachments import (
     extract_text_from_content,
     materialize_non_native_parts,
 )
+from ara.core.a2ui.custom_components import active_custom_ui_components
 from ara.core.plugins import bind_active_hosts
 from ara.core.protocol import USER_SUBMITTED_EVENT_NAME, ThreadStatus
 from ara.core.runtime.agui import (
@@ -252,6 +253,7 @@ class TurnRunner:
         t.active_gen = rt.plugins.current
         t.active_gen.acquire()
         contexts.enter_context(bind_active_hosts(t.active_gen.hosts_map()))
+        contexts.enter_context(active_custom_ui_components(t.active_gen.custom_ui_components))
         contexts.enter_context(active_surface_store(rt._canvas.surface_store(t.thread_id)))
 
         thread_id, run_id = t.thread_id, t.run_id

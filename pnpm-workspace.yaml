@@ -1,0 +1,9 @@
+packages:
+  - ara-ui
+  - ara-web
+  - ara-app
+
+allowBuilds:
+  electron: true
+  electron-winstaller: false
+  esbuild: true

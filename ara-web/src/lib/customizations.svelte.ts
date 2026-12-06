@@ -20,18 +20,20 @@ import {
 } from './agui';
 import type { A2UIComponent, AGUIEvent, CustomThemeMeta, WebAssetMeta } from './types';
 
-const PROTECTED_A2UI_KINDS = new Set(['button', 'action']);
+const PROTECTED_A2UI_KINDS = new Set(['button', 'action', 'actionform']);
 
 interface CustomRendererHandle {
-  update?: (comp: A2UIComponent) => void;
+  update?: (comp: A2UIComponent, ctx?: CustomRendererContext) => void;
   destroy?: () => void;
 }
 
 export type CustomRendererCleanup = (() => void) | CustomRendererHandle | void;
 
-interface CustomRendererContext {
+export interface CustomRendererContext {
   surfaceId: string;
   disabled: boolean;
+  /** Read-only resolved prop values (all dynamic `@path` bindings evaluated against `dataModel`). */
+  resolvedProps: Record<string, unknown>;
   onAction: (
     name: string,
     context?: Record<string, unknown>,

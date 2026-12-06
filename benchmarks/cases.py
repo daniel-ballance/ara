@@ -279,10 +279,10 @@ def sse_cases(directory: Path, env: dict[str, str], repeat: int) -> tuple[list[C
 
 def web_cases(directory: Path, env: dict[str, str]) -> tuple[list[Case], list[Asset], list[Check]]:
     output = directory / "web.json"
-    subprocess_run(["npm", "run", "bench"], WEB, {**env, "ARA_BENCH_OUT": str(output)})
+    subprocess_run(["pnpm", "run", "bench"], WEB, {**env, "ARA_BENCH_OUT": str(output)})
     cases = TypeAdapter(list[Case]).validate_json(output.read_bytes())
     bundle_dir = directory / "bundle"
-    subprocess_run(["npm", "run", "build", "--", "--outDir", str(bundle_dir)], WEB, env)
+    subprocess_run(["pnpm", "run", "build", "--outDir", str(bundle_dir)], WEB, env)
     assets = []
     for kind in ("js", "css"):
         for path in sorted((bundle_dir / "assets").glob(f"*.{kind}")):

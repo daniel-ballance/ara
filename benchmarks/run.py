@@ -62,7 +62,8 @@ def run(
         _, status = cases.subprocess_run(["git", "status", "--porcelain"], cases.ROOT, env)
         lockfile_hashes = {
             name: hashlib.sha256((cases.ROOT / name).read_bytes()).hexdigest()
-            for name in ("uv.lock", "ara-web/package-lock.json")
+            for name in ("uv.lock", "pnpm-lock.yaml")
+            if (cases.ROOT / name).is_file()
         }
         report = BenchReport(
             schema_version=1, workload_version=WORKLOAD_VERSION,

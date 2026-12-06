@@ -16,6 +16,7 @@ from pydantic_ai.capabilities import AbstractCapability, Capability, Hooks
 
 lazy from a2ui.builder.core.base_node import ComponentBuilderNode
 from ara.core.a2ui import ActionEvent, StatusChip
+from ara.core.a2ui.custom_components import CustomUIComponentSpec, UIComponentCategory
 
 ConfigT = TypeVar("ConfigT", bound=BaseModel)
 
@@ -279,6 +280,7 @@ class Extension[ConfigT: BaseModel]:
         self._uses: list[AbstractCapability[Any] | CapabilityFactory] = []
         self._commands: list[SlashCommand] = []
         self._actions: dict[str, ActionHandler] = {}
+        self._ui_components: dict[str, CustomUIComponentSpec] = {}
         self._status_handlers: list[StatusHandler] = []
         self._lifespan_factory: LifespanFactory | None = None
         self._config_fingerprint_fn: Callable[[], str] | None = None
@@ -353,6 +355,33 @@ class Extension[ConfigT: BaseModel]:
             return fn
 
         return _register
+
+    def ui_component(
+        self,
+        name: str,
+        *,
+        props: Mapping[str, Mapping[str, Any]],
+        required: Sequence[str] = (),
+        description: str = "",
+        category: UIComponentCategory = "data",
+        keywords: Sequence[str] = (),
+        notes: str = "",
+        example: Mapping[str, Any] | None = None,
+    ) -> CustomUIComponentSpec:
+        """Register an app-specific custom A2UI component schema for validation and LLM discovery."""
+        spec = CustomUIComponentSpec(
+            name=name,
+            props={str(k): dict(v) for k, v in props.items()},
+            required=tuple(required),
+            description=description,
+            category=category,
+            keywords=tuple(str(kw).strip().lower() for kw in keywords if str(kw).strip()),
+            notes=notes,
+            example=dict(example) if example is not None else None,
+            extension_name=self.name or "",
+        )
+        self._ui_components[spec.name] = spec
+        return spec
 
     def status(self, fn: StatusHandler) -> StatusHandler:
         """Register a status chip provider `(host: Host) -> StatusChip | Sequence[StatusChip]`."""

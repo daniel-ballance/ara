@@ -1,0 +1,77 @@
+import type { A2UIComponentDef, A2UISurfaceState } from '@ara/ui/a2ui';
+import type { SurfaceRecord } from '@ara/ui/protocol/canvas';
+
+export interface MountedTile {
+  instanceId: string;
+  surfaceId: string;
+  title: string;
+  size: 'compact' | 'normal' | 'wide';
+  role: 'master' | 'detail';
+  surface: A2UISurfaceState;
+}
+
+function classifyTileRole(components: A2UIComponentDef[]): 'master' | 'detail' {
+  for (const comp of components) {
+    if (comp.component === 'DataGrid' || comp.component === 'Table') {
+      return 'master';
+    }
+  }
+  return 'detail';
+}
+
+export function surfaceRecordToMountedTile(rec: SurfaceRecord): MountedTile | null {
+  if (rec.placement === 'removed' || rec.payload.kind !== 'a2ui') return null;
+  const components: Record<string, A2UIComponentDef> = {};
+  for (const comp of rec.payload.components) {
+    if (comp && typeof comp.id === 'string') {
+      components[comp.id] = comp;
+    }
+  }
+  const dataModel =
+    rec.payload.dataModel && typeof rec.payload.dataModel === 'object'
+      ? structuredClone(rec.payload.dataModel)
+      : {};
+  const initialDataModel =
+    rec.payload.initialDataModel && typeof rec.payload.initialDataModel === 'object'
+      ? structuredClone(rec.payload.initialDataModel)
+      : structuredClone(dataModel);
+
+  return {
+    instanceId: rec.instanceId,
+    surfaceId: rec.surfaceId,
+    title: rec.payload.title || rec.surfaceId,
+    size: rec.size || 'normal',
+    role: classifyTileRole(rec.payload.components),
+    surface: {
+      surfaceId: rec.surfaceId,
+      catalogId: rec.payload.catalogId ?? 'https://ara.dev/specification/v1_0/ara_catalog.json',
+      components,
+      dataModel,
+      initialDataModel,
+      sendDataModel: Boolean(rec.payload.sendDataModel),
+      deleted: false,
+    },
+  };
+}
+
+export function normalizeMountedTiles(records: SurfaceRecord[], order?: string[]): MountedTile[] {
+  const map = new Map<string, MountedTile>();
+  for (const rec of records) {
+    const tile = surfaceRecordToMountedTile(rec);
+    if (tile) map.set(tile.instanceId, tile);
+  }
+  const ordered: MountedTile[] = [];
+  if (Array.isArray(order)) {
+    for (const id of order) {
+      const hit = map.get(id);
+      if (hit) {
+        ordered.push(hit);
+        map.delete(id);
+      }
+    }
+  }
+  for (const remaining of map.values()) {
+    ordered.push(remaining);
+  }
+  return ordered;
+}

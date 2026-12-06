@@ -16,9 +16,15 @@ wheels/
 .agent-steps.db*
 .ara-workbench.db*
 
-# Svelte 5 / Vite web frontend (`ara-web/`)
+# pnpm workspace (`ara-ui/`, `ara-web/`, `ara-app/`)
+node_modules/
+ara-ui/node_modules/
 ara-web/node_modules/
 ara-web/dist/
+ara-app/node_modules/
+ara-app/out/
+ara-app/dist/
+ara-app/dist-electron/
 
 # UI QA skill run dirs (`.agents/skills/ui-qa-web`, `ui-qa-tui`)
 .qa-runs/

@@ -1,10 +1,23 @@
 <script lang="ts">
-  import type { A2UIActionMessage, A2UIComponentDef } from '../../lib/a2ui';
-  import type { CustomA2UIRenderer, CustomRendererCleanup } from '../../lib/customizations.svelte';
+  import {
+    resolveDynamicValue,
+    type A2UIActionMessage,
+    type A2UIComponentDef,
+  } from '../../lib/a2ui';
+  import type {
+    CustomA2UIRenderer,
+    CustomRendererCleanup,
+    CustomRendererContext,
+  } from '../../lib/customizations.svelte';
+
+  const RESERVED_PROPS = new Set(['id', 'component', 'weight', '@accessibility', '@metadata', '@checks']);
 
   interface Props {
     renderer: CustomA2UIRenderer;
     comp: A2UIComponentDef;
+    dataModel?: Record<string, unknown>;
+    basePath?: string;
+    itemIndex?: number;
     surfaceId: string;
     disabled: boolean;
     weightStyle?: string;
@@ -13,13 +26,55 @@
     onAction: (msg: A2UIActionMessage) => void;
   }
 
-  let { renderer, comp, surfaceId, disabled, weightStyle, a11yLabel, a11yLive, onAction }: Props = $props();
+  let {
+    renderer,
+    comp,
+    dataModel = {},
+    basePath = '',
+    itemIndex,
+    surfaceId,
+    disabled,
+    weightStyle,
+    a11yLabel,
+    a11yLive,
+    onAction,
+  }: Props = $props();
+
+  const resolvedProps = $derived.by(() => {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(comp)) {
+      if (RESERVED_PROPS.has(k)) continue;
+      out[k] = resolveDynamicValue(v, dataModel, basePath, itemIndex);
+    }
+    return out;
+  });
 
   interface MountCustomParams {
     renderer: CustomA2UIRenderer;
     comp: A2UIComponentDef;
+    resolvedProps: Record<string, unknown>;
     surfaceId: string;
     disabled: boolean;
+  }
+
+  function makeCtx(params: MountCustomParams): CustomRendererContext {
+    return {
+      surfaceId: params.surfaceId,
+      disabled: params.disabled,
+      resolvedProps: params.resolvedProps,
+      onAction: (name, context, userMessage) =>
+        onAction({
+          version: '1.0',
+          action: {
+            name,
+            surfaceId: params.surfaceId,
+            sourceComponentId: params.comp.id,
+            timestamp: new Date().toISOString(),
+            context: context ?? {},
+            ...(userMessage ? { userMessage } : {}),
+          },
+        }),
+    };
   }
 
   function mountCustom(node: HTMLElement, initial: MountCustomParams) {
@@ -54,22 +109,7 @@
       node.textContent = '';
       currentRenderer = params.renderer;
       try {
-        cleanup = params.renderer(node, params.comp, {
-          surfaceId: params.surfaceId,
-          disabled: params.disabled,
-          onAction: (name, context, userMessage) =>
-            onAction({
-              version: '1.0',
-              action: {
-                name,
-                surfaceId: params.surfaceId,
-                sourceComponentId: params.comp.id,
-                timestamp: new Date().toISOString(),
-                context: context ?? {},
-                ...(userMessage ? { userMessage } : {}),
-              },
-            }),
-        });
+        cleanup = params.renderer(node, params.comp, makeCtx(params));
       } catch (err) {
         renderFallback(err, params.comp);
       }
@@ -86,7 +126,7 @@
           typeof cleanup.update === 'function'
         ) {
           try {
-            cleanup.update(next.comp);
+            cleanup.update(next.comp, makeCtx(next));
             return;
           } catch (err) {
             renderFallback(err, next.comp);
@@ -110,6 +150,7 @@
   use:mountCustom={{
     renderer,
     comp,
+    resolvedProps,
     surfaceId,
     disabled,
   }}

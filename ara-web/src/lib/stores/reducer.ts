@@ -1,6 +1,6 @@
 import { ASK_USER_EVENT_NAME, ASK_USER_RESOLVED_EVENT_NAME, NOTICE_EVENT_NAME, STATUS_ACTIVITY_TYPE } from '../protocol';
 import { A2UI_ACTIVITY_TYPE, A2UI_OPERATIONS_KEY, applyA2UIOperations, type A2UIMessage } from '../a2ui';
-import { cloneJsonValue } from '../a2ui/pointers';
+import { cloneJsonValue } from '@ara/ui/a2ui/pointers';
 import { parseSurfaceActionPrompt } from './canvasReducer';
 import { defaultMakeId, flushAssistantWireTurn } from './wireHistory';
 export * from './canvasReducer';

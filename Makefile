@@ -3,7 +3,7 @@ SHELL := /usr/bin/env bash
 
 # Configurable overrides (e.g. `make web AGENT=py MODEL=chatgpt:gpt-6.1-terra PORT=8080`)
 UV ?= uv
-NPM ?= npm
+PNPM ?= pnpm
 EXTRAS ?= all
 AGENT ?=
 MODEL ?=
@@ -13,8 +13,8 @@ TOKEN ?=
 MODE ?=
 PYTEST_ARGS ?=
 
-WEB_SOURCES := $(shell find ara-web/src -type f 2>/dev/null) \
-	ara-web/index.html ara-web/package.json ara-web/svelte.config.js ara-web/tsconfig.json ara-web/vite.config.ts
+WEB_SOURCES := $(shell find ara-ui/src ara-web/src -type f 2>/dev/null) \
+	ara-ui/package.json ara-web/index.html ara-web/package.json ara-web/svelte.config.js ara-web/tsconfig.json ara-web/vite.config.ts
 
 ARA_COMMON_FLAGS := \
 	$(if $(AGENT),--agent "$(AGENT)") \
@@ -27,7 +27,7 @@ ARA_SERVE_FLAGS := \
 	--port "$(PORT)" \
 	$(if $(TOKEN),--token "$(TOKEN)")
 
-.PHONY: help setup sync web-install web-build web-check web-test web serve dev tui providers list test check hygiene shims clean laminar-up laminar-down laminar-status infra-ops-up infra-ops-seed infra-ops-down infra-ops-status
+.PHONY: help setup sync web-install web-build web-check web-test app-check app-test app-build web serve dev tui providers list test check hygiene shims clean laminar-up laminar-down laminar-status infra-ops-up infra-ops-seed infra-ops-down infra-ops-status
 
 ##@ General
 help: ## Show this help message
@@ -42,28 +42,37 @@ setup: sync web-install web-build ## Full setup after clone/pull (Python workspa
 sync: ## Sync Python workspace with uv (override via EXTRAS=...)
 	$(UV) sync --extra $(EXTRAS)
 
-ara-web/node_modules/.package-lock.json: ara-web/package-lock.json
-	(cd ara-web && $(NPM) ci)
+node_modules/.pnpm/lock.yaml: pnpm-lock.yaml
+	$(PNPM) install --frozen-lockfile
 	@touch $@
 
-ara-web/dist/index.html: ara-web/node_modules/.package-lock.json $(WEB_SOURCES)
-	(cd ara-web && $(NPM) run build)
+ara-web/dist/index.html: node_modules/.pnpm/lock.yaml $(WEB_SOURCES)
+	$(PNPM) --filter ara-web run build
 
-web-install: ## Install ara-web npm dependencies
-	@if [ -f ara-web/package-lock.json ]; then \
-		(cd ara-web && $(NPM) ci); \
+web-install: ## Install pnpm workspace dependencies (ara-ui, ara-web, ara-app)
+	@if [ -f pnpm-lock.yaml ]; then \
+		$(PNPM) install --frozen-lockfile; \
 	else \
-		(cd ara-web && $(NPM) install); \
+		$(PNPM) install; \
 	fi
 
-web-build: ara-web/node_modules/.package-lock.json ## Force-build Svelte 5 ara-web bundle into ara-web/dist/
-	(cd ara-web && $(NPM) run build)
+web-build: node_modules/.pnpm/lock.yaml ## Force-build Svelte 5 ara-web bundle into ara-web/dist/
+	$(PNPM) --filter ara-web run build
 
-web-check: ara-web/node_modules/.package-lock.json ## Type-check ara-web with svelte-check
-	(cd ara-web && $(NPM) run check)
+web-check: node_modules/.pnpm/lock.yaml ## Type-check ara-web with svelte-check
+	$(PNPM) --filter ara-web run check
 
-web-test: ara-web/node_modules/.package-lock.json ## Run ara-web vitest unit tests
-	(cd ara-web && $(NPM) test)
+web-test: node_modules/.pnpm/lock.yaml ## Run ara-web vitest unit tests
+	$(PNPM) --filter ara-web test
+
+app-check: node_modules/.pnpm/lock.yaml ## Type-check ara-app desktop shell
+	$(PNPM) --filter ara-app run check
+
+app-test: node_modules/.pnpm/lock.yaml ## Run ara-app vitest unit tests
+	$(PNPM) --filter ara-app test
+
+app-build: node_modules/.pnpm/lock.yaml ## Build ara-app Electron bundles into ara-app/out/
+	$(PNPM) --filter ara-app run build
 
 ##@ Run & Develop
 web: ara-web/dist/index.html ## Auto-rebuild web UI if sources changed, then start ara serve
@@ -73,13 +82,13 @@ web: ara-web/dist/index.html ## Auto-rebuild web UI if sources changed, then sta
 serve: ## Start ara serve directly without checking/rebuilding ara-web/dist/
 	$(UV) run ara serve $(ARA_SERVE_FLAGS)
 
-dev: ara-web/node_modules/.package-lock.json ## Run ara serve + Vite HMR dev server (http://localhost:5173)
+dev: node_modules/.pnpm/lock.yaml ## Run ara serve + Vite HMR dev server (http://localhost:5173)
 	@set -euo pipefail; \
 	$(UV) run ara serve $(ARA_SERVE_FLAGS) & \
 	SERVER_PID=$$!; \
 	trap 'kill $$SERVER_PID 2>/dev/null || true; wait $$SERVER_PID 2>/dev/null || true' EXIT INT TERM; \
 	echo "Backend: http://$(HOST):$(PORT) | Vite HMR: http://localhost:5173"; \
-	(cd ara-web && ARA_BACKEND_URL="http://$(HOST):$(PORT)" $(NPM) run dev)
+	ARA_BACKEND_URL="http://$(HOST):$(PORT)" $(PNPM) --filter ara-web run dev
 
 tui: ## Launch Ara's Textual TUI
 	$(UV) run ara $(ARA_COMMON_FLAGS)
@@ -94,13 +103,15 @@ list: ## List available YAML agent specs
 test: ## Run pytest suite across all workspace packages (override via PYTEST_ARGS="-k ...")
 	$(UV) run pytest $(PYTEST_ARGS)
 
-hygiene: ara-web/node_modules/.package-lock.json ## Check architecture, lint, dead code and verification sync
+hygiene: node_modules/.pnpm/lock.yaml ## Check architecture, lint, dead code and verification sync
 	$(UV) run -- python3 scripts/hygiene-check.py
 	$(UV) run ruff check ara-core ara-tui ara-mcp
-	(cd ara-web && $(NPM) run lint && $(NPM) run deadcode)
+	$(PNPM) --filter ara-web run lint
+	$(PNPM) --filter ara-web run deadcode
+	$(PNPM) --filter ara-app run lint
 	./verification/check-sync.sh
 
-check: hygiene web-check web-test web-build test ## Run hygiene, web checks, pytest and git diff checks
+check: hygiene web-check web-test web-build app-check app-test app-build test ## Run hygiene, web/app checks, pytest and git diff checks
 	git diff --check
 
 shims: ## Audit quarantined and co-located upstream shims

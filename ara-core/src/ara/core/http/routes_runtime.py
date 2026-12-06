@@ -57,6 +57,18 @@ def _agent_choices(workspace: Path | None) -> JSONResponse:
     return JSONResponse({"agents": choices})
 
 
+def _customizations_manifest(asset_index: Any, runtime: Any) -> dict[str, Any]:
+    manifest = dict(asset_index.manifest())
+    manifest["uiComponents"] = [
+        spec.to_wire()
+        for spec in sorted(
+            runtime.plugins.current.custom_ui_components.values(),
+            key=lambda s: s.name.lower(),
+        )
+    ]
+    return manifest
+
+
 def build_runtime_routes(ctx: ServerContext, *, asset_index: Any) -> list[Route]:
     """Return runtime info/settings/perf/asset routes (`/_internal/drain` is added separately)."""
     from ara.core.context_routes import context_response
@@ -245,7 +257,7 @@ def build_runtime_routes(ctx: ServerContext, *, asset_index: Any) -> list[Route]
         return JSONResponse({"files": files})
 
     async def customizations_endpoint(_request: Request) -> JSONResponse:
-        return JSONResponse(asset_index.manifest(), headers=NO_STORE)
+        return JSONResponse(_customizations_manifest(asset_index, runtime), headers=NO_STORE)
 
     async def ext_asset_endpoint(request: Request) -> Response:
         asset_id = request.path_params["asset_id"]

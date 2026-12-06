@@ -17,6 +17,7 @@ and package `prompts/*.md` templates. Disabled extensions are never imported.
 
 from __future__ import annotations
 
+from ara.core.a2ui.custom_components import CustomUIComponentSpec
 from ara.core.plugins.contract import (
     _ACTIVE_HOSTS_VAR,
     ActionHandler,
@@ -65,6 +66,7 @@ __all__ = [
     "CommandHandler",
     "CommandSpec",
     "ConfigT",
+    "CustomUIComponentSpec",
     "EmptyConfig",
     "Extension",
     "ExtensionSource",

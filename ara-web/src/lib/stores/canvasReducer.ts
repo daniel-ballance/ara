@@ -1,4 +1,4 @@
-import { clonePlain } from '../a2ui/pointers';
+import { clonePlain } from '@ara/ui/a2ui/pointers';
 import { SURFACE_ACTION_PREFIX, SURFACE_ACTION_SUFFIX } from '../protocol';
 import type { CanvasCommitValue, CanvasLayout, CanvasPage, SurfaceRecord, ThreadSurfacesProjection } from '../types';
 import { diffDataModelPaths, diffPaths, overlayDirtyPaths, type DataModelDiff } from './canvasDiff';

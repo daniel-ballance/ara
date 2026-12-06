@@ -1,0 +1,32 @@
+{
+  "name": "ara-app",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Thin Electron operational desktop console for Ara",
+  "author": "Ara Contributors",
+  "main": "./out/main/index.js",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "preview": "electron-vite preview",
+    "package:dir": "electron-vite build && electron-builder --linux dir --config electron-builder.yml",
+    "check": "svelte-check --tsconfig ./tsconfig.json && tsc --noEmit -p tsconfig.node.json",
+    "test": "vitest run",
+    "lint": "oxlint --deny-warnings src tests"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@ara/ui": "workspace:*",
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "@types/node": "^22.15.0",
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0",
+    "electron-vite": "^6.0.0",
+    "oxlint": "^1.96.0",
+    "svelte": "^5.28.6",
+    "svelte-check": "^4.1.6",
+    "typescript": "^6.0.3",
+    "vite": "^8.4.1",
+    "vitest": "^5.1.2"
+  }
+}
