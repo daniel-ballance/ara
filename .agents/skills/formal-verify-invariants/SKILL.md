@@ -12,10 +12,10 @@ From the repository root, run:
 uv run pytest -q ara-core/tests/test_sessions_properties.py ara-core/tests/test_sessions_and_headless.py \
   ara-core/tests/test_canvas{,_persistence,_http,_capability,_codrive_properties}.py \
   ara-core/tests/test_canvas_template_{properties,storage,integration}.py
-(cd ara-web && npm test -- src/lib/stores/reducer.property.test.ts src/lib/stores/canvasCoDrive.property.test.ts src/lib/stores/canvasDraftRecovery.test.ts src/lib/stores/canvasConfirmation.test.ts src/lib/threadLifecycle.property.test.ts)
+pnpm --filter ara-web test -- src/lib/stores/reducer.property.test.ts src/lib/stores/canvasCoDrive.property.test.ts src/lib/stores/canvasDraftRecovery.test.ts src/lib/stores/canvasConfirmation.test.ts src/lib/threadLifecycle.property.test.ts
 ```
 
-Ensure dev dependencies are synced (`uv sync --extra all` at repo root; `npm ci` in `ara-web`). `hypothesis` stays in the workspace `dev` dependency group and `fast-check` stays in `ara-web` `devDependencies` (zero runtime or bundle overhead). The six original Canvas properties remain in `test_canvas.py`. Persistence, HTTP, and capability acceptance tests now run from separate modules.
+Ensure dev dependencies are synced (`uv sync --extra all` and `pnpm install --frozen-lockfile` at repo root). `hypothesis` stays in the workspace `dev` dependency group and `fast-check` stays in `ara-web` `devDependencies` (zero runtime or bundle overhead). The six original Canvas properties remain in `test_canvas.py`. Persistence, HTTP, and capability acceptance tests now run from separate modules.
 
 ## Properties
 
@@ -30,7 +30,7 @@ Ensure dev dependencies are synced (`uv sync --extra all` at repo root; `npm ci`
 
 ## Coverage and synchronization
 
-Synced to commit `8d19a07`.
+Synced to commit `08db93d`.
 
 - **Python session & runtime:** [sessions.py](../../../ara-core/src/ara/core/sessions.py), [session_transforms.py](../../../ara-core/src/ara/core/session_transforms.py), [runtime/session_ops.py](../../../ara-core/src/ara/core/runtime/session_ops.py), [runtime/surface_actions.py](../../../ara-core/src/ara/core/runtime/surface_actions.py).
 - **Python Canvas state:** [canvas/state.py](../../../ara-core/src/ara/core/canvas/state.py), [canvas/surfaces.py](../../../ara-core/src/ara/core/canvas/surfaces.py), [canvas/layout.py](../../../ara-core/src/ara/core/canvas/layout.py), [canvas/lifecycle.py](../../../ara-core/src/ara/core/canvas/lifecycle.py).
