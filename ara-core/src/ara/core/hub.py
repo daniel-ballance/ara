@@ -40,6 +40,7 @@ from ara.telemetry import (
     _normalize_http_method,
     _normalize_http_route,
     _skip_http_route,
+    client_perf_enabled,
     inject_trace_headers,
     log_event,
     otel_active,
@@ -541,13 +542,18 @@ class ProjectHub:
         from starlette.responses import StreamingResponse
 
         if path == "/health":
-            return JSONResponse({
+            payload: dict[str, Any] = {
                 "status": "sleeping", "workerStatus": "stopped", "runtimeId": None,
                 "projectMode": project.mode, "isScratch": project.is_scratch,
                 "workspaceDir": project.path, "workspaceName": project.name,
                 "agentName": project.agent, "gitBranch": project.git_branch,
                 "lastSeq": 0, "activeThreads": [], "threadStatuses": {},
-            })
+            }
+            if client_perf_enabled():
+                payload["clientPerfVersion"] = 1
+                if otel_active():
+                    payload["turnTraceContext"] = True
+            return JSONResponse(payload)
         if path == "/customizations":
             return JSONResponse({"revision": "sleeping", "styles": [], "scripts": [], "themes": [], "untrusted": []})
         if path == "/sessions":
@@ -816,7 +822,3 @@ class ProjectHub:
         project_ids = self._spawn_locks.keys() | self._workers.keys()
         await asyncio.gather(*(self.stop_worker(project_id) for project_id in project_ids))
         await self._http.aclose()
-
-
-def is_scratch_project_id(project_id: str) -> bool:
-    return project_id == SCRATCH_PROJECT_ID

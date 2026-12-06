@@ -86,7 +86,18 @@ def _build_wheel(
 
 
 def _make_demo_wheelhouse(wheelhouse: Path, *, include_v2: bool = True) -> tuple[Path, Path]:
+    import importlib.metadata
+
     wheelhouse.mkdir(parents=True, exist_ok=True)
+    # Build a stub wheel matching the host's installed `pydantic` version so offline
+    # `uv add --find-links <wheelhouse>` resolves hermetically even on cold CI caches,
+    # while `--no-install-package pydantic` still guarantees host `pydantic` is not installed into the overlay.
+    _build_wheel(
+        wheelhouse,
+        dist_name="pydantic",
+        version=importlib.metadata.version("pydantic"),
+        files={"pydantic/__init__.py": "# stub wheel for offline resolution\n"},
+    )
     _build_wheel(
         wheelhouse,
         dist_name="demo-helper",

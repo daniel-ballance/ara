@@ -167,20 +167,17 @@ class FastMCPToolBridge:
         """Mirror `tool_defs` onto the live FastMCP server (add/update/remove)."""
         desired = {td.name: td for td in tool_defs}
 
-        # SHIM(fastmcp): Reach into `local_provider.remove_tool` to replace/prune
-        # dynamic tool schemas on a running FastMCP instance.
-        # Remove when: `FastMCP` exposes a public `remove_tool()` / `replace_tool()` API.
         for obsolete in self._registered_tools - desired.keys():
             try:
                 self._mcp.local_provider.remove_tool(obsolete)
-            except Exception:
+            except KeyError:
                 pass
 
         for name, td in desired.items():
             if name in self._registered_tools:
                 try:
                     self._mcp.local_provider.remove_tool(name)
-                except Exception:
+                except KeyError:
                     pass
             schema = td.parameters_json_schema or {"type": "object", "properties": {}}
             self._mcp.add_tool(

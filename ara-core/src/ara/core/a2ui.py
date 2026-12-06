@@ -691,12 +691,6 @@ class ThreadSurfaceStore:
     def has(self, surface_id: str) -> bool:
         return surface_id in self._surfaces
 
-    def get_button_actions(self, surface_id: str) -> dict[str, str]:
-        surf = self._surfaces.get(surface_id)
-        if surf is None:
-            return {}
-        return extract_button_actions(list(surf.components.values()))
-
     def create(
         self,
         surface_id: str,
@@ -819,16 +813,6 @@ class ThreadSurfaceStore:
 _ACTIVE_SURFACE_STORE_VAR: contextvars.ContextVar[ThreadSurfaceStore | None] = (
     contextvars.ContextVar("ara_active_surface_store", default=None)
 )
-
-
-def bind_active_surface_store(
-    store: ThreadSurfaceStore | None,
-) -> contextvars.Token[ThreadSurfaceStore | None]:
-    return _ACTIVE_SURFACE_STORE_VAR.set(store)
-
-
-def reset_active_surface_store(token: contextvars.Token[ThreadSurfaceStore | None]) -> None:
-    _ACTIVE_SURFACE_STORE_VAR.reset(token)
 
 
 @contextmanager
@@ -1222,6 +1206,13 @@ def _build_canvas_instructions() -> str:
 _CANVAS_INSTRUCTIONS = _build_canvas_instructions()
 
 
+from ag_ui.core import CustomEvent as _AgUICustomEvent
+
+
+class JournaledCustomEvent(_AgUICustomEvent):
+    """`CustomEvent` subclass marking an event already written to the runtime journal."""
+
+
 @dataclass(kw_only=True)
 class CanvasCommitEvent(CapabilityEvent, namespace="ara_a2ui"):
     """Emit an atomic server-committed `CUSTOM("ara.canvas.commit")` event on the AG-UI stream."""
@@ -1230,16 +1221,13 @@ class CanvasCommitEvent(CapabilityEvent, namespace="ara_a2ui"):
     already_journaled: bool = False
 
     def to_agui_event(self) -> Any:
-        from ag_ui.core import CustomEvent
         from ara.core.canvas import CANVAS_COMMIT_EVENT_NAME
 
-        ev = CustomEvent(
+        cls = JournaledCustomEvent if self.already_journaled else _AgUICustomEvent
+        return cls(
             name=CANVAS_COMMIT_EVENT_NAME,
             value=self.commit.to_wire_value(),
         )
-        if self.already_journaled:
-            object.__setattr__(ev, "_ara_already_journaled", True)
-        return ev
 
 
 class SurfaceToolResult(BaseModel):

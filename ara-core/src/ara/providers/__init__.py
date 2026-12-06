@@ -19,7 +19,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from pydantic_ai.exceptions import UserError
+lazy from pydantic_ai.exceptions import UserError
 
 if TYPE_CHECKING:
     from pydantic_ai.models import Model

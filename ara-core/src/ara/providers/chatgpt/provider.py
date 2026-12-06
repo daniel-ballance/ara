@@ -2,7 +2,7 @@
 
 Subclasses `OpenAICodexProvider` directly—reusing all of Pydantic AI's PKCE OAuth,
 single-flight token refresh, and Codex Responses wire dialect—while changing the
-provider name from `openai-codex` to `chatgpt` so `/model`, Pax's status bar, and
+provider name from `openai-codex` to `chatgpt` so `/model`, Ara's status footer, and
 telemetry/reporting metrics display `chatgpt:<model>`.
 """
 
@@ -11,9 +11,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from pydantic_ai.profiles import ModelProfile, merge_profile
-# SHIM(pydantic-ai): Import `AsyncHTTPClient` type alias from private module.
-# Remove when: `pydantic_ai.providers` exports `AsyncHTTPClient` publicly.
-from pydantic_ai.providers._openai_compatible import AsyncHTTPClient
+from pydantic_ai.providers import AsyncHTTPClient
 from pydantic_ai.providers.openai_codex import (
     OpenAICodexCredentials,
     OpenAICodexCredentialSource,
@@ -32,7 +30,7 @@ class ChatGPTProvider(OpenAICodexProvider):
 
     @property
     def name(self) -> str:
-        # Renders `chatgpt:<model>` in Pax and keeps telemetry distinct from `openai:` / `openai-codex:`.
+        # Renders `chatgpt:<model>` in Ara and keeps telemetry distinct from `openai:` / `openai-codex:`.
         return PROVIDER_NAME
 
     @staticmethod

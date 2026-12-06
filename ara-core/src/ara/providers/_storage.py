@@ -16,6 +16,7 @@ from typing import Any, TypeVar
 from pydantic import TypeAdapter
 from pydantic_core import from_json, to_json
 
+from ara.fs_utils import atomic_write_text
 from ara.settings import get_settings
 
 _SERVICE = "ara"
@@ -35,18 +36,8 @@ def credentials_path(account: str) -> Path:
 
 
 def _write_private(path: Path, text: str) -> None:
-    """Write `text` to `path` with `0600` permissions (owner read/write only)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # Create/replace atomically with mode 0600 so secrets are never world-readable.
-    tmp = path.with_suffix(f"{path.suffix}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-    except Exception:
-        tmp.unlink(missing_ok=True)
-        raise
-    os.replace(tmp, path)
+    """Write `text` to `path` atomically with `0600` permissions (owner read/write only)."""
+    atomic_write_text(path, text, mode=0o600)
 
 
 def _load_keyring() -> tuple[Any, type[Exception]] | None:

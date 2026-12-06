@@ -11,7 +11,7 @@ import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from pydantic_ai.messages import (
+lazy from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
     ModelRequest,

@@ -55,7 +55,7 @@ MODEL_NATIVE_MEDIA_PREFIXES: tuple[str, ...] = ("audio/", "video/")
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _SAFE_THREAD_RE = re.compile(r"[^A-Za-z0-9_-]+")
 
-_TEXT_LIKE_MIMES: frozenset[str] = frozenset({
+TEXT_LIKE_MIMES: frozenset[str] = frozenset({
     "application/json",
     "application/ld+json",
     "application/xml",
@@ -69,6 +69,7 @@ _TEXT_LIKE_MIMES: frozenset[str] = frozenset({
     "application/sql",
     "image/svg+xml",
 })
+_TEXT_LIKE_MIMES = TEXT_LIKE_MIMES
 
 
 def normalize_mime_type(mime_type: str | None, *, filename: str | None = None) -> str:

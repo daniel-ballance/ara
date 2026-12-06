@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from typing import Any
@@ -12,11 +13,17 @@ from typer.testing import CliRunner
 from ara.cli import app
 
 runner = CliRunner()
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _plain(text: str) -> str:
+    return _ANSI_RE.sub("", text)
 
 
 def test_cli_help_and_list_commands() -> None:
-    help_res = runner.invoke(app, ["--help"])
+    help_res = runner.invoke(app, ["--help"], env={"NO_COLOR": "1", "TERM": "dumb"})
     assert help_res.exit_code == 0
+    help_out = _plain(help_res.output)
     for cmd in (
         "tui",
         "run",
@@ -31,16 +38,17 @@ def test_cli_help_and_list_commands() -> None:
         "sessions",
         "pkg",
     ):
-        assert cmd in help_res.output
-    assert "Web UI" in help_res.output
-    assert "claude-sonnet-4-6" not in help_res.output
+        assert cmd in help_out
+    assert "Web UI" in help_out
+    assert "claude-sonnet-4-6" not in help_out
 
-    serve_help = runner.invoke(app, ["serve", "--help"])
+    serve_help = runner.invoke(app, ["serve", "--help"], env={"NO_COLOR": "1", "TERM": "dumb"})
     assert serve_help.exit_code == 0
-    assert "Web UI" in serve_help.output
-    assert "--web" in serve_help.output
-    assert "--hub" in serve_help.output
-    assert "claude-sonnet-4-6" not in serve_help.output
+    serve_out = _plain(serve_help.output)
+    assert "Web UI" in serve_out
+    assert "--web" in serve_out
+    assert "--hub" in serve_out
+    assert "claude-sonnet-4-6" not in serve_out
 
     list_res = runner.invoke(app, ["list"])
     assert list_res.exit_code == 0

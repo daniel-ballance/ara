@@ -530,14 +530,19 @@ class LifespanHandle:
         if task.done():
             return
         cancelled = False
-        try:
-            await asyncio.wait_for(asyncio.shield(task), timeout=self._stop_timeout)
-            return
-        except TimeoutError:
+        if not self._ready.is_set():
+            # Runner is still inside `__aenter__` and will never observe `_stop`;
+            # cancel immediately instead of stalling for the full `stop_timeout`.
             task.cancel()
-        except asyncio.CancelledError:
-            cancelled = True
-            task.cancel()
+        else:
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=self._stop_timeout)
+                return
+            except TimeoutError:
+                task.cancel()
+            except asyncio.CancelledError:
+                cancelled = True
+                task.cancel()
         # Drain cancelled lifespan task even across repeated direct Task.cancel() deliveries.
         while not task.done():
             try:
@@ -977,6 +982,22 @@ class PluginRegistry:
     @property
     def workspace_dir(self) -> Path | None:
         return self._workspace_dir
+
+    @property
+    def builtins(self) -> tuple[Extension[Any], ...]:
+        return tuple(self._builtins)
+
+    @property
+    def explicit_plugin_dirs(self) -> tuple[tuple[Path, ExtensionSource], ...]:
+        return tuple(self._explicit_plugin_dirs)
+
+    @property
+    def load_entry_points(self) -> bool:
+        return self._load_entry_points
+
+    @property
+    def trust_override(self) -> bool | None:
+        return self._trust_override
 
     @property
     def current(self) -> PluginGeneration:

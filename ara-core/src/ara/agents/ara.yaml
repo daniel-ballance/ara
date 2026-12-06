@@ -236,17 +236,14 @@ capabilities:
       max_per_run: 3
       strategy:
         SummarizingCompaction:
-          max_messages: 1     # SHIM(pydantic-ai-harness): inner trigger = 1 so it runs immediately when requested
           keep_tokens: 50000
   - FallbackCompaction:       # Shimmed via `_shims/main/fallback_compaction.py`
       max_fraction: 0.85      # Trigger full compaction at 85% context; try strategies in order
       background_start: 0.9   # Preemptively start background summarization at 90% of max_fraction (~76.5% context)
       fallback_chain:
         - SummarizingCompaction:
-            max_messages: 1   # SHIM(pydantic-ai-harness): inner trigger = 1 so it runs immediately once outer 0.85 fires
             keep_tokens: 50000
         - SlidingWindowCompaction:  # Fallback if summarization fails (e.g. model API error)
-            max_messages: 1   # SHIM(pydantic-ai-harness): inner trigger = 1 so it runs immediately once outer 0.85 fires
             keep_tokens: 50000
   - WarnNearLimits:           # Cache-friendly warning as context approaches the window limit
       max_context_fraction: 0.95
