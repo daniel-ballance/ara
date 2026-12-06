@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { formatPrettyModel } from '../lib/format';
+  import { formatPrettyModel, formatTokens } from '../lib/format';
   import {
     COARSE_POINTER_MEDIA_QUERY,
     captureOpener,
@@ -8,7 +8,6 @@
     watchMedia,
     attachBackdropLightDismiss,
   } from '../lib/sheet';
-  import { formatTokens } from '../lib/timeline';
   import type { ModelChoice } from '../lib/types';
   import Icon from './Icon.svelte';
 

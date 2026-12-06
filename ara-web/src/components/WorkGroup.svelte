@@ -1,6 +1,8 @@
 <script lang="ts">
   import { tick } from 'svelte';
-  import { formatDuration, revealEditStep, type WorkGroupRow } from '../lib/timeline';
+  import { formatDuration } from '../lib/format';
+  import { revealEditStep } from '../lib/editReveal';
+  import type { WorkGroupRow } from '../lib/timelineRows';
   import Icon from './Icon.svelte';
   import WorkEditMenu from './WorkEditMenu.svelte';
   import ToolBlock from './ToolBlock.svelte';

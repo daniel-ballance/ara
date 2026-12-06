@@ -1,6 +1,6 @@
 <script lang="ts">
   import { SCRATCH_PROJECT_ID, store } from '../lib/state.svelte';
-  import { makeMonogram } from '../lib/timeline';
+  import { makeMonogram } from '../lib/format';
   import Icon from './Icon.svelte';
 
   let { focusComposer, openAddProject }: { focusComposer: () => void; openAddProject: () => void } = $props();

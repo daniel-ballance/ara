@@ -2,7 +2,7 @@
   import Icon from '../Icon.svelte';
   import { railState } from '../../lib/sidebarRail.svelte';
   import { SCRATCH_PROJECT_ID } from '../../lib/state.svelte';
-  import { makeMonogram } from '../../lib/timelineRows';
+  import { makeMonogram } from '../../lib/format';
   import type { SidebarLayout } from '../../lib/threadLifecycle';
   import type { ProjectInfo } from '../../lib/types';
 

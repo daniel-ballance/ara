@@ -1,11 +1,8 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
-  import { copyTextToClipboard } from '../lib/format';
+  import { copyTextToClipboard, formatDuration } from '../lib/format';
   import { inferLanguageFromPath, loadHighlighter } from '../lib/highlight';
-  import {
-    REVEAL_STEP_EVENT,
-    formatDuration,
-  } from '../lib/timeline';
+  import { REVEAL_STEP_EVENT } from '../lib/editReveal';
   import { analyzeToolStep, type ToolStep } from '../lib/toolStep';
   import Icon from './Icon.svelte';
 

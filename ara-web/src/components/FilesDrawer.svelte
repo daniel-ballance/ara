@@ -2,16 +2,14 @@
   import { tick } from 'svelte';
   import {
     COARSE_POINTER_MEDIA_QUERY,
+    attachBackdropLightDismiss,
     captureOpener,
     isCoarsePointer,
     restoreOpener,
     watchMedia,
   } from '../lib/sheet';
-  import {
-    attachBackdropLightDismiss,
-    revealEditStep,
-    type EditIndexEntry,
-  } from '../lib/timeline';
+  import { revealEditStep } from '../lib/editReveal';
+  import type { EditIndexEntry } from '../lib/timelineRows';
   import Icon from './Icon.svelte';
 
   interface Props {

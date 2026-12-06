@@ -1,7 +1,7 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
   import { formatPrettyModel } from '../lib/format';
-  import { makeMonogram } from '../lib/timelineRows';
+  import { makeMonogram } from '../lib/format';
   import type { WorkbenchStore } from '../lib/stores/workbench.svelte';
 
   let { store, empty, isActiveScratch, onSignIn, handleSubmitPrompt }: {

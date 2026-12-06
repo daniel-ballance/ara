@@ -5,7 +5,7 @@
   import ThreadRowMenu from './ThreadRowMenu.svelte';
   import { canTriage, compactAge, rowRecedes, snoozeRemaining, workingDuration, type SidebarRow } from '../../lib/threadLifecycle';
   import { swipeActionsFor, type createThreadSwipe, type SwipeState } from '../../lib/threadSwipe';
-  import { makeMonogram } from '../../lib/timelineRows';
+  import { makeMonogram } from '../../lib/format';
   import type { ProjectInfo, SessionSummary } from '../../lib/types';
   import { SCRATCH_PROJECT_ID } from '../../lib/state.svelte';
 

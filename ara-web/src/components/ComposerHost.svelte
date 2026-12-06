@@ -18,7 +18,7 @@
     isTouchOnly,
     watchMedia,
   } from '../lib/sheet';
-  import { formatTokens } from '../lib/timeline';
+  import { formatTokens } from '../lib/format';
   import type {
     AskUserPrompt,
     CommandSpec,
@@ -36,7 +36,8 @@
   import ComposerFooter from './ComposerFooter.svelte';
   import ComposerQueueTray from './ComposerQueueTray.svelte';
   import ComposerSlashMenu from './ComposerSlashMenu.svelte';
-  import InterruptCards from './InterruptCards.svelte';
+  import LazyMount from './LazyMount.svelte';
+  import { lazyInterruptCards } from '../lib/lazyComponents';
 
   interface Props {
     draft: string;
@@ -507,15 +508,19 @@
 </script>
 
 <div class="composer-inner" data-slot="composer-host">
-  <InterruptCards
-    {interrupts}
-    {askUser}
-    {isRunning}
-    {composerFocused}
-    {onInterruptDecision}
-    {submittingRequestId}
-    {onAskUserSubmit}
-  />
+  <LazyMount component={lazyInterruptCards} when={interrupts.length > 0 || askUser !== null}>
+    {#snippet children(InterruptCards)}
+      <InterruptCards
+        {interrupts}
+        {askUser}
+        {isRunning}
+        {composerFocused}
+        {onInterruptDecision}
+        {submittingRequestId}
+        {onAskUserSubmit}
+      />
+    {/snippet}
+  </LazyMount>
 
   <ComposerQueueTray {queue} {onEditQueueItem} {onRemoveQueueItem} />
 

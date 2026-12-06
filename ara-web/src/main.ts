@@ -85,6 +85,12 @@ if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
       if (wasHidden) applyPendingUpdate();
     });
 
+    // A lazy chunk from a superseded build 404'd (the redeploy pruned it): reload once it is safe.
+    window.addEventListener('vite:preloadError', () => {
+      pendingBuildUpdate = true;
+      applyPendingUpdate();
+    });
+
     navigator.serviceWorker.addEventListener('message', (event) => {
       const data = event.data as { type?: unknown; assets?: unknown } | null;
       if (data?.type !== 'ARA_SHELL_UPDATED' || !Array.isArray(data.assets)) return;

@@ -63,5 +63,12 @@ export default defineConfig({
     outDir: 'dist',
     emptyOutDir: true,
     target: 'es2022',
+    // Code splitting is driven by `src/lib/lazyComponents.ts` (semantic lazy barrels), not by
+    // `rolldownOptions.output.codeSplitting.groups`: on rolldown 1.3 any manual group (even a lone
+    // `vendor-svelte` / `vendor-marked`) turns off common-chunk merging for the whole graph,
+    // re-fragmenting mermaid/layerchart into dozens of shared chunks (+20 KiB summed gzip, which
+    // trips `benchmarks/run.py --max-bundle-growth-kb 8`) and pulling lazy-only Svelte modules
+    // (motion, legacy, await) onto the cold-start path. Re-measure with `npm run build` before
+    // adding groups back.
   },
 });

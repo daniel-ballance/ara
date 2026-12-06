@@ -379,8 +379,10 @@
     }
   }
 
+  /* Animate landing <-> conversation moves only once the shell has painted settled: the cold-load
+   * reveal must land the centered composer in place, not slide it up (zero CLS). */
   @media (prefers-reduced-motion: no-preference) {
-    .composer-dock {
+    .app-shell[data-motion-ready='true'] .composer-dock {
       transition: padding-block-end var(--dur-2) var(--ease-out);
     }
   }

@@ -2,7 +2,7 @@
   import Icon from '../Icon.svelte';
   import type { Snippet } from 'svelte';
   import type { SidebarRow } from '../../lib/threadLifecycle';
-  import { makeMonogram } from '../../lib/timelineRows';
+  import { makeMonogram } from '../../lib/format';
   import type { ProjectInfo } from '../../lib/types';
 
   interface Props {

@@ -5,7 +5,7 @@ import {
   formatPrettyModel,
 } from './format';
 import type { IconName } from './icons';
-import { formatRelativeTime } from './timelineRows';
+import { formatRelativeTime } from './format';
 import type {
   CanvasTemplateSummary,
   CommandSpec,

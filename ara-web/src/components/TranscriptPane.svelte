@@ -1,11 +1,11 @@
 <script lang="ts">
   import Icon from './Icon.svelte';
   import TranscriptLanding from './TranscriptLanding.svelte';
-  import MessageRow from './MessageRow.svelte';
-  import WorkGroup from './WorkGroup.svelte';
-  import A2UISurface from './A2UISurface.svelte';
+  import LazyMount from './LazyMount.svelte';
+  import { lazyA2UISurface, lazyMessageRow, lazyWorkGroup } from '../lib/lazyComponents';
   import { surfaceRecordToA2UIState } from '../lib/a2ui';
-  import { formatDuration, type TimelineRow } from '../lib/timeline';
+  import { formatDuration } from '../lib/format';
+  import type { TimelineRow } from '../lib/timelineRows';
   import type { buildTurnMeta } from '../lib/transcriptTurns';
   import type { WorkbenchStore } from '../lib/stores/workbench.svelte';
   import type { SessionSummary, SurfaceRecord } from '../lib/types';
@@ -47,20 +47,24 @@
 </script>
 {#snippet managedCard(surface: SurfaceRecord)}
   {#if surface.payload.kind === 'a2ui'}
-    <A2UISurface
-      surface={surfaceRecordToA2UIState(surface)}
-      instanceId={surface.instanceId}
-      title={surface.payload.title ?? null}
-      stale={surface.stale}
-      lastInteraction={surface.lastInteraction ?? null}
-      getCustomRenderer={(kind) => store.customizations.getRenderer(kind)}
-      customVersion={store.customizations.componentVersion}
-      onAction={(msg) => void store.triggerSurfaceAction(surface.instanceId, msg)}
-      onDataChange={(_sid, nextModel) =>
-        store.updateManagedSurfaceDataModel(surface.instanceId, nextModel)}
-      onPin={() => withScrollAnchorPreserved(() => void store.promoteSurface(surface.instanceId))}
-      onCopied={(msg) => store.announce(msg)}
-    />
+    <LazyMount component={lazyA2UISurface}>
+      {#snippet children(A2UISurface)}
+        <A2UISurface
+          surface={surfaceRecordToA2UIState(surface)}
+          instanceId={surface.instanceId}
+          title={surface.payload.title ?? null}
+          stale={surface.stale}
+          lastInteraction={surface.lastInteraction ?? null}
+          getCustomRenderer={(kind) => store.customizations.getRenderer(kind)}
+          customVersion={store.customizations.componentVersion}
+          onAction={(msg) => void store.triggerSurfaceAction(surface.instanceId, msg)}
+          onDataChange={(_sid, nextModel) =>
+            store.updateManagedSurfaceDataModel(surface.instanceId, nextModel)}
+          onPin={() => withScrollAnchorPreserved(() => void store.promoteSurface(surface.instanceId))}
+          onCopied={(msg) => store.announce(msg)}
+        />
+      {/snippet}
+    </LazyMount>
   {/if}
 {/snippet}
 
@@ -89,31 +93,39 @@
         data-turn-anchor={turnAnchor ? '' : undefined}
       >
       {#if row.rowKind === 'message'}
-        <MessageRow
-          role={row.item.kind}
-          text={row.item.text}
-          attachments={row.item.kind === 'user' ? row.item.attachments : undefined}
-          done={row.item.kind === 'assistant' ? row.item.done : true}
-          perfRunId={row.item.kind === 'assistant' ? row.item.perfRunId : undefined}
-          timestamp={row.item.kind === 'assistant'
-            ? (row.item.completedAtMs ??
-              (row.id === turnMeta.lastAssistantRowId
-                ? (activeSummary?.last_run_completed_at ?? activeSummary?.updated_at ?? null)
-                : null))
-            : undefined}
-          onReusePrompt={row.item.kind === 'user' ? handleReusePrompt : undefined}
-          onFork={row.item.kind === 'assistant' && !store.isRunning && store.connected && rowTurnIndex >= 0
-            ? () => void store.forkActiveSession(rowTurnIndex)
-            : undefined}
-          onCopied={(msg) => store.announce(msg)}
-        />
+        <LazyMount component={lazyMessageRow}>
+          {#snippet children(MessageRow)}
+            <MessageRow
+              role={row.item.kind}
+              text={row.item.text}
+              attachments={row.item.kind === 'user' ? row.item.attachments : undefined}
+              done={row.item.kind === 'assistant' ? row.item.done : true}
+              perfRunId={row.item.kind === 'assistant' ? row.item.perfRunId : undefined}
+              timestamp={row.item.kind === 'assistant'
+                ? (row.item.completedAtMs ??
+                  (row.id === turnMeta.lastAssistantRowId
+                    ? (activeSummary?.last_run_completed_at ?? activeSummary?.updated_at ?? null)
+                    : null))
+                : undefined}
+              onReusePrompt={row.item.kind === 'user' ? handleReusePrompt : undefined}
+              onFork={row.item.kind === 'assistant' && !store.isRunning && store.connected && rowTurnIndex >= 0
+                ? () => void store.forkActiveSession(rowTurnIndex)
+                : undefined}
+              onCopied={(msg) => store.announce(msg)}
+            />
+          {/snippet}
+        </LazyMount>
       {:else if row.rowKind === 'work'}
-        <WorkGroup
-          group={row}
-          forcedOpen={workOverrides[row.id] ?? null}
-          onToggleOverride={handleWorkOverride}
-          onCopied={(msg) => store.announce(msg)}
-        />
+        <LazyMount component={lazyWorkGroup}>
+          {#snippet children(WorkGroup)}
+            <WorkGroup
+              group={row}
+              forcedOpen={workOverrides[row.id] ?? null}
+              onToggleOverride={handleWorkOverride}
+              onCopied={(msg) => store.announce(msg)}
+            />
+          {/snippet}
+        </LazyMount>
       {:else if row.rowKind === 'inline-surface'}
         {@render managedCard(row.surface)}
       {:else if row.rowKind === 'promoted-pill'}
@@ -162,15 +174,20 @@
         </div>
       {:else if row.rowKind === 'surface'}
         {#if row.item.kind === 'a2ui'}
-          <A2UISurface
-            surface={row.item.surface}
-            disabled={store.isRunning}
-            getCustomRenderer={(kind) => store.customizations.getRenderer(kind)}
-            customVersion={store.customizations.componentVersion}
-            onAction={(msg) => void store.triggerA2UIAction(msg)}
-            onDataChange={(sid, nextModel) => store.updateA2UIDataModel(sid, nextModel)}
-            onCopied={(msg) => store.announce(msg)}
-          />
+          {@const a2uiSurface = row.item.surface}
+          <LazyMount component={lazyA2UISurface}>
+            {#snippet children(A2UISurface)}
+              <A2UISurface
+                surface={a2uiSurface}
+                disabled={store.isRunning}
+                getCustomRenderer={(kind) => store.customizations.getRenderer(kind)}
+                customVersion={store.customizations.componentVersion}
+                onAction={(msg) => void store.triggerA2UIAction(msg)}
+                onDataChange={(sid, nextModel) => store.updateA2UIDataModel(sid, nextModel)}
+                onCopied={(msg) => store.announce(msg)}
+              />
+            {/snippet}
+          </LazyMount>
         {:else}
           <section
             class="mcp-app-card"

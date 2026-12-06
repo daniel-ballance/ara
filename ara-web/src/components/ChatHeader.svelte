@@ -1,6 +1,6 @@
 <script lang="ts">
   import { TOUCH_ONLY_MEDIA_QUERY, isTouchOnly, watchMedia } from '../lib/sheet';
-  import { makeMonogram } from '../lib/timeline';
+  import { makeMonogram } from '../lib/format';
   import ChatBreadcrumb from './ChatBreadcrumb.svelte';
   import ChatHeaderActions from './ChatHeaderActions.svelte';
   import Icon from './Icon.svelte';

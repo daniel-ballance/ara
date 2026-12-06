@@ -7,25 +7,19 @@
   import { createShellEvents, type ShellOverlayState } from './lib/shellEvents';
   import TranscriptPane from './components/TranscriptPane.svelte';
   import { createTranscriptScroll } from './lib/transcriptScroll.svelte';
-  import { buildTurnMeta } from './lib/transcriptTurns';
   import { watchVisualViewport } from './lib/visualViewport';
   import { watchThemeColor } from './lib/themeDocument';
   import { onMount, tick } from 'svelte';
-  import CanvasAppShell from './components/CanvasAppShell.svelte';
   import ChatHeader from './components/ChatHeader.svelte';
   import ComposerHost from './components/ComposerHost.svelte';
-  import FilesDrawer from './components/FilesDrawer.svelte';
-  import ProjectContextDrawer from './components/ProjectContextDrawer.svelte';
   import Icon from './components/Icon.svelte';
-  import { recordRender, renderStart } from './lib/client-perf';
+  import LazyMount from './components/LazyMount.svelte';
+  import { lazyCanvasAppShell, lazyFilesDrawer, lazyProjectContextDrawer } from './lib/lazyComponents';
+  import { createTimelineView } from './lib/timelineView.svelte';
   import ThreadStatusLine from './components/ThreadStatusLine.svelte';
   import SplitDivider from './components/SplitDivider.svelte';
   import { store } from './lib/state.svelte';
   import { canTriage, isSettled } from './lib/threadLifecycle';
-  import {
-    groupTimelineRows,
-    type EditIndexEntry,
-  } from './lib/timeline';
   import type { UserAttachmentPreview, UserContentPart } from './lib/types';
 
   const overlays = $state<ShellOverlayState>({
@@ -35,10 +29,25 @@
   let workspaceBodyEl: HTMLElement | undefined = $state();
   let bootstrapping = $state(true);
   let hydrateTimedOut = $state(false);
+  const timeline = createTimelineView(store);
+  // A thread with content counts as hydrating until the lazy row-grouping chunk lands.
   const rawHydrating = $derived(
-    bootstrapping || (store.activeThread.hydrating && !store.activeThread.hydrated),
+    bootstrapping || timeline.pending || (store.activeThread.hydrating && !store.activeThread.hydrated),
   );
   const hideWhileHydrating = $derived(rawHydrating && !hydrateTimedOut);
+  // Cold-load reveal (zero CLS): /health- and thread-driven chrome stays invisible via CSS on
+  // `data-booting` until the first hydrated frame, then appears in its final position; layout
+  // transitions switch on two frames later so later landing/conversation moves still animate.
+  let revealed = $state(false);
+  let motionReady = $state(false);
+  $effect(() => {
+    if (hideWhileHydrating || motionReady) return;
+    revealed = true;
+    let raf = requestAnimationFrame(() => {
+      raf = requestAnimationFrame(() => (motionReady = true));
+    });
+    return () => cancelAnimationFrame(raf);
+  });
   let timelineEl: HTMLElement | undefined = $state();
   let transcriptInnerEl: HTMLElement | undefined = $state();
   let composerRef: ComposerHost | undefined = $state();
@@ -76,25 +85,11 @@
   let shellHeight = $state<string | null>(null);
   let shellTop = $state<string | null>(null);
 
-  const timelineRows = $derived.by(() => {
-    const start = renderStart();
-    const rows = groupTimelineRows(store.items, store.isRunning, store.surfacesById);
-    recordRender('timeline', start);
-    return rows;
-  });
-  const cumulativeEdits = $derived.by((): EditIndexEntry[] => {
-    const out: EditIndexEntry[] = [];
-    for (const row of timelineRows) {
-      if (row.rowKind === 'work' && row.edits.length > 0) {
-        out.push(...row.edits);
-      }
-    }
-    return out;
-  });
-  const changedFileCount = $derived.by(() => new Set(cumulativeEdits.map((e) => e.path)).size);
-  const hasWorkGroups = $derived(timelineRows.some((r) => r.rowKind === 'work'));
+  const timelineRows = $derived(timeline.rows);
+  const cumulativeEdits = $derived(timeline.cumulativeEdits);
+  const hasWorkGroups = $derived(timeline.hasWorkGroups);
   const hasMessages = $derived(store.items.length > 0);
-  const turnMeta = $derived(buildTurnMeta(timelineRows));
+  const turnMeta = $derived(timeline.turnMeta);
   let activeTurnId = $state<string | null>(null);
   const stagePinnedOpen = $derived(store.stageOpen && stageHasTiles);
   const activeTitle = $derived(store.activeSessionTitle || (store.activeProject?.is_scratch ? 'New chat' : 'New thread'));
@@ -386,6 +381,8 @@
   data-sidebar-collapsed={store.sidebarCollapsed}
   data-has-rail={store.sidebarCollapsed && store.projects.length > 1}
   data-stage-open={stagePinnedOpen ? 'true' : 'false'}
+  data-booting={revealed ? undefined : 'true'}
+  data-motion-ready={motionReady ? 'true' : undefined}
   data-vv-pinned={vvPinned}
   data-keyboard-open={mobileKeyboardOpen}
   style:--shell-height={shellHeight ?? undefined}
@@ -446,7 +443,7 @@
       attentionCount={store.drawerActivity.attention}
       unreadCount={store.drawerActivity.unread}
       runningCount={store.drawerActivity.running}
-      {changedFileCount}
+      changedFileCount={timeline.changedFileCount}
       filesDrawerOpen={store.filesDrawerOpen}
       canvasTileCount={store.canvasTiles.length}
       canvasUnreadCount={store.canvasUnreadCount}
@@ -565,15 +562,19 @@
     style:--stage-width={`${Math.round(store.stageSplitRatio * 1000) / 10}%`}
   >
     {#if store.webLayout === 'canvas-first'}
-      <CanvasAppShell
-        copilotOpen={store.copilotOpen}
-        compactViewport={stageMode === 'tabs'}
-        onCloseCopilot={() => {
-          store.copilotOpen = false;
-        }}
-        canvas={appCanvasSlot}
-        copilot={conversationColumn}
-      />
+      <LazyMount component={lazyCanvasAppShell}>
+        {#snippet children(CanvasAppShell)}
+          <CanvasAppShell
+            copilotOpen={store.copilotOpen}
+            compactViewport={stageMode === 'tabs'}
+            onCloseCopilot={() => {
+              store.copilotOpen = false;
+            }}
+            canvas={appCanvasSlot}
+            copilot={conversationColumn}
+          />
+        {/snippet}
+      </LazyMount>
     {:else}
       {#if splitStageActive}
         <div class="stage-split-slot">
@@ -590,28 +591,36 @@
 
   {#if store.contextDrawerOpen && store.projectMode === 'chat'}
     {#key store.contextKey}
-      <ProjectContextDrawer
-        opts={store.contextRequestOptions}
-        threadId={store.contextThreadId}
-        snapshot={store.contextSnapshot}
-        loading={store.contextLoading}
-        loadError={store.contextError}
-        onRefresh={() => store.refreshContext()}
-        onClose={() => { store.contextDrawerOpen = false; }}
-      />
+      <LazyMount component={lazyProjectContextDrawer}>
+        {#snippet children(ProjectContextDrawer)}
+          <ProjectContextDrawer
+            opts={store.contextRequestOptions}
+            threadId={store.contextThreadId}
+            snapshot={store.contextSnapshot}
+            loading={store.contextLoading}
+            loadError={store.contextError}
+            onRefresh={() => store.refreshContext()}
+            onClose={() => { store.contextDrawerOpen = false; }}
+          />
+        {/snippet}
+      </LazyMount>
     {/key}
   {/if}
-  <FilesDrawer
-    open={store.filesDrawerOpen}
-    overlay={splitStageActive}
-    edits={cumulativeEdits}
-    branch={store.gitBranch}
-    worktreePath={store.activeWorktreePath}
-    onClose={() => {
-      store.filesDrawerOpen = false;
-    }}
-    onSelectStep={jumpToEditStep}
-  />
+  <LazyMount component={lazyFilesDrawer} when={store.filesDrawerOpen}>
+    {#snippet children(FilesDrawer)}
+      <FilesDrawer
+        open={store.filesDrawerOpen}
+        overlay={splitStageActive}
+        edits={cumulativeEdits}
+        branch={store.gitBranch}
+        worktreePath={store.activeWorktreePath}
+        onClose={() => {
+          store.filesDrawerOpen = false;
+        }}
+        onSelectStep={jumpToEditStep}
+      />
+    {/snippet}
+  </LazyMount>
   </div>
 </div>
 

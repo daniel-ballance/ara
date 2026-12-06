@@ -723,6 +723,14 @@
 
   :is(.composer-dock, .timeline-viewport).hydrating { visibility: hidden; }
 
+  /* Cold load: chrome driven by /health and the restored thread (hub quick strip, search + thread
+   * list, footer actions, header breadcrumb + actions) stays invisible until the first hydrated
+   * frame, then appears in its final position instead of shifting visible content (zero CLS).
+   * The rail/header skeleton stays painted. */
+  .app-shell[data-booting='true'] :is(.sidebar-body, .sidebar-footer, .title-cluster, .header-right) {
+    visibility: hidden;
+  }
+
   .a2ui-field-label {
     font-size: var(--text-xs);
     font-weight: 500;
