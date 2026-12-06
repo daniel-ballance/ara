@@ -26,14 +26,14 @@ TLC checks all four safety invariants and built-in deadlock detection in a singl
 
 ## Coverage and synchronization
 
-Synced to commit `9b55c2a` of the provider bridge modules.
+Synced to commit `dd6c37c` of the provider bridge modules.
 
 | Actor | Covered boundaries |
 | --- | --- |
 | [FastMCPToolBridge](../../../ara-core/src/ara/providers/_mcp_bridge.py#L115) | Server readiness and stop, authenticated HTTP ingress capturing `_http_turn`, canonical tool-argument matching, future await, synchronous delivery, and prompt revocation. |
 | [BridgedAgentModel](../../../ara-core/src/ara/providers/_bridged_model.py#L16) | Shared `request()`, `request_stream()` abandoned-stream reset (`if not completed: await self._session.reset()`), and `__aexit__()` teardown for bridged agentic providers. |
 | [Claude session](../../../ara-core/src/ara/providers/claude/model.py#L234) | SDK connect and query, assistant tool batches, prompt completion/failure, consumer queue await, and reset joining the pump before disconnect and bridge stop. |
-| [Antigravity session](../../../ara-core/src/ara/providers/google_ai/model.py#L364) | ACP setup, single-call `session_update` callbacks, consumer queue await, prompt completion/failure, and reset joining the prompt task before closing the connection and bridge. |
+| [Antigravity session](../../../ara-core/src/ara/providers/google_ai/session.py) ([model.py](../../../ara-core/src/ara/providers/google_ai/model.py), [events.py](../../../ara-core/src/ara/providers/google_ai/events.py)) | ACP setup, single-call `session_update` callbacks, consumer queue await, prompt completion/failure, and reset joining the prompt task before closing the connection and bridge. |
 | [Provider tool return serialization](../../../ara-core/src/ara/providers/_common.py#L38) | Preserves Pydantic AI `tool_call_id`, `tool_name`, and `is_error` while keeping all tool execution inside Pydantic AI. |
 
 - **Model & regression tests:** [FastMCPBridge.tla](../../../verification/tla/mcp_bridge/FastMCPBridge.tla) and [test_mcp_bridge.py](../../../ara-core/tests/test_mcp_bridge.py).
