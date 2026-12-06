@@ -1,7 +1,6 @@
 import asyncio
 from datetime import UTC, datetime
 
-import httpx2
 import pytest
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelRequest, ModelResponse, ToolCallPart, ToolReturnPart, UserPromptPart
@@ -35,7 +34,7 @@ def interrupted(runtime, thread_id, step_id):
 
 
 @pytest.mark.anyio
-async def test_recovery_closes_unresolved_effect_without_replay(runtime):
+async def test_recovery_closes_unresolved_effect_without_replay(runtime, asgi_client):
     interrupted(runtime, "crashed", "step-crashed")
     store = runtime._new_step_store("crashed")
     await store.register_run(RunRecord(run_id="step-crashed", conversation_id="crashed"))
@@ -47,10 +46,7 @@ async def test_recovery_closes_unresolved_effect_without_replay(runtime):
     await store.record_tool_effect(ToolEffectRecord(
         run_id="step-crashed", tool_name="write_file", tool_call_id="write-1", status="started",
     ))
-    async with httpx2.AsyncClient(
-        transport=httpx2.ASGITransport(app=create_agui_app(runtime, serve_web=False)),
-        base_url="http://ara.local",
-    ) as client:
+    async with asgi_client(create_agui_app(runtime, serve_web=False), "http://ara.local") as client:
         response = await client.get("/threads/crashed/snapshot")
         assert response.status_code == 200
         summary = response.json()["summary"]

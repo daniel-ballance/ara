@@ -1,4 +1,5 @@
 """SHIM(pydantic-ai): SEP-3415 MCP Events push subscriber & zero-poll Tasks+Events bridge.
+Remove when: `pydantic-ai`'s `MCPToolset` supports SEP-3415 `EventsExtension` push subscriptions natively.
 
 Why this shim exists:
   1. `pydantic_ai.mcp.MCPToolset` currently runs `fastmcp[tasks]` tools by

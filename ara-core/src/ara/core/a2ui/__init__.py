@@ -32,7 +32,7 @@ from ara.core.a2ui.builders import (
     ui,
 )
 from ara.core.a2ui.canvas_capability import (
-    _CANVAS_INSTRUCTIONS,
+    _CANVAS_INSTRUCTIONS as _CANVAS_INSTRUCTIONS,
     CanvasCapability,
     CanvasPageToolResult,
     CanvasReadResult,
@@ -47,7 +47,7 @@ from ara.core.a2ui.canvas_capability import (
 )
 from ara.core.a2ui.events import A2UIOperationsEvent, CanvasCommitEvent, JournaledCustomEvent
 from ara.core.a2ui.legacy import (
-    _A2UI_INSTRUCTIONS,
+    _A2UI_INSTRUCTIONS as _A2UI_INSTRUCTIONS,
     A2UICapability,
     StatusChipsEvent,
     ThreadSurfaceStore,

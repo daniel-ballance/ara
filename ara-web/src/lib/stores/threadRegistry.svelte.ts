@@ -14,7 +14,7 @@ export function threadKey(projectId: string, threadId: string): string {
   return projectId + ':' + threadId;
 }
 
-export function createThreadStore(
+function createThreadStore(
   projectId: string,
   threadId: string,
   draft: string,
@@ -175,7 +175,7 @@ export function syncDocumentTitle(this: WorkbenchStore): void {
   }
 }
 
-export function parseLocationHash(store: WorkbenchStore): { projectId?: string; threadId?: string } {
+export function parseLocationHash(): { projectId?: string; threadId?: string } {
   if (typeof window === 'undefined') return {};
   const raw = window.location.hash.replace(/^#/, '');
   const mProj = /^\/p\/([^/]+)\/t\/([^/]+)/.exec(raw);

@@ -124,7 +124,7 @@ uv run ara providers [--models]                      # show provider status & li
 uv run ara login <chatgpt|x|claude|google-ai>        # sign in to a subscription provider
 ```
 
-In-TUI and Web slash commands include `/model`, `/resume`, `/fork`, `/sessions`, `/mcp`, `/trace`, `/logs`, `/perf`, `/mode`, `/theme`, `/tools`, `/thinking`, `/plugins`, `/trust`, `/reload`, `/copy`, `/clear`, and live `/` + `@file` autocomplete.
+In-TUI and Web slash commands include `/model`, `/resume`, `/fork`, `/sessions`, `/canvas`, `/mcp`, `/trace`, `/logs`, `/perf`, `/mode`, `/theme`, `/tools`, `/thinking`, `/plugins`, `/trust`, `/reload`, `/copy`, `/clear`, and live `/` + `@file` autocomplete.
 
 ## Unified Logging, OpenTelemetry GenAI, Performance & Arize Phoenix
 
@@ -155,9 +155,9 @@ Ara separates **portable Core Extensions** (`Extension`, `Host`, typed Pydantic 
 Ara pairs TLA+ / TLC model checking for async concurrency protocols (`ProjectHub` worker lifecycle, `FastMCPToolBridge` tool handoff, and `ExtensionReload` generation refcounting/shutdown) with Hypothesis (Python) and `fast-check` (TypeScript) property suites. See [verification/README.md](verification/README.md) for details:
 
 ```bash
-uv run pytest                                        # Python unit, integration & Hypothesis property suites
-(cd ara-web && npm run check && npm test)            # Svelte typecheck, unit & fast-check property suites
-./verification/run-tla.sh                            # TLA+ / TLC deadlock & safety invariant checks
+make hygiene                                         # static modularity, boundary & test-discipline guardrails
+make check                                           # svelte-check, vitest, ara-web build, pytest, git diff --check
+./verification/check-sync.sh && ./verification/run-tla.sh  # formal sync drift & TLA+ / TLC checks
 ```
 
 ## Configuration
@@ -230,73 +230,15 @@ To light up MCP 2.0 extensions that upstream `pydantic-ai` / `pydantic-ai-harnes
 - [skills.py](ara-core/src/ara/_shims/mcp/skills.py) — `MCPSkillsCapability` discovering `io.modelcontextprotocol/skills` as deferred `read_only` tools.
 - [resources_prompts.py](ara-core/src/ara/_shims/mcp/resources_prompts.py) — `MCPResourcesAndPromptsCapability` exposing MCP resources, URI templates, and prompts as `read_only` tools for `CodeMode`.
 
-## Architecture
+## Workspace Layout
 
-```text
-ara/
-├── pyproject.toml                  # Virtual uv workspace root (members: ara-core, ara-tui, ara-mcp)
-├── ara-core/                       # UI-framework-free AG-UI 1.0 runtime, server, providers, agents & CLI
-│   ├── pyproject.toml
-│   ├── tests/
-│   └── src/ara/
-│       ├── settings.py             # pydantic-settings typed config (ARA_*)
-│       ├── telemetry.py            # Unified redacted JSONL logging & OTel GenAI tracing
-│       ├── perf.py                 # Local runtime timing, active-turn loop-lag & RSS sampling
-│       ├── perf_summary.py         # Bounded rotated-log & live `/debug/perf` summaries
-│       ├── client_perf.py          # Browser performance beacon schemas (`POST /telemetry/client`)
-│       ├── trust.py                # Operator-owned workspace trust (`trusted_workspaces.json`)
-│       ├── plugin_config.py        # Layered `[plugins.<name>]` TOML config loader
-│       ├── packages.py             # User-level `uv` overlay (`ara pkg`) & resource/agent discovery
-│       ├── themes.py               # Strictly validated flat TOML themes shared by TUI & Web
-│       ├── main.py                 # YAML-driven Agent loader
-│       ├── cli.py                  # Typer + Rich CLI (`ara`, `run`, `serve`, `pkg`, `trust`, `sessions`, `logs`, `perf`, `eval`, `list`, `providers`, `login`)
-│       ├── core/                   # UI-framework-free AG-UI 1.0 runtime
-│       │   ├── session.py          # AraRuntime, AraAGUIAdapter, refcounted reload & core `ara` extension
-│       │   ├── sessions.py         # Atomic JSONL session persistence (`-c`, `--resume`, `/fork`)
-│       │   ├── headless.py         # UI-free streaming runner for `ara run`
-│       │   ├── mcp_plugin.py       # Portable Core Extension for `.mcp.json` / MCP 2.0 servers
-│       │   ├── evals.py            # Coding-agent eval harness & Phoenix dataset/annotation publisher
-│       │   ├── server.py           # Starlette AG-UI 1.0 HTTP SSE server (`/ag-ui`, `/a2ui/action`, `/customizations`, `/ext/*`, `/debug/perf`, `/events`, `/ask-user`)
-│       │   ├── assets.py           # Content-addressed, trust-gated Web CSS/ESM & theme asset index
-│       │   ├── projects.py         # Multi-project registry & built-in Scratch workspace
-│       │   ├── hub.py              # Multi-project hub reverse-proxying isolated child workers
-│       │   ├── a2ui.py             # Typed Pydantic `ui.*` A2UI components, `ActionEvent` & `StatusChip`
-│       │   └── plugins.py          # Declarative `Extension` / `Host` contract, prompt templates & refcounted reload
-│       ├── _shims/                 # Quarantined upstream compatibility shims (`make shims`)
-│       │   ├── main/               # Harness YAML-spec adapters (1 module per gap)
-│       │   └── mcp/                # MCP 2.0 client/host shims (events, elicitation, skills, resources/prompts)
-│       ├── agents/
-│       │   ├── ara.yaml            # Kitchen-sink experimental agent spec
-│       │   ├── py.yaml             # Minimal Pi-inspired coding agent spec
-│       │   └── review.yaml         # Strict hard read-only code review agent spec (no Shell)
-│       └── providers/
-│           ├── __init__.py         # Lazy registry & genai-prices context windows
-│           ├── _common.py          # Shared stdlib + core pydantic_ai message/tool helpers
-│           ├── _http.py            # Shared httpx2 async client factory
-│           ├── _storage.py         # OS keyring + 0600 JSON credential store
-│           ├── _mcp_bridge.py      # Reusable localhost Streamable HTTP FastMCP tool bridge
-│           ├── chatgpt/            # OpenAICodexProvider/Model branded as `chatgpt:`
-│           ├── x/                  # OAuth 2.0 Device Code + OpenAIResponsesModel (`x:`)
-│           ├── claude/             # Claude Agent SDK driving stripped-down Claude Code (`claude:`)
-│           └── google_ai/          # ACP (`agy acp`) driving stripped-down Antigravity (`google-ai:`)
-├── ara-tui/                        # Pi-inspired Textual AG-UI 1.0 client
-│   ├── pyproject.toml
-│   ├── tests/
-│   └── src/ara/tui/
-│       ├── app.py                  # AraTuiApp, pickers, `/`/`@` autocomplete & launch_tui()
-│       ├── state.py                # AG-UI event reducer & A2UI surface store
-│       ├── transport.py            # InProcessAGUITransport & HttpAGUITransport
-│       ├── customizations.py       # Interface-only A2UI widget renderers, CSS, keybindings & unified themes
-│       └── widgets/                # Transcript blocks (+ inline diffs), A2UI surfaces, composer, footer, interrupts
-├── ara-web/                        # Svelte 5 + Vite + TypeScript AG-UI 1.0 + A2UI web client
-│   ├── package.json
-│   └── src/                        # Stores, components, A2UI surfaces & trust-gated Web customizations (`customizations.svelte.ts`)
-├── ara-mcp/                        # Standalone FastMCP 4 (MCP 2.0) servers (zero ara-core deps)
-│   ├── pyproject.toml
-│   ├── tests/
-│   └── src/ara/mcp/
-│       └── workbench.py            # Pure FastMCP 4 reference server (`ara-mcp-workbench`)
-├── benchmarks/                     # Offline cold-start, YAML, persistence, SSE, web & gzip regression suite
-├── verification/                   # TLA+ / TLC models (`hub_workers`, `mcp_bridge`, `extension_reload`) & deterministic runner
-└── docs/                           # Extension authoring (`extensions.md`) & performance (`performance.md`) guides
-```
+Ara is organized as a virtual `uv` workspace with four peer components sharing the `ara.*` namespace:
+
+| Component | Purpose |
+|---|---|
+| `ara-core/` | UI-framework-free AG-UI 1.0 + A2UI v1.0 runtime, HTTP SSE server, multi-project hub, CLI, YAML agents, providers, extensions, and quarantined `_shims/`. |
+| `ara-tui/` | Pi-inspired Textual AG-UI 1.0 terminal client (in-process or `--url`). |
+| `ara-web/` | Svelte 5 + Vite + TypeScript AG-UI 1.0 + A2UI web client (built to `ara-web/dist/`). |
+| `ara-mcp/` | Standalone FastMCP 4 (MCP 2.0) reference server (`ara-mcp-workbench`, zero `ara-core` dependencies). |
+
+Supporting directories: `benchmarks/` (offline regression suite), `verification/` (TLA+ / TLC models & sync checker), and `docs/` ([extensions.md](docs/extensions.md), [performance.md](docs/performance.md)). See [AGENTS.md](AGENTS.md) for the detailed module map, invariants, and contributor guardrails.

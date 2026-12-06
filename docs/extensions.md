@@ -239,7 +239,7 @@ tiles:
 
 ### MCP-Bound Co-Driving Canvases & Canvas-First App Mode
 Tiles can bind canonical A2UI `Button` event names 1:1 to active MCP tools via `tool_bindings`:
-- **Shared verbs (0 LLM tokens on human click):** Clicking a bound button invokes `_PersistentMCPToolset` directly, populates `result_path` / `loading_path` / `error_path` (with optional Monty `on_result_action`), and triggers `refresh_on` read-only tiles.
+- **Shared verbs (0 LLM tokens on human click):** Clicking a bound button invokes the active MCP connection directly (`AraMCPPlugin`), populates `result_path` / `loading_path` / `error_path` (with optional Monty `on_result_action`), and triggers `refresh_on` read-only tiles.
 - **Live agent mirroring:** When the agent invokes that same MCP tool, `ara-core` mirrors `input_map` args and results onto the bound tile and emits `CUSTOM("ara.canvas.activity")` so users watch the agent drive live (with a **Follow** toggle in `CanvasStage`).
 - **Safe defaults:** Read-only bindings (`readOnlyHint=True`) run immediately and can auto-hydrate via `on_load: true`. Destructive bindings (`destructiveHint=True`) and mutating bindings on ad-hoc model tiles always prompt an explicit confirmation modal showing the exact MCP tool and arguments.
 - **Co-presence:** `POST /threads/{id}/canvas/presence` syncs active page/focus and `PATCH /threads/{id}/surfaces/{instance_id}/data` syncs debounced leaf-path drafts without clobbering concurrent agent updates.

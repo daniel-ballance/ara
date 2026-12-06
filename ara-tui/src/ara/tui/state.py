@@ -295,11 +295,10 @@ class TranscriptState(CanvasStateMixin):
                     actions.append(
                         m.UpdateItemAction(item_id=existing.id, item=existing, done=True, render_body=True)
                     )
-            elif isinstance(msg, ag.ActivityMessage) or getattr(msg, "activity_type", None) == A2UI_ACTIVITY_TYPE:
-                if getattr(msg, "activity_type", None) == A2UI_ACTIVITY_TYPE and isinstance(
-                    getattr(msg, "content", None), dict
-                ):
-                    actions.extend(self._handle_a2ui_snapshot(msg.id, msg.content, replace=True))  # type: ignore[arg-type]
+            elif getattr(msg, "activity_type", None) == A2UI_ACTIVITY_TYPE and isinstance(
+                getattr(msg, "content", None), dict
+            ):
+                actions.extend(self._handle_a2ui_snapshot(msg.id, msg.content, replace=True))  # type: ignore[arg-type]
         return actions
 
     def _append(self, item: m.TranscriptItem) -> m.AppendItemAction:
@@ -506,9 +505,13 @@ class TranscriptState(CanvasStateMixin):
             prompt = m.AskUserPrompt.model_validate(event.value)
             self.pending_ask_user = prompt
             return [m.AskUserRequestedAction(prompt=prompt)]
-        if event.name == ASK_USER_RESOLVED_EVENT_NAME and isinstance(event.value, dict):
-            if self.pending_ask_user and event.value.get("request_id") == self.pending_ask_user.request_id:
-                return self._resolve_prompt()
+        if (
+            event.name == ASK_USER_RESOLVED_EVENT_NAME
+            and isinstance(event.value, dict)
+            and self.pending_ask_user
+            and event.value.get("request_id") == self.pending_ask_user.request_id
+        ):
+            return self._resolve_prompt()
         if event.name == NOTICE_EVENT_NAME and isinstance(event.value, dict):
             text = str(event.value.get("text") or "").strip()
             level = str(event.value.get("level") or "info")

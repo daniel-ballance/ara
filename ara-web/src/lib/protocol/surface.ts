@@ -46,7 +46,7 @@ export type A2UIMessage =
   | { version?: string; updateDataModel: A2UIUpdateDataModelPayload }
   | { version?: string; deleteSurface: A2UIDeleteSurfacePayload };
 
-export interface A2UIRendererAction {
+interface A2UIRendererAction {
   name: string;
   surfaceId: string;
   sourceComponentId: string;
@@ -70,7 +70,7 @@ export interface A2UISurfaceState {
   deleted: boolean;
 }
 
-export interface A2UICheckRule {
+interface A2UICheckRule {
   condition: unknown;
   message?: string;
 }

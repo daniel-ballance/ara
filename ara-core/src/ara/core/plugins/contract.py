@@ -9,7 +9,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Generic, Literal, Protocol, TypeVar, overload
+from typing import Any, Literal, Protocol, TypeVar, overload
 
 from pydantic import BaseModel, Field
 from pydantic_ai.capabilities import AbstractCapability, Capability, Hooks
@@ -253,7 +253,7 @@ class _InstructionReg:
     item: Any
 
 
-class Extension(Generic[ConfigT]):
+class Extension[ConfigT: BaseModel]:
     """Declarative, decorator-first `ara-core` extension built on `Capability` + `Hooks`.
 
     Identity is assigned from the loose filename stem or `ara.plugins` entry-point

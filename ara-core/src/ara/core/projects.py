@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field
 from ara.fs_utils import atomic_write_text
 from ara.git_utils import resolve_git_metadata
 from ara.settings import user_config_dir
-from ara.state_paths import _slugify as _slugify, project_id_for_path as project_id_for_path, slugify
+from ara.state_paths import project_id_for_path as project_id_for_path, slugify
 
 SCRATCH_PROJECT_ID = "scratch"
 

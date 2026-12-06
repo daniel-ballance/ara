@@ -191,9 +191,8 @@ def test_presence_store_manifest_and_coalescing() -> None:
 
 @pytest.mark.anyio
 async def test_human_mcp_bindings_on_load_refresh_and_destructive_confirm(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, ara_config_dir: Path
 ) -> None:
-    monkeypatch.setenv("ARA_CONFIG_DIR", str(tmp_path / "cfg"))
     _write_workbench_template(tmp_path)
     runtime, _srv = _make_runtime(tmp_path, trusted=True)
     events: list[CustomEvent] = []
@@ -285,9 +284,8 @@ async def test_human_mcp_bindings_on_load_refresh_and_destructive_confirm(
 
 @pytest.mark.anyio
 async def test_untrusted_model_tile_always_confirms_mutating_binding(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, ara_config_dir: Path
 ) -> None:
-    monkeypatch.setenv("ARA_CONFIG_DIR", str(tmp_path / "cfg"))
     runtime, _srv = _make_runtime(tmp_path, trusted=True)
     await runtime.start()
     try:
@@ -337,9 +335,8 @@ async def test_untrusted_model_tile_always_confirms_mutating_binding(
 
 @pytest.mark.anyio
 async def test_agent_mcp_call_mirrors_live_onto_canvas_and_refreshes_tables(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, ara_config_dir: Path
 ) -> None:
-    monkeypatch.setenv("ARA_CONFIG_DIR", str(tmp_path / "cfg"))
     _write_workbench_template(tmp_path)
     runtime, _srv = _make_runtime(tmp_path, trusted=True)
     activity: list[dict[str, Any]] = []
@@ -398,9 +395,8 @@ async def test_agent_mcp_call_mirrors_live_onto_canvas_and_refreshes_tables(
 
 
 def test_http_presence_draft_patch_and_web_settings_health(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ara_config_dir: Path
 ) -> None:
-    monkeypatch.setenv("ARA_CONFIG_DIR", str(tmp_path / "cfg"))
     monkeypatch.setenv("ARA_WEB_LAYOUT", "canvas-first")
     monkeypatch.setenv("ARA_WEB_DEFAULT_CANVAS", "workbench-app")
     _write_workbench_template(tmp_path)

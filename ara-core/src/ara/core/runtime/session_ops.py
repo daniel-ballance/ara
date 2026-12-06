@@ -20,7 +20,7 @@ from ara.core.sessions import (
     SessionStore,
     SessionSummary,
     TurnNode,
-    _validate_session_id,
+    validate_session_id,
     derive_title_from_text,
     list_user_turns,
     slice_messages_through_turn,
@@ -188,7 +188,7 @@ class SessionOps:
 
     async def create_session_async(self, session_id: str | None, *, title: str | None, agent: str | None):
         rt = self._rt
-        tid = _validate_session_id((session_id or str(uuid4())).strip())
+        tid = validate_session_id((session_id or str(uuid4())).strip())
         async with rt._lock_for_thread(tid):
             return rt.create_session(tid, title=title, agent=agent)
 

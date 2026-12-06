@@ -33,10 +33,9 @@ def _make_runtime(
 
 
 def test_shared_extension_not_stopped_while_older_generation_leased(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, ara_config_dir: Path
 ) -> None:
     """Replays `NoActiveLifespanStopped`: Gen 2 retiring must not stop E1 while Gen 1 is leased."""
-    monkeypatch.setenv("ARA_CONFIG_DIR", str(tmp_path / "cfg"))
     ws = tmp_path / "ws"
     pdir = ws / ".ara" / "plugins"
     pdir.mkdir(parents=True)
@@ -125,10 +124,9 @@ async def _ls(host):
 
 
 def test_aclose_cancels_inflight_start_and_reload_with_no_orphan_lifespan(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, ara_config_dir: Path
 ) -> None:
     """Replays `NoOrphanLifespanAfterClose`: in-flight start/reload must never leave live lifespans after aclose."""
-    monkeypatch.setenv("ARA_CONFIG_DIR", str(tmp_path / "cfg"))
     ws = tmp_path / "ws"
     ws.mkdir()
     trust_workspace(ws)
@@ -180,10 +178,9 @@ def test_aclose_cancels_inflight_start_and_reload_with_no_orphan_lifespan(
 
 
 def test_concurrent_start_and_reload_never_leaks_initial_lifespan(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, ara_config_dir: Path
 ) -> None:
     """Replays `NoDoubleStartOnSameExtension` / loser cleanup on concurrent start() + request_reload()."""
-    monkeypatch.setenv("ARA_CONFIG_DIR", str(tmp_path / "cfg"))
     ws = tmp_path / "ws"
     ws.mkdir()
     trust_workspace(ws)
@@ -241,10 +238,9 @@ def test_concurrent_start_and_reload_never_leaks_initial_lifespan(
 
 
 def test_losing_concurrent_reload_never_clobbers_reused_host_generation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, ara_config_dir: Path
 ) -> None:
     """Replays `ValidHostGenerationBinding`: losing reload must not break A2UI actions with 409."""
-    monkeypatch.setenv("ARA_CONFIG_DIR", str(tmp_path / "cfg"))
     ws = tmp_path / "ws"
     ws.mkdir()
     trust_workspace(ws)
@@ -313,11 +309,10 @@ def test_losing_concurrent_reload_never_clobbers_reused_host_generation(
 
 
 @pytest.mark.anyio
-async def test_canvas_reload_admission_fork_and_cancelled_reconciliation(tmp_path, monkeypatch) -> None:
+async def test_canvas_reload_admission_fork_and_cancelled_reconciliation(tmp_path, monkeypatch, ara_config_dir: Path) -> None:
     from ara.core import ui
     from ara.core.canvas import CanvasError
 
-    monkeypatch.setenv("ARA_CONFIG_DIR", str(tmp_path / "config"))
     plugin_dir = tmp_path / ".ara" / "plugins"
     plugin_dir.mkdir(parents=True)
     trust_workspace(tmp_path)
@@ -392,6 +387,10 @@ async def ping(host, event):
 
         replacement = runtime.plugins.current.get("replaced").host
         await replacement.surface("tile", root=root, target="canvas")
+        # A retired extension host can neither overwrite/re-bind nor delete surfaces.
+        with pytest.raises(CanvasError) as rejected:
+            await retired_host.surface("tile", title="Zombie", root=root, target="canvas")
+        assert rejected.value.code == "retired_extension"
         with pytest.raises(CanvasError) as rejected:
             await retired_host.delete_surface("tile")
         assert rejected.value.code == "retired_extension"

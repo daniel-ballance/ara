@@ -1,4 +1,5 @@
 """SHIM(pydantic-ai-harness): Discover & load MCP Skills (`io.modelcontextprotocol/skills`).
+Remove when: `pydantic_ai_harness.Skills` discovers skills from connected `MCPToolset` servers.
 
 Why this shim exists:
   FastMCP 4.2+ serves `fastmcp.skills.Skill` packages natively via

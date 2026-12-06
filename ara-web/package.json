@@ -9,9 +9,13 @@
     "preview": "vite preview",
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "test": "vitest run --exclude 'bench/**'",
-    "bench": "vitest run --config vitest.bench.config.ts"
+    "bench": "vitest run --config vitest.bench.config.ts",
+    "lint": "oxlint --deny-warnings src",
+    "deadcode": "knip"
   },
   "dependencies": {
+    "d3-geo": "^3.1.2",
+    "d3-scale": "^4.0.3",
     "dompurify": "^3.2.6",
     "highlight.js": "^11.12.0",
     "layerchart": "^2.16.0",
@@ -24,7 +28,10 @@
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.3.3",
     "@types/topojson-client": "^3.1.5",
+    "@types/topojson-specification": "^1.0.5",
     "fast-check": "^4.11.0",
+    "knip": "^6.52.0",
+    "oxlint": "^1.96.0",
     "svelte": "^5.28.6",
     "svelte-check": "^4.1.6",
     "typescript": "^6.0.3",

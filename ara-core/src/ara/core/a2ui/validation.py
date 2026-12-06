@@ -181,7 +181,7 @@ def validate_surface_topology(
                     for idx in range(len(coll)):
                         _walk(tpl_id, f"{full_tpl_path.rstrip('/')}/{idx}", next_anc, depth + 1)
                 elif isinstance(coll, Mapping):
-                    for key in coll.keys():
+                    for key in coll:
                         _walk(tpl_id, f"{full_tpl_path.rstrip('/')}/{key}", next_anc, depth + 1)
 
         tabs = comp.get("tabs")

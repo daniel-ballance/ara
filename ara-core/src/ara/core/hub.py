@@ -32,7 +32,7 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from ara.core.projects import SCRATCH_PROJECT_ID, Project, ProjectRegistry
+from ara.core.projects import Project, ProjectRegistry
 from ara.core.protocol import JOURNAL_GAP_EVENT_NAME
 from ara.perf_summary import PerfQuery, PerfReport, SpawnRow, TurnStats, WorkerPerf, summarize
 from ara.providers._http import create_async_http_client

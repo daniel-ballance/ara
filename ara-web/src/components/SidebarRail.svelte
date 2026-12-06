@@ -1,7 +1,3 @@
-<script module lang="ts">
-  export { resetSidebarSearchQuery, getSidebarSearchQuery } from '../lib/sidebarRail.svelte';
-</script>
-
 <script lang="ts">
   import { railState, shelfExpanded, toggleShelf, SETTLED_PAGE_STEP, type Shelf } from '../lib/sidebarRail.svelte';
   import ThreadRow from './sidebar/ThreadRow.svelte';

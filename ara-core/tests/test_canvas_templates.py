@@ -8,14 +8,13 @@ from typing import Any
 
 import pytest
 from hypothesis import given, settings as hyp_settings, strategies as st
+from pydantic import ValidationError
 from starlette.testclient import TestClient
 
-from ara.core.a2ui import A2UICapability, CanvasCapability
 from ara.core.canvas import (
     A2UIPayload,
     CanvasError,
     ExtensionBinding,
-    MAX_CANVAS_TILES,
     ThreadSurfaceState,
     TranscriptAnchor,
 )
@@ -34,8 +33,6 @@ from ara.core.canvas_templates import (
 )
 from ara.core.plugins import Extension, Host, PluginRegistry
 from ara.core.server import create_agui_app
-from ara.core.session import AraRuntime
-from ara.core.sessions import SessionStore
 
 
 def _simple_components(text_path: str = "/headline", *, with_button: bool = False) -> list[dict[str, Any]]:
@@ -68,30 +65,6 @@ def handle_action(action, state, context):
         return {"data_model": nxt, "message": "Bumped"}
     return None
 """
-
-
-def _make_runtime(
-    tmp_path: Path,
-    *,
-    allow_extensions: bool = True,
-    plugins: PluginRegistry | None = None,
-) -> AraRuntime:
-    from pydantic_ai import Agent
-    from pydantic_ai.models.test import TestModel
-
-    agent = Agent(TestModel(custom_output_text="ok"), name="ara")
-    store = SessionStore(tmp_path / "sessions")
-    return AraRuntime(
-        agent,
-        workspace_dir=tmp_path,
-        plugins=plugins or PluginRegistry(workspace_dir=tmp_path, load_entry_points=False),
-        session_store=store,
-        allow_extensions=allow_extensions,
-        enable_workspace=False,
-        enable_permissions=False,
-        enable_ask_user=False,
-        enable_a2ui=True,
-    )
 
 
 # ── Schema, Validation & Discovery ───────────────────────────────────────────
@@ -175,7 +148,7 @@ def test_discovery_precedence_and_error_isolation(tmp_path: Path, monkeypatch: p
 
 
 def test_invalid_template_names_and_monty_syntax_rejected(tmp_path: Path) -> None:
-    with pytest.raises(Exception):
+    with pytest.raises(ValidationError):
         CanvasTemplateSpec(
             name="../escape",
             tiles=[CanvasTemplateTile(id="t1", components=_simple_components())],
@@ -371,9 +344,9 @@ def test_apply_template_append_suffixes_collisions() -> None:
 # ── Runtime, Agent Tools, Plugin Host & REST Endpoints ───────────────────────
 
 
-def test_runtime_save_apply_roundtrip_and_monty_handler(tmp_path: Path) -> None:
+def test_runtime_save_apply_roundtrip_and_monty_handler(tmp_path: Path, make_runtime) -> None:
     async def _run() -> None:
-        rt = _make_runtime(tmp_path)
+        rt = make_runtime(tmp_path, sessions=True)
         tid = rt.thread_id
         cap = rt._build_canvas_capability(tid)
 
@@ -429,8 +402,8 @@ def test_runtime_save_apply_roundtrip_and_monty_handler(tmp_path: Path) -> None:
     asyncio.run(_run())
 
 
-def test_read_only_agent_omits_save_canvas_template_tool(tmp_path: Path) -> None:
-    rt_ro = _make_runtime(tmp_path, allow_extensions=False)
+def test_read_only_agent_omits_save_canvas_template_tool(tmp_path: Path, make_runtime) -> None:
+    rt_ro = make_runtime(tmp_path, sessions=True, allow_extensions=False)
     cap_ro = rt_ro._build_canvas_capability(rt_ro.thread_id)
     tool_names_ro = set(cap_ro.get_toolset().tools.keys())
     assert "search_canvas_templates" in tool_names_ro
@@ -438,12 +411,12 @@ def test_read_only_agent_omits_save_canvas_template_tool(tmp_path: Path) -> None
     assert "apply_canvas_template" in tool_names_ro
     assert "save_canvas_template" not in tool_names_ro
 
-    rt_rw = _make_runtime(tmp_path, allow_extensions=True)
+    rt_rw = make_runtime(tmp_path, sessions=True, allow_extensions=True)
     cap_rw = rt_rw._build_canvas_capability(rt_rw.thread_id)
     assert "save_canvas_template" in set(cap_rw.get_toolset().tools.keys())
 
 
-def test_plugin_host_apply_canvas_template(tmp_path: Path) -> None:
+def test_plugin_host_apply_canvas_template(tmp_path: Path, make_runtime) -> None:
     async def _run() -> None:
         spec = CanvasTemplateSpec(
             name="deploy-status",
@@ -473,7 +446,7 @@ def test_plugin_host_apply_canvas_template(tmp_path: Path) -> None:
             builtins=[ext],
             load_entry_points=False,
         )
-        rt = _make_runtime(tmp_path, plugins=reg)
+        rt = make_runtime(tmp_path, sessions=True, plugins=reg)
         await rt.start()
         try:
             events = [ev async for ev in rt.execute_command("/deploy-board")]
@@ -490,11 +463,11 @@ def test_plugin_host_apply_canvas_template(tmp_path: Path) -> None:
     asyncio.run(_run())
 
 
-def test_core_canvas_slash_command_save_list_open(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_core_canvas_slash_command_save_list_open(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_runtime) -> None:
     monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
 
     async def _run() -> None:
-        rt = _make_runtime(tmp_path)
+        rt = make_runtime(tmp_path, sessions=True)
         await rt.start()
         try:
             # Render a tile on Canvas then save via `/canvas save`
@@ -560,9 +533,9 @@ def test_pkg_check_validates_canvas_templates(tmp_path: Path, monkeypatch: pytes
     assert any("broken.yaml" in e.get("source", "") for e in report2.get("errors", []))
 
 
-def test_server_canvas_template_rest_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_server_canvas_template_rest_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_runtime) -> None:
     monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
-    rt = _make_runtime(tmp_path)
+    rt = make_runtime(tmp_path, sessions=True)
     app = create_agui_app(rt, serve_web=False)
 
     # Seed a model-owned tile on a thread

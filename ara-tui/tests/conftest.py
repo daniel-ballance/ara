@@ -1,9 +1,11 @@
-"""Shared fixtures, `FakeAGUITransport`, and `wait_for_ui` helper for `ara-tui` tests."""
+"""Shared fixtures, `FakeAGUITransport`, `wait_for_ui`, and `serve_asgi` helpers for `ara-tui` tests."""
 
 from __future__ import annotations
 
 import asyncio
+import socket
 from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
 from ag_ui.core import BaseEvent, CustomEvent, InputContent, MessagesSnapshotEvent
@@ -40,6 +42,35 @@ async def wait_for_ui(
         await pilot.pause(step)
     # Flush one layout/message pass so newly mounted children are clickable.
     await pilot.pause()
+
+
+@asynccontextmanager
+async def serve_asgi(app: Any, *, startup_timeout: float = 5.0) -> AsyncIterator[str]:
+    """Serve `app` with a real `uvicorn.Server` on an ephemeral 127.0.0.1 port; yield its base URL.
+
+    Used by remote-parity tests that need genuine TCP streaming (SSE, cancellation) rather than
+    `httpx2.ASGITransport`, which buffers responses.
+    """
+    import uvicorn
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(16)
+        port = sock.getsockname()[1]
+        server = uvicorn.Server(
+            uvicorn.Config(app, host="127.0.0.1", port=port, log_level="critical", lifespan="on")
+        )
+        server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+        serve_task = asyncio.create_task(server.serve(sockets=[sock]))
+        try:
+            async with asyncio.timeout(startup_timeout):
+                while not server.started:
+                    await asyncio.sleep(0.01)
+            yield f"http://127.0.0.1:{port}"
+        finally:
+            server.should_exit = True
+            await asyncio.wait_for(serve_task, timeout=3.0)
 
 
 class FakeAGUITransport:

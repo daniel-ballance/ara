@@ -341,16 +341,15 @@ def update_surface(
                 "not_owner",
                 f"Surface {cur.surface_id!r} is owned by an extension and cannot be modified by the model.",
             )
-    elif actor == "extension":
-        if (
-            cur.owner_kind != "extension"
-            or cur.extension_binding is None
-            or (extension_name is not None and cur.extension_binding.extension_name != extension_name)
-        ):
-            raise CanvasError(
-                "not_owner",
-                f"Extension {extension_name!r} does not own surface {cur.surface_id!r}.",
-            )
+    elif actor == "extension" and (
+        cur.owner_kind != "extension"
+        or cur.extension_binding is None
+        or (extension_name is not None and cur.extension_binding.extension_name != extension_name)
+    ):
+        raise CanvasError(
+            "not_owner",
+            f"Extension {extension_name!r} does not own surface {cur.surface_id!r}.",
+        )
     if cur.placement == "inline":
         raise CanvasError(
             "inline_frozen",

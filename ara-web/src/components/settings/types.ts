@@ -1,7 +1,6 @@
 import type { SidebarLayout } from '../../lib/threadLifecycle';
 import type {
   CustomThemeMeta,
-  ExtensionPluginItem,
   ExtensionsSnapshot,
   PermissionMode,
   PluginLoadError,

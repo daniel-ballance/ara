@@ -25,7 +25,7 @@ export interface InterruptDecision {
   reason?: string | null;
 }
 
-export interface AskUserOption {
+interface AskUserOption {
   label: string;
   description?: string | null;
 }
@@ -107,7 +107,7 @@ export type TranscriptItem =
       category?: NoticeCategory;
     };
 
-export interface WireToolCall {
+interface WireToolCall {
   id: string;
   type: 'function';
   function: {

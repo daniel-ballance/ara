@@ -287,9 +287,7 @@ class _ClaudeSession:
             return True
         if effort != self._active_effort or thinking != self._active_thinking:
             return True
-        if native_tools != self._active_native_tools:
-            return True
-        return False
+        return native_tools != self._active_native_tools
 
     async def reset(self) -> None:
         """Tear down the active Claude Code subprocess and FastMCP bridge cleanly."""
@@ -424,10 +422,10 @@ class _ClaudeSession:
         self._seen_message_count = len(messages)
 
         tool_returns = extract_latest_tool_returns(messages)
-        if self._turn_in_progress and tool_returns and not newly_started:
-            # Resume the suspended FastMCP tool handler(s) inside the active Claude turn.
-            if self.bridge.deliver_tool_results(tool_returns):
-                return
+        # Resume the suspended FastMCP tool handler(s) inside the active Claude turn.
+        resuming = self._turn_in_progress and tool_returns and not newly_started
+        if resuming and self.bridge.deliver_tool_results(tool_returns):
+            return
 
         # Starting a fresh prompt turn: if a prior turn was abandoned mid-tool-call
         # (e.g. Ctrl+C or UsageLimits), cancel it first before sending the new prompt.
@@ -761,10 +759,9 @@ class _ClaudeStreamedResponse(StreamedResponse):
                                 ),
                             )
 
-            elif isinstance(item, ResultMessage):
+            elif isinstance(item, ResultMessage) and self._usage.total_tokens == 0 and item.usage:
                 # Record final usage if we didn't receive streaming usage events.
-                if self._usage.total_tokens == 0 and item.usage:
-                    self._usage += _usage_from_dict(item.usage)
+                self._usage += _usage_from_dict(item.usage)
 
 
 class ClaudeModel(BridgedAgentModel):

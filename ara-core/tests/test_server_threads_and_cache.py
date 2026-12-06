@@ -31,15 +31,8 @@ from ara.core.session import AraRuntime
 from ara.core.sessions import SessionStore
 
 
-def _asgi_client(app: Any) -> httpx.AsyncClient:
-    return httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app),
-        base_url="http://testserver",
-    )
-
-
 @pytest.mark.anyio
-async def test_http_preserves_native_thinking_and_prefix_across_turns(tmp_path: Path) -> None:
+async def test_http_preserves_native_thinking_and_prefix_across_turns(tmp_path: Path, make_runtime, asgi_client) -> None:
     """HTTP `/ag-ui` turns preserve encrypted ThinkingPart & prefix via manage_message_history='server'."""
     observed_requests: list[list[ModelMessage]] = []
 
@@ -58,19 +51,11 @@ async def test_http_preserves_native_thinking_and_prefix_across_turns(tmp_path: 
 
     agent: Agent[None, str] = Agent(FunctionModel(stream_function=_stream_fn), name="cache-test")
     store = SessionStore(tmp_path / "sessions")
-    runtime = AraRuntime(
-        agent,
-        workspace_dir=tmp_path,
-        session_store=store,
-        enable_workspace=False,
-        enable_permissions=False,
-        enable_ask_user=False,
-        enable_a2ui=False,
-    )
+    runtime = make_runtime(tmp_path, agent=agent, sessions=store, enable_a2ui=False)
     app = create_agui_app(runtime, serve_web=False)
     thread_id = "thread-cache-stable-1"
 
-    async with _asgi_client(app) as client:
+    async with asgi_client(app) as client:
         # Turn 1
         r1 = await client.post(
             "/ag-ui",
@@ -121,7 +106,7 @@ async def test_http_preserves_native_thinking_and_prefix_across_turns(tmp_path: 
 
 
 @pytest.mark.anyio
-async def test_server_owned_runs_snapshot_queue_and_session_metadata(tmp_path: Path) -> None:
+async def test_server_owned_runs_snapshot_queue_and_session_metadata(tmp_path: Path, make_runtime, asgi_client) -> None:
     """`POST /threads/{id}/runs`, replay journal, queue CRUD, PATCH/GET sessions, fork & export."""
     calls: list[str] = []
 
@@ -140,19 +125,11 @@ async def test_server_owned_runs_snapshot_queue_and_session_metadata(tmp_path: P
 
     agent: Agent[None, str] = Agent(FunctionModel(stream_function=_stream_fn), name="detached-test")
     store = SessionStore(tmp_path / "sessions")
-    runtime = AraRuntime(
-        agent,
-        workspace_dir=tmp_path,
-        session_store=store,
-        enable_workspace=False,
-        enable_permissions=False,
-        enable_ask_user=False,
-        enable_a2ui=False,
-    )
+    runtime = make_runtime(tmp_path, agent=agent, sessions=store, enable_a2ui=False)
     app = create_agui_app(runtime, serve_web=False)
     thread_id = "thread-detached-1"
 
-    async with _asgi_client(app) as client:
+    async with asgi_client(app) as client:
         # Enqueue a follow-up BEFORE launching so we test queue CRUD too.
         q_add = await client.post(
             f"/threads/{thread_id}/queue",
@@ -176,10 +153,7 @@ async def test_server_owned_runs_snapshot_queue_and_session_metadata(tmp_path: P
         assert start.status_code == 202
         assert start.json()["status"] == "running"
 
-        # Wait briefly for detached task to finish both turns.
-        task = runtime._detached_run_tasks.get(thread_id)
-        if task is not None:
-            await asyncio.wait_for(task, timeout=5.0)
+        await asyncio.wait_for(runtime.wait_for_detached_runs(thread_id), timeout=5.0)
 
         assert calls == ["first prompt", "second prompt"]
 
@@ -235,7 +209,7 @@ async def test_server_owned_runs_snapshot_queue_and_session_metadata(tmp_path: P
 
 
 @pytest.mark.anyio
-async def test_mid_run_steering_delivers_via_enqueue(tmp_path: Path) -> None:
+async def test_mid_run_steering_delivers_via_enqueue(tmp_path: Path, make_runtime) -> None:
     """A `kind='steer'` queued prompt is injected mid-run via `RunContext.enqueue(priority='asap')`."""
     tool_entered = asyncio.Event()
     release_tool = asyncio.Event()
@@ -247,9 +221,12 @@ async def test_mid_run_steering_delivers_via_enqueue(tmp_path: Path) -> None:
         for m in messages:
             if isinstance(m, ModelRequest):
                 for p in m.parts:
-                    if isinstance(p, UserPromptPart) and isinstance(p.content, str):
-                        if p.content not in seen_user_texts:
-                            seen_user_texts.append(p.content)
+                    if (
+                        isinstance(p, UserPromptPart)
+                        and isinstance(p.content, str)
+                        and p.content not in seen_user_texts
+                    ):
+                        seen_user_texts.append(p.content)
         if len(messages) == 1:
             yield {0: DeltaToolCall(name="slow_step", json_args="{}", tool_call_id="tc-1")}
             return
@@ -263,14 +240,7 @@ async def test_mid_run_steering_delivers_via_enqueue(tmp_path: Path) -> None:
         await asyncio.wait_for(release_tool.wait(), timeout=5.0)
         return "step finished"
 
-    runtime = AraRuntime(
-        agent,
-        workspace_dir=tmp_path,
-        enable_workspace=False,
-        enable_permissions=False,
-        enable_ask_user=False,
-        enable_a2ui=False,
-    )
+    runtime = make_runtime(tmp_path, agent=agent, enable_a2ui=False)
     tid = "thread-steer-1"
     runtime.start_thread_run(tid, prompt="initial task")
     await asyncio.wait_for(tool_entered.wait(), timeout=5.0)
@@ -279,9 +249,7 @@ async def test_mid_run_steering_delivers_via_enqueue(tmp_path: Path) -> None:
     runtime.enqueue_prompt(tid, "change direction now", kind="steer")
     release_tool.set()
 
-    task = runtime._detached_run_tasks.get(tid)
-    if task is not None:
-        await asyncio.wait_for(task, timeout=5.0)
+    await asyncio.wait_for(runtime.wait_for_detached_runs(tid), timeout=5.0)
 
     assert "initial task" in seen_user_texts
     assert "change direction now" in seen_user_texts
@@ -289,7 +257,7 @@ async def test_mid_run_steering_delivers_via_enqueue(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_thread_git_worktree_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_thread_git_worktree_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_runtime, asgi_client) -> None:
     """`POST /threads/{id}/worktree` creates an isolated linked git worktree for a thread."""
     import subprocess
 
@@ -309,17 +277,11 @@ async def test_thread_git_worktree_isolation(tmp_path: Path, monkeypatch: pytest
         yield "ok"
 
     agent: Agent[None, str] = Agent(FunctionModel(stream_function=_stream), name="wt-test")
-    runtime = AraRuntime(
-        agent,
-        workspace_dir=repo,
-        session_store=SessionStore(tmp_path / "sessions"),
-        enable_workspace=False,
-        enable_permissions=False,
-        enable_ask_user=False,
-        enable_a2ui=False,
+    runtime = make_runtime(
+        repo, agent=agent, sessions=SessionStore(tmp_path / "sessions"), enable_a2ui=False
     )
     app = create_agui_app(runtime, serve_web=False)
-    async with _asgi_client(app) as client:
+    async with asgi_client(app) as client:
         resp = await client.post("/threads/thread-wt-999/worktree", json={"branch": "ara/feat-999"})
         assert resp.status_code == 201
         data = resp.json()
@@ -386,7 +348,7 @@ async def test_prep_error_then_recovery_cleans_active_thread_state(tmp_path, mon
     )
     monkeypatch.setattr(runtime, "_resolve_run_model", original)
     runtime.start_thread_run("prep", prompt="retry")
-    await asyncio.wait_for(runtime._detached_run_tasks["prep"], timeout=5)
+    await asyncio.wait_for(runtime.wait_for_detached_runs("prep"), timeout=5)
     assert runtime.thread_status("prep") == "idle"
     assert runtime.perf.snapshot().last_turn.outcome == "ok"
     await runtime.aclose()
@@ -472,7 +434,7 @@ async def test_queued_follow_up_starts_a_new_trace_root(tmp_path) -> None:
         runtime.enqueue_prompt("follow-up", "queued message", kind="followUp")
         with start_active_span("launch request") as launch:
             result = runtime.start_thread_run("follow-up", prompt="first message")
-        await asyncio.wait_for(runtime._detached_run_tasks["follow-up"], timeout=5)
+        await asyncio.wait_for(runtime.wait_for_detached_runs("follow-up"), timeout=5)
         turns = [span for span in exporter.get_finished_spans() if span.name == "ara.core.turn"]
         first, queued = turns
         assert first.attributes["ara.run_id"] == result["runId"]
@@ -486,7 +448,7 @@ async def test_queued_follow_up_starts_a_new_trace_root(tmp_path) -> None:
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("auth_token", [None, "private-server-token"])
-async def test_debug_perf_read_only_and_auth(tmp_path, monkeypatch, auth_token) -> None:
+async def test_debug_perf_read_only_and_auth(tmp_path, monkeypatch, auth_token, asgi_client) -> None:
     from pydantic_ai.models.test import TestModel as LocalTestModel
 
     from ara import telemetry
@@ -509,7 +471,7 @@ async def test_debug_perf_read_only_and_auth(tmp_path, monkeypatch, auth_token) 
     assert telemetry._skip_http_route(telemetry._normalize_http_route("/p/project/debug/perf"))
 
     try:
-        async with _asgi_client(create_agui_app(runtime, auth_token=auth_token, serve_web=False)) as client:
+        async with asgi_client(create_agui_app(runtime, auth_token=auth_token, serve_web=False)) as client:
             headers = {"Authorization": f"Bearer {auth_token}"} if auth_token else {}
             if auth_token:
                 for unauthorized in ({}, {"Authorization": "Bearer wrong"}):
@@ -536,7 +498,7 @@ async def test_debug_perf_read_only_and_auth(tmp_path, monkeypatch, auth_token) 
 
 @pytest.mark.anyio
 async def test_create_session_persists_immediately_and_updates_title_at_turn_start(
-    tmp_path: Path,
+    tmp_path: Path, make_runtime, asgi_client,
 ) -> None:
     """`POST /sessions` persists immediately, and starting a run titles/persists before completion."""
     turn_entered = asyncio.Event()
@@ -551,19 +513,11 @@ async def test_create_session_persists_immediately_and_updates_title_at_turn_sta
 
     agent: Agent[None, str] = Agent(FunctionModel(stream_function=_slow_stream), name="immediate-test")
     store = SessionStore(tmp_path / "sessions")
-    runtime = AraRuntime(
-        agent,
-        workspace_dir=tmp_path,
-        session_store=store,
-        enable_workspace=False,
-        enable_permissions=False,
-        enable_ask_user=False,
-        enable_a2ui=False,
-    )
+    runtime = make_runtime(tmp_path, agent=agent, sessions=store, enable_a2ui=False)
     app = create_agui_app(runtime, serve_web=False)
 
     try:
-        async with _asgi_client(app) as client:
+        async with asgi_client(app) as client:
             # 1. POST /sessions creates and persists an empty thread immediately (idempotent).
             created = await client.post("/sessions", json={"sessionId": "thread-fresh-1"})
             assert created.status_code == 201
@@ -604,9 +558,7 @@ async def test_create_session_persists_immediately_and_updates_title_at_turn_sta
             )
 
             release_turn.set()
-            task = runtime._detached_run_tasks.get("thread-fresh-1")
-            if task is not None:
-                await asyncio.wait_for(task, timeout=5.0)
+            await asyncio.wait_for(runtime.wait_for_detached_runs("thread-fresh-1"), timeout=5.0)
 
             # 3. Starting a run on a brand-new thread WITHOUT POST /sessions also persists immediately.
             turn_entered.clear()
@@ -624,9 +576,7 @@ async def test_create_session_persists_immediately_and_updates_title_at_turn_sta
             assert by_id2["thread-direct-2"]["title"] == "Direct landing prompt"
 
             release_turn.set()
-            task2 = runtime._detached_run_tasks.get("thread-direct-2")
-            if task2 is not None:
-                await asyncio.wait_for(task2, timeout=5.0)
+            await asyncio.wait_for(runtime.wait_for_detached_runs("thread-direct-2"), timeout=5.0)
 
             # 4. Explicitly renamed empty session preserves its custom title when first prompt runs.
             c3 = await client.post("/sessions", json={"sessionId": "thread-renamed-3"})
@@ -639,9 +589,7 @@ async def test_create_session_persists_immediately_and_updates_title_at_turn_sta
                 json={"prompt": "Should not overwrite custom title"},
             )
             assert s3.status_code == 202
-            task3 = runtime._detached_run_tasks.get("thread-renamed-3")
-            if task3 is not None:
-                await asyncio.wait_for(task3, timeout=5.0)
+            await asyncio.wait_for(runtime.wait_for_detached_runs("thread-renamed-3"), timeout=5.0)
             after3 = await client.get("/sessions/thread-renamed-3")
             assert after3.status_code == 200
             assert after3.json()["summary"]["title"] == "Custom Title"
@@ -651,59 +599,172 @@ async def test_create_session_persists_immediately_and_updates_title_at_turn_sta
 
 
 @pytest.mark.anyio
-async def test_pwa_shell_assets_served_publicly_with_correct_headers(tmp_path):
-    """PWA manifest, service worker, and icons are served publicly even when Bearer auth is active."""
-    web_dir = tmp_path / "dist"
-    icons_dir = web_dir / "icons"
-    icons_dir.mkdir(parents=True)
-    (web_dir / "index.html").write_text("<!doctype html><title>Ara</title>", encoding="utf-8")
-    (web_dir / "manifest.webmanifest").write_text('{"id":"/","name":"Ara"}', encoding="utf-8")
-    (web_dir / "sw.js").write_text("self.addEventListener('install', () => {});", encoding="utf-8")
-    (icons_dir / "favicon.svg").write_text("<svg/>", encoding="utf-8")
-    (icons_dir / "apple-touch-icon.png").write_bytes(b"\x89PNG\r\n\x1a\n")
-    (icons_dir / "icon-192.png").write_bytes(b"\x89PNG\r\n\x1a\n")
-
-    from pydantic_ai.models.test import TestModel
-
-    runtime = AraRuntime(
-        Agent(TestModel(custom_output_text="ok")),
-        workspace_dir=tmp_path,
-        session_store=SessionStore(tmp_path / "sessions"),
-        enable_workspace=False,
-        enable_permissions=False,
-        enable_ask_user=False,
-        enable_a2ui=False,
-    )
-    app = create_agui_app(
-        runtime,
-        auth_token="secret-token",
-        serve_web=True,
-        web_dir=web_dir,
-    )
+async def test_server_bearer_auth_and_cors_preflight(tmp_path: Path, make_runtime, asgi_client) -> None:
+    """Protected `ara serve` rejects missing/wrong/non-ASCII tokens, accepts RFC 7235 `bearer`, allows CORS preflight."""
+    runtime = make_runtime(tmp_path)
+    app = create_agui_app(runtime, auth_token="s3cr3t-token", cors_origins=["https://ara.example.com"])
     try:
-        async with _asgi_client(app) as client:
-            # Public PWA shell assets require no Bearer token.
-            r_manifest = await client.get("/manifest.webmanifest")
-            assert r_manifest.status_code == 200
-            assert "application/manifest+json" in r_manifest.headers.get("content-type", "")
+        async with asgi_client(app) as client:
+            missing = await client.get("/health")
+            assert missing.status_code == 401
+            assert missing.headers.get("www-authenticate") == "Bearer"
+            assert (await client.get("/health", headers={"Authorization": "Bearer wrong"})).status_code == 401
+            # Non-ASCII Bearer header must return 401 (never 500 TypeError).
+            non_ascii = httpx.Headers([(b"authorization", "Bearer café".encode())])
+            assert (await client.get("/health", headers=non_ascii)).status_code == 401
+            lower = await client.get("/health", headers={"Authorization": "bearer s3cr3t-token"})
+            assert lower.status_code == 200
 
-            r_sw = await client.get("/sw.js")
-            assert r_sw.status_code == 200
-            assert "javascript" in r_sw.headers.get("content-type", "")
-            assert r_sw.headers.get("cache-control") == "no-cache"
-            assert r_sw.headers.get("service-worker-allowed") == "/"
-
-            r_icon = await client.get("/icons/icon-192.png")
-            assert r_icon.status_code == 200
-
-            r_apple = await client.get("/apple-touch-icon.png")
-            assert r_apple.status_code == 200
-
-            r_fav = await client.get("/favicon.svg")
-            assert r_fav.status_code == 200
-
-            # API endpoints remain protected by Bearer auth.
-            r_api = await client.get("/sessions")
-            assert r_api.status_code == 401
+            preflight = await client.options(
+                "/ag-ui",
+                headers={"Origin": "https://ara.example.com", "Access-Control-Request-Method": "POST"},
+            )
+            assert preflight.status_code == 200
+            assert preflight.headers.get("access-control-allow-origin") == "https://ara.example.com"
     finally:
         await runtime.aclose()
+
+
+@pytest.mark.anyio
+async def test_reasoning_effort_runtime_and_http_endpoint(tmp_path: Path, make_runtime, asgi_client) -> None:
+    """`POST /reasoning`, `GET /health`, and `AraRuntime` handle all reasoning effort levels cleanly."""
+    from ara.core.session import normalize_reasoning_effort
+
+    for raw, expected in [
+        (None, None), ("default", None), ("none", "none"), ("off", "none"), (False, "none"),
+        ("extra", "xhigh"), ("XHIGH", "xhigh"), ("max", "max"),
+    ]:
+        assert normalize_reasoning_effort(raw) == expected, raw
+    with pytest.raises(ValueError):
+        normalize_reasoning_effort("ludicrous")
+
+    rt = make_runtime(tmp_path)
+    for effort, expected_effort, expected_settings in [
+        (None, None, None),
+        ("none", "none", {"thinking": False}),
+        ("extra", "xhigh", {"thinking": "xhigh"}),
+        (None, None, None),
+    ]:
+        rt.set_reasoning_effort(effort)
+        assert rt.reasoning_effort == expected_effort
+        assert rt._build_run_model_settings() == expected_settings
+
+    headers = {"Authorization": "Bearer effort-secret"}
+    try:
+        async with asgi_client(create_agui_app(rt, auth_token="effort-secret")) as client:
+            assert (await client.post("/reasoning", json={"effort": "high"})).status_code == 401
+            resp = await client.post("/reasoning", json={"effort": "xhigh"}, headers=headers)
+            assert resp.status_code == 200
+            assert resp.json() == {"reasoningEffort": "xhigh"}
+
+            health = (await client.get("/health", headers=headers)).json()
+            assert health["reasoningEffort"] == "xhigh"
+            assert isinstance(health["modelDisplayName"], str) and health["modelDisplayName"]
+
+            bad = await client.post("/reasoning", json={"effort": "invalid"}, headers=headers)
+            assert bad.status_code == 400
+            reset = await client.post("/reasoning", json={"effort": None}, headers=headers)
+            assert reset.status_code == 200
+            assert reset.json() == {"reasoningEffort": None}
+    finally:
+        await rt.aclose()
+
+
+@pytest.mark.anyio
+async def test_permission_mode_files_session_effort_persistence_and_concurrent_threads(
+    tmp_path: Path, make_runtime, asgi_client
+) -> None:
+    """`POST /permission-mode`, `GET /files`, effort persistence on resume, and concurrent per-thread runs."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "hello.py").write_text("print('hi')\n", encoding="utf-8")
+    (tmp_path / "README.md").write_text("# Demo\n", encoding="utf-8")
+    (tmp_path / ".secret").write_text("hidden\n", encoding="utf-8")
+
+    entered = 0
+    both_entered = asyncio.Event()
+
+    async def _concurrent_stream(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+        nonlocal entered
+        prompt_text = str(messages[-1].parts[0].content)
+        if prompt_text.startswith("parallel:"):
+            entered += 1
+            if entered >= 2:
+                both_entered.set()
+            # Each run blocks until BOTH threads are inside the model: proves no cross-thread lock.
+            await asyncio.wait_for(both_entered.wait(), timeout=2.0)
+        yield f"echo:{prompt_text}"
+
+    rt = make_runtime(
+        tmp_path,
+        FunctionModel(stream_function=_concurrent_stream),
+        name="py",
+        sessions=True,
+        enable_persistence=True,
+        enable_permissions=True,
+    )
+    headers = {"Authorization": "Bearer tok-123"}
+    try:
+        async with asgi_client(create_agui_app(rt, auth_token="tok-123")) as client:
+            assert (await client.post("/permission-mode", json={"mode": "full"})).status_code == 401
+            bad_mode = await client.post("/permission-mode", json={"mode": "yolo"}, headers=headers)
+            assert bad_mode.status_code == 422
+            ok_mode = await client.post("/permission-mode", json={"mode": "read-only"}, headers=headers)
+            assert ok_mode.status_code == 200
+            assert ok_mode.json() == {"permissionMode": "read-only"}
+            assert rt.permission_mode == "read-only"
+
+            files = (await client.get("/files", headers=headers)).json()["files"]
+            assert {"src/hello.py", "README.md"} <= set(files)
+            assert ".secret" not in files
+            filtered = await client.get("/files?q=hello", headers=headers)
+            assert filtered.json()["files"] == ["src/hello.py"]
+
+            rt.set_reasoning_effort("xhigh")
+
+            async def _run_thread(tid: str, text: str) -> str:
+                payload = {
+                    "threadId": tid,
+                    "runId": f"run-{tid}",
+                    "protocolVersion": "1.0",
+                    "state": {},
+                    "messages": [{"id": f"m-{tid}", "role": "user", "content": text}],
+                    "tools": [],
+                    "context": [],
+                    "forwardedProps": {},
+                }
+                resp = await client.post(
+                    "/ag-ui", json=payload, headers={**headers, "Accept": "text/event-stream"}
+                )
+                assert resp.status_code == 200
+                return resp.text
+
+            sse_a, sse_b = await asyncio.gather(
+                _run_thread("thread-alpha", "parallel:alpha"),
+                _run_thread("thread-beta", "parallel:beta"),
+            )
+            assert "echo:parallel:alpha" in sse_a
+            assert "echo:parallel:beta" in sse_b
+
+            # Persisted reasoning effort restores on POST /sessions/{id}/resume.
+            rt.set_reasoning_effort(None)
+            resumed = await client.post("/sessions/thread-alpha/resume", headers=headers)
+            assert resumed.status_code == 200
+            assert resumed.json()["summary"]["reasoning_effort"] == "xhigh"
+            assert resumed.json()["reasoningEffort"] == "xhigh"
+            assert rt.reasoning_effort == "xhigh"
+    finally:
+        await rt.aclose()
+
+
+@pytest.mark.anyio
+async def test_runtime_aclose_closes_stateful_model(tmp_path: Path, make_runtime) -> None:
+    """`AraRuntime.aclose()` closes stateful (subscription/agentic) model sessions via `__aexit__`."""
+    closed: list[bool] = []
+
+    class _StatefulModel(FunctionModel):
+        async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+            closed.append(True)
+
+    rt = make_runtime(tmp_path, _StatefulModel(lambda _msgs, _info: ModelResponse(parts=[])))
+    await rt.aclose()
+    assert closed == [True]

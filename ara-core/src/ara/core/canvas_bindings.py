@@ -264,11 +264,9 @@ def tool_name_matches(
     if ":" in spec:
         srv, tool = spec.split(":", 1)
         return srv == server_name and tool == raw_tool_name
-    if spec == exposed_name or spec == raw_tool_name:
+    if spec in (exposed_name, raw_tool_name):
         return True
-    if spec == f"{server_name}_{raw_tool_name}":
-        return True
-    return False
+    return spec == f"{server_name}_{raw_tool_name}"
 
 
 def resolve_binding_args(

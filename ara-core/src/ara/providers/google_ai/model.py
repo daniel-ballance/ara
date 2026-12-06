@@ -402,9 +402,7 @@ class _AntigravityACPSession:
             return True
         if len(messages) < self._seen_message_count:
             return True
-        if instructions != self._instructions:
-            return True
-        return False
+        return instructions != self._instructions
 
     def _drain_queue(self) -> None:
         while not self._queue.empty():
@@ -634,9 +632,9 @@ class _AntigravityACPSession:
         self._seen_message_count = len(messages)
 
         tool_returns = extract_latest_tool_returns(messages)
-        if self._turn_in_progress and tool_returns and not newly_started:
-            if self.bridge.deliver_tool_results(tool_returns):
-                return
+        resuming = self._turn_in_progress and tool_returns and not newly_started
+        if resuming and self.bridge.deliver_tool_results(tool_returns):
+            return
 
         if self._turn_in_progress:
             await self.reset()

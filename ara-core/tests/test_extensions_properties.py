@@ -151,29 +151,33 @@ def test_model_surface_ids_reject_colon_namespace_spoofing(surface_id: str) -> N
         assert surface_id in res.return_value
         assert len(ctx.events) == 1
 
-    # Official Basic Catalog v1.0 builder produces spec-validated flat wire messages.
-    if surface_id.strip():
-        msg = build_create_surface(
-            surface_id.strip(),
-            root=ui.Card(
-                child=ui.Column(
-                    children=[
-                        ui.Text(text=surface_id or "hi"),
-                        ui.Button(
-                            child=ui.Text(text="Go"),
-                            action=ui.Action(event=ui.ActionEvent(name="go")),
-                        ),
-                    ]
-                )
-            ),
-        )
-        assert msg["version"] == "1.0"
-        cs = msg["createSurface"]
-        assert cs["catalogId"] == BASIC_CATALOG_ID
-        by_id = {c["id"]: c for c in cs["components"]}
-        assert by_id["root"]["component"] == "Card"
-        btn = next(c for c in cs["components"] if c["component"] == "Button")
-        assert btn["action"]["event"]["name"] == "go"
+
+def test_basic_catalog_builder_emits_validated_flat_v1_wire_message() -> None:
+    """Official Basic Catalog v1.0 builder produces spec-validated flat wire JSON (single fixed example)."""
+    msg = build_create_surface(
+        "demo-flat",
+        root=ui.Card(
+            child=ui.Column(
+                children=[
+                    ui.Text(text="Status", variant="body"),
+                    ui.Slider(label="Progress", min=0, max=3, value=1.5),
+                    ui.Button(
+                        child=ui.Text(text="Go"),
+                        action=ui.Action(event=ui.ActionEvent(name="go")),
+                    ),
+                ]
+            )
+        ),
+    )
+    assert msg["version"] == "1.0"
+    cs = msg["createSurface"]
+    assert cs["catalogId"] == BASIC_CATALOG_ID
+    by_id = {c["id"]: c for c in cs["components"]}
+    assert by_id["root"]["component"] == "Card"
+    slider = next(c for c in cs["components"] if c["component"] == "Slider")
+    assert slider["value"] == 1.5
+    btn = next(c for c in cs["components"] if c["component"] == "Button")
+    assert btn["action"]["event"]["name"] == "go"
 
 
 @bounded

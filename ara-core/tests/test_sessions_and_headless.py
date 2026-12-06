@@ -6,21 +6,14 @@ import asyncio
 import io
 import json
 from pathlib import Path
-from typing import Any
 
-import httpx2
 import pytest
 from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 
 from ara.core.headless import stream_headless_runtime
-from ara.core.plugins import PluginRegistry
-from ara.core.server import create_agui_app
 from ara.core.session import AraRuntime
 from ara.core.sessions import SessionStore
-from ara.tui.models import AssistantMessageItem, ToolCallItem, UserPromptItem
-from ara.tui.state import TranscriptState
-from ara.tui.transport import HttpAGUITransport
 
 
 def _echo_history_model() -> FunctionModel:
@@ -48,7 +41,7 @@ def _tool_and_reply_model() -> FunctionModel:
     return FunctionModel(_sync, stream_function=_stream)
 
 
-def test_session_store_save_load_prefix_filter_and_delete(tmp_path: Path) -> None:
+def test_session_store_save_load_prefix_filter_and_delete(tmp_path: Path, make_runtime) -> None:
     store = SessionStore(tmp_path / "sessions")
     ws_a = tmp_path / "proj-a"
     ws_b = tmp_path / "proj-b"
@@ -56,26 +49,8 @@ def test_session_store_save_load_prefix_filter_and_delete(tmp_path: Path) -> Non
     ws_b.mkdir()
 
     agent = Agent(_echo_history_model(), name="py")
-    rt_a = AraRuntime(
-        agent,
-        workspace_dir=ws_a,
-        plugins=PluginRegistry(load_entry_points=False),
-        session_store=store,
-        enable_workspace=False,
-        enable_permissions=False,
-        enable_ask_user=False,
-        thread_id="aaaa1111-0000-0000-0000-000000000001",
-    )
-    rt_b = AraRuntime(
-        agent,
-        workspace_dir=ws_b,
-        plugins=PluginRegistry(load_entry_points=False),
-        session_store=store,
-        enable_workspace=False,
-        enable_permissions=False,
-        enable_ask_user=False,
-        thread_id="bbbb2222-0000-0000-0000-000000000002",
-    )
+    rt_a = make_runtime(ws_a, agent=agent, sessions=store, thread_id="aaaa1111-0000-0000-0000-000000000001")
+    rt_b = make_runtime(ws_b, agent=agent, sessions=store, thread_id="bbbb2222-0000-0000-0000-000000000002")
 
     async def _run() -> None:
         async for _ in rt_a.stream_run("First prompt in A"):
@@ -100,15 +75,7 @@ def test_session_store_save_load_prefix_filter_and_delete(tmp_path: Path) -> Non
     assert len(msgs) == 2
 
     # Resume into a brand-new runtime preserves full message history
-    rt_resumed = AraRuntime(
-        agent,
-        workspace_dir=ws_a,
-        plugins=PluginRegistry(load_entry_points=False),
-        session_store=store,
-        enable_workspace=False,
-        enable_permissions=False,
-        enable_ask_user=False,
-    )
+    rt_resumed = make_runtime(ws_a, agent=agent, sessions=store)
     resumed = rt_resumed.resume_latest()
     assert resumed is not None
     summary, snapshot = resumed
@@ -128,57 +95,9 @@ def test_session_store_save_load_prefix_filter_and_delete(tmp_path: Path) -> Non
     assert store.delete("missing") is False
 
 
-def test_resume_snapshot_replays_tool_calls_and_replies_into_transcript_state(
-    tmp_path: Path,
-) -> None:
-    store = SessionStore(tmp_path / "sessions")
-    agent = Agent(_tool_and_reply_model(), name="ara")
-
-    @agent.tool_plain
-    def ping(msg: str) -> str:
-        return f"echo:{msg}"
-
-    rt = AraRuntime(
-        agent,
-        workspace_dir=tmp_path,
-        plugins=PluginRegistry(load_entry_points=False),
-        session_store=store,
-        enable_workspace=False,
-        enable_permissions=False,
-        enable_ask_user=False,
-    )
-
-    async def _run() -> None:
-        async for _ in rt.stream_run("Say ping"):
-            pass
-
-    asyncio.run(_run())
-
-    _, snapshot = rt.resume_session(rt.thread_id)
-    state = TranscriptState()
-    state.apply(snapshot)
-
-    users = [it for it in state.items if isinstance(it, UserPromptItem)]
-    tools = [it for it in state.items if isinstance(it, ToolCallItem)]
-    assts = [it for it in state.items if isinstance(it, AssistantMessageItem)]
-    assert [u.text for u in users] == ["Say ping"]
-    assert len(tools) == 1
-    assert tools[0].name == "ping"
-    assert tools[0].result == "echo:hi"
-    assert tools[0].status == "done"
-    assert [a.text for a in assts] == ["ponged cleanly"]
-
-
-def test_headless_json_mode_emits_valid_agui_ndjson(tmp_path: Path) -> None:
+def test_headless_json_mode_emits_valid_agui_ndjson(tmp_path: Path, make_runtime) -> None:
     agent = Agent(_echo_history_model(), name="py")
-    rt = AraRuntime(
-        agent,
-        workspace_dir=tmp_path,
-        plugins=PluginRegistry(load_entry_points=False),
-        enable_workspace=False,
-        enable_permissions=False,
-        enable_ask_user=False,
-    )
+    rt = make_runtime(tmp_path, agent=agent)
     out = io.StringIO()
     err = io.StringIO()
     code = asyncio.run(
@@ -193,68 +112,15 @@ def test_headless_json_mode_emits_valid_agui_ndjson(tmp_path: Path) -> None:
     assert "RUN_FINISHED" in types
 
 
-def test_http_server_sessions_and_models_endpoints_roundtrip(tmp_path: Path) -> None:
-    store = SessionStore(tmp_path / "sessions")
-    agent = Agent(_echo_history_model(), name="ara")
-    runtime = AraRuntime(
-        agent,
-        workspace_dir=tmp_path,
-        plugins=PluginRegistry(load_entry_points=False),
-        session_store=store,
-        enable_workspace=False,
-        enable_permissions=False,
-        enable_ask_user=False,
-    )
-    asgi_app = create_agui_app(runtime)
-
-    async def _run() -> None:
-        async for _ in runtime.stream_run("Saved over core"):
-            pass
-
-        client = httpx2.AsyncClient(
-            transport=httpx2.ASGITransport(app=asgi_app),
-            base_url="http://testserver",
-        )
-        transport = HttpAGUITransport("http://testserver/ag-ui", client=client)
-        try:
-            sessions = await transport.list_sessions()
-            assert len(sessions) == 1
-            assert sessions[0].title == "Saved over core"
-
-            summary, snapshot = await transport.resume_session(sessions[0].session_id)
-            assert summary.session_id == runtime.thread_id
-            assert len(snapshot.messages) == 2
-
-            models = await transport.discover_models()
-            assert len(models) >= 1
-
-            # Switching model over HTTP updates active label & clears null context_window.
-            def fake_set(ref: str) -> str:
-                runtime._model_label = ref
-                runtime._context_window = None
-                return ref
-
-            runtime.set_model = fake_set  # type: ignore[method-assign]
-            transport._remote_context_window = 128_000
-            switched = await transport.switch_model("chatgpt:gpt-6.2-sol")
-            assert switched == "chatgpt:gpt-6.2-sol"
-            assert transport.context_window is None
-        finally:
-            await transport.aclose()
-            await client.aclose()
-
-    asyncio.run(_run())
-
-
-def test_session_id_sanitization_and_dangling_tool_call_recovery(tmp_path: Path) -> None:
+def test_session_id_sanitization_and_dangling_tool_call_recovery(tmp_path: Path, make_runtime) -> None:
     """Reject traversal/glob IDs and repair trailing unprocessed tool calls on resume."""
     from pydantic_ai.messages import ModelRequest, UserPromptPart
 
     store = SessionStore(tmp_path / "sessions")
-    for bad_id in ("../escape", "**/x", "abc*", "a[0]", "a/b", ""):
-        with pytest.raises(ValueError, match="Invalid session id"):
-            store.load(bad_id)
-        assert store.delete(bad_id) is False
+    # Store entry points route through the validator (ID grammar itself: test_sessions_properties.py).
+    with pytest.raises(ValueError, match="Invalid session id"):
+        store.load("../escape")
+    assert store.delete("../escape") is False
 
     # Persist a broken history ending with an unanswered ToolCallPart (mid-tool crash/cancel)
     dangling = [
@@ -270,15 +136,7 @@ def test_session_id_sanitization_and_dangling_tool_call_recovery(tmp_path: Path)
     )
 
     agent = Agent(_echo_history_model(), name="ara")
-    rt = AraRuntime(
-        agent,
-        workspace_dir=tmp_path,
-        plugins=PluginRegistry(load_entry_points=False),
-        session_store=store,
-        enable_workspace=False,
-        enable_permissions=False,
-        enable_ask_user=False,
-    )
+    rt = make_runtime(tmp_path, agent=agent, sessions=store)
     rt.resume_session("dangling-1")
     # Resumed session accepts a brand-new user prompt cleanly without UserError!
     out = io.StringIO()
@@ -288,19 +146,12 @@ def test_session_id_sanitization_and_dangling_tool_call_recovery(tmp_path: Path)
     assert out.getvalue().strip().startswith("turn=")
 
 
-def test_headless_never_hangs_on_ask_user(tmp_path: Path) -> None:
+def test_headless_never_hangs_on_ask_user(tmp_path: Path, make_runtime) -> None:
     """When `enable_ask_user=False` or an `ara.ask_user` event arrives, headless exits promptly."""
     from pydantic_ai_harness.ask_user import AskUserRequest, Question, QuestionOption
 
     agent = Agent(_echo_history_model(), name="ara")
-    rt = AraRuntime(
-        agent,
-        workspace_dir=tmp_path,
-        plugins=PluginRegistry(load_entry_points=False),
-        enable_workspace=False,
-        enable_permissions=False,
-        enable_ask_user=False,
-    )
+    rt = make_runtime(tmp_path, agent=agent)
 
     async def _check() -> None:
         resp = await rt._answer_ask_user(
@@ -392,7 +243,7 @@ async def test_session_byte_counts_cold_load_parent_and_warm_cache(tmp_path, mon
 
 
 @pytest.mark.anyio
-async def test_cancel_during_first_model_request_withdraws_prompt_before_next_turn(tmp_path):
+async def test_cancel_during_first_model_request_withdraws_prompt_before_next_turn(tmp_path, make_runtime):
     from ag_ui.core import RunFinishedCancelledOutcome, RunFinishedEvent
     from pydantic_ai.messages import UserPromptPart
 
@@ -409,15 +260,7 @@ async def test_cancel_during_first_model_request_withdraws_prompt_before_next_tu
             await asyncio.Future()
         yield "ok"
 
-    runtime = AraRuntime(
-        Agent(FunctionModel(stream_function=stream)),
-        workspace_dir=tmp_path,
-        session_store=SessionStore(tmp_path / "sessions"),
-        plugins=PluginRegistry(load_entry_points=False),
-        enable_workspace=False,
-        enable_permissions=False,
-        enable_ask_user=False,
-    )
+    runtime = make_runtime(tmp_path, FunctionModel(stream_function=stream), name=None, sessions=True)
 
     async def run(prompt):
         return [event async for event in runtime.stream_run(prompt)]
@@ -439,7 +282,7 @@ async def test_cancel_during_first_model_request_withdraws_prompt_before_next_tu
 
 
 @pytest.mark.anyio
-async def test_cancelling_second_turn_keeps_first_turn_prompt_and_reply(tmp_path):
+async def test_cancelling_second_turn_keeps_first_turn_prompt_and_reply(tmp_path, make_runtime):
     """Withdrawing a cancelled prompt must only touch the cancelled turn, never earlier history."""
     from pydantic_ai.messages import TextPart, UserPromptPart
 
@@ -456,15 +299,7 @@ async def test_cancelling_second_turn_keeps_first_turn_prompt_and_reply(tmp_path
             await asyncio.Future()
         yield f"reply-{len(seen)}"
 
-    runtime = AraRuntime(
-        Agent(FunctionModel(stream_function=stream)),
-        workspace_dir=tmp_path,
-        session_store=SessionStore(tmp_path / "sessions"),
-        plugins=PluginRegistry(load_entry_points=False),
-        enable_workspace=False,
-        enable_permissions=False,
-        enable_ask_user=False,
-    )
+    runtime = make_runtime(tmp_path, FunctionModel(stream_function=stream), name=None, sessions=True)
 
     async def run(prompt):
         return [event async for event in runtime.stream_run(prompt)]
@@ -485,7 +320,7 @@ async def test_cancelling_second_turn_keeps_first_turn_prompt_and_reply(tmp_path
 
 
 @pytest.mark.anyio
-async def test_failed_turn_persists_user_prompt_and_logs_safe_error_diagnostics(tmp_path):
+async def test_failed_turn_persists_user_prompt_and_logs_safe_error_diagnostics(tmp_path, make_runtime):
     """A mid-turn error must keep the submitted prompt on disk and log HTTP/error metadata without content capture."""
     from ag_ui.core import RunErrorEvent
     from pydantic_ai.messages import UserPromptPart
@@ -509,15 +344,7 @@ async def test_failed_turn_persists_user_prompt_and_logs_safe_error_diagnostics(
         raise RuntimeError("ModelHTTPError: status_code: 502 Bad Gateway upstream")
 
     store = SessionStore(tmp_path / "sessions")
-    runtime = AraRuntime(
-        Agent(FunctionModel(stream_function=failing_stream)),
-        workspace_dir=tmp_path,
-        session_store=store,
-        plugins=PluginRegistry(load_entry_points=False),
-        enable_workspace=False,
-        enable_permissions=False,
-        enable_ask_user=False,
-    )
+    runtime = make_runtime(tmp_path, FunctionModel(stream_function=failing_stream), name=None, sessions=store)
     try:
         events = [ev async for ev in runtime.stream_run("Build my budget tracker")]
         assert any(isinstance(ev, RunErrorEvent) for ev in events)

@@ -346,24 +346,25 @@ class PickerController:
             hint="↑↓ move · enter switch · esc cancel",
         )
 
-        if self._cached_models is None:
-            if self._model_discovery_task is None or self._model_discovery_task.done():
-                async def _fetch() -> None:
-                    try:
-                        found = await self._app.transport.discover_models()
-                    except Exception:
-                        return
-                    self._cached_models = list(found)
-                    if picker.is_open and picker.kind == "model":
-                        picker.update_options(
-                            self._model_choices_to_options(self._cached_models),
-                            title="Select Model",
-                            subtitle=f"current: {self._app.transport.model_label} · {len(self._cached_models)} models",
-                        )
+        discovery_idle = self._model_discovery_task is None or self._model_discovery_task.done()
+        if self._cached_models is None and discovery_idle:
 
-                self._model_discovery_task = asyncio.create_task(
-                    _fetch(), name="ara-tui-discover-models"
-                )
+            async def _fetch() -> None:
+                try:
+                    found = await self._app.transport.discover_models()
+                except Exception:
+                    return
+                self._cached_models = list(found)
+                if picker.is_open and picker.kind == "model":
+                    picker.update_options(
+                        self._model_choices_to_options(self._cached_models),
+                        title="Select Model",
+                        subtitle=f"current: {self._app.transport.model_label} · {len(self._cached_models)} models",
+                    )
+
+            self._model_discovery_task = asyncio.create_task(
+                _fetch(), name="ara-tui-discover-models"
+            )
 
     # --- Sessions & Turn Tree ---
 

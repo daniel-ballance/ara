@@ -53,7 +53,7 @@ def _describe_extensions_snapshot(runtime: AraRuntime) -> dict[str, Any]:
         list_mcp_server_entries,
     )
     from ara.packages import list_installed_packages
-    from ara.plugin_config import _read_plugins_table, is_plugin_enabled, read_plugin_configs
+    from ara.plugin_config import read_plugins_table, is_plugin_enabled, read_plugin_configs
     from ara.trust import (
         discover_untrusted_project_items,
         is_project_mcp_trusted,
@@ -82,7 +82,7 @@ def _describe_extensions_snapshot(runtime: AraRuntime) -> dict[str, Any]:
     )
 
     configs = read_plugin_configs(workspace_dir, trusted=trusted)
-    proj_plugins = _read_plugins_table(workspace_dir / ".ara.toml") if trusted else {}
+    proj_plugins = read_plugins_table(workspace_dir / ".ara.toml") if trusted else {}
 
     def _workspace_override(name: str) -> bool | None:
         entry = proj_plugins.get(name)

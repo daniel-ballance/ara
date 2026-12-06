@@ -130,7 +130,7 @@ class WebAssetIndex:
                 seen_keys.add((kind, stem))
 
                 digest = hashlib.sha256(
-                    f"{kind}\0{src}\0{stem}\0".encode("utf-8") + raw
+                    f"{kind}\0{src}\0{stem}\0".encode() + raw
                 ).hexdigest()[:20]
                 asset_id = f"{kind[0]}-{digest}"
                 asset = WebAsset(

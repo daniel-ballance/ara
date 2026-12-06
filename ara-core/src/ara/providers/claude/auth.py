@@ -106,7 +106,7 @@ def sdk_env() -> dict[str, str]:
     strip them—setting them to `""` explicitly masks parent shell API keys.
     Remove when: `ClaudeAgentOptions` supports explicit env-var unsetting/isolation.
     """
-    return {var: "" for var in _API_KEY_ENV_VARS}
+    return dict.fromkeys(_API_KEY_ENV_VARS, "")
 
 
 def is_claude_authenticated(cli_path: str | Path | None = None) -> bool:

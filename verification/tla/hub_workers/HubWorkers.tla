@@ -1,7 +1,7 @@
 ----------------------------- MODULE HubWorkers -----------------------------
 EXTENDS FiniteSets, Naturals, Sequences
 
-\* ara-core/src/ara/core/hub.py and server.py admission and worker shutdown.
+\* ara-core/src/ara/core/hub.py, http/middleware.py, and http/routes_runtime.py admission and worker shutdown.
 \* One registered non-primary subprocess project, two one-shot ensure calls,
 \* one external stop, one close. The ensure caller ID names its own process.
 \* Actions follow inline code to the next suspension or return. Unchanged

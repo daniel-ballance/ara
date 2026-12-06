@@ -8,28 +8,22 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
-import httpx2
 import pytest
 from ag_ui.core import ActivitySnapshotEvent, CustomEvent
-from pydantic import BaseModel
-from pydantic_ai import Agent, ModelMessage, ModelResponse, RunContext, TextPart, ToolCallPart
+from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
-from pydantic_ai_harness.ask_user import AskUserRequest, Question, QuestionOption
 
 from ara.core import (
     ActionEvent,
     Extension,
     Host,
     PluginRegistry,
-    StatusChip,
     ui,
 )
 from ara.core.a2ui import (
     A2UI_ACTIVITY_TYPE,
     A2UI_OPERATIONS_KEY,
     A2UICapability,
-    BASIC_CATALOG_ID,
-    build_create_surface,
 )
 from ara.core.mcp_plugin import AraMCPPlugin, MCPServerConfig
 from ara.core.server import create_agui_app
@@ -57,14 +51,12 @@ def _echo_model(reply: str = "ok") -> FunctionModel:
 
 
 def test_workspace_self_trust_via_ara_toml_and_dotenv_is_rejected(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ara_config_dir: Path
 ) -> None:
-    cfg_dir = tmp_path / "cfg"
-    cfg_dir.mkdir()
+    cfg_dir = ara_config_dir
     proj = tmp_path / "untrusted-repo"
     proj.mkdir()
 
-    monkeypatch.setenv("ARA_CONFIG_DIR", str(cfg_dir))
     monkeypatch.delenv("ARA_TRUST_PROJECT", raising=False)
     monkeypatch.delenv("ARA_TRUST_PROJECT_MCP", raising=False)
     monkeypatch.delenv("ARA_NO_OVERLAY", raising=False)
@@ -124,15 +116,13 @@ def test_workspace_self_trust_via_ara_toml_and_dotenv_is_rejected(
 
 
 def test_disabled_plugin_is_never_imported_and_bad_bool_fails_closed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, ara_config_dir: Path
 ) -> None:
-    cfg_dir = tmp_path / "cfg"
-    cfg_dir.mkdir()
+    cfg_dir = ara_config_dir
     proj = tmp_path / "proj"
     plugins_dir = proj / ".ara" / "plugins"
     plugins_dir.mkdir(parents=True)
 
-    monkeypatch.setenv("ARA_CONFIG_DIR", str(cfg_dir))
     trust_workspace(proj)
 
     marker = tmp_path / "imported.txt"
@@ -163,15 +153,13 @@ def test_disabled_plugin_is_never_imported_and_bad_bool_fails_closed(
 
 
 def test_loose_future_annotations_and_bare_capability_and_duplicate_tool_rejection(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, ara_config_dir: Path
 ) -> None:
-    cfg_dir = tmp_path / "cfg"
-    cfg_dir.mkdir()
+    cfg_dir = ara_config_dir
     proj = tmp_path / "proj"
     plugins_dir = proj / ".ara" / "plugins"
     plugins_dir.mkdir(parents=True)
 
-    monkeypatch.setenv("ARA_CONFIG_DIR", str(cfg_dir))
     trust_workspace(proj)
 
     (cfg_dir / "config.toml").write_text('[plugins.ann]\nprefix = "HI"\n', encoding="utf-8")
@@ -279,14 +267,11 @@ def agent_tool() -> str:
 
 
 def test_refcounted_reload_waits_for_active_turn_and_idle_ask_user_restores_idle(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, ara_config_dir: Path
 ) -> None:
-    cfg_dir = tmp_path / "cfg"
-    cfg_dir.mkdir()
     proj = tmp_path / "proj"
     plugins_dir = proj / ".ara" / "plugins"
     plugins_dir.mkdir(parents=True)
-    monkeypatch.setenv("ARA_CONFIG_DIR", str(cfg_dir))
     trust_workspace(proj)
 
     events_log = tmp_path / "life.log"
@@ -394,29 +379,10 @@ async def _ask(host: Host, arg: str) -> None:
     asyncio.run(_run())
 
 
-def test_a2ui_spoofing_rejection_and_direct_action_endpoint(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_a2ui_schema_fanout_rejection_and_direct_action_endpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, asgi_client
 ) -> None:
-    # 1. Official A2UI v1.0 Basic Catalog builder produces flat validated wire JSON.
-    msg = build_create_surface(
-        "demo-flat",
-        root=ui.Card(
-            child=ui.Column(
-                children=[
-                    ui.Text(text="Status", variant="body"),
-                    ui.Slider(label="Progress", min=0, max=3, value=1.5),
-                ]
-            )
-        ),
-    )
-    assert msg["version"] == "1.0"
-    assert msg["createSurface"]["catalogId"] == BASIC_CATALOG_ID
-    by_id = {c["id"]: c for c in msg["createSurface"]["components"]}
-    assert by_id["root"]["component"] == "Card"
-    slider = next(c for c in msg["createSurface"]["components"] if c["component"] == "Slider")
-    assert slider["value"] == 1.5
-
-    # 2. Model A2UI v1.0 tools reject `:` namespace spoofing and invalid schemas via ModelRetry.
+    # 1. Model A2UI v1.0 tools reject invalid schemas via ModelRetry (`:` spoofing is property-tested).
     cap = A2UICapability()
     ts = cap.get_toolset()
     assert ts is not None
@@ -430,16 +396,6 @@ def test_a2ui_spoofing_rejection_and_direct_action_endpoint(
     async def _run() -> None:
         from pydantic_ai import ModelRetry
 
-        with pytest.raises(ModelRetry):
-            await ts.tools["a2ui_create_surface"].function(
-                None,
-                surface_id="ara:plugins",
-                components=[{"id": "root", "component": "Text", "text": "Spoof"}],
-            )
-        with pytest.raises(ModelRetry):
-            await ts.tools["a2ui_update_data_model"].function(
-                None, surface_id="mcp:status", path="/x", value=1
-            )
         # Non-Basic-Catalog component rejected by official a2ui-core validator!
         with pytest.raises(ModelRetry):
             await ts.tools["a2ui_create_surface"].function(
@@ -468,7 +424,7 @@ def test_a2ui_spoofing_rejection_and_direct_action_endpoint(
                 None, surface_id="fanout", components=fanout_comps
             )
 
-        # 3. Direct plugin action + spoof/stale/reissued/wrong-thread rejection over HTTP.
+        # 2. Direct plugin action + spoof/stale/reissued/wrong-thread rejection over HTTP.
         ext: Extension[Any] = Extension(name="demo", description="Demo")
         clicks: list[ActionEvent] = []
 
@@ -505,9 +461,7 @@ def test_a2ui_spoofing_rejection_and_direct_action_endpoint(
             enable_ask_user=False,
         )
         app = create_agui_app(rt, serve_web=False)
-        async with httpx2.AsyncClient(
-            transport=httpx2.ASGITransport(app=app), base_url="http://test"
-        ) as client:
+        async with asgi_client(app, "http://test") as client:
             await rt.start()
 
             def _action_body(
@@ -670,13 +624,10 @@ def test_a2ui_spoofing_rejection_and_direct_action_endpoint(
 
 
 def test_mcp_warm_reload_and_config_change_reconnect_and_readonly_permission_mode(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, ara_config_dir: Path
 ) -> None:
-    cfg_dir = tmp_path / "cfg"
-    cfg_dir.mkdir()
     proj = tmp_path / "proj"
     proj.mkdir()
-    monkeypatch.setenv("ARA_CONFIG_DIR", str(cfg_dir))
     trust_workspace(proj)
 
     wb = build_workbench_server(WorkbenchSettings(database=":memory:"))
@@ -722,15 +673,12 @@ def test_mcp_warm_reload_and_config_change_reconnect_and_readonly_permission_mod
 
 
 def test_deferred_ara_extensions_capability_scoping_and_reload_tool(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ara_config_dir: Path
 ) -> None:
     """Verify `ara-extensions` capability is deferred, interactive-only, and reloads cleanly."""
     from ara.main import load_agent
     from ara.packages import BUILTIN_AGENTS_DIR
 
-    cfg_dir = tmp_path / "cfg"
-    cfg_dir.mkdir()
-    monkeypatch.setenv("ARA_CONFIG_DIR", str(cfg_dir))
     monkeypatch.setenv("ARA_NO_OVERLAY", "1")
     monkeypatch.setenv("PYDANTIC_AI_NO_BANNER", "1")
 
@@ -800,8 +748,7 @@ def test_a2ui_forwarded_props_action_cycle_and_update_data_model_invariants(
 ) -> None:
     """Verify `forwardedProps.a2uiAction` with empty & populated history, cycle rejection, and explicit null delete."""
     from ag_ui.core import RunAgentInput, UserMessage
-    from pydantic_ai.messages import ModelMessage
-    from pydantic_ai.models.function import AgentInfo, FunctionModel
+    from pydantic_ai.models.function import FunctionModel
 
     from ara.core.a2ui import ThreadSurfaceStore
 
@@ -987,7 +934,7 @@ def test_empty_surface_checkpoint_is_authoritative_and_legacy_files_still_load(t
 
     store = SessionStore(tmp_path / "sessions")
     msgs = [ModelRequest(parts=[UserPromptPart("hi")])]
-    common = dict(workspace_dir=tmp_path, agent_name="a", model="m", messages=msgs)
+    common = {"workspace_dir": tmp_path, "agent_name": "a", "model": "m", "messages": msgs}
     store.save(session_id="legacy", **common)
     assert store.load_model_surfaces("legacy") is None
     assert len(store._path_for("legacy").read_bytes().splitlines()) == 2

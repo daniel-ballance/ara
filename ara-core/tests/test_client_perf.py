@@ -6,7 +6,6 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from uuid import uuid4
 
-import httpx2
 import pytest
 from pydantic_ai import Agent
 from pydantic_ai.models.function import FunctionModel
@@ -47,10 +46,6 @@ def runtime(path: Path, *, wait: asyncio.Event | None = None) -> AraRuntime:
     )
 
 
-def client(app) -> httpx2.AsyncClient:
-    return httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test.server")
-
-
 @pytest.fixture(autouse=True)
 def cleanup():
     yield
@@ -58,14 +53,14 @@ def cleanup():
 
 
 @pytest.mark.anyio
-async def test_disabled_and_local_only_health_and_worker_env(tmp_path, monkeypatch):
+async def test_disabled_and_local_only_health_and_worker_env(tmp_path, monkeypatch, asgi_client):
     monkeypatch.setenv("ARA_OTEL_CLIENT_PERF", "true")
     assert TelemetrySettings(_env_file=None).worker_env(log_file=tmp_path / "worker.jsonl")[
         "ARA_OTEL_CLIENT_PERF"
     ] == "true"
     rt = runtime(tmp_path)
     app = create_agui_app(rt, serve_web=False)
-    async with client(app) as http:
+    async with asgi_client(app, "http://test.server") as http:
         health = (await http.get("/health")).json()
         assert "clientPerfVersion" not in health and "turnTraceContext" not in health
         assert (await http.post("/telemetry/client", json=batch(sample(str(uuid4()))))).status_code == 404
@@ -77,7 +72,7 @@ async def test_disabled_and_local_only_health_and_worker_env(tmp_path, monkeypat
         run_id = str(uuid4())
         started = await http.post(f"/threads/{THREAD}/runs", json={"prompt": "hi", "runId": run_id})
         assert started.status_code == 202
-        await rt._detached_run_tasks[THREAD]
+        await rt.wait_for_detached_runs(THREAD)
         for _ in range(2):
             assert (await http.post("/telemetry/client", json=batch(sample(run_id)))).status_code == 204
         rows = [row for row in read_recent_logs(log_file=log) if row.fields.get("event") == "client.perf"]
@@ -86,7 +81,7 @@ async def test_disabled_and_local_only_health_and_worker_env(tmp_path, monkeypat
 
 
 @pytest.mark.anyio
-async def test_auth_cors_body_limit_and_strict_error(tmp_path):
+async def test_auth_cors_body_limit_and_strict_error(tmp_path, asgi_client):
     configure_telemetry(settings=TelemetrySettings(
         enabled=False, client_perf=True, log_file=tmp_path / "ara.jsonl",
     ))
@@ -95,7 +90,7 @@ async def test_auth_cors_body_limit_and_strict_error(tmp_path):
     payload = sample(str(uuid4()))
     auth = {"Authorization": "Bearer fixture-token"}
     json_headers = {**auth, "Content-Type": "application/json"}
-    async with client(app) as http:
+    async with asgi_client(app, "http://test.server") as http:
         url = "/telemetry/client"
         assert (await http.post(url, json=batch(payload))).status_code == 401
         preflight = await http.options(url, headers={
@@ -134,7 +129,7 @@ async def test_auth_cors_body_limit_and_strict_error(tmp_path):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("path_kind", ["direct", "primary", "child"])
-async def test_joined_browser_and_backend_spans_and_idempotent_start(tmp_path, path_kind):
+async def test_joined_browser_and_backend_spans_and_idempotent_start(tmp_path, path_kind, asgi_client):
     pytest.importorskip("opentelemetry.sdk")
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -165,7 +160,7 @@ async def test_joined_browser_and_backend_spans_and_idempotent_start(tmp_path, p
     headers = {**auth, "Traceparent": f"00-{TRACE_ID}-{SPAN_ID}-01"}
     rid = str(uuid4())
     try:
-        async with client(app) as http:
+        async with asgi_client(app, "http://test.server") as http:
             health = (await http.get(f"{prefix}/health", headers=auth)).json()
             assert health["clientPerfVersion"] == 1 and health["turnTraceContext"] is True
             url = f"{prefix}/threads/{THREAD}/runs"
@@ -177,9 +172,8 @@ async def test_joined_browser_and_backend_spans_and_idempotent_start(tmp_path, p
             again = await http.post(url, headers=headers, json={**body, "queueMode": "followUp"})
             assert again.status_code == 202 and again.json() == first.json()
             assert not rt.list_queue(THREAD)
-            task = rt._detached_run_tasks[THREAD]
             wait.set()
-            await asyncio.wait_for(task, 5)
+            await asyncio.wait_for(rt.wait_for_detached_runs(THREAD), 5)
 
             valid = sample(rid)
             url = f"{prefix}/telemetry/client"

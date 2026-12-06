@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 
 import httpx2 as httpx
 import pytest
@@ -219,10 +219,8 @@ async def test_close_reaps_worker_if_health_returns_during_shutdown(controlled_h
 
     async def health(*args, **kwargs):
         env.health_started.set()
-        try:
+        with contextlib.suppress(asyncio.CancelledError):
             await env.health_release.wait()
-        except asyncio.CancelledError:
-            pass
         return SimpleNamespace(status_code=200, json=lambda: {"runtimeId": "test-runtime"})
 
     monkeypatch.setattr(env.hub._http, "get", health)
@@ -319,7 +317,7 @@ def test_project_registry_crud_and_directory_browser(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_hub_proxies_primary_secondary_and_scratch_concurrently(tmp_path: Path) -> None:
+async def test_hub_proxies_primary_secondary_and_scratch_concurrently(tmp_path: Path, asgi_client) -> None:
     proj_a = tmp_path / "repo-a"
     proj_b = tmp_path / "repo-b"
     scratch_dir = tmp_path / "scratch-ws"
@@ -344,10 +342,7 @@ async def test_hub_proxies_primary_secondary_and_scratch_concurrently(tmp_path: 
     hub = ProjectHub(primary_workspace=proj_a, registry=reg, child_factory=_factory)
     app = create_agui_app(primary_rt, serve_web=False, hub=hub)
 
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app),
-        base_url="http://hub.local",
-    ) as client:
+    async with asgi_client(app, "http://hub.local") as client:
         # Health advertises hub + Scratch + primary project
         h = await client.get("/health")
         assert h.status_code == 200
@@ -525,7 +520,7 @@ assert cfg.log_file.name.startswith("ara-core.worker-")
 
 
 @pytest.mark.anyio
-async def test_hub_proxy_traces_complete_worker_chain_and_strips_baggage(tmp_path) -> None:
+async def test_hub_proxy_traces_complete_worker_chain_and_strips_baggage(tmp_path, asgi_client) -> None:
     pytest.importorskip("opentelemetry.sdk")
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -565,7 +560,7 @@ async def test_hub_proxy_traces_complete_worker_chain_and_strips_baggage(tmp_pat
     }
     target = f"/p/{SCRATCH_PROJECT_ID}"
     try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://hub.local") as client:
+        async with asgi_client(app, "http://hub.local") as client:
             resp = await client.post(
                 f"{target}/ag-ui", headers=headers,
                 json={"threadId": "trace-thread", "runId": "trace-run", "messages": [
@@ -601,7 +596,7 @@ async def test_hub_proxy_traces_complete_worker_chain_and_strips_baggage(tmp_pat
         assert "never-forward" not in log_file.read_text()
 
         shutdown_telemetry()
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://hub.local") as client:
+        async with asgi_client(app, "http://hub.local") as client:
             await client.get(f"{target}/health", headers=headers)
         assert observed[2][b"traceparent"].decode() == headers["Traceparent"]
     finally:
@@ -710,7 +705,7 @@ async def test_proxy_closes_upstream_iterator_and_one_off_client(tmp_path, monke
 
 
 @pytest.mark.anyio
-async def test_perf_hub_probes_live_workers_without_waking_stopped_projects(tmp_path, monkeypatch) -> None:
+async def test_perf_hub_probes_live_workers_without_waking_stopped_projects(tmp_path, monkeypatch, asgi_client) -> None:
     from ara import telemetry
     from ara.perf_summary import PerfQuery, PerfReport, read_log_perf
     from ara.settings import TelemetrySettings
@@ -755,7 +750,7 @@ async def test_perf_hub_probes_live_workers_without_waking_stopped_projects(tmp_
     web_app = create_agui_app(primary, auth_token="private-hub-token", hub=hub, serve_web=False)
     headers = {"Authorization": "Bearer private-hub-token"}
     try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web_app), base_url="http://hub") as client:
+        async with asgi_client(web_app, "http://hub") as client:
             root = "/debug/perf"
             primary_url = f"/p/{hub.primary_id}/debug/perf"
             stopped = f"/p/{projects['stopped'].id}/debug/perf"
@@ -817,7 +812,7 @@ async def test_perf_hub_probes_live_workers_without_waking_stopped_projects(tmp_
 
 
 @pytest.mark.anyio
-async def test_project_creation_modes_validation_and_git_rollback(tmp_path, monkeypatch):
+async def test_project_creation_modes_validation_and_git_rollback(tmp_path, monkeypatch, asgi_client):
     config = tmp_path / "config"
     monkeypatch.setenv("ARA_CONFIG_DIR", str(config))
     workspace = tmp_path / "workspace"
@@ -825,7 +820,7 @@ async def test_project_creation_modes_validation_and_git_rollback(tmp_path, monk
     runtime = _make_runtime(workspace, "primary")
     hub = ProjectHub(primary_workspace=workspace)
     app = create_agui_app(runtime, hub=hub, serve_web=False)
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://ara.local") as client:
+    async with asgi_client(app, "http://ara.local") as client:
         assert (await client.post("/projects", json={"path": str(config / "test"), "create_dir": True})).status_code == 400
         assert (await client.post("/projects", json={"path": str(workspace), "git_init": True})).status_code == 400
         assert (await client.post("/projects", json={"path": str(workspace), "mode": "chat"})).status_code == 409
@@ -839,10 +834,7 @@ async def test_project_creation_modes_validation_and_git_rollback(tmp_path, monk
         assert Path(chat["path"]).stat().st_mode & 0o777 == 0o700
         assert (await client.patch(f"/projects/{chat['id']}", json={"mode": "code"})).status_code == 422
         chat_runtime = AraRuntime(Agent(FunctionModel(lambda *_: None)), workspace_dir=Path(chat["path"]), project_mode="chat")
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=create_agui_app(chat_runtime, serve_web=False)),
-            base_url="http://worker.local",
-        ) as worker:
+        async with asgi_client(create_agui_app(chat_runtime, serve_web=False), "http://worker.local") as worker:
             assert (await worker.post("/threads/thread/worktree")).status_code == 400
         await chat_runtime.aclose()
 

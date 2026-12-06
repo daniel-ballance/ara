@@ -14,7 +14,6 @@ import {
   cancelThreadRun,
   deleteThreadQueueItem,
   enqueueThreadPrompt,
-  wakeProject,
   patchThreadQueueItem,
   streamCommand,
   submitAskUserAnswer,

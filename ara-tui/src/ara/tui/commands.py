@@ -239,11 +239,10 @@ async def _dispatch_slash_command(app: AraTuiApp, raw: str) -> None:
             and arg_parts[0].lower() == "page"
             and arg_parts[1].lower()
             not in ("new", "add", "create", "rename", "rm", "remove", "delete")
-        ):
-            if app.state.select_canvas_page(arg_parts[1]):
-                app._canvas.set_canvas_open(True)
-                await app._canvas.refresh_canvas_pane()
-                return
+        ) and app.state.select_canvas_page(arg_parts[1]):
+            app._canvas.set_canvas_open(True)
+            await app._canvas.refresh_canvas_pane()
+            return
 
     if cmd == "/theme":
         await _cmd_theme(app, arg)

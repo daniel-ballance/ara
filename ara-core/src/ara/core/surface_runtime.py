@@ -123,18 +123,20 @@ def _normalize_outcome(raw: Any) -> SurfaceHandlerOutcome:
         raise SurfaceHandlerError("`data_model` returned by `handle_action` must be a dict.")
 
     components = raw.get("components")
-    if components is not None:
-        if not isinstance(components, list) or not all(isinstance(c, dict) for c in components):
-            raise SurfaceHandlerError("`components` returned by `handle_action` must be a list of component dicts.")
+    if components is not None and (
+        not isinstance(components, list) or not all(isinstance(c, dict) for c in components)
+    ):
+        raise SurfaceHandlerError("`components` returned by `handle_action` must be a list of component dicts.")
 
     remove_ids = (
         raw.get("remove_component_ids")
         if "remove_component_ids" in raw
         else raw.get("removeComponentIds")
     )
-    if remove_ids is not None:
-        if not isinstance(remove_ids, list) or not all(isinstance(x, str) for x in remove_ids):
-            raise SurfaceHandlerError("`remove_component_ids` returned by `handle_action` must be a list of strings.")
+    if remove_ids is not None and (
+        not isinstance(remove_ids, list) or not all(isinstance(x, str) for x in remove_ids)
+    ):
+        raise SurfaceHandlerError("`remove_component_ids` returned by `handle_action` must be a list of strings.")
 
     title = raw.get("title")
     if title is not None and not isinstance(title, str):

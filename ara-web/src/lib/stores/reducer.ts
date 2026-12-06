@@ -22,7 +22,7 @@ import type {
   WireMessage,
 } from '../types';
 
-export interface StreamToolBuffer {
+interface StreamToolBuffer {
   id: string;
   name: string;
   args: string;
@@ -51,10 +51,9 @@ export interface ReducerCallbacks {
   onStatusChips?: (chips: StatusChip[]) => void;
   now?: () => number;
   makeId?: (prefix: string) => string;
-  snapshotPlain?: <T>(value: T) => T;
 }
 
-export function createEmptyUsage(): UsageTotals {
+function createEmptyUsage(): UsageTotals {
   return {
     inputTokens: 0,
     outputTokens: 0,
@@ -85,7 +84,7 @@ export function createReducerState(): ReducerState {
   };
 }
 
-export function looksLikeToolError(content: string): boolean {
+function looksLikeToolError(content: string): boolean {
   const s = content.trimStart();
   return (
     s.startsWith('Error:') ||
@@ -185,7 +184,7 @@ export function accumulateUsage(state: ReducerState, raw: unknown): void {
   };
 }
 
-export function addNotice(
+function addNotice(
   state: ReducerState,
   text: string,
   level: 'info' | 'warning' | 'error' = 'info',
@@ -219,7 +218,6 @@ export function applyAguiEvent(
 ): void {
   const now = cb.now ?? Date.now;
   const makeId = cb.makeId ?? defaultMakeId;
-  const snapshotPlain = cb.snapshotPlain ?? (<T>(v: T) => v);
 
   switch (ev.type) {
     case 'RUN_STARTED':

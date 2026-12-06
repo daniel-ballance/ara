@@ -11,7 +11,7 @@ from pydantic_ai import Agent
 from pydantic_ai.models import Model
 
 from ara.core.runtime.types import AgentProfile, normalize_reasoning_effort
-from ara.core.sessions import SessionStore, SessionSummary, _validate_session_id
+from ara.core.sessions import SessionStore, SessionSummary, validate_session_id
 from ara.state_paths import StateLayout
 
 if TYPE_CHECKING:
@@ -100,7 +100,7 @@ class ThreadProfiles:
 
     def owned_session(self, thread_id: str, *, exact: bool = True) -> SessionSummary | None:
         rt = self._rt
-        _validate_session_id(thread_id)
+        validate_session_id(thread_id)
         store = rt._session_store or SessionStore()
         try:
             meta = store.load_meta(thread_id, exact=exact)

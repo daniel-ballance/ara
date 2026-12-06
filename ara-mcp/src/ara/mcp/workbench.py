@@ -47,7 +47,6 @@ from ara.mcp.store import (
     JobRecord,
     Note,
     NoteList,
-    WorkbenchStats,
     _utc_now,
     _WorkbenchStore,
 )
@@ -410,7 +409,7 @@ def build_workbench_server(
         without polling `tasks/get`.
         """
         resolved_id = (job_id or f"job-{uuid.uuid4().hex[:10]}").strip()
-        record = store.save_job(
+        store.save_job(
             JobRecord(
                 job_id=resolved_id,
                 name=name,
@@ -456,7 +455,7 @@ def build_workbench_server(
                 total=float(steps),
                 message=f"{name}: step {step}/{steps}",
             )
-            record = store.save_job(
+            store.save_job(
                 JobRecord(
                     job_id=resolved_id,
                     name=name,

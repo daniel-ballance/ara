@@ -248,7 +248,7 @@ function enhanceSettledBlocks(root: HTMLElement, onCopied?: (msg: string) => voi
   wrapTables(root);
 }
 
-export async function safeSetHTML(
+async function safeSetHTML(
   el: HTMLElement,
   html: string,
   shouldCommit?: () => boolean,

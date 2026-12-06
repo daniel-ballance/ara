@@ -22,14 +22,14 @@ import type { A2UIComponent, AGUIEvent, CustomThemeMeta, WebAssetMeta } from './
 
 const PROTECTED_A2UI_KINDS = new Set(['button', 'action']);
 
-export interface CustomRendererHandle {
+interface CustomRendererHandle {
   update?: (comp: A2UIComponent) => void;
   destroy?: () => void;
 }
 
 export type CustomRendererCleanup = (() => void) | CustomRendererHandle | void;
 
-export interface CustomRendererContext {
+interface CustomRendererContext {
   surfaceId: string;
   disabled: boolean;
   onAction: (

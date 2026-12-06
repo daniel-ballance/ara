@@ -21,7 +21,7 @@ from pydantic import BaseModel, ValidationError
 from starlette.requests import Request
 from starlette.responses import JSONResponse, StreamingResponse
 
-from ara.core.sessions import _validate_session_id
+from ara.core.sessions import validate_session_id
 
 if TYPE_CHECKING:
     from ara.core.canvas import CanvasError
@@ -153,7 +153,7 @@ def validate_thread_id_param(request: Request) -> tuple[str | None, JSONResponse
     """Validate the `{thread_id}` path segment, returning `(thread_id, None)` or `(None, 400)`."""
     raw_id = request.path_params.get("thread_id", "")
     try:
-        return _validate_session_id(raw_id), None
+        return validate_session_id(raw_id), None
     except ValueError as exc:
         return None, JSONResponse({"detail": str(exc)}, status_code=400)
 
@@ -164,12 +164,12 @@ def thread_id_param(request: Request, *, require_json: bool = False) -> str:
         ensure_json_content_type(request)
     raw_id = request.path_params.get("thread_id", "")
     try:
-        return _validate_session_id(raw_id)
+        return validate_session_id(raw_id)
     except ValueError as exc:
         raise ApiError.detail(400, str(exc)) from exc
 
 
-async def parse_json_body(
+async def parse_json_body[M: BaseModel](
     request: Request,
     model: type[M],
     *,
@@ -219,7 +219,7 @@ def stream_events_response(
     return StreamingResponse(_sse(), media_type=encoder.get_content_type())
 
 
-async def wait_with_keepalive(
+async def wait_with_keepalive[T](
     get: Callable[[], Awaitable[T]],
     *,
     request: Request,
@@ -256,7 +256,7 @@ async def wait_with_keepalive(
             yield False, None
 
 
-def keepalive_stream(
+def keepalive_stream[T](
     get: Callable[[], Awaitable[T]], ctx: ServerContext, request: Request
 ) -> Any:
     """`aclosing(wait_with_keepalive(...))` bound to the app's shutdown event and keepalive."""

@@ -40,7 +40,8 @@ def _agent_choices(workspace: Path | None) -> JSONResponse:
     import yaml
     from pydantic_ai.exceptions import UserError
 
-    from ara._shims.main._spec import _spec_is_hard_read_only, load_agent_spec
+    from ara._shims.main._spec import load_agent_spec
+    from ara.agent_spec import spec_is_hard_read_only
     from ara.packages import discover_agent_specs
 
     choices = []
@@ -51,7 +52,7 @@ def _agent_choices(workspace: Path | None) -> JSONResponse:
             continue
         choices.append({
             "name": entry.name, "description": spec.description or "",
-            "source": entry.source, "readOnly": _spec_is_hard_read_only(spec),
+            "source": entry.source, "readOnly": spec_is_hard_read_only(spec),
         })
     return JSONResponse({"agents": choices})
 

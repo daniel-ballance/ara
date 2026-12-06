@@ -31,8 +31,8 @@ export const SCRATCH_EXPANDED_KEY = 'ara.web.scratchExpanded';
 export const AUTO_SETTLE_STORAGE_KEY = 'ara.web.autoSettleDays';
 export const SIDEBAR_LAYOUT_STORAGE_KEY = 'ara.web.sidebarLayout';
 export const STAGE_SPLIT_STORAGE_KEY = 'ara.web.stageSplitRatio';
-export const LAST_ROUTE_STORAGE_KEY = 'ara.web.lastRoute';
-export const PRESET_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,47}$/;
+const LAST_ROUTE_STORAGE_KEY = 'ara.web.lastRoute';
+const PRESET_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,47}$/;
 
 /** Opt-in "remember on this device": iOS clears sessionStorage whenever an installed PWA is killed. */
 export function readRememberToken(): boolean {

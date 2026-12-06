@@ -1,10 +1,8 @@
-"""Tests for Slice 3: unified themes, TUI customizations, reload replacement, and non-blocking A2UI ask_user."""
+"""TUI customizations: unified theme reload, split keybindings, protected widgets, and non-blocking A2UI ask_user."""
 
 from __future__ import annotations
 
 import asyncio
-import subprocess
-import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -17,117 +15,11 @@ from pydantic_ai_harness.ask_user import AskUserRequest, Question, QuestionOptio
 from textual.widgets import Button
 
 from ara.core import ActionEvent, AraRuntime, Extension, Host, PluginRegistry, ui
-from ara.themes import discover_themes, load_theme_file
 from ara.trust import trust_workspace
 from ara.tui.app import AraTuiApp
 from ara.tui.customizations import TuiCustomizations
 from ara.tui.transport import InProcessAGUITransport
 from ara.tui.widgets import A2UISurfaceBlock, AskUserCard
-
-
-def test_theme_validation_rejects_css_injection_and_builtin_shadowing(tmp_path: Path) -> None:
-    themes_dir = tmp_path / ".ara" / "themes"
-    themes_dir.mkdir(parents=True)
-
-    # 1. Valid single-mode theme compiles cleanly to Web CSS and Textual kwargs.
-    valid = themes_dir / "nord-frost.toml"
-    valid.write_text(
-        'name = "nord-frost"\nlabel = "Nord Frost"\ndark = true\n'
-        'background = "#2e3440"\nsurface = "#3b4252"\nforeground = "#eceff4"\naccent = "#88c0d0"\n',
-        encoding="utf-8",
-    )
-    t = load_theme_file(valid, source="workspace")
-    assert not t.is_dual_mode
-    assert t.supported_modes == ("dark",)
-    css = t.to_web_css()
-    assert "@layer presets" in css
-    assert ":root[data-preset='nord-frost']" in css
-    assert "color-scheme: dark;" in css
-    assert "--canvas: #2e3440;" in css
-    assert t.to_textual_kwargs()["background"] == "#2e3440"
-    assert [v["name"] for v in t.to_textual_variants()] == ["nord-frost"]
-
-    # 1b. Dual-mode theme (`[dark]` + `[light]`) compiles to CSS `light-dark(...)` and two Textual variants.
-    dual = themes_dir / "atom-one.toml"
-    dual.write_text(
-        'name = "atom-one"\nlabel = "Atom One"\n\n'
-        '[dark]\nbackground = "#282c34"\nsurface = "#21252b"\nforeground = "#abb2bf"\naccent = "#528bff"\n\n'
-        '[light]\nbackground = "#fafafa"\nsurface = "#f0f0f1"\nforeground = "#383a42"\naccent = "#526fff"\n',
-        encoding="utf-8",
-    )
-    td = load_theme_file(dual, source="workspace")
-    assert td.is_dual_mode
-    assert td.supported_modes == ("light", "dark")
-    dual_css = td.to_web_css()
-    assert "color-scheme:" not in dual_css
-    assert "--canvas: light-dark(#fafafa, #282c34);" in dual_css
-    assert "--accent: light-dark(#526fff, #528bff);" in dual_css
-    dual_meta = td.to_web_metadata()
-    assert dual_meta["modes"] == ["light", "dark"]
-    assert dual_meta["seeds"]["--canvas"] == "light-dark(#fafafa, #282c34)"
-    variants = td.to_textual_variants()
-    assert [(v["name"], v["dark"], v["background"]) for v in variants] == [
-        ("atom-one-dark", True, "#282c34"),
-        ("atom-one-light", False, "#fafafa"),
-    ]
-
-    # 1c. Invalid dual-mode injection inside `[light]` MUST be rejected.
-    evil_dual = themes_dir / "evil-dual.toml"
-    evil_dual.write_text(
-        'name = "evil-dual"\n[dark]\nbackground = "#111111"\n[light]\nbackground = "#fff; } body { color: red }"\n',
-        encoding="utf-8",
-    )
-    with pytest.raises(Exception):
-        load_theme_file(evil_dual)
-
-    # 2. CSS injection in color value MUST be rejected.
-    inject_color = themes_dir / "evil-color.toml"
-    inject_color.write_text(
-        'name = "evil-color"\nbackground = "#000; } body { background: red }"\n',
-        encoding="utf-8",
-    )
-    with pytest.raises(Exception):
-        load_theme_file(inject_color)
-
-    # 3. CSS injection in slug MUST be rejected.
-    inject_slug = themes_dir / "evil-slug.toml"
-    inject_slug.write_text(
-        'name = "bad\']{color:red}"\nbackground = "#112233"\n',
-        encoding="utf-8",
-    )
-    with pytest.raises(Exception):
-        load_theme_file(inject_slug)
-
-    # 4. Built-in theme shadowing (`ara`, `t3-slate`, `omarchy`, `paper`) MUST be rejected.
-    for reserved in ("ara", "t3-slate", "omarchy", "paper"):
-        p = themes_dir / f"{reserved}.toml"
-        p.write_text(f'name = "{reserved}"\nbackground = "#000000"\n', encoding="utf-8")
-
-    found, errs = discover_themes(tmp_path, include_packages=False)
-    assert "nord-frost" in found
-    assert not (set(found) & {"ara", "t3-slate", "omarchy", "paper", "evil-color"})
-    assert len(errs) >= 6
-
-
-def test_tui_customizations_does_not_import_pydantic_ai(tmp_path: Path) -> None:
-    """Verify remote `--url` TUI customization loading never pulls `pydantic_ai`."""
-    code = (
-        "import sys\n"
-        "from pathlib import Path\n"
-        "from ara.tui.customizations import TuiCustomizations\n"
-        f"c = TuiCustomizations.for_workspace(Path({str(tmp_path)!r}))\n"
-        "c.reload()\n"
-        "assert 'pydantic_ai' not in sys.modules, 'pydantic_ai was eagerly imported!'\n"
-        "print('OK')\n"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-c", code],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert "OK" in proc.stdout
 
 
 def test_tui_reload_cleanly_replaces_css_themes_split_keybindings_and_protects_button(

@@ -12,7 +12,6 @@ from hypothesis import given, settings as hyp_settings, strategies as st
 from starlette.testclient import TestClient
 
 from ara.core.canvas import (
-    A2UIPayload,
     CanvasError,
     DEFAULT_PAGE_ID,
     ExtensionBinding,
@@ -27,10 +26,7 @@ from ara.core.canvas_templates import (
     export_canvas_state_to_template,
     save_canvas_template_file,
 )
-from ara.core.plugins import PluginRegistry
 from ara.core.server import create_agui_app
-from ara.core.session import AraRuntime
-from ara.core.sessions import SessionStore
 
 
 def _comps(text_path: str = "/headline") -> list[dict[str, Any]]:
@@ -38,23 +34,6 @@ def _comps(text_path: str = "/headline") -> list[dict[str, Any]]:
         {"id": "root", "component": "Column", "children": ["h"]},
         {"id": "h", "component": "Text", "text": {"@path": text_path}},
     ]
-
-
-def _make_runtime(tmp_path: Path) -> AraRuntime:
-    from pydantic_ai import Agent
-    from pydantic_ai.models.test import TestModel
-
-    agent = Agent(TestModel(custom_output_text="ok"), name="ara")
-    return AraRuntime(
-        agent,
-        workspace_dir=tmp_path,
-        plugins=PluginRegistry(workspace_dir=tmp_path, load_entry_points=False),
-        session_store=SessionStore(tmp_path / "sessions"),
-        enable_workspace=False,
-        enable_permissions=False,
-        enable_ask_user=False,
-        enable_a2ui=True,
-    )
 
 
 def _assert_layout_invariants(state: ThreadSurfaceState) -> None:
@@ -238,7 +217,7 @@ def test_turn_checkpoint_fork_preserves_multipage_layout() -> None:
 # ── Multi-Page Templates & `mode="new_page"` ─────────────────────────────────
 
 
-def test_multipage_template_export_apply_and_new_page_mode(tmp_path: Path) -> None:
+def test_multipage_template_export_apply_and_new_page_mode(tmp_path: Path, make_runtime) -> None:
     spec = CanvasTemplateSpec(
         name="release-suite",
         title="Release Suite",
@@ -275,7 +254,7 @@ def test_multipage_template_export_apply_and_new_page_mode(tmp_path: Path) -> No
     assert "pages:" in path.read_text(encoding="utf-8")
 
     async def _run() -> None:
-        rt = _make_runtime(tmp_path)
+        rt = make_runtime(tmp_path, sessions=True)
         tid = rt.thread_id
         commit, created, loaded = await rt.apply_canvas_template(tid, name="release-suite", actor="user")
         assert loaded.spec.is_multipage is True
@@ -314,9 +293,9 @@ def test_multipage_template_export_apply_and_new_page_mode(tmp_path: Path) -> No
 # ── REST Endpoints & Agent `manage_canvas_pages` Tool ────────────────────────
 
 
-def test_server_multipage_rest_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_server_multipage_rest_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_runtime) -> None:
     monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
-    rt = _make_runtime(tmp_path)
+    rt = make_runtime(tmp_path, sessions=True)
     app = create_agui_app(rt, serve_web=False)
     tid = rt.thread_id
     assert rt.session_store is not None
@@ -378,11 +357,11 @@ def test_server_multipage_rest_endpoints(tmp_path: Path, monkeypatch: pytest.Mon
         assert [p["id"] for p in r.json()["commit"]["layout"]["pages"]] == ["analytics"]
 
 
-def test_agent_manage_canvas_pages_and_slash_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_agent_manage_canvas_pages_and_slash_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make_runtime) -> None:
     monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
 
     async def _run() -> None:
-        rt = _make_runtime(tmp_path)
+        rt = make_runtime(tmp_path, sessions=True)
         await rt.start()
         try:
             tid = rt.thread_id

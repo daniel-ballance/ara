@@ -29,7 +29,7 @@ import {
 import { defaultMakeId as makeId } from './reducer';
 import { SCRATCH_EXPANDED_KEY, persistLastRoute } from './preferences';
 
-export function makeLocalSessionSummary(
+function makeLocalSessionSummary(
   threadId: string,
   thread: ThreadStore | undefined,
   project: ProjectInfo | undefined,
@@ -55,7 +55,7 @@ export function makeLocalSessionSummary(
   };
 }
 
-export function upsertSessionSummary(
+function upsertSessionSummary(
   sessions: SessionSummary[],
   summary: SessionSummary,
   fallbackTitle: string,
@@ -81,7 +81,7 @@ interface ReconcileSessionsOptions {
   createSummary: (threadId: string) => SessionSummary;
 }
 
-export function reconcileProjectSessions(
+function reconcileProjectSessions(
   summaries: SessionSummary[],
   {
     projectId, query, existing, threads, pendingCreates, fallbackSessions, createSummary,
@@ -134,7 +134,7 @@ export function ensureProjectExpanded(store: WorkbenchStore, projectId: string) 
   }
 }
 
-export function localSessionSummary(store: WorkbenchStore,
+function localSessionSummary(store: WorkbenchStore,
   projectId: string,
   threadId: string,
   opts?: { title?: string },

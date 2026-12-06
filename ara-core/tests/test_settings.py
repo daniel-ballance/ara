@@ -1,4 +1,4 @@
-"""Tests for layered `pydantic-settings` configuration (`src/ara/settings.py`)."""
+"""Tests for layered `pydantic-settings` configuration (`ara-core/src/ara/settings.py`)."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from ara.settings import XProviderSettings, get_settings
+from ara.settings import ServerSettings, TuiSettings, XProviderSettings, get_settings
 
 
 def test_layered_toml_env_and_host_aliases(
@@ -72,3 +72,16 @@ def test_layered_toml_env_and_host_aliases(
     tui_overridden = get_settings()
     assert tui_overridden.tui.permission_mode == "read-only"
     assert tui_overridden.tui.expand_tools is True
+
+
+def test_cors_origins_accept_comma_separated_env_and_bare_token_never_leaks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`NoDecode` CORS lists parse from a comma string; a bare `TOKEN` env var never becomes a client token."""
+    monkeypatch.setenv("ARA_SERVER_CORS_ORIGINS", "http://a.local, http://b.local")
+    monkeypatch.setenv("TOKEN", "ci-secret-must-not-leak")
+    monkeypatch.delenv("ARA_TUI_TOKEN", raising=False)
+    monkeypatch.delenv("ARA_SERVER_TOKEN", raising=False)
+    assert ServerSettings().cors_origins == ["http://a.local", "http://b.local"]
+    assert TuiSettings().token is None
+    assert ServerSettings().token is None

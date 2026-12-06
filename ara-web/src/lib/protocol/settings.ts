@@ -1,6 +1,6 @@
 import type { REASONING_EFFORT_LEVELS } from '../protocol';
 
-export type StatusTone = 'muted' | 'info' | 'accent' | 'success' | 'warning' | 'error';
+type StatusTone = 'muted' | 'info' | 'accent' | 'success' | 'warning' | 'error';
 
 export type ThemeChoice = 'system' | 'light' | 'dark';
 

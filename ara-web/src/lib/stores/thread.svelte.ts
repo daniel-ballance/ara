@@ -287,7 +287,6 @@ export class ThreadStore implements ReducerState, CanvasSliceState {
     const previousPrompt = this.pendingAskUser;
     applyAguiEvent(this, ev, {
       onAnnounce: opts?.onNotice,
-      snapshotPlain: (v) => $state.snapshot(v) as typeof v,
     });
     recordWireEvent(this, ev);
 

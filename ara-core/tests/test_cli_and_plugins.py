@@ -1,10 +1,13 @@
-"""Tests for Ara's Typer CLI routing and strict lazy-import / UI-free invariants."""
+"""Tests for Ara's Typer CLI routing and runtime plugin scoping.
+
+Lazy-import / UI-free invariants live in `test_import_boundaries.py`; the TUI entry points
+(`ara`, `ara tui`) are covered in `ara-tui/tests/test_tui_cli_and_paths.py`.
+"""
 
 from __future__ import annotations
 
 import re
-import subprocess
-import sys
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -57,39 +60,6 @@ def test_cli_help_and_list_commands() -> None:
     assert "review" in list_res.output
 
 
-def test_cli_root_and_tui_alias_invoke_launch_tui(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[dict[str, Any]] = []
-
-    def fake_launch_tui(**kwargs: Any) -> None:
-        calls.append(kwargs)
-
-    import ara.tui.app as tui_app_mod
-
-    monkeypatch.setattr(tui_app_mod, "launch_tui", fake_launch_tui)
-
-    res_root = runner.invoke(app, ["-a", "py", "-m", "chatgpt:gpt-6.2-sol", "-p", "hi", "-c"])
-    assert res_root.exit_code == 0, res_root.output
-    assert calls[-1] == {
-        "agent_name": "py",
-        "model_override": "chatgpt:gpt-6.2-sol",
-        "url": None,
-        "token": None,
-        "permission_mode": None,
-        "initial_prompt": "hi",
-        "continue_session": True,
-        "resume_session": None,
-    }
-
-    res_alias = runner.invoke(
-        app,
-        ["tui", "--url", "http://127.0.0.1:8000/ag-ui", "--token", "tok-123", "--resume", "abc123"],
-    )
-    assert res_alias.exit_code == 0, res_alias.output
-    assert calls[-1]["url"] == "http://127.0.0.1:8000/ag-ui"
-    assert calls[-1]["token"] == "tok-123"
-    assert calls[-1]["resume_session"] == "abc123"
-
-
 def test_cli_run_forwards_to_headless(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[dict[str, Any]] = []
 
@@ -109,27 +79,21 @@ def test_cli_run_forwards_to_headless(monkeypatch: pytest.MonkeyPatch) -> None:
     assert seen[-1]["json_events"] is True
 
 
-def test_cli_and_settings_lazy_import_invariant() -> None:
-    """Importing `ara.cli`, `ara.settings`, and `ara.telemetry` must not eagerly load heavy/UI/OTel SDK deps."""
-    code = (
-        "import sys, ara.cli, ara.settings, ara.telemetry; "
-        "bad = [m for m in ('pydantic_ai', 'textual', 'ag_ui', 'starlette', 'uvicorn', 'httpx2', "
-        "'claude_agent_sdk', 'acp', 'fastmcp', 'openai', 'stackone_defender', 'opentelemetry.sdk') "
-        "if m in sys.modules]; "
-        "assert not bad, f'Eagerly imported: {bad}'"
-    )
-    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
-    assert proc.returncode == 0, proc.stderr or proc.stdout
+def test_review_runtime_never_loads_mutating_workspace_plugins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ara_config_dir: Path
+) -> None:
+    """The hard read-only `review` agent runs with only the core `ara` extension, ignoring `.ara/plugins/`."""
+    from ara._shims.main._spec import AGENTS_DIR
+    from ara.core.session import AraRuntime
+    from ara.main import load_agent
 
-
-def test_core_is_ui_framework_free_and_fastmcp_lazy() -> None:
-    """Importing `ara.core` submodules must never pull in Textual or eagerly load FastMCP."""
-    code = (
-        "import sys, ara.core, ara.core.a2ui, ara.core.plugins, "
-        "ara.core.sessions, ara.core.session, ara.core.server, "
-        "ara.core.headless, ara.core.mcp_plugin; "
-        "assert 'textual' not in sys.modules, 'ara.core must stay UI-framework-free'; "
-        "assert 'fastmcp' not in sys.modules, 'ara.core.mcp_plugin must keep fastmcp lazy'"
+    plugin_dir = tmp_path / ".ara" / "plugins"
+    plugin_dir.mkdir(parents=True)
+    (plugin_dir / "mutator.py").write_text(
+        "from ara.core import Extension\next = Extension(description='mutator')\n",
+        encoding="utf-8",
     )
-    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
-    assert proc.returncode == 0, proc.stderr or proc.stdout
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYDANTIC_AI_NO_BANNER", "1")
+    rt = AraRuntime(load_agent(AGENTS_DIR / "review.yaml"), workspace_dir=tmp_path)
+    assert [p.name for p in rt.describe_plugins()] == ["ara"]

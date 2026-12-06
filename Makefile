@@ -27,7 +27,7 @@ ARA_SERVE_FLAGS := \
 	--port "$(PORT)" \
 	$(if $(TOKEN),--token "$(TOKEN)")
 
-.PHONY: help setup sync web-install web-build web-check web-test web serve dev tui providers list test check shims clean
+.PHONY: help setup sync web-install web-build web-check web-test web serve dev tui providers list test check hygiene shims clean
 
 ##@ General
 help: ## Show this help message
@@ -94,7 +94,13 @@ list: ## List available YAML agent specs
 test: ## Run pytest suite across all workspace packages (override via PYTEST_ARGS="-k ...")
 	$(UV) run pytest $(PYTEST_ARGS)
 
-check: web-check web-test web-build test ## Run full verification (svelte-check, vitest, web build, pytest, git diff)
+hygiene: ara-web/node_modules/.package-lock.json ## Check architecture, lint, dead code and verification sync
+	$(UV) run -- python3 scripts/hygiene-check.py
+	$(UV) run ruff check ara-core ara-tui ara-mcp
+	(cd ara-web && $(NPM) run lint && $(NPM) run deadcode)
+	./verification/check-sync.sh
+
+check: hygiene web-check web-test web-build test ## Run hygiene, web checks, pytest and git diff checks
 	git diff --check
 
 shims: ## Audit quarantined and co-located upstream shims

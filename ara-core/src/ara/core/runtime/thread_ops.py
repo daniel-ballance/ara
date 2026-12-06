@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, Any, Literal
 from ag_ui.core import MessagesSnapshotEvent
 from pydantic_ai import Agent
 from pydantic_ai.models import Model
-from pydantic_core import to_json
 
 from ara.core.runtime.types import CompactResult, WorktreeInfo
 from ara.core.sessions import SessionStore, SessionSummary, export_session_html, list_user_turns

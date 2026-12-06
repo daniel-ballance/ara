@@ -60,13 +60,13 @@ export interface ExtensionPluginItem {
   hasStatusChips: boolean;
 }
 
-export interface PromptSummaryItem {
+interface PromptSummaryItem {
   name: string;
   description: string;
   source: string;
 }
 
-export interface InstalledPackageSummary {
+interface InstalledPackageSummary {
   name: string;
   version: string;
   in_overlay: boolean;

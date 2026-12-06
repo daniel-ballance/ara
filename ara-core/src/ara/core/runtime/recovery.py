@@ -8,7 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ara.core.sessions import _validate_session_id, sanitize_resumed_messages
+from ara.core.sessions import validate_session_id, sanitize_resumed_messages
 
 if TYPE_CHECKING:
     from ara.core.session import AraRuntime
@@ -25,7 +25,7 @@ class RunRecovery:
         if rt._session_store is None:
             return None
         try:
-            safe_id = _validate_session_id(thread_id)
+            safe_id = validate_session_id(thread_id)
         except ValueError:
             return None
         return rt._session_store.sessions_dir / f".{safe_id}.run.lock"

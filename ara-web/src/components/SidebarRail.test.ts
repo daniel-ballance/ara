@@ -1,6 +1,7 @@
 import { render } from 'svelte/server';
 import { afterEach, describe, expect, it } from 'vitest';
-import SidebarRail, { resetSidebarSearchQuery } from './SidebarRail.svelte';
+import SidebarRail from './SidebarRail.svelte';
+import { railState } from '../lib/sidebarRail.svelte';
 
 function makeSidebarProps(idPrefix: string) {
   const noop = () => {};
@@ -71,7 +72,7 @@ function makeSidebarProps(idPrefix: string) {
 
 describe('SidebarRail structure and accessibility', () => {
   afterEach(() => {
-    resetSidebarSearchQuery();
+    railState.searchQuery = '';
   });
 
   it('tags mobile and desktop drawer modes', () => {

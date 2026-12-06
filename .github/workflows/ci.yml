@@ -14,6 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # Verification sync checks historical commits recorded by the skills.
 
       - name: Install uv
         uses: astral-sh/setup-uv@v5
@@ -43,6 +45,25 @@ jobs:
 
       - name: Run Python test suite (core, TUI, MCP, HTTP, concurrency, properties)
         run: uv run pytest
+
+      - name: Run hygiene & verification sync gates
+        env:
+          RATCHET_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          ratchet_args=()
+          if [[ -n "$RATCHET_BASE" && "$RATCHET_BASE" =~ [1-9a-f] ]]; then
+            git cat-file -e "$RATCHET_BASE^{commit}"
+            if git cat-file -e "$RATCHET_BASE:scripts/hygiene-ratchet.json" 2>/dev/null; then
+              previous="$RUNNER_TEMP/ara-previous-hygiene-ratchet.json"
+              git show "$RATCHET_BASE:scripts/hygiene-ratchet.json" > "$previous"
+              ratchet_args+=(--previous-ratchet "$previous")
+            fi
+          fi
+          uv run -- python3 scripts/hygiene-check.py "${ratchet_args[@]}"
+          uv run ruff check ara-core ara-tui ara-mcp
+          npm --prefix ara-web run lint
+          npm --prefix ara-web run deadcode
+          ./verification/check-sync.sh
 
       - name: Set up Java for TLA+ checks
         uses: actions/setup-java@v4

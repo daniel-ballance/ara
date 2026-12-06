@@ -37,29 +37,29 @@ export function state({
 }
 
 // Reference map (not exported: /statechart only allows state, step, group, colors, title).
-// Source functions in ara-core/src/ara/core/session.py:
+// Source locations under ara-core/src/ara/core/:
 const sourceLines = {
-  BeginStart: 2293,
-  FinishStart: 1582,
-  CancelStart: 1582,
-  CommitStart: 2293,
-  CleanupStartLoser: 1562,
-  AcquireTurn: 4146,
-  ReleaseTurn: 4146,
-  PrepareReload: 2331,
-  BeginReloadStart: 1582,
-  FinishReloadStart: 1582,
-  CancelReloadStart: 1582,
-  CommitReload: 2331,
-  CleanupReloadLoser: 1562,
-  RunRetire: 1653,
-  BeginClose: 4588,
-  FinishClose: 4588,
-  IssueOrUpdateSurface: 1761,
-  RemoveSurface: 1886,
-  ForkSurface: 2887,
-  ReconcileSurface: 1909,
-  DispatchAction: 3755,
+  BeginStart: "runtime/reload.py:213",
+  FinishStart: "runtime/reload.py:118",
+  CancelStart: "runtime/reload.py:152",
+  CommitStart: "runtime/reload.py:233",
+  CleanupStartLoser: "runtime/reload.py:98",
+  AcquireTurn: "runtime/turn.py:254",
+  ReleaseTurn: "runtime/turn.py:525",
+  PrepareReload: "runtime/reload.py:252",
+  BeginReloadStart: "runtime/reload.py:118",
+  FinishReloadStart: "runtime/reload.py:149",
+  CancelReloadStart: "runtime/reload.py:152",
+  CommitReload: "runtime/reload.py:294",
+  CleanupReloadLoser: "runtime/reload.py:98",
+  RunRetire: "runtime/reload.py:190",
+  BeginClose: "session.py:474",
+  FinishClose: "runtime/reload.py:408",
+  IssueOrUpdateSurface: "runtime/canvas_service.py:172",
+  RemoveSurface: "runtime/canvas_service.py:292",
+  ForkSurface: "runtime/session_ops.py:408",
+  ReconcileSurface: "runtime/canvas_service.py:310",
+  DispatchAction: "runtime/surface_actions.py:27",
 };
 
 const steps = {

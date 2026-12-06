@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import sys
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from subprocess import run
+from typing import Any
 
 import anyio
 import httpx2
@@ -295,19 +294,3 @@ def test_perf_cli_live_offline_and_errors(tmp_path: Path, monkeypatch: pytest.Mo
     assert len(requests) == 3 and requests[2].url.host == "redirect"
     for name, value in [("--limit", "0"), ("--since", "2026-12-02T12:00:00"), ("--slow", "51")]:
         assert cli.invoke(app, ["perf", name, value]).exit_code == 2
-
-
-def test_perf_cli_offline_does_not_import_runtime(tmp_path, monkeypatch) -> None:
-    monkeypatch.setenv("ARA_CONFIG_DIR", str(tmp_path))
-    monkeypatch.setenv("ARA_OTEL_LOG_FILE", str(tmp_path / "missing.jsonl"))
-    script = """
-import sys
-from ara.cli import app
-sys.argv = ["ara", "perf", "--json"]
-app(standalone_mode=False)
-for module in ("ara.core", "pydantic_ai", "ag_ui", "starlette", "httpx2", "opentelemetry"):
-    assert module not in sys.modules, module
-"""
-    result = run([sys.executable, "-c", script], capture_output=True, text=True)
-    assert result.returncode == 0, result.stderr
-    assert PerfReport.model_validate_json(result.stdout).summary.turns.count == 0

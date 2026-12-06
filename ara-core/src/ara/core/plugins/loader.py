@@ -107,7 +107,7 @@ def load_extension_from_file(path: Path, *, name: str) -> tuple[Extension[Any], 
     module, content_hash = load_source_module(path)
     try:
         if hasattr(module, "ext"):
-            return _coerce_extension(getattr(module, "ext"), name=name), content_hash
+            return _coerce_extension(module.ext, name=name), content_hash
         if hasattr(module, "create_extension") and callable(module.create_extension):
             return _coerce_extension(module.create_extension(), name=name), content_hash
 

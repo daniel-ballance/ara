@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -19,14 +19,9 @@ from ara.core.session import AraRuntime
 from ara.core.sessions import SessionStore
 
 
-def _asgi_client(app: Any) -> httpx.AsyncClient:
-    return httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app),
-        base_url="http://testserver",
-    )
-
-
-def _runtime(tmp_path: Path, *, fail_on: str | None = None) -> tuple[AraRuntime, SessionStore]:
+def _runtime(
+    make_runtime: Callable[..., AraRuntime], tmp_path: Path, *, fail_on: str | None = None
+) -> tuple[AraRuntime, SessionStore]:
     async def _stream_fn(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
         last = messages[-1]
         prompt = ""
@@ -38,16 +33,9 @@ def _runtime(tmp_path: Path, *, fail_on: str | None = None) -> tuple[AraRuntime,
             raise RuntimeError("model exploded")
         yield "ok"
 
-    agent: Agent[None, str] = Agent(FunctionModel(stream_function=_stream_fn), name="lifecycle-test")
     store = SessionStore(tmp_path / "sessions")
-    runtime = AraRuntime(
-        agent,
-        workspace_dir=tmp_path,
-        session_store=store,
-        enable_workspace=False,
-        enable_permissions=False,
-        enable_ask_user=False,
-        enable_a2ui=False,
+    runtime = make_runtime(
+        tmp_path, FunctionModel(stream_function=_stream_fn), name="lifecycle-test", sessions=store, enable_a2ui=False
     )
     return runtime, store
 
@@ -55,9 +43,7 @@ def _runtime(tmp_path: Path, *, fail_on: str | None = None) -> tuple[AraRuntime,
 async def _run(client: httpx.AsyncClient, runtime: AraRuntime, thread_id: str, prompt: str) -> None:
     start = await client.post(f"/threads/{thread_id}/runs", json={"prompt": prompt})
     assert start.status_code == 202
-    task = runtime._detached_run_tasks.get(thread_id)
-    if task is not None:
-        await asyncio.wait_for(task, timeout=5.0)
+    await asyncio.wait_for(runtime.wait_for_detached_runs(thread_id), timeout=5.0)
 
 
 async def _patch(client: httpx.AsyncClient, thread_id: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -67,10 +53,10 @@ async def _patch(client: httpx.AsyncClient, thread_id: str, body: dict[str, Any]
 
 
 @pytest.mark.anyio
-async def test_finished_run_is_unread_until_visited(tmp_path: Path) -> None:
-    runtime, store = _runtime(tmp_path)
+async def test_finished_run_is_unread_until_visited(tmp_path: Path, make_runtime, asgi_client) -> None:
+    runtime, store = _runtime(make_runtime, tmp_path)
     app = create_agui_app(runtime, serve_web=False)
-    async with _asgi_client(app) as client:
+    async with asgi_client(app) as client:
         await _run(client, runtime, "t1", "hello")
         meta = store.load_meta("t1", exact=True)
         assert meta.last_run_status == "completed"
@@ -86,20 +72,20 @@ async def test_finished_run_is_unread_until_visited(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_failed_run_is_recorded_as_failed(tmp_path: Path) -> None:
-    runtime, store = _runtime(tmp_path, fail_on="boom")
+async def test_failed_run_is_recorded_as_failed(tmp_path: Path, make_runtime, asgi_client) -> None:
+    runtime, store = _runtime(make_runtime, tmp_path, fail_on="boom")
     app = create_agui_app(runtime, serve_web=False)
-    async with _asgi_client(app) as client:
+    async with asgi_client(app) as client:
         await _run(client, runtime, "t1", "boom")
         assert store.load_meta("t1", exact=True).last_run_status == "failed"
     await runtime.aclose()
 
 
 @pytest.mark.anyio
-async def test_settle_and_snooze_exclude_each_other_and_a_new_run_clears_both(tmp_path: Path) -> None:
-    runtime, store = _runtime(tmp_path)
+async def test_settle_and_snooze_exclude_each_other_and_a_new_run_clears_both(tmp_path: Path, make_runtime, asgi_client) -> None:
+    runtime, store = _runtime(make_runtime, tmp_path)
     app = create_agui_app(runtime, serve_web=False)
-    async with _asgi_client(app) as client:
+    async with asgi_client(app) as client:
         await _run(client, runtime, "t1", "hello")
 
         settled = await _patch(client, "t1", {"settled": True})
@@ -140,10 +126,10 @@ async def test_settle_and_snooze_exclude_each_other_and_a_new_run_clears_both(tm
 
 
 @pytest.mark.anyio
-async def test_naive_snooze_time_is_rejected(tmp_path: Path) -> None:
-    runtime, _store = _runtime(tmp_path)
+async def test_naive_snooze_time_is_rejected(tmp_path: Path, make_runtime, asgi_client) -> None:
+    runtime, _store = _runtime(make_runtime, tmp_path)
     app = create_agui_app(runtime, serve_web=False)
-    async with _asgi_client(app) as client:
+    async with asgi_client(app) as client:
         await _run(client, runtime, "t1", "hello")
         resp = await client.patch("/sessions/t1", json={"snoozed_until": "2030-01-01T09:00:00"})
         assert resp.status_code == 422
@@ -151,7 +137,7 @@ async def test_naive_snooze_time_is_rejected(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_run_paused_for_approval_is_not_stamped_as_finished(tmp_path: Path) -> None:
+async def test_run_paused_for_approval_is_not_stamped_as_finished(tmp_path: Path, make_runtime, asgi_client) -> None:
     from pydantic_ai.messages import ModelResponse, ToolCallPart
     from pydantic_ai.models.function import DeltaToolCall
 
@@ -170,17 +156,9 @@ async def test_run_paused_for_approval_is_not_stamped_as_finished(tmp_path: Path
         return "gone"
 
     store = SessionStore(tmp_path / "sessions")
-    runtime = AraRuntime(
-        agent,
-        workspace_dir=tmp_path,
-        session_store=store,
-        enable_workspace=False,
-        enable_permissions=False,
-        enable_ask_user=False,
-        enable_a2ui=False,
-    )
+    runtime = make_runtime(tmp_path, agent=agent, sessions=store, enable_a2ui=False)
     app = create_agui_app(runtime, serve_web=False)
-    async with _asgi_client(app) as client:
+    async with asgi_client(app) as client:
         await _run(client, runtime, "t1", "wipe it")
         assert runtime.thread_status("t1") == "needs_approval"
         meta = store.load_meta("t1", exact=True)

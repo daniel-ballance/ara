@@ -12,7 +12,7 @@ import type { HealthResponse } from '../types';
 import { defaultMakeId as makeId } from './reducer';
 import { readPersistedLastRoute } from './preferences';
 
-export type ConnectionStatus = 'connected' | 'reconnecting' | 'offline';
+type ConnectionStatus = 'connected' | 'reconnecting' | 'offline';
 
 export interface ProjectState {
   health: HealthResponse | null;
@@ -80,7 +80,7 @@ export function getProjectInternal(store: WorkbenchStore, projectId: string): Pr
   return st;
 }
 
-export function clearReconnectTimer(store: WorkbenchStore) {
+function clearReconnectTimer(store: WorkbenchStore) {
   const connection = store[workbenchInternals].connection;
   if (connection.reconnectTimer !== null) {
     clearTimeout(connection.reconnectTimer);
@@ -167,7 +167,7 @@ function scheduleHydrationRetry(store: WorkbenchStore, projectId: string, thread
 }
 
 function restoreStandaloneOfflineRoute(store: WorkbenchStore) {
-  if (parseLocationHash(store).threadId) return;
+  if (parseLocationHash().threadId) return;
   const saved = readPersistedLastRoute();
   if (!saved) return;
   store.activeProjectId = saved.projectId;
@@ -244,7 +244,7 @@ async function performConnect(store: WorkbenchStore): Promise<boolean> {
       ];
     }
 
-    const hashRoute = parseLocationHash(store);
+    const hashRoute = parseLocationHash();
     let effectiveRoute: { projectId?: string; threadId?: string } = hashRoute;
     // Browser tabs and the installed PWA behave the same: a bare `/` reopens the last thread.
     if (!hashRoute.threadId) {
@@ -517,7 +517,7 @@ function installWindowListeners(store: WorkbenchStore) {
   const connection = store[workbenchInternals].connection;
   connection.removeBrowserListeners ??= listenForBrowserLifecycle({
     onHashChange: () => {
-      const route = parseLocationHash(store);
+      const route = parseLocationHash();
       if (!route.threadId) return;
       const projectId = route.projectId || store.activeProjectId;
       if (projectId !== store.activeProjectId || route.threadId !== store.activeThreadId) {

@@ -242,7 +242,7 @@ async def test_failed_provider_prompt_drops_buffered_result_and_reconnects(monke
     model, _, closed, _, reply, failed, callbacks = _mock_backend(monkeypatch, name)
     session = model._session
     messages = [ModelRequest(parts=[UserPromptPart("first")])]
-    kwargs = dict(model_settings=None, model_request_parameters=PARAMETERS)
+    kwargs = {"model_settings": None, "model_request_parameters": PARAMETERS}
 
     async with asyncio.timeout(5):
         try:
@@ -276,7 +276,7 @@ async def test_failed_provider_prompt_drops_buffered_result_and_reconnects(monke
 async def test_cancelled_provider_connect_cleans_up_bridge_and_connection(monkeypatch, name):
     model, started, closed, *_ = _mock_backend(monkeypatch, name, block_start=True)
     session = model._session
-    kwargs = dict(messages=[], instructions="", model_request_parameters=PARAMETERS)
+    kwargs = {"messages": [], "instructions": "", "model_request_parameters": PARAMETERS}
     if name == "claude":
         kwargs["model_settings"] = None
     async with asyncio.timeout(5):

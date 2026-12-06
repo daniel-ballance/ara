@@ -18,6 +18,8 @@ from ag_ui.core import BaseEvent, InputContent
 from pydantic import BaseModel, Field
 from pydantic_ai import Agent
 
+from ara.core.protocol import REASONING_EFFORT_LEVELS
+
 
 def monotonic() -> float:
     """Turn, lock-wait, and approval clock for the runtime.
@@ -76,8 +78,6 @@ class WorktreeInfo(BaseModel):
     worktree_path: str
     branch: str
 
-
-from ara.core.protocol import REASONING_EFFORT_LEVELS
 
 REASONING_EFFORT_LABELS: dict[str, str] = {
     "none": "None",

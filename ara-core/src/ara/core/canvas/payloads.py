@@ -194,7 +194,7 @@ def _merge_v1_components(
 ) -> list[dict[str, Any]]:
     """Upsert and/or remove A2UI v1.0 components in an existing flat adjacency list."""
     from a2ui.core.exceptions import A2uiError
-    from ara.core.a2ui import _normalize_components
+    from ara.core.a2ui import normalize_components
 
     comp_map: dict[str, dict[str, Any]] = {}
     for c in existing_components:
@@ -221,7 +221,7 @@ def _merge_v1_components(
 
     if root is not None or upsert_components is not None:
         try:
-            flat = _normalize_components(root=root, components=upsert_components)
+            flat = normalize_components(root=root, components=upsert_components)
         except (A2uiError, ValidationError, ValueError, TypeError) as exc:
             raise CanvasError(
                 "invalid_payload",

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Automated 5-stage Ara polish gate:
 #   Stage 0: Deps, Vulns & Shims (inventory_deps.py OSV + GA check, npm audit, SHIM( count)
-#   Stage 1: Code Tests          (pytest, svelte-check, vitest, vite build)
+#   Stage 1: Code Tests          (hygiene, linters, pytest, svelte-check, vitest, vite build)
 #   Stage 2: Formal Verification (check-sync.sh, run-tla.sh, Hypothesis + fast-check)
 #   Stage 3: UI Browser Gate     (Playwright WebKit/Chromium health, overflow, chrome budget)
 #   Stage 4: Performance Gate    (benchmarks/run.py + real-browser perf summary)
@@ -99,6 +99,10 @@ if run_stage 1; then
   echo "================================================================"
   echo "STAGE 1: CODE TESTS"
   echo "================================================================"
+  uv run -- python3 scripts/hygiene-check.py
+  uv run ruff check ara-core ara-tui ara-mcp
+  npm --prefix ara-web run lint
+  npm --prefix ara-web run deadcode
   uv run pytest -q
   npm --prefix ara-web run check
   npm --prefix ara-web test
@@ -111,15 +115,14 @@ if run_stage 2; then
   echo "================================================================"
   echo "STAGE 2: FORMAL VERIFICATION"
   echo "================================================================"
-  if [ "$STRICT_SYNC" -eq 1 ]; then
-    ./verification/check-sync.sh
+  SYNC_RC=0
+  ./verification/check-sync.sh || SYNC_RC=$?
+  if [ "$SYNC_RC" -eq 0 ]; then
     SYNC_NOTE="in-sync"
+  elif [ "$SYNC_RC" -eq 1 ] && [ "$STRICT_SYNC" -eq 0 ]; then
+    SYNC_NOTE="DRIFT WARNING (re-run with --strict-sync to gate)"
   else
-    if ./verification/check-sync.sh; then
-      SYNC_NOTE="in-sync"
-    else
-      SYNC_NOTE="DRIFT WARNING (re-run with --strict-sync to gate)"
-    fi
+    exit "$SYNC_RC"
   fi
   ./verification/run-tla.sh
   uv run pytest -q \

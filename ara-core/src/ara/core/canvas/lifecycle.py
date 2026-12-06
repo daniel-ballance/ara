@@ -265,9 +265,12 @@ def mark_foreign_extensions_stale(state: ThreadSurfaceState, current_runtime_id:
     """Mark persisted extension surfaces from another runtime boot as stale on load."""
     nxt = state.model_copy(deep=True)
     for rec in nxt.surfaces.values():
-        if rec.owner_kind == "extension" and rec.placement != "removed":
-            if rec.extension_binding is None or rec.extension_binding.runtime_id != current_runtime_id:
-                rec.stale = True
+        if (
+            rec.owner_kind == "extension"
+            and rec.placement != "removed"
+            and (rec.extension_binding is None or rec.extension_binding.runtime_id != current_runtime_id)
+        ):
+            rec.stale = True
     nxt.undo_entries.clear()
     return nxt
 

@@ -1,6 +1,6 @@
 import { JOURNAL_GAP_EVENT_NAME } from '../protocol';
 import { beforeEach, expect, it, vi } from 'vitest';
-import { fakeServer, stream } from './testHelpers';
+import { fakeServer } from './testHelpers';
 import { WorkbenchStore } from './workbench.svelte';
 
 const harness = fakeServer();

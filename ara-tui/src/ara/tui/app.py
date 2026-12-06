@@ -433,9 +433,7 @@ class AraTuiApp(App[None]):
                             self._turns.untrack_markdown(widget)
                     elif isinstance(widget, w.ToolCallBlock) and isinstance(item, m.ToolCallItem):
                         widget.refresh_from_item(item, render_body=render_body)
-                    elif isinstance(widget, w.ReasoningBlock) and isinstance(item, m.ReasoningItem):
-                        widget.refresh_from_item(item)
-                    elif isinstance(widget, w.McpAppBlock) and isinstance(item, m.McpAppItem):
+                    elif isinstance(widget, w.ReasoningBlock) and isinstance(item, m.ReasoningItem) or isinstance(widget, w.McpAppBlock) and isinstance(item, m.McpAppItem):
                         widget.refresh_from_item(item)
                     elif isinstance(widget, w.A2UISurfaceBlock) and isinstance(item, m.A2UISurfaceItem):
                         await widget.refresh_from_item(item, custom_renderers=self.customizations.a2ui_components)

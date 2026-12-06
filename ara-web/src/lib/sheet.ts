@@ -4,7 +4,7 @@
  * Uses the same 34rem phone threshold as `.workspace-column` (`@container workspace (inline-size < 34rem)`).
  */
 
-export const PHONE_MAX_WIDTH_REM = 34;
+const PHONE_MAX_WIDTH_REM = 34;
 export const PHONE_MEDIA_QUERY = `(max-width: ${PHONE_MAX_WIDTH_REM}rem)`;
 export const DESKTOP_SIDEBAR_MEDIA_QUERY = '(min-width: 60rem)';
 export const COARSE_POINTER_MEDIA_QUERY = '(pointer: coarse)';

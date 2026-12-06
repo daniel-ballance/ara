@@ -32,13 +32,13 @@ export interface SessionSummary {
   branch?: string | null;
 }
 
-export interface InputContentDataSource {
+interface InputContentDataSource {
   type: 'data';
   value: string;
   mimeType: string;
 }
 
-export interface InputContentUrlSource {
+interface InputContentUrlSource {
   type: 'url';
   value: string;
   mimeType?: string | null;

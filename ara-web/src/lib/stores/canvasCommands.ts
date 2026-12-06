@@ -26,7 +26,7 @@ interface CanvasMutationOptions<Result> {
   handleCommit?: boolean;
 }
 
-export async function runCanvasMutation<Result extends { commit?: CanvasCommitValue | null }>(
+async function runCanvasMutation<Result extends { commit?: CanvasCommitValue | null }>(
   target: CanvasMutationTarget,
   operation: (options: AGUIRequestOptions, thread: ThreadStore) => Promise<Result>,
   {

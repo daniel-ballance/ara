@@ -27,7 +27,7 @@ interface ExtensionCommandsPort {
   showToast: (message: string, tone: ToastTone) => void;
 }
 
-export function mergeExtensionHealth(
+function mergeExtensionHealth(
   health: HealthResponse,
   data: ExtensionsMutationResponse,
 ): HealthResponse {

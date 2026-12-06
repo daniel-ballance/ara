@@ -1,7 +1,7 @@
 import { inferLanguageFromPath } from './highlight';
 import type { UserAttachmentPreview, UserContentPart } from './types';
 
-export const MAX_TEXT_ATTACHMENT_BYTES = 128 * 1024;
+const MAX_TEXT_ATTACHMENT_BYTES = 128 * 1024;
 export const MAX_BINARY_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 export const MAX_ATTACHMENTS_PER_MESSAGE = 10;
 
@@ -92,7 +92,7 @@ export function formatAttachmentSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export function normalizeMimeType(rawMime: string | null | undefined, filename?: string): string {
+function normalizeMimeType(rawMime: string | null | undefined, filename?: string): string {
   let mime = (rawMime ?? '').split(';', 1)[0].trim().toLowerCase();
   if (mime === 'image/jpg') mime = 'image/jpeg';
   if (mime && mime !== 'application/octet-stream') return mime;
@@ -101,7 +101,7 @@ export function normalizeMimeType(rawMime: string | null | undefined, filename?:
   return mime || 'application/octet-stream';
 }
 
-export function isSafeImageMime(mime: string): boolean {
+function isSafeImageMime(mime: string): boolean {
   return SAFE_IMAGE_MIMES.has(normalizeMimeType(mime));
 }
 

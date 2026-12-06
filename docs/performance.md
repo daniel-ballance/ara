@@ -82,7 +82,7 @@ Works identically in `ara tui`, `ara-web`, and `POST /commands`:
 - `/perf slow` — The 5 slowest turns with run/thread IDs and clickable Phoenix trace URLs when `viewer_url` is configured.
 
 ### HTTP Diagnostics (`GET /debug/perf`)
-- Protected by the same `_BearerAuthMiddleware` as all other routes when `ARA_SERVER_TOKEN` is set (open on loopback when unset).
+- Protected by the same Bearer token guard as all other routes when `ARA_SERVER_TOKEN` is set (open on loopback when unset).
 - Supports `limit`, `since` (offset-aware ISO timestamp), `model`, `agent`, `service`, and `slow` query parameters. Returns `Cache-Control: no-store`.
 - Skipped by `OTelASGIMiddleware` and Hub proxy spans so polling never pollutes Phoenix.
 - On a Hub, `GET /debug/perf` probes only already-running workers (never waking stopped projects or Scratch), and `GET /p/{stopped_project}/debug/perf` returns a `"stopped"` stub without spawning.

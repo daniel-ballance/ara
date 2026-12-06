@@ -12,13 +12,13 @@ the runtime (`rt._produce_turn(...)`) rather than on themselves.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any, Concatenate, Generic, ParamSpec, TypeVar, overload
+from typing import Any, Concatenate, ParamSpec, TypeVar, overload
 
 P = ParamSpec("P")
 R = TypeVar("R")
 
 
-class delegate(Generic[P, R]):  # noqa: N801 - reads like a decorator/field helper
+class delegate[**P, R]:
     """Expose `getattr(runtime, collaborator).<method>` as a bound method on the runtime."""
 
     def __init__(self, collaborator: str, method: Callable[Concatenate[Any, P], R]) -> None:

@@ -5,14 +5,6 @@ import type { SwipeState } from './threadSwipe';
 // a server-filtered list (ipads F-3).
 export const railState = $state({ searchQuery: '', scopeProjectId: null as string | null, settledVisibleCount: 10, swipe: null as SwipeState | null });
 
-export function resetSidebarSearchQuery() {
-  railState.searchQuery = '';
-}
-
-export function getSidebarSearchQuery(): string {
-  return railState.searchQuery;
-}
-
 // The Snoozed and Settled shelves start folded; the choice is shared by both instances
 // and remembered across reloads.
 export type Shelf = 'working' | 'snoozed' | 'settled';

@@ -478,9 +478,12 @@ class TurnRunner:
                 span.add_event("first_event", {"ara.elapsed_ms": elapsed})
         if t.text_roles is not None:
             observe_text(t, agui_event)
-        if timing is not None and isinstance(agui_event, (ToolCallStartEvent, ToolCallChunkEvent)):
-            if agui_event.subagent_run_id is None:
-                timing.record_tool_call(agui_event.tool_call_id)
+        if (
+            timing is not None
+            and isinstance(agui_event, (ToolCallStartEvent, ToolCallChunkEvent))
+            and agui_event.subagent_run_id is None
+        ):
+            timing.record_tool_call(agui_event.tool_call_id)
         if isinstance(agui_event, RunErrorEvent):
             t.error = True
             report_run_error(t, agui_event)

@@ -19,7 +19,7 @@ export function announce(this: WorkbenchStore, msg: string) {
   });
 }
 
-export function scheduleToastTimeout(store: WorkbenchStore, id: number, durationMs: number) {
+function scheduleToastTimeout(store: WorkbenchStore, id: number, durationMs: number) {
   const timers = store[workbenchInternals].notifications;
   if (typeof window === 'undefined') return;
   if (timers.toastTimer !== null) window.clearTimeout(timers.toastTimer);

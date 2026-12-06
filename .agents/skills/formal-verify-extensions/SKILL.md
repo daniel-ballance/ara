@@ -1,6 +1,6 @@
 ---
 name: formal-verify-extensions
-description: Verify AraRuntime extension generation refcounting, hot-reload, lifespan retirement, shutdown, and extension/theme/trust/A2UI invariants when changing ara-core/src/ara/core/session.py, ara-core/src/ara/core/plugins.py, ara-core/src/ara/core/a2ui.py, ara-core/src/ara/core/canvas.py, ara-core/src/ara/themes.py, or ara-core/src/ara/settings.py.
+description: Verify AraRuntime extension generation refcounting, hot-reload, lifespan retirement, shutdown, and extension/theme/trust/A2UI invariants when changing ara-core/src/ara/core/session.py, runtime/{reload,host,canvas_service,surface_actions,turn}.py, plugins/{lifespan,generation,registry}.py, a2ui/{validation,canvas_capability}.py, canvas/{state,lifecycle}.py, themes.py, or settings.py.
 ---
 
 # Verify extension reload lifecycle and invariants
@@ -30,9 +30,10 @@ TLC checks all seven safety invariants and built-in deadlock detection in a sing
 
 ## Coverage and synchronization
 
-Synced to commit `c1bf0596d0e9cad4cd359293703edf9da4a082e2` of [session.py](../../../ara-core/src/ara/core/session.py), [plugins.py](../../../ara-core/src/ara/core/plugins.py), [a2ui.py](../../../ara-core/src/ara/core/a2ui.py), [canvas.py](../../../ara-core/src/ara/core/canvas.py), [themes.py](../../../ara-core/src/ara/themes.py), and [settings.py](../../../ara-core/src/ara/settings.py).
+Synced to commit `6e020ba`.
 
-- **Covered lifecycle source:** [session.py](../../../ara-core/src/ara/core/session.py) (`_bind_generation_hosts`, `_referenced_extension_ids`, `_stop_extensions`, `_start_generation`, `_schedule_generation_retire`, `start`, `request_reload`, `aclose`) and [plugins.py](../../../ara-core/src/ara/core/plugins.py) (`LifespanHandle.start`/`stop`, `PluginGeneration.acquire`/`release`/`mark_retired`/`wait_drained`, `PluginRegistry.prepare`), mapped action-by-action in [ExtensionReload.tla](../../../verification/tla/extension_reload/ExtensionReload.tla).
+- **Extension lifecycle & shutdown:** [session.py](../../../ara-core/src/ara/core/session.py) (`AraRuntime.aclose`), [runtime/reload.py](../../../ara-core/src/ara/core/runtime/reload.py) (`ExtensionLifecycle.bind_generation_hosts`, `referenced_extension_ids`, `stop_extensions`, `start_generation`, `schedule_generation_retire`, `start`, `request_reload`, `cancel_inflight_lifecycles`, `shutdown_sweep`), [runtime/host.py](../../../ara-core/src/ara/core/runtime/host.py) (`RuntimeHost`), [runtime/turn.py](../../../ara-core/src/ara/core/runtime/turn.py) (generation `acquire`/`release`), [plugins/lifespan.py](../../../ara-core/src/ara/core/plugins/lifespan.py) (`LifespanHandle.start`/`stop`, including immediate cancel when stopping prior to `_ready` with shielded drain), [plugins/generation.py](../../../ara-core/src/ara/core/plugins/generation.py) (`PluginGeneration.acquire`/`release`/`mark_retired`/`wait_drained`), and [plugins/registry.py](../../../ara-core/src/ara/core/plugins/registry.py) (`PluginRegistry.prepare`), mapped action-by-action in [ExtensionReload.tla](../../../verification/tla/extension_reload/ExtensionReload.tla).
+- **Canvas surface ownership, actions & validation:** [runtime/canvas_service.py](../../../ara-core/src/ara/core/runtime/canvas_service.py) (`commit_extension_render`/`update`/`remove`, `reconcile_surfaces_after_reload`), [runtime/surface_actions.py](../../../ara-core/src/ara/core/runtime/surface_actions.py) (`verify_action`, `dispatch_action`), [canvas/state.py](../../../ara-core/src/ara/core/canvas/state.py), [canvas/lifecycle.py](../../../ara-core/src/ara/core/canvas/lifecycle.py), [a2ui/validation.py](../../../ara-core/src/ara/core/a2ui/validation.py), [a2ui/canvas_capability.py](../../../ara-core/src/ara/core/a2ui/canvas_capability.py), [themes.py](../../../ara-core/src/ara/themes.py), and [settings.py](../../../ara-core/src/ara/settings.py).
 - **Regression & property tests:** [test_extension_reload_verification.py](../../../ara-core/tests/test_extension_reload_verification.py) and [test_extensions_properties.py](../../../ara-core/tests/test_extensions_properties.py).
 
 ## Scope and omissions

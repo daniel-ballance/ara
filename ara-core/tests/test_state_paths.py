@@ -2,7 +2,6 @@ from contextlib import closing
 from pathlib import Path
 import sqlite3
 import subprocess
-import sys
 
 from ara.core.projects import ProjectRegistry, project_id_for_path
 from ara.state_paths import migrate_legacy_dbs, resolve_project_state_layout
@@ -70,15 +69,8 @@ def test_migration_keeps_source_when_unlink_is_refused(tmp_path, monkeypatch, ca
     migrate_legacy_dbs(tmp_path, layout)
 
 
-def test_state_path_import_is_leaf():
-    subprocess.run([sys.executable, "-c", """
-import sys
-import ara.state_paths
-assert not {'ara.core','pydantic_ai','textual','ag_ui','a2ui','starlette','uvicorn','httpx2'} & sys.modules.keys()
-"""], check=True)
-
-
 def test_runtime_entry_points_bind_same_project_state_before_loading_agent(tmp_path, monkeypatch):
+    """`ara serve` and `ara run` migrate legacy DBs and bind the registry's project state before loading."""
     import asyncio
 
     import uvicorn
@@ -87,7 +79,6 @@ def test_runtime_entry_points_bind_same_project_state_before_loading_agent(tmp_p
 
     from ara.core.headless import run_headless
     from ara.core.server import serve_agui
-    from ara.tui.app import AraTuiApp, launch_tui
 
     config = tmp_path / "config"
     workspace = tmp_path / "work"
@@ -110,8 +101,6 @@ def test_runtime_entry_points_bind_same_project_state_before_loading_agent(tmp_p
 
     monkeypatch.setattr("ara.main.load_bound_agent", fake_load)
     monkeypatch.setattr(uvicorn.Server, "run", lambda self: None)
-    monkeypatch.setattr(AraTuiApp, "run", lambda self: None)
     serve_agui(agent_name="py", model_override="test", serve_web=False)
     assert asyncio.run(run_headless("Hello", agent_name="py", model_override="test")) == 0
-    launch_tui(agent_name="py", model_override="test")
-    assert loaded == [(workspace, expected, "chat")] * 3
+    assert loaded == [(workspace, expected, "chat")] * 2

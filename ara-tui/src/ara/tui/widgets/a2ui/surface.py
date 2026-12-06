@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Callable, Mapping
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from typing import Any
 
 lazy from a2ui.core.processing import MessageProcessor
@@ -62,7 +62,7 @@ class A2UIActionTriggered(Message):
         self.name = name
         self.surface_id = surface_id
         self.source_component_id = source_component_id
-        self.timestamp = timestamp or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        self.timestamp = timestamp or datetime.now(UTC).isoformat().replace("+00:00", "Z")
         self.context = dict(context or {})
         self.user_message = user_message
         self.instance_id = instance_id

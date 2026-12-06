@@ -4,7 +4,7 @@
  */
 
 
-export const VIZ_SERIES_PALETTE = [
+const VIZ_SERIES_PALETTE = [
   '#3b7ddd',
   '#d64545',
   '#2f9e66',
@@ -18,7 +18,7 @@ export const VIZ_SERIES_PALETTE = [
 const SAFE_COLOR_RE =
   /^(?:#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})|(?:rgb|hsl|oklch|oklab)a?\([0-9.,%\s/-]+\)|var\(--[a-z0-9-]+\))$/i;
 
-export function toneColor(tone?: string): string {
+function toneColor(tone?: string): string {
   switch (tone) {
     case 'positive':
       return 'var(--ok)';
@@ -74,7 +74,7 @@ export function formatVizValue(value: unknown, format?: string): string {
 }
 
 /** USPS 2-letter code -> 2-digit FIPS code (matches `us-atlas/states-albers-10m.json` feature IDs). */
-export const US_POSTAL_TO_FIPS: Readonly<Record<string, string>> = {
+const US_POSTAL_TO_FIPS: Readonly<Record<string, string>> = {
   AL: '01', AK: '02', AZ: '04', AR: '05', CA: '06', CO: '08', CT: '09', DE: '10',
   DC: '11', FL: '12', GA: '13', HI: '15', ID: '16', IL: '17', IN: '18', IA: '19',
   KS: '20', KY: '21', LA: '22', ME: '23', MD: '24', MA: '25', MI: '26', MN: '27',

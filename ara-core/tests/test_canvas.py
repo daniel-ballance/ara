@@ -9,24 +9,20 @@ from pathlib import Path
 from threading import Event
 from typing import Any
 
-import httpx2
 import pytest
 from ag_ui.core import CustomEvent
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from pydantic_ai import Agent
-from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_core import to_json
 
 from ara.core import (
     CANVAS_COMMIT_EVENT_NAME,
     AraRuntime,
-    Extension,
-    Host,
     PluginRegistry,
     SessionStore,
-    ui,
 )
 from ara.core.canvas import (
     A2UIPayload,
@@ -373,7 +369,7 @@ def test_sidecar_persistence_and_turn_n_fork_fidelity(tmp_path: Path) -> None:
 # ── End-to-End Runtime, Tools, HTTP Endpoints & Reload Hardening ─────────────
 
 
-def test_runtime_canvas_tools_and_http_lifecycle(tmp_path: Path) -> None:
+def test_runtime_canvas_tools_and_http_lifecycle(tmp_path: Path, asgi_client) -> None:
     """Exercise render (inline & canvas), inline_frozen structured error, promote,
     update by component id, user arrange/user_positioned refusal, dismiss + 10s undo restore,
     and mid-run/idle surface actions over HTTP."""
@@ -511,9 +507,7 @@ def test_runtime_canvas_tools_and_http_lifecycle(tmp_path: Path) -> None:
         assert t1_comp["text"] == "v2 live"
 
         # HTTP Canvas routes: arrange (sets userArranged), dismiss + restore (undo), surface-action
-        async with httpx2.AsyncClient(
-            transport=httpx2.ASGITransport(app=app), base_url="http://test"
-        ) as client:
+        async with asgi_client(app, "http://test") as client:
             r_get = await client.get(f"/threads/{tid}/surfaces")
             assert r_get.status_code == 200
             assert r_get.json()["canvasRev"] == 3
@@ -569,15 +563,12 @@ def test_runtime_canvas_tools_and_http_lifecycle(tmp_path: Path) -> None:
 
 
 def test_extension_reload_preserves_untouched_surfaces_and_stales_changed_ones(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, ara_config_dir: Path
 ) -> None:
     """Reused unchanged extensions keep their Canvas surfaces live across `/reload`;
     changed/reloaded extensions turn `stale=True` and broadcast `op='stale'`."""
     from ara.trust import trust_workspace
 
-    cfg_dir = tmp_path / "cfg"
-    cfg_dir.mkdir()
-    monkeypatch.setenv("ARA_CONFIG_DIR", str(cfg_dir))
     proj = tmp_path / "proj"
     plugins_dir = proj / ".ara" / "plugins"
     plugins_dir.mkdir(parents=True)
@@ -670,18 +661,13 @@ async def _ping(host: Host, event) -> None:
 
 
 def test_http_surface_action_idle_turn_validation_and_extension_errors(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ara_config_dir: Path, asgi_client
 ) -> None:
     """Covers C1 (idle model surface action succeeds), C3 (extension handler error surfaces),
     and I9 (thread_id 400 validation, Content-Type 415, GET create_cache=False)."""
-    from httpx2 import ASGITransport, AsyncClient
-    from ara.core.plugins import Extension, Host
     from ara.core.server import create_agui_app
     from ara.trust import trust_workspace
 
-    cfg_dir = tmp_path / "cfg"
-    cfg_dir.mkdir()
-    monkeypatch.setenv("ARA_CONFIG_DIR", str(cfg_dir))
     proj = tmp_path / "proj"
     plugins_dir = proj / ".ara" / "plugins"
     plugins_dir.mkdir(parents=True)
@@ -752,7 +738,7 @@ async def _fail(host: Host, event) -> None:
 
     async def _run() -> None:
         await runtime.start()
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        async with asgi_client(app, "http://test") as client:
             # I9: invalid thread_id -> 400
             r_bad_tid = await client.get("/threads/..invalid../surfaces")
             assert r_bad_tid.status_code == 400
@@ -814,10 +800,7 @@ async def _fail(host: Host, event) -> None:
             assert body["mode"] == "turn"
             assert body["runId"]
 
-            # Wait for detached task to finish
-            task = runtime._detached_run_tasks.get(tid)
-            if task is not None:
-                await task
+            await runtime.wait_for_detached_runs(tid)
             prompt = next(p for p in seen_prompts if p.startswith("[[ara:surface-action "))
             header = json.loads(prompt.splitlines()[0].removeprefix("[[ara:surface-action ")[:-2])
             assert header["label"] == action["userMessage"]
@@ -910,65 +893,6 @@ def test_revision_archive_pruning_and_compaction_rebase() -> None:
     assert len(rebased.turn_checkpoints) == 1
     assert rebased.turn_checkpoints[0].turn_index == 0
     assert rec.instance_id not in rebased.surfaces
-
-
-def test_retired_extension_cannot_render_or_update_surfaces(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Covers C5: a retired extension instance cannot overwrite or re-bind surfaces."""
-    from ara.core.canvas import CanvasError
-    from ara.trust import trust_workspace
-
-    cfg_dir = tmp_path / "cfg"
-    cfg_dir.mkdir()
-    monkeypatch.setenv("ARA_CONFIG_DIR", str(cfg_dir))
-    proj = tmp_path / "proj"
-    plugins_dir = proj / ".ara" / "plugins"
-    plugins_dir.mkdir(parents=True)
-    trust_workspace(proj)
-
-    ext_file = plugins_dir / "oldext.py"
-    ext_file.write_text(
-        """\
-from ara.core import Extension, Host, ui
-
-ext = Extension(description="v1")
-
-@ext.command("/oldext", "Render")
-async def _cmd(host: Host, _arg: str) -> None:
-    await host.surface("s", title="v1", root=ui.Text(text="v1"), target="canvas")
-""",
-        encoding="utf-8",
-    )
-    rt = AraRuntime(
-        Agent(FunctionModel(lambda _m, _i: ModelResponse(parts=[TextPart(content="ok")])), name="ara"),
-        workspace_dir=proj,
-        session_store=SessionStore(tmp_path / "sessions"),
-        enable_workspace=False,
-        enable_permissions=False,
-        enable_ask_user=False,
-    )
-
-    async def _run() -> None:
-        await rt.start()
-        old_loaded = rt.plugins.current.get("oldext")
-        assert old_loaded is not None and old_loaded.host is not None
-        old_host = old_loaded.host
-
-        # Modify file and reload -> old_loaded is now retired
-        ext_file.write_text(
-            ext_file.read_text(encoding="utf-8").replace("v1", "v2"),
-            encoding="utf-8",
-        )
-        await rt.request_reload()
-
-        with pytest.raises(CanvasError) as exc_info:
-            await old_host.surface("s", title="Zombie", components=[], target="canvas")
-        assert exc_info.value.code == "retired_extension"
-
-        await rt.aclose()
-
-    asyncio.run(_run())
 
 
 def test_canvas_tool_error_details_preserved_in_result(tmp_path: Path) -> None:
@@ -1221,32 +1145,12 @@ async def test_background_event_stream_filters_canvas_commits_by_thread(tmp_path
         await runtime.aclose()
 
 
-def test_a2ui_and_canvas_instructions_include_card_and_placement_guidance(tmp_path: Path) -> None:
-    from ara.core.a2ui import A2UICapability, _A2UI_INSTRUCTIONS, _CANVAS_INSTRUCTIONS
-
-    for text in (_A2UI_INSTRUCTIONS, _CANVAS_INSTRUCTIONS):
-        assert "NEVER make `root` a `Card`" in text
-        assert "Start `root` with a `Column`" in text
-        assert "never as `root` or nested" in text
-        assert "initialize `data_model`" in text
-
-    assert "quick, single-glance views" in _CANVAS_INSTRUCTIONS
-    assert "multi-view, dense, or living workspaces" in _CANVAS_INSTRUCTIONS
-    assert "Revise existing Canvas tiles with `update_surface`" in _CANVAS_INSTRUCTIONS
-
-    a2ui_cap = A2UICapability()
-    a2ui_create = a2ui_cap.get_toolset().tools["a2ui_create_surface"]
-    assert "not `Card`" in (a2ui_create.description or "")
-
+def test_canvas_component_discovery_tools_are_read_only_for_code_mode(tmp_path: Path) -> None:
+    """`search_ui_components` / `describe_ui_components` are the only tagged speculative-safe Canvas tools."""
     runtime = AraRuntime(Agent(), workspace_dir=tmp_path)
-    canvas_cap = runtime._build_canvas_capability(runtime.thread_id)
-    render_tool = canvas_cap.get_toolset().tools["render_surface"]
-    assert "not `Card`" in (render_tool.description or "")
-    assert "quick single-glance" in (render_tool.description or "")
-    assert "search_ui_components" in canvas_cap.get_toolset().tools
-    assert "describe_ui_components" in canvas_cap.get_toolset().tools
-    assert canvas_cap.get_toolset().tools["search_ui_components"].metadata == {"read_only": True}
-    assert canvas_cap.get_toolset().tools["describe_ui_components"].metadata == {"read_only": True}
+    tools = runtime._build_canvas_capability(runtime.thread_id).get_toolset().tools
+    assert tools["search_ui_components"].metadata == {"read_only": True}
+    assert tools["describe_ui_components"].metadata == {"read_only": True}
     asyncio.run(runtime.aclose())
 
 

@@ -1,31 +1,15 @@
-"""Tests for shared provider utilities (`_http.py`, `_storage.py`)."""
+"""Tests for shared provider utilities (`_storage.py`, display names) and provider adapters."""
 
 from __future__ import annotations
 
 import asyncio
 from pathlib import Path
 
-import httpx2
 import pytest
 from pydantic import TypeAdapter
 
-from ara.providers._http import create_async_http_client, managed_async_http_client
 from ara.providers._storage import JsonCredentialStore
 from ara.providers.x.auth import XCredentials
-
-
-def test_httpx2_client_factory_and_context_manager() -> None:
-    client = create_async_http_client(timeout=12.0, connect_timeout=3.0)
-    assert isinstance(client, httpx2.AsyncClient)
-
-    async def _check() -> None:
-        async with managed_async_http_client(client) as yielded:
-            assert yielded is client
-        async with managed_async_http_client() as fresh:
-            assert isinstance(fresh, httpx2.AsyncClient)
-            assert fresh is not client
-
-    asyncio.run(_check())
 
 
 def test_credential_store_pydantic_round_trip(tmp_path: Path) -> None:
@@ -302,3 +286,26 @@ async def test_chatgpt_sanitizing_response_event_stream() -> None:
     assert "".join(deltas) == "Result: 312.  Done."
     assert done == ["Result: 312.  Done."]
     assert len(deltas) == 2  # pure-citation middle delta skipped completely
+
+
+def test_model_display_names_prefer_provider_labels_with_smart_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`format_model_display_name` prefers provider-supplied labels and formats slugs cleanly."""
+    from ara import providers
+
+    monkeypatch.setattr(providers, "_MODEL_DISPLAY_NAMES", {})
+    fmt = providers.format_model_display_name
+    assert fmt("chatgpt:gpt-6.1-terra") == "GPT-6.1 Terra (ChatGPT)"
+    assert fmt("chatgpt@work:gpt-6.2-sol") == "GPT-6.2 Sol (ChatGPT · work)"
+    assert fmt("claude:claude-opus-5-5") == "Opus 5.5 (Claude)"
+    assert fmt("google-ai:gemini-4-neon") == "Gemini 4 Neon (Google AI)"
+    assert fmt("x:grok-4-7") == "Grok 4.7 (xAI)"
+
+    # Provider-supplied catalog names take precedence when present.
+    providers.register_model_display_names("google-ai", {"gemini-4-neon": "Gemini 4 Neon Preview"})
+    assert fmt("google-ai:gemini-4-neon") == "Gemini 4 Neon Preview (Google AI)"
+    # Redundant `Claude ` prefix is trimmed when the `(Claude)` badge is appended.
+    providers.register_model_display_names("claude", {"claude-opus-5-5": "Claude Opus 5.5"})
+    assert fmt("claude:claude-opus-5-5") == "Opus 5.5 (Claude)"
+    # Raw lowercase slug echoes from a catalog still fall back to smart formatting.
+    providers.register_model_display_names("chatgpt", {"gpt-6.1-terra": "gpt-6.1-terra"})
+    assert fmt("chatgpt:gpt-6.1-terra") == "GPT-6.1 Terra (ChatGPT)"

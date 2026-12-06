@@ -23,7 +23,7 @@ uv run pytest -q ara-core/tests/test_sessions_properties.py ara-core/tests/test_
 
 - **Skill:** [formal-verify-hub](../.agents/skills/formal-verify-hub/SKILL.md)
 - **Model & view:** [HubWorkers.tla](tla/hub_workers/HubWorkers.tla), [HubWorkers.cfg](tla/hub_workers/HubWorkers.cfg), [view.mjs](tla/hub_workers/view.mjs)
-- **Covered code & tests:** [hub.py](../ara-core/src/ara/core/hub.py), [test_hub_projects.py](../ara-core/tests/test_hub_projects.py)
+- **Covered code & tests:** [hub.py](../ara-core/src/ara/core/hub.py), [http/middleware.py](../ara-core/src/ara/core/http/middleware.py), [http/routes_runtime.py](../ara-core/src/ara/core/http/routes_runtime.py), [test_hub_projects.py](../ara-core/tests/test_hub_projects.py), [test_hub_idle_spindown.py](../ara-core/tests/test_hub_idle_spindown.py)
 
 The idle-drain model passes eight safety invariants and TLC deadlock checking with **334,538** generated states, **101,274** distinct states, and depth **25**. The four added invariants cover preserving active leases, refusing child-busy drain, guarding admission during drain, and passive subscriptions leaving a sleeping worker asleep. Each rejected its broken transition in an isolated mutation check. Live idle-drain and SSE boundary tests exercise those transitions against the Hub and worker routes. [test_hub_idle_spindown.py](../ara-core/tests/test_hub_idle_spindown.py)
 
@@ -42,8 +42,8 @@ The idle-drain model passes eight safety invariants and TLC deadlock checking wi
 ## Session and AG-UI property invariants
 
 - **Skill:** [formal-verify-invariants](../.agents/skills/formal-verify-invariants/SKILL.md)
-- **Harnesses:** [test_sessions_properties.py](../ara-core/tests/test_sessions_properties.py) (11 Hypothesis properties) and [test_canvas.py](../ara-core/tests/test_canvas.py) (6 Hypothesis properties), with session acceptance tests (37 Python tests, 5.65 s). [reducer.property.test.ts](../ara-web/src/lib/stores/reducer.property.test.ts) (26 `fast-check` properties across 34 tests) and [threadLifecycle.property.test.ts](../ara-web/src/lib/threadLifecycle.property.test.ts) (10 `fast-check` properties, ~65 ms; 3/3 scratch mutations caught: allowing attention-demanding snooze, allowing pinned auto-settle, and duplicating working rows into inbox).
-- **Covered code:** [sessions.py](../ara-core/src/ara/core/sessions.py), [session.py](../ara-core/src/ara/core/session.py), [canvas.py](../ara-core/src/ara/core/canvas.py), [reducer.ts](../ara-web/src/lib/stores/reducer.ts), [thread.svelte.ts](../ara-web/src/lib/stores/thread.svelte.ts), [threadLifecycle.ts](../ara-web/src/lib/threadLifecycle.ts)
+- **Harnesses:** [test_sessions_properties.py](../ara-core/tests/test_sessions_properties.py) (11 Hypothesis properties) and [test_canvas.py](../ara-core/tests/test_canvas.py) (6 Hypothesis properties), with session acceptance tests (40 Python tests, ~5.8 s). [reducer.property.test.ts](../ara-web/src/lib/stores/reducer.property.test.ts) (26 `fast-check` properties across 35 tests) and [threadLifecycle.property.test.ts](../ara-web/src/lib/threadLifecycle.property.test.ts) (10 `fast-check` properties, ~70 ms; 3/3 scratch mutations caught: allowing attention-demanding snooze, allowing pinned auto-settle, and duplicating working rows into inbox).
+- **Covered code:** [sessions.py](../ara-core/src/ara/core/sessions.py), [session_transforms.py](../ara-core/src/ara/core/session_transforms.py), [runtime/session_ops.py](../ara-core/src/ara/core/runtime/session_ops.py), [runtime/surface_actions.py](../ara-core/src/ara/core/runtime/surface_actions.py), [canvas/](../ara-core/src/ara/core/canvas/) (`state.py`, `surfaces.py`, `layout.py`, `lifecycle.py`), [reducer.ts](../ara-web/src/lib/stores/reducer.ts), [canvasReducer.ts](../ara-web/src/lib/stores/canvasReducer.ts), [wireHistory.ts](../ara-web/src/lib/stores/wireHistory.ts), [thread.svelte.ts](../ara-web/src/lib/stores/thread.svelte.ts), [threadLifecycle.ts](../ara-web/src/lib/threadLifecycle.ts)
 
 | Canvas coverage | Properties |
 | --- | --- |
@@ -69,7 +69,7 @@ The original eight scratch mutations failed their targeted properties. Seven Can
 
 - **Skill:** [formal-verify-bridge](../.agents/skills/formal-verify-bridge/SKILL.md)
 - **Model & view:** [FastMCPBridge.tla](tla/mcp_bridge/FastMCPBridge.tla), [FastMCPBridge.cfg](tla/mcp_bridge/FastMCPBridge.cfg), [view.mjs](tla/mcp_bridge/view.mjs)
-- **Covered code & tests:** [_mcp_bridge.py](../ara-core/src/ara/providers/_mcp_bridge.py), [_common.py](../ara-core/src/ara/providers/_common.py), [claude/model.py](../ara-core/src/ara/providers/claude/model.py), [google_ai/model.py](../ara-core/src/ara/providers/google_ai/model.py), [test_mcp_bridge.py](../ara-core/tests/test_mcp_bridge.py)
+- **Covered code & tests:** [_mcp_bridge.py](../ara-core/src/ara/providers/_mcp_bridge.py), [_bridged_model.py](../ara-core/src/ara/providers/_bridged_model.py), [_common.py](../ara-core/src/ara/providers/_common.py), [claude/model.py](../ara-core/src/ara/providers/claude/model.py), [google_ai/model.py](../ara-core/src/ara/providers/google_ai/model.py), [test_mcp_bridge.py](../ara-core/tests/test_mcp_bridge.py)
 
 The reconciled check passes all four safety invariants and TLC deadlock checking in **1.63 s** (**327,872** generated states, **124,268** distinct states, depth **36**). Combined with `hub_workers`, `./verification/run-tla.sh` completes in **~2.5 s**.
 
@@ -89,7 +89,7 @@ The reconciled check passes all four safety invariants and TLC deadlock checking
 
 - **Skill:** [formal-verify-extensions](../.agents/skills/formal-verify-extensions/SKILL.md)
 - **Model & view:** [ExtensionReload.tla](tla/extension_reload/ExtensionReload.tla), [ExtensionReload.cfg](tla/extension_reload/ExtensionReload.cfg), [view.mjs](tla/extension_reload/view.mjs)
-- **Covered code & tests:** [session.py](../ara-core/src/ara/core/session.py), [plugins.py](../ara-core/src/ara/core/plugins.py), [canvas.py](../ara-core/src/ara/core/canvas.py), [a2ui.py](../ara-core/src/ara/core/a2ui.py), [themes.py](../ara-core/src/ara/themes.py), [settings.py](../ara-core/src/ara/settings.py), [test_extension_reload_verification.py](../ara-core/tests/test_extension_reload_verification.py), [test_extensions_properties.py](../ara-core/tests/test_extensions_properties.py) (6 Hypothesis properties and 5 gated lifecycle tests, **17.19 s** combined)
+- **Covered code & tests:** [session.py](../ara-core/src/ara/core/session.py), [runtime/](../ara-core/src/ara/core/runtime/) (`reload.py`, `host.py`, `canvas_service.py`, `surface_actions.py`, `turn.py`), [plugins/](../ara-core/src/ara/core/plugins/) (`lifespan.py`, `generation.py`, `registry.py`), [canvas/](../ara-core/src/ara/core/canvas/) (`state.py`, `lifecycle.py`), [a2ui/](../ara-core/src/ara/core/a2ui/) (`validation.py`, `canvas_capability.py`), [themes.py](../ara-core/src/ara/themes.py), [settings.py](../ara-core/src/ara/settings.py), [test_extension_reload_verification.py](../ara-core/tests/test_extension_reload_verification.py), [test_extensions_properties.py](../ara-core/tests/test_extensions_properties.py) (6 Hypothesis properties and 5 gated lifecycle tests)
 
 The reconciled model at `c1bf059` passes **seven safety invariants and deadlock checking** in **1 s**. TLC generated **346,136** states, found **70,436** distinct states, exhausted the queue, and reached depth **21**. The parent branch revision `c530aac` generated 198,065 states and found 51,277 distinct states at depth 20.
 

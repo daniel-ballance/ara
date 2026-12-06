@@ -21,7 +21,24 @@ ara-mcp = { workspace = true }
 dev = [
     "hypothesis>=6.170.27",
     "pytest>=9.2.0",
+    "ruff>=0.17.0",
 ]
+
+[tool.ruff]
+target-version = "py315"
+line-length = 110
+src = ["ara-core/src", "ara-tui/src", "ara-mcp/src"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP", "SIM", "C4", "TID251", "RUF100"]
+ignore = ["E501", "SIM105", "SIM108"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"argparse".msg = "Use Typer and Rich for Ara CLI commands."
+"httpx".msg = "Use httpx2 via ara.providers._http."
+"requests".msg = "Use httpx2 via ara.providers._http."
+"aiohttp".msg = "Use httpx2 via ara.providers._http."
+"urllib.request".msg = "Use httpx2 via ara.providers._http."
 
 [tool.pytest.ini_options]
 testpaths = [

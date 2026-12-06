@@ -23,7 +23,6 @@ from ara.packages import (
     _ACTIVATED_SITE_PACKAGES,
     BUILTIN_AGENTS_DIR,
     activate_overlay,
-    check_extensions_isolated,
     discover_agent_specs,
     discover_resource_subdirs,
     install_package,
@@ -33,7 +32,6 @@ from ara.packages import (
     resolve_agent_spec,
     update_package,
 )
-from ara.trust import trust_workspace
 
 
 def _build_wheel(

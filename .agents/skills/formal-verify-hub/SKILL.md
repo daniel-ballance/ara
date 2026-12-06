@@ -1,6 +1,6 @@
 ---
 name: formal-verify-hub
-description: Verify ProjectHub worker lifecycle changes in ara-core/src/ara/core/hub.py, including concurrent startup, subprocess cancellation, active leases, idle drain, stop, and shutdown.
+description: Verify ProjectHub worker lifecycle changes in ara-core/src/ara/core/hub.py, http/middleware.py, and http/routes_runtime.py, including concurrent startup, subprocess cancellation, active leases, idle drain, stop, and shutdown.
 ---
 
 # Verify ProjectHub worker lifecycle
@@ -30,10 +30,10 @@ TLC checks all eight safety invariants and built-in deadlock detection in a sing
 
 ## Coverage and synchronization
 
-Lifecycle model updated with the idle-drain implementation in the same changeset.
+Synced to commit `6e020ba`.
 
-- **Covered source:** [hub.py](../../../ara-core/src/ara/core/hub.py) (`ChildWorker.is_alive`, `_allocate_loopback_port`, `_finish_cleanup`, `_lock_for`, `ensure_worker`, `_spawn_subprocess_worker`, `stop_worker`, `_terminate_worker`, `_reap_process`, `aclose`, and `_close_workers`), mapped action-by-action in [HubWorkers.tla](../../../verification/tla/hub_workers/HubWorkers.tla).
-- **Idle protocol:** `ensure_worker(lease=True)`, `drain_worker`, `_sleeping_response`, and `release_worker_lease` in [hub.py](../../../ara-core/src/ara/core/hub.py), and the admission and drain handlers in [server.py](../../../ara-core/src/ara/core/server.py).
+- **Covered source:** [hub.py](../../../ara-core/src/ara/core/hub.py) (`ChildWorker.is_alive`, `_allocate_loopback_port`, `_finish_cleanup`, `_lock_for`, `ensure_worker`, `_spawn_subprocess_worker`, `stop_worker`, `_terminate_worker`, `_reap_process`, `aclose`, `_close_workers`, `drain_worker`, `_sleeping_response`, and `release_worker_lease`), mapped action-by-action in [HubWorkers.tla](../../../verification/tla/hub_workers/HubWorkers.tla).
+- **Idle-drain admission & worker route:** [http/middleware.py](../../../ara-core/src/ara/core/http/middleware.py) (`drain_admission_middleware`) and [http/routes_runtime.py](../../../ara-core/src/ara/core/http/routes_runtime.py) (`build_drain_route` / `POST /_internal/drain`).
 - **Regression tests:** [test_hub_projects.py](../../../ara-core/tests/test_hub_projects.py) and [test_hub_idle_spindown.py](../../../ara-core/tests/test_hub_idle_spindown.py).
 
 ## Scope and omissions

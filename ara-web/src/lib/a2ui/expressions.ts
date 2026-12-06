@@ -1,9 +1,9 @@
 import { isPlainObject, resolveJsonPointer } from './pointers';
 import { type A2UIChecksResult, type A2UITemplateChildList } from '../protocol/surface';
 
-export const MAX_REGEX_PATTERN_CODE_POINTS = 256;
+const MAX_REGEX_PATTERN_CODE_POINTS = 256;
 
-export const MAX_REGEX_VALUE_CODE_POINTS = 10000;
+const MAX_REGEX_VALUE_CODE_POINTS = 10000;
 
 export function safeHref(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
@@ -25,7 +25,7 @@ export function isDataBinding(val: unknown): val is { '@path': string } {
   return isPlainObject(val) && typeof val['@path'] === 'string' && Object.keys(val).length === 1;
 }
 
-export function isFunctionCall(
+function isFunctionCall(
   val: unknown,
 ): val is { '@call': string; args?: Record<string, unknown>; returnType?: string } {
   return isPlainObject(val) && typeof val['@call'] === 'string';
@@ -253,7 +253,7 @@ function evalFormatString(
   return out;
 }
 
-export function coerceCheckBoolean(val: unknown): boolean {
+function coerceCheckBoolean(val: unknown): boolean {
   if (isPlainObject(val) && typeof val.valid === 'boolean') {
     return val.valid;
   }

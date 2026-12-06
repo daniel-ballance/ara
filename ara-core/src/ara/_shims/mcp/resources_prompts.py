@@ -1,4 +1,5 @@
 """SHIM(pydantic-ai): Surface MCP Resources & Prompts as `read_only` agent tools.
+Remove when: `pydantic_ai.mcp.MCPToolset` exposes MCP resources and prompts as agent tools.
 
 Why this shim exists:
   `pydantic_ai.mcp.MCPToolset` implements `list_resources()`, `read_resource()`,

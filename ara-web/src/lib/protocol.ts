@@ -21,6 +21,7 @@ export const USER_SUBMITTED_EVENT_NAME = 'ara.user.submitted';
 export const CANVAS_COMMIT_EVENT_NAME = 'ara.canvas.commit';
 export const CANVAS_ACTIVITY_EVENT_NAME = 'ara.canvas.activity';
 
+export const A2UI_PROTOCOL_VERSION = '1.0' as const;
 export const A2UI_ACTIVITY_TYPE = 'a2ui-surface';
 export const A2UI_OPERATIONS_KEY = 'a2ui_operations';
 export const STATUS_ACTIVITY_TYPE = 'ara.status';

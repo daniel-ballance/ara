@@ -16,7 +16,7 @@ function createComponentMap(
   return map;
 }
 
-export function createEmptySurface(
+function createEmptySurface(
   surfaceId: string,
   catalogId: string = BASIC_CATALOG_ID,
 ): A2UISurfaceState {

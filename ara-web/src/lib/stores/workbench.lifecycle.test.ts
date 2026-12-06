@@ -1,12 +1,9 @@
 import { NOTICE_EVENT_NAME } from '../protocol';
-import { beforeEach, expect, it, vi } from 'vitest';
-import { createFakeBrowserEnv, makeHangingSseResponse, fakeServer, stream, defaultBrowserResponse } from './testHelpers';
+import { expect, it, vi } from 'vitest';
+import { createFakeBrowserEnv, makeHangingSseResponse, fakeServer, defaultBrowserResponse } from './testHelpers';
 import { WorkbenchStore } from './workbench.svelte';
 
-const harness = fakeServer();
-const { server } = harness;
-let workbench: WorkbenchStore;
-beforeEach(() => { workbench = harness.workbench; });
+fakeServer();
 
 it.each([
   ['installed PWA', true],

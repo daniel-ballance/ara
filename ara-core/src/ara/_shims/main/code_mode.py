@@ -1,13 +1,13 @@
 """YAML-spec adapter for `pydantic_ai_harness.CodeMode` honoring `unless_tool_kind`.
 
-SHIM(pydantic-ai-harness): `pydantic_ai.tool_manager._drop_superseded_tools` runs
-on top-level tools after `CodeModeToolset.get_tools()` has already folded wrapped
-tools into `run_code`'s catalog. As a result, tools declaring `unless_tool_kind`
+SHIM(pydantic-ai-harness): supersession filtering happens too late for `run_code`.
+Remove when: `pydantic_ai_harness.CodeModeToolset` drops `unless_tool_kind`-superseded tools.
+
+`pydantic_ai.tool_manager._drop_superseded_tools` runs on top-level tools after
+`CodeModeToolset.get_tools()` has already folded wrapped tools into `run_code`'s catalog. As a result, tools declaring `unless_tool_kind`
 (such as `ToolOutputLimits`'s `read_tool_result` and `grep_tool_result`, which
 step aside for `FileSystem`'s `read_file`) still appear inside `run_code` even
 though `ToolOutputLimits` directs the model to `read_file(path=...)`.
-Remove when: `pydantic_ai_harness.CodeModeToolset` drops `unless_tool_kind`-
-superseded tools before building its sandbox catalog.
 """
 
 from __future__ import annotations

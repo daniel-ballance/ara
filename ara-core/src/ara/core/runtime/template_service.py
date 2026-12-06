@@ -83,7 +83,7 @@ class CanvasTemplateService:
         publish_live: bool = True,
     ) -> tuple[CanvasCommit, list[SurfaceRecord], Any]:
         from ara.core.canvas_templates import resolve_template_pages_and_data
-        from ara.trust import is_project_mcp_trusted, is_workspace_trusted
+        from ara.trust import is_project_mcp_trusted
 
         rt = self._rt
         loaded = rt.get_canvas_template(name)

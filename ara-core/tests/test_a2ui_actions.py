@@ -7,7 +7,6 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
-import httpx2
 import pytest
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
@@ -255,7 +254,7 @@ def test_canvas_wire_omits_handler_code_and_preserves_initial_data_model() -> No
     assert err.value.code == "invalid_handler_code"
 
 
-def test_dispatch_model_surface_action_three_modes_and_inline_immutability(tmp_path: Path) -> None:
+def test_dispatch_model_surface_action_three_modes_and_inline_immutability(tmp_path: Path, asgi_client) -> None:
     async def _run() -> None:
         model_calls: list[str] = []
 
@@ -273,7 +272,7 @@ def test_dispatch_model_surface_action_three_modes_and_inline_immutability(tmp_p
         runtime = AraRuntime(agent, workspace_dir=tmp_path, allow_extensions=False)
         app = create_agui_app(runtime, serve_web=False)
         try:
-            async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client:
+            async with asgi_client(app, "http://test") as client:
                 tid = "thread-quiz"
                 # 1) Render Canvas quiz with Monty handler_code
                 st = runtime.get_surface_state(tid)
@@ -363,10 +362,7 @@ def test_dispatch_model_surface_action_three_modes_and_inline_immutability(tmp_p
                 explained_rec = runtime.get_surface_state(tid).get_active(rec.instance_id)
                 assert explained_rec is not None
                 assert explained_rec.payload.data_model["explained"] is True
-                # Wait for detached run task to finish
-                task = runtime._detached_run_tasks.get(tid)
-                if task is not None:
-                    await task
+                await runtime.wait_for_detached_runs(tid)
                 assert len(model_calls) == 1
                 assert "Explain why the user got" in model_calls[0]
 
@@ -387,9 +383,7 @@ def test_dispatch_model_surface_action_three_modes_and_inline_immutability(tmp_p
                 )
                 assert resp_ask.status_code == 200, resp_ask.text
                 assert resp_ask.json()["mode"] == "turn"
-                task2 = runtime._detached_run_tasks.get(tid)
-                if task2 is not None:
-                    await task2
+                await runtime.wait_for_detached_runs(tid)
                 assert len(model_calls) == 2
 
                 # Inline surface immutability: code handler returns local dataModel without mutating server record

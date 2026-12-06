@@ -42,7 +42,7 @@ function applySingleClientCall(
   if (name === 'toggleData' && typeof args.path === 'string' && args.path) {
     const current = resolveJsonPointer(curModel, args.path, basePath);
     return {
-      nextModel: setJsonPointer(curModel, args.path, !Boolean(current), basePath),
+      nextModel: setJsonPointer(curModel, args.path, !current, basePath),
       changed: true,
     };
   }

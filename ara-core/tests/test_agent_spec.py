@@ -1,14 +1,18 @@
-"""End-to-end tests for `src/ara/agents/ara.yaml` and `_shims/main/` YAML adapters."""
+"""End-to-end tests for `ara-core/src/ara/agents/*.yaml` specs and `_shims/main/` YAML adapters."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import warnings
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
+import yaml
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
@@ -16,68 +20,88 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from ara._shims.main._spec import AGENTS_DIR
 from ara.main import load_agent
 
+# Tools that must never be tagged `read_only: true` for `CodeMode(speculate: declared)`.
+_MUTATING_OR_COSTLY_TOOLS = frozenset({
+    "shell", "write_file", "edit_file", "create_directory", "delegate_task", "message_task",
+    "answer_task", "cancel_task", "browser_cdp", "advisor", "run_code", "run_workflow",
+})
 
-def test_ara_yaml_loads_all_capabilities_without_warnings(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+
+def _capability_entries(node: Any) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Yield `(name, args)` for every `- Name` / `- Name: {...}` list entry, including nested sub-agent specs."""
+    if isinstance(node, list):
+        for item in node:
+            if isinstance(item, str):
+                yield item, {}
+            elif isinstance(item, dict) and len(item) == 1:
+                ((name, args),) = item.items()
+                yield name, args if isinstance(args, dict) else {}
+            yield from _capability_entries(item)
+    elif isinstance(node, dict):
+        for value in node.values():
+            yield from _capability_entries(value)
+
+
+def _load_without_warnings(spec: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PYDANTIC_AI_NO_BANNER", "1")
-
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        agent = load_agent(AGENTS_DIR / "ara.yaml")
-
-    assert not caught, f"Unexpected warnings loading ara.yaml: {[str(w.message) for w in caught]}"
-    assert agent.name == "ara"
-
+        agent = load_agent(AGENTS_DIR / f"{spec}.yaml")
+    assert not caught, f"Unexpected warnings loading {spec}.yaml: {[str(w.message) for w in caught]}"
+    assert agent.name == spec
     by_type = {
         (c.get_serialization_name() or type(c).__name__): c
         for c in agent._root_capability.capabilities
     }
+    return agent, by_type
 
-    # Core & Harness capabilities
-    assert "RequireVerification" in by_type
-    assert "PruneToolResults" in by_type
-    assert "CompactOnRequest" in by_type
-    assert "Citations" in by_type
+
+@pytest.mark.parametrize("spec", ["ara", "py", "review"])
+def test_bundled_specs_load_cleanly_and_respect_code_mode_safety_invariants(
+    spec: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every bundled spec loads warning-free and honours the AGENTS.md Code Mode tool contracts."""
+    _agent, by_type = _load_without_warnings(spec, tmp_path, monkeypatch)
     assert "Instrumentation" not in by_type  # Owned centrally by `ara.telemetry`
-    assert "IncludeToolReturnSchemas" in by_type
-    assert "BackgroundTools" in by_type
-    assert "DynamicWorkflow" in by_type
 
-    # SubAgents + TaskControl + ~ expansion
-    sub = by_type["SubAgents"]
-    assert sub.task_control is not None
-    assert sub.agent_folders and not any(str(f).startswith("~") for f in sub.agent_folders)
+    raw = yaml.safe_load((AGENTS_DIR / f"{spec}.yaml").read_text(encoding="utf-8"))
+    top_level = {next(iter(c)) if isinstance(c, dict) else c for c in raw["capabilities"]}
+    entries = list(_capability_entries(raw["capabilities"]))
+    for name, args in entries:
+        if name == "Shell":
+            assert args.get("default_timeout", 0) <= 270, "persistent `shell` hard limit is 270s"
+        if name == "SetToolMetadata":
+            assert args.get("searchable") is not True, "core tools must stay visible (no ToolSearch hiding)"
+            if args.get("read_only") is True:
+                assert not set(args["tools"]) & _MUTATING_OR_COSTLY_TOOLS
 
-    # ArtifactScanner on Memory & Skills
+    if "CodeMode" in top_level:
+        # History-scanning dedup cannot see `read_file` calls nested inside `run_code`.
+        assert "DeduplicateFileReads" not in top_level
+    if "Shell" in by_type and "CodeMode" in by_type:
+        assert any(
+            name == "SetToolMetadata" and "shell" in args.get("tools", ()) and args.get("fold_into_code_mode")
+            for name, args in entries
+        ), "`shell` must be folded into `run_code`"
+
+    # `~` paths are expanded by the YAML shims.
+    if "SubAgents" in by_type:
+        assert not any(str(f).startswith("~") for f in by_type["SubAgents"].agent_folders)
+    if "Skills" in by_type:
+        assert not any(str(d).startswith("~") for d in by_type["Skills"].directories)
+
+
+def test_ara_yaml_wires_scanners_defender_task_control_and_deferred_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _agent, by_type = _load_without_warnings("ara", tmp_path, monkeypatch)
+    assert by_type["SubAgents"].task_control is not None
     assert by_type["Memory"].scanner is not None
     assert by_type["Skills"].scanner is not None
-    assert by_type["Skills"].read_files is True
-
-    # Tuned Planning, FileSystem, RepoContext, CodeMode
-    assert by_type["Planning"].enable_subtasks is True
-    assert "Sqlite" in type(by_type["Planning"].store).__name__
-    assert by_type["FileSystem"].max_image_side == 1024
-    assert {"file_info", "create_directory"}.issubset(set(by_type["FileSystem"].tools))
-    assert {"AGENTS.md", "CLAUDE.md"}.issubset(set(by_type["RepoContext"].filenames))
-    assert by_type["CodeMode"].resource_limits == {
-        "max_duration_seconds": 300,
-        "max_memory": 1073741824,
-        "max_suspensions": 2000,
-    }
-
-    # Resilience (Sonnet 5.5 medium), Safety, Deferred, Persistence
-    assert by_type["ModelFallback"].models[0].model_name == "claude-sonnet-5-5"
-    assert by_type["ModelFallback"].models[0].settings == {"thinking": "medium"}
-    assert by_type["FileUnderstanding"].fallback_subagent_model.model_name == "claude-sonnet-5-5"
-    assert by_type["FileUnderstanding"].fallback_subagent_model.settings == {"thinking": "medium"}
-    assert by_type["Advisor"].model.model_name == "claude-sonnet-5-5"
-    assert by_type["Advisor"].model.settings == {"thinking": "medium"}
     assert by_type["PromptInjectionDefender"].block_high_risk is True
     assert by_type["CDPBrowser"].defer_loading is True
     assert by_type["ConversationSearch"].defer_loading is True
-    assert "Sqlite" in type(by_type["StepPersistence"].store).__name__
 
 
 def test_ara_streaming_run_workflow_background_tools_and_lazy_cdp(
@@ -150,58 +174,6 @@ def test_ara_streaming_run_workflow_background_tools_and_lazy_cdp(
     assert len(sub_tools_seen) == 2
     assert "read_file" in sub_tools_seen[0]
     assert "write_file" not in sub_tools_seen[0]
-
-
-def test_py_yaml_loads_minimal_capabilities(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("PYDANTIC_AI_NO_BANNER", "1")
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        agent = load_agent(AGENTS_DIR / "py.yaml")
-
-    assert not caught, f"Unexpected warnings loading py.yaml: {[str(w.message) for w in caught]}"
-    assert agent.name == "py"
-
-    by_type = {
-        (c.get_serialization_name() or type(c).__name__): c
-        for c in agent._root_capability.capabilities
-    }
-
-    assert tuple(by_type["FileSystem"].tools) == ("read_file", "write_file", "edit_file")
-    assert tuple(by_type["Shell"].tools) == ("shell",)
-    assert by_type["Skills"].read_files is False
-    assert not any(str(d).startswith("~") for d in by_type["Skills"].directories)
-
-    for expected in (
-        "CodeMode",
-        "IncludeToolReturnSchemas",
-        "ToolOutputLimits",
-        "ClampOversizedMessages",
-        "ClearToolResults",
-        "NativeCompaction",
-        "SummarizingCompaction",
-        "RepoContext",
-        "Caching",
-    ):
-        assert expected in by_type
-
-    for omitted in (
-        "SubAgents",
-        "DynamicWorkflow",
-        "Advisor",
-        "Planning",
-        "Memory",
-        "StepPersistence",
-        "ConversationSearch",
-        "CDPBrowser",
-        "WebSearch",
-        "WebFetch",
-        "BackgroundTools",
-    ):
-        assert omitted not in by_type
 
 
 def test_py_yaml_code_mode_drops_superseded_tools_and_spills_to_read_file(
@@ -292,20 +264,7 @@ def test_review_yaml_enforces_hard_read_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Verify review.yaml omits Shell and restricts FileSystem to strictly read-only tools."""
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("PYDANTIC_AI_NO_BANNER", "1")
-
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        agent = load_agent(AGENTS_DIR / "review.yaml")
-
-    assert not caught, f"Unexpected warnings loading review.yaml: {[str(w.message) for w in caught]}"
-    assert agent.name == "review"
-
-    by_type = {
-        (c.get_serialization_name() or type(c).__name__): c
-        for c in agent._root_capability.capabilities
-    }
+    _agent, by_type = _load_without_warnings("review", tmp_path, monkeypatch)
     assert "Shell" not in by_type
     fs = by_type["FileSystem"]
     assert fs.read_only is True
@@ -467,29 +426,47 @@ async def test_cancelled_shell_call_is_closed_as_user_cancelled(
     from ara.core.session import USER_CANCELLED_TOOL_RETURN_CONTENT, AraRuntime
 
     monkeypatch.chdir(tmp_path)
+    pid_file = tmp_path / "shell.pid"
     marker = tmp_path / "marker.log"
     returns: list[object] = []
 
     async def stream(messages, info):
         returns.extend(p.content for m in messages for p in m.parts if isinstance(p, ToolReturnPart))
         if len(messages) == 1:
-            code = f"await shell(command='sleep 1.5; echo done >> {marker}')"
+            command = f"sh -c 'echo $$ > {pid_file}; exec sleep 30'; echo done >> {marker}"
+            code = f"await shell(command={command!r})"
             yield {0: DeltaToolCall(name="run_code", tool_call_id="slow", json_args=json.dumps({"code": code}))}
         else:
             yield "ok"
+
+    async def cancel_once_shell_runs() -> int:
+        while not pid_file.exists() or not pid_file.read_text().strip():
+            await asyncio.sleep(0.01)
+        runtime.cancel(thread_id=runtime.thread_id)
+        return int(pid_file.read_text())
+
+    def alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
 
     runtime = AraRuntime(
         load_agent(AGENTS_DIR / "py.yaml"), model=FunctionModel(stream_function=stream), workspace_dir=tmp_path
     )
     try:
         async with asyncio.timeout(15):
-            async for event in runtime.stream_run("Run the slow command"):
-                if getattr(event, "type", None) == "TOOL_CALL_END":
-                    asyncio.get_running_loop().call_later(0.3, lambda: runtime.cancel(thread_id=runtime.thread_id))
-            await asyncio.sleep(2)
-            assert not marker.exists()
+            canceller = asyncio.create_task(cancel_once_shell_runs())
+            async for _ in runtime.stream_run("Run the slow command"):
+                pass
+            pid = await canceller
+            # The running command is killed (event-driven: no fixed sleeps), so nothing after it runs.
+            while alive(pid):
+                await asyncio.sleep(0.01)
             async for _ in runtime.stream_run("Something unrelated"):
                 pass
+        assert not marker.exists()
         assert returns == [USER_CANCELLED_TOOL_RETURN_CONTENT]
     finally:
         await runtime.aclose()

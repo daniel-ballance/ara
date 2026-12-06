@@ -159,9 +159,7 @@ def apply_template(
                 existing = nxt.surfaces.get(iid)
                 if existing is None or existing.placement != "canvas":
                     continue
-                if owner_kind == "model" and existing.owner_kind == "model":
-                    retire_ids.append(iid)
-                elif (
+                if owner_kind == "model" and existing.owner_kind == "model" or (
                     owner_kind == "extension"
                     and existing.owner_kind == "extension"
                     and extension_binding is not None

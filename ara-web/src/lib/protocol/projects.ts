@@ -66,7 +66,7 @@ export interface ModelChoice {
   display_name?: string | null;
 }
 
-export interface DirectoryEntry {
+interface DirectoryEntry {
   name: string;
   path: string;
   isGit: boolean;

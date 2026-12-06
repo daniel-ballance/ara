@@ -759,9 +759,7 @@ def search_ui_components(
         for tok in tokens:
             if tok == haystack_name or tok == doc.category:
                 score += 6
-            elif tok in haystack_name:
-                score += 4
-            elif tok in doc.keywords:
+            elif tok in haystack_name or tok in doc.keywords:
                 score += 4
             elif tok in haystack_kw:
                 score += 2

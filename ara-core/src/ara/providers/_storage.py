@@ -9,7 +9,6 @@ Linux/SSH/container environments where no keyring daemon is running.
 from __future__ import annotations
 
 import logging
-import os
 from pathlib import Path
 from typing import Any, TypeVar
 

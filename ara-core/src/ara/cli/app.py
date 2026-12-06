@@ -372,7 +372,7 @@ def serve_core(
     chats_worker: Annotated[bool, typer.Option(hidden=True)] = False,
 ) -> None:
     """Serve the Ara Web UI (`/`) and AG-UI 1.0 HTTP SSE API (`/ag-ui`), with multi-project Hub support."""
-    from ara.core.server import _resolve_web_dir, serve_agui
+    from ara.core.server import resolve_web_dir, serve_agui
     from ara.settings import get_settings
 
     settings = get_settings()
@@ -382,7 +382,7 @@ def serve_core(
     has_auth = bool(token or settings.server.token)
     auth_note = " [dim](Bearer auth enabled)[/dim]" if has_auth else ""
     base_url = f"http://{resolved_host}:{resolved_port}"
-    if web and _resolve_web_dir(settings.server.web_dir) is not None:
+    if web and resolve_web_dir(settings.server.web_dir) is not None:
         console.print(
             f"[bold cyan]Serving Ara Web UI ({resolved_agent})[/bold cyan] at "
             f"[green]{base_url}/[/green] [dim](AG-UI API: {base_url}/ag-ui)[/dim]{auth_note}"

@@ -1,4 +1,4 @@
-import { beforeEach, expect, it, vi } from 'vitest';
+import { beforeEach, expect, it } from 'vitest';
 import { fakeServer } from './testHelpers';
 import type { WorkbenchStore } from './workbench.svelte';
 

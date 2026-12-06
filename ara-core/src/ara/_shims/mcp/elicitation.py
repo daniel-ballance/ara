@@ -1,4 +1,5 @@
 """SHIM(pydantic-ai-harness): Bridge MCP `ctx.elicit()` to Harness `AskUser` answerers.
+Remove when: `pydantic-ai-harness` ships a built-in `AskUser` elicitation handler for `MCPToolset`.
 
 Why this shim exists:
   `pydantic_ai.mcp.MCPToolset` accepts `elicitation_handler=`, and

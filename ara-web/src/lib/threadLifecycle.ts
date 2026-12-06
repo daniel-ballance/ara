@@ -17,7 +17,7 @@ export type ThreadSection = 'pinned' | 'active' | 'snoozed' | 'settled';
 export type SidebarLayout = 'inbox' | 'folders';
 export const DEFAULT_SIDEBAR_LAYOUT: SidebarLayout = 'inbox';
 
-export type RowStatusKind = 'approval' | 'input' | 'working' | 'failed' | 'woke' | 'done';
+type RowStatusKind = 'approval' | 'input' | 'working' | 'failed' | 'woke' | 'done';
 
 export interface RowStatus {
   kind: RowStatusKind;

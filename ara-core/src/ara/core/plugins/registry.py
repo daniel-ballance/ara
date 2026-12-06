@@ -163,7 +163,7 @@ class PluginRegistry:
         loaded: list[LoadedExtension] = []
         errors: list[PluginLoadError] = []
         seen_names: set[str] = set()
-        used_tools: dict[str, str] = {t: "<agent>" for t in base_tool_names}
+        used_tools: dict[str, str] = dict.fromkeys(base_tool_names, "<agent>")
 
         def _try_admit(
             name: str,

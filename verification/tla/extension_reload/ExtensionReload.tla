@@ -4,9 +4,13 @@ EXTENDS Naturals, FiniteSets, Sequences
 (*
  * Reconciled model of AraRuntime extension generation refcounting, hot-reload,
  * lifespan retirement, and shutdown in:
- *   - ara-core/src/ara/core/session.py (start, _start_generation, request_reload,
- *     _schedule_generation_retire, _referenced_extension_ids, aclose)
- *   - ara-core/src/ara/core/plugins.py (LifespanHandle, PluginGeneration, PluginRegistry.prepare)
+ *   - ara-core/src/ara/core/session.py (aclose)
+ *   - ara-core/src/ara/core/runtime/reload.py (start, start_generation, request_reload,
+ *     schedule_generation_retire, referenced_extension_ids, cancel_inflight_lifecycles, shutdown_sweep)
+ *   - ara-core/src/ara/core/runtime/canvas_service.py (commit_extension_render/update/remove,
+ *     reconcile_surfaces_after_reload) and surface_actions.py (verify_action, dispatch_action)
+ *   - ara-core/src/ara/core/plugins/{lifespan,generation,registry}.py
+ *     (LifespanHandle, PluginGeneration, PluginRegistry.prepare)
  *
  * Each action models one real event-loop slice between awaits.
  *)

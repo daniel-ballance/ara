@@ -13,7 +13,7 @@ uv run pytest -q ara-core/tests/test_sessions_properties.py ara-core/tests/test_
 (cd ara-web && npm test -- src/lib/stores/reducer.property.test.ts src/lib/threadLifecycle.property.test.ts)
 ```
 
-Ensure dev dependencies are synced (`uv sync --extra all` at repo root; `npm ci` in `ara-web`). `hypothesis` stays in the workspace `dev` dependency group and `fast-check` stays in `ara-web` `devDependencies` (zero runtime or bundle overhead). Last verified: **17 Python properties across 37 tests (5.65 s)** and **36 Web properties across 44 tests (`reducer.property.test.ts` + `threadLifecycle.property.test.ts`, <500 ms)**.
+Ensure dev dependencies are synced (`uv sync --extra all` at repo root; `npm ci` in `ara-web`). `hypothesis` stays in the workspace `dev` dependency group and `fast-check` stays in `ara-web` `devDependencies` (zero runtime or bundle overhead). Last verified: **17 Python properties across 40 tests (5.8 s)** and **36 Web properties across 45 tests (`reducer.property.test.ts` + `threadLifecycle.property.test.ts`, ~530 ms)**.
 
 ## Properties
 
@@ -26,7 +26,11 @@ Ensure dev dependencies are synced (`uv sync --extra all` at repo root; `npm ci`
 
 ## Coverage and synchronization
 
-Synced to commit `c1bf0596d0e9cad4cd359293703edf9da4a082e2` of [sessions.py](../../../ara-core/src/ara/core/sessions.py), [session.py](../../../ara-core/src/ara/core/session.py), [canvas.py](../../../ara-core/src/ara/core/canvas.py), [reducer.ts](../../../ara-web/src/lib/stores/reducer.ts), and [thread.svelte.ts](../../../ara-web/src/lib/stores/thread.svelte.ts); [threadLifecycle.ts](../../../ara-web/src/lib/threadLifecycle.ts) verified at commit `1166582` (`4fa8f2c`).
+Synced to commit `6e020ba` (single unified baseline across Python and Web covered modules):
+
+- **Python session & runtime:** [sessions.py](../../../ara-core/src/ara/core/sessions.py), [session_transforms.py](../../../ara-core/src/ara/core/session_transforms.py), [runtime/session_ops.py](../../../ara-core/src/ara/core/runtime/session_ops.py), [runtime/surface_actions.py](../../../ara-core/src/ara/core/runtime/surface_actions.py).
+- **Python Canvas state:** [canvas/state.py](../../../ara-core/src/ara/core/canvas/state.py), [canvas/surfaces.py](../../../ara-core/src/ara/core/canvas/surfaces.py), [canvas/layout.py](../../../ara-core/src/ara/core/canvas/layout.py), [canvas/lifecycle.py](../../../ara-core/src/ara/core/canvas/lifecycle.py).
+- **Web reducer, hydration & lifecycle:** [reducer.ts](../../../ara-web/src/lib/stores/reducer.ts), [canvasReducer.ts](../../../ara-web/src/lib/stores/canvasReducer.ts), [wireHistory.ts](../../../ara-web/src/lib/stores/wireHistory.ts), [thread.svelte.ts](../../../ara-web/src/lib/stores/thread.svelte.ts), [threadLifecycle.ts](../../../ara-web/src/lib/threadLifecycle.ts).
 
 See [verification/README.md](../../../verification/README.md#session-and-ag-ui-property-invariants) for the full record of 11 baseline counterexamples discovered and fixed, plus mutation-check coverage.
 

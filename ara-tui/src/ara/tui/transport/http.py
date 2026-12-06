@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import AsyncIterator, Callable, Sequence
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlencode, urljoin
 from uuid import uuid4
@@ -37,7 +37,7 @@ def _dump_json(payload: Any) -> str:
 
 
 def _utc_iso_now() -> str:
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
 class HttpAGUITransport:

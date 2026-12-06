@@ -356,8 +356,7 @@ class SurfaceActions:
                 label=effective_label,
                 status="queued" if currently_running else "sent",
             )
-            if commit is not None:
-                if next_state is not state:
-                    await rt._commit_surface_state(thread_id, next_state, commit, via_active_stream=False)
+            if commit is not None and next_state is not state:
+                await rt._commit_surface_state(thread_id, next_state, commit, via_active_stream=False)
 
         return result

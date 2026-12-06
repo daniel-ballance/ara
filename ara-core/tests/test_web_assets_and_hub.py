@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import httpx2
 import pytest
@@ -124,60 +126,90 @@ def test_customizations_and_assets_require_auth_and_respect_workspace_trust(
     assert single["themes"] == ["atom-one"]
 
 
-def test_web_shell_static_cache_headers(tmp_path: Path) -> None:
-    """`/`, `/index.html`, `/sw.js`, `/manifest.webmanifest` use `no-cache`; `/assets/*` is immutable."""
+_IMMUTABLE = "public, max-age=31536000, immutable"
+
+
+@pytest.fixture
+def web_shell_app(tmp_path: Path, make_runtime) -> Iterator[Any]:
+    """Bearer-protected `ara serve` app serving a minimal built `ara-web/dist` shell."""
     web_dist = tmp_path / "dist"
     (web_dist / "assets").mkdir(parents=True)
     (web_dist / "icons").mkdir(parents=True)
     (web_dist / "index.html").write_text(
-        '<!doctype html><script type="module" src="/assets/index-ABC123.js"></script>',
+        '<!doctype html><title>Ara Web</title><script type="module" src="/assets/index-ABC123.js"></script>',
         encoding="utf-8",
     )
-    (web_dist / "manifest.webmanifest").write_text('{"name":"Ara"}', encoding="utf-8")
-    (web_dist / "sw.js").write_text("// sw\n", encoding="utf-8")
-    (web_dist / "assets" / "index-ABC123.js").write_text("console.log('hi');\n", encoding="utf-8")
+    (web_dist / "manifest.webmanifest").write_text('{"id":"/","name":"Ara"}', encoding="utf-8")
+    (web_dist / "sw.js").write_text("self.addEventListener('install', () => {});\n", encoding="utf-8")
+    (web_dist / "assets" / "index-ABC123.js").write_text("console.log('ara');\n", encoding="utf-8")
     (web_dist / "icons" / "favicon.svg").write_text("<svg/>", encoding="utf-8")
+    for icon in ("apple-touch-icon.png", "icon-192.png"):
+        (web_dist / "icons" / icon).write_bytes(b"\x89PNG\r\n\x1a\n")
+    rt = make_runtime(tmp_path, enable_a2ui=False)
+    yield create_agui_app(rt, auth_token="tok-123", web_dir=web_dist, serve_web=True)
+    asyncio.run(rt.aclose())
 
-    rt = AraRuntime(
-        Agent(FunctionModel(lambda _m, _i: ModelResponse(parts=[TextPart("ok")])), name="ara"),
-        workspace_dir=tmp_path,
-        enable_workspace=False,
-        enable_permissions=False,
-        enable_ask_user=False,
-    )
-    app = create_agui_app(rt, auth_token="tok-123", web_dir=web_dist, serve_web=True)
+
+@pytest.mark.parametrize(
+    ("path", "cache_control", "content_type"),
+    [
+        ("/", "no-cache", "text/html"),
+        ("/index.html", "no-cache", "text/html"),
+        ("/manifest.webmanifest", "no-cache", "application/manifest+json"),
+        ("/sw.js", "no-cache", "javascript"),
+        ("/assets/index-ABC123.js", _IMMUTABLE, "javascript"),
+        ("/icons/icon-192.png", None, "image/png"),
+        ("/apple-touch-icon.png", None, "image/png"),
+        ("/favicon.svg", None, "image/svg"),
+    ],
+)
+def test_web_shell_is_public_with_correct_cache_headers(
+    web_shell_app: Any, asgi_client, path: str, cache_control: str | None, content_type: str
+) -> None:
+    """Shell/PWA files load without Bearer auth: HTML/manifest/SW revalidate, hashed assets are immutable."""
 
     async def _run() -> None:
-        async with httpx2.AsyncClient(
-            transport=httpx2.ASGITransport(app=app),
-            base_url="http://ara.local",
-        ) as client:
-            for path in ("/", "/index.html", "/manifest.webmanifest", "/sw.js"):
-                resp = await client.get(path)
+        async with asgi_client(web_shell_app, base_url="http://ara.local") as client:
+            for resp in (await client.get(path), await client.head(path)):
                 assert resp.status_code == 200, path
-                assert resp.headers.get("cache-control") == "no-cache", path
-                head = await client.head(path)
-                assert head.status_code == 200, path
-                assert head.headers.get("cache-control") == "no-cache", path
+                assert content_type in resp.headers.get("content-type", ""), path
+                if cache_control is not None:
+                    assert resp.headers.get("cache-control") == cache_control, path
+                if path == "/sw.js":
+                    assert resp.headers.get("service-worker-allowed") == "/"
 
-            sw_resp = await client.get("/sw.js")
-            assert sw_resp.headers.get("service-worker-allowed") == "/"
+    asyncio.run(_run())
 
-            asset_resp = await client.get("/assets/index-ABC123.js")
-            assert asset_resp.status_code == 200
-            assert asset_resp.headers.get("cache-control") == "public, max-age=31536000, immutable"
-            etag = asset_resp.headers.get("etag")
-            if etag:
-                not_mod = await client.get(
-                    "/assets/index-ABC123.js", headers={"If-None-Match": etag}
-                )
-                assert not_mod.status_code == 304
-                assert not_mod.headers.get("cache-control") == "public, max-age=31536000, immutable"
 
-            missing_asset = await client.get("/assets/index-MISSING.js")
-            assert missing_asset.status_code == 404
-            assert "immutable" not in (missing_asset.headers.get("cache-control") or "")
+def test_web_shell_keeps_api_routes_protected_and_assets_revalidate(
+    web_shell_app: Any, asgi_client, tmp_path: Path
+) -> None:
+    """API routes stay Bearer-protected beside the public shell; ETags and missing assets behave."""
 
-        await rt.aclose()
+    async def _run() -> None:
+        async with asgi_client(web_shell_app, base_url="http://ara.local") as client:
+            assert "Ara Web" in (await client.get("/")).text
+            assert (await client.get("/health")).status_code == 401
+            assert (await client.get("/sessions")).status_code == 401
+
+            authed = await client.get("/health", headers={"Authorization": "Bearer tok-123"})
+            assert authed.status_code == 200
+            health = authed.json()
+            assert health["status"] == "ok"
+            assert health["workspaceName"] == tmp_path.name
+            assert health["workspaceDir"] == str(tmp_path.resolve())
+            assert isinstance(health["agentName"], str) and health["agentName"]
+            assert "gitBranch" in health
+
+            asset = await client.get("/assets/index-ABC123.js")
+            etag = asset.headers.get("etag")
+            assert etag
+            not_modified = await client.get("/assets/index-ABC123.js", headers={"If-None-Match": etag})
+            assert not_modified.status_code == 304
+            assert not_modified.headers.get("cache-control") == _IMMUTABLE
+
+            missing = await client.get("/assets/index-MISSING.js")
+            assert missing.status_code == 404
+            assert "immutable" not in (missing.headers.get("cache-control") or "")
 
     asyncio.run(_run())

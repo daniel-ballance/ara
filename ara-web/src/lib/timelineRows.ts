@@ -3,7 +3,7 @@ import { truncateMiddle, type ToolIntent } from './toolIntent';
 import type { ExtractedDiff } from './editDiff';
 import { analyzeToolStep } from './toolStep';
 
-export type WorkStepItem =
+type WorkStepItem =
   | Extract<TranscriptItem, { kind: 'reasoning' }>
   | Extract<TranscriptItem, { kind: 'tool' }>
   | (Extract<TranscriptItem, { kind: 'notice' }> & { category: 'subagent' | 'compaction' });

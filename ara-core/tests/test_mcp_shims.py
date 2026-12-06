@@ -1,4 +1,8 @@
-"""End-to-end offline tests for the Ara Workbench FastMCP 4 server and MCP shims."""
+"""Ara client/host bridges over the pure `ara-mcp` Workbench server.
+
+Covers `MCPToolset` + `CodeMode` integration and the `ara._shims.mcp` adapters (SEP-3415 task
+events, `ctx.elicit()` -> `AskUser`, MCP skills and resources/prompts capabilities).
+"""
 
 from __future__ import annotations
 
@@ -6,9 +10,7 @@ import asyncio
 import json
 from typing import Any
 
-import pytest
 from fastmcp import Client
-from fastmcp.exceptions import ToolError
 from fastmcp.skills.client import SkillsClientExtension
 from fastmcp_events import EventsClientExtension
 from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, ToolCallPart
@@ -55,58 +57,6 @@ def _single_tool_call_model(tool_name: str, args: dict[str, Any]) -> FunctionMod
     return FunctionModel(_fn, stream_function=_stream_fn)
 
 
-def test_workbench_tools_schemas_annotations_and_crud() -> None:
-    """Verify typed output schemas, readOnlyHint annotations, pagination, and ToolError."""
-
-    async def _run() -> None:
-        mcp = _fresh_server()
-        async with Client(mcp) as client:
-            tools = {t.name: t for t in await client.list_tools()}
-            assert set(tools) == {
-                "list_notes",
-                "get_note",
-                "list_jobs",
-                "get_job",
-                "upsert_note",
-                "delete_note",
-                "run_job",
-            }
-            for read_tool in ("list_notes", "get_note", "list_jobs", "get_job"):
-                assert tools[read_tool].output_schema is not None
-                assert tools[read_tool].annotations is not None
-                assert tools[read_tool].annotations.read_only_hint is True
-
-            assert tools["delete_note"].annotations is not None
-            assert tools["delete_note"].annotations.destructive_hint is True
-
-            # Upsert + paginate + filter + missing-note ToolError
-            await client.call_tool(
-                "upsert_note",
-                {"note_id": "a", "title": "Alpha", "body": "First", "tags": ["Ops", "ops"]},
-            )
-            await client.call_tool(
-                "upsert_note",
-                {"note_id": "b", "title": "Beta", "body": "Second", "tags": ["Dev"]},
-            )
-            page1 = await client.call_tool("list_notes", {"limit": 1, "offset": 0})
-            assert page1.structured_content is not None
-            assert page1.structured_content["total"] == 2
-            assert page1.structured_content["next_offset"] == 1
-
-            filtered = await client.call_tool("list_notes", {"tag": "ops"})
-            assert filtered.structured_content is not None
-            assert [n["id"] for n in filtered.structured_content["items"]] == ["a"]
-
-            with pytest.raises(ToolError, match="not found"):
-                await client.call_tool("get_note", {"note_id": "missing"})
-
-            deleted = await client.call_tool("delete_note", {"note_id": "a", "confirm": True})
-            assert deleted.structured_content is not None
-            assert deleted.structured_content["deleted"] is True
-
-    asyncio.run(_run())
-
-
 def test_workbench_integrates_with_pydantic_ai_codemode_and_return_schemas() -> None:
     """Verify `MCPToolset(mcp)` feeds `output_schema` and `readOnlyHint` into `CodeMode`."""
 
@@ -147,60 +97,59 @@ def test_shim_tasks_plus_events_zero_poll_wait_and_failure() -> None:
 
     async def _run() -> None:
         mcp = _fresh_server()
-        async with Client(mcp, extensions=[EventsClientExtension()]) as client:
-            async with MCPEventSubscriber(
-                client, event_name="job.completed", delivery="push"
-            ) as subscriber:
-                raw_toolset = MCPToolset(client, id="wb_wait")
-                bridged = MCPTaskEventBridge(
-                    wrapped=raw_toolset,
-                    client=client,
-                    subscriber=subscriber,
-                    task_tools=frozenset({"run_job"}),
-                    mode="wait",
-                )
+        async with Client(mcp, extensions=[EventsClientExtension()]) as client, MCPEventSubscriber(
+            client, event_name="job.completed", delivery="push"
+        ) as subscriber:
+            raw_toolset = MCPToolset(client, id="wb_wait")
+            bridged = MCPTaskEventBridge(
+                wrapped=raw_toolset,
+                client=client,
+                subscriber=subscriber,
+                task_tools=frozenset({"run_job"}),
+                mode="wait",
+            )
 
-                # Happy path: task completes and push event resolves `wait_for_external_event`.
-                agent = Agent(
-                    _single_tool_call_model(
-                        "run_job",
-                        {
-                            "name": "index-repo",
-                            "steps": 2,
-                            "step_delay_seconds": 0.01,
-                            "job_id": "wait-ok-1",
-                        },
-                    ),
-                    toolsets=[bridged],
-                )
-                async with agent:
-                    res = await agent.run("Run index-repo job")
-                payload = json.loads(res.output)
-                assert payload["job_id"] == "wait-ok-1"
-                assert payload["status"] == "completed"
-                assert payload["steps_completed"] == 2
-                assert bridged.pending_tasks == []
+            # Happy path: task completes and push event resolves `wait_for_external_event`.
+            agent = Agent(
+                _single_tool_call_model(
+                    "run_job",
+                    {
+                        "name": "index-repo",
+                        "steps": 2,
+                        "step_delay_seconds": 0.01,
+                        "job_id": "wait-ok-1",
+                    },
+                ),
+                toolsets=[bridged],
+            )
+            async with agent:
+                res = await agent.run("Run index-repo job")
+            payload = json.loads(res.output)
+            assert payload["job_id"] == "wait-ok-1"
+            assert payload["status"] == "completed"
+            assert payload["steps_completed"] == 2
+            assert bridged.pending_tasks == []
 
-                # Failure path: simulated failure emits terminal `status='failed'` push event.
-                fail_agent = Agent(
-                    _single_tool_call_model(
-                        "run_job",
-                        {
-                            "name": "flaky-build",
-                            "steps": 3,
-                            "step_delay_seconds": 0.01,
-                            "job_id": "wait-fail-1",
-                            "fail_at_step": 2,
-                        },
-                    ),
-                    toolsets=[bridged],
-                )
-                async with fail_agent:
-                    fail_res = await fail_agent.run("Run flaky build")
-                fail_payload = json.loads(fail_res.output)
-                assert fail_payload["job_id"] == "wait-fail-1"
-                assert fail_payload["status"] == "failed"
-                assert fail_payload["steps_completed"] == 1
+            # Failure path: simulated failure emits terminal `status='failed'` push event.
+            fail_agent = Agent(
+                _single_tool_call_model(
+                    "run_job",
+                    {
+                        "name": "flaky-build",
+                        "steps": 3,
+                        "step_delay_seconds": 0.01,
+                        "job_id": "wait-fail-1",
+                        "fail_at_step": 2,
+                    },
+                ),
+                toolsets=[bridged],
+            )
+            async with fail_agent:
+                fail_res = await fail_agent.run("Run flaky build")
+            fail_payload = json.loads(fail_res.output)
+            assert fail_payload["job_id"] == "wait-fail-1"
+            assert fail_payload["status"] == "failed"
+            assert fail_payload["steps_completed"] == 1
 
     asyncio.run(_run())
 
@@ -217,46 +166,45 @@ def test_shim_tasks_plus_events_fire_and_wake() -> None:
             woken.append(dict(occ.data))
             wake_signal.set()
 
-        async with Client(mcp, extensions=[EventsClientExtension()]) as client:
-            async with MCPEventSubscriber(
-                client, event_name="job.completed", delivery="push"
-            ) as subscriber:
-                bridged = MCPTaskEventBridge(
-                    wrapped=MCPToolset(client, id="wb_fire"),
-                    client=client,
-                    subscriber=subscriber,
-                    task_tools=frozenset({"run_job"}),
-                    mode="fire_and_wake",
-                    on_wake=_on_wake,
-                )
+        async with Client(mcp, extensions=[EventsClientExtension()]) as client, MCPEventSubscriber(
+            client, event_name="job.completed", delivery="push"
+        ) as subscriber:
+            bridged = MCPTaskEventBridge(
+                wrapped=MCPToolset(client, id="wb_fire"),
+                client=client,
+                subscriber=subscriber,
+                task_tools=frozenset({"run_job"}),
+                mode="fire_and_wake",
+                on_wake=_on_wake,
+            )
 
-                agent = Agent(
-                    _single_tool_call_model(
-                        "run_job",
-                        {
-                            "name": "nightly-audit",
-                            "steps": 3,
-                            "step_delay_seconds": 0.03,
-                            "job_id": "fire-1",
-                        },
-                    ),
-                    toolsets=[bridged],
-                )
-                async with agent:
-                    res = await agent.run("Start nightly-audit asynchronously")
+            agent = Agent(
+                _single_tool_call_model(
+                    "run_job",
+                    {
+                        "name": "nightly-audit",
+                        "steps": 3,
+                        "step_delay_seconds": 0.03,
+                        "job_id": "fire-1",
+                    },
+                ),
+                toolsets=[bridged],
+            )
+            async with agent:
+                res = await agent.run("Start nightly-audit asynchronously")
 
-                handle = json.loads(res.output)
-                assert handle["submitted"] is True
-                assert handle["mode"] == "fire_and_wake"
-                assert handle["correlation_id"] == "fire-1"
-                assert handle["status"] == "running"
+            handle = json.loads(res.output)
+            assert handle["submitted"] is True
+            assert handle["mode"] == "fire_and_wake"
+            assert handle["correlation_id"] == "fire-1"
+            assert handle["status"] == "running"
 
-                # Wait for the push wakeup callback (no polling!).
-                await asyncio.wait_for(wake_signal.wait(), timeout=5.0)
-                assert len(woken) == 1
-                assert woken[0]["job_id"] == "fire-1"
-                assert woken[0]["status"] == "completed"
-                assert bridged.pending_tasks == []
+            # Wait for the push wakeup callback (no polling!).
+            await asyncio.wait_for(wake_signal.wait(), timeout=5.0)
+            assert len(woken) == 1
+            assert woken[0]["job_id"] == "fire-1"
+            assert woken[0]["status"] == "completed"
+            assert bridged.pending_tasks == []
 
     asyncio.run(_run())
 

@@ -22,7 +22,7 @@ import contextvars
 import os
 # `time` is a documented test seam: `monkeypatch.setattr("ara.core.session.time", ...)`
 # drives the turn/approval clock read by `ara.core.runtime.types.monotonic()`.
-import time
+import time as time
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from datetime import datetime

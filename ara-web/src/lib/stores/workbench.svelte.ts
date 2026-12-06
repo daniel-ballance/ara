@@ -5,7 +5,6 @@ import {
   pollBackgroundProjectStatuses,
   disconnect,
   hydrateThread,
-  type ConnectionStatus,
 } from './connection.svelte';
 import {
   loadActiveCustomizations,
@@ -113,7 +112,7 @@ import {
   updateA2UIDataModel,
   triggerA2UIAction,
 } from './surfaceActions';
-import { wakeProject, patchThreadSurfaceData, type AGUIRequestOptions } from '../agui';
+import { patchThreadSurfaceData, type AGUIRequestOptions } from '../agui';
 import { CustomizationManager } from '../customizations.svelte';
 import { DraftSyncQueue, type PendingToolConfirmation } from './canvasCoDrive';
 import type { DrawerActivity, SidebarLayout } from '../threadLifecycle';
@@ -160,8 +159,6 @@ import {
 } from './preferences';
 import { DraftPersistence } from './draftPersistence';
 
-export type { ConnectionStatus } from './connection.svelte';
-export type { PresetChoice, ThemeChoice };
 export { SCRATCH_PROJECT_ID } from './workbenchInternals';
 
 export interface WorkbenchStoreOptions {

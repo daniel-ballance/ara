@@ -75,26 +75,23 @@ def _classify_run_error(
 ) -> tuple[str | None, str | None, int | None]:
     """Extract non-content diagnostics (`error_type`, `error_code`, `http_status`) for safe logging."""
     error_type: str | None = type(exc).__name__ if exc is not None else None
-    if error_type is None and message:
-        if m := _ERROR_TYPE_PREFIX_RE.match(message):
-            error_type = m.group(1)
+    if error_type is None and message and (m := _ERROR_TYPE_PREFIX_RE.match(message)):
+        error_type = m.group(1)
     error_code = code.strip() if isinstance(code, str) and code.strip() else None
     http_status: int | None = None
     if exc is not None:
         raw_status = getattr(exc, "status_code", None)
         if isinstance(raw_status, int) and 100 <= raw_status <= 599:
             http_status = raw_status
-    if http_status is None and message:
-        if m := _HTTP_STATUS_RE.search(message):
-            raw = m.group(1) or m.group(2)
-            if raw:
-                http_status = int(raw)
+    if http_status is None and message and (m := _HTTP_STATUS_RE.search(message)):
+        raw = m.group(1) or m.group(2)
+        if raw:
+            http_status = int(raw)
     return error_type, error_code, http_status
 
 
 def cancelled_run_history(run: RunCancelled, *, prompt_id: str | None) -> list[ModelMessage]:
     """Remove the instruction from a cancelled turn that never reached a tool."""
-    from dataclasses import replace
 
     from pydantic_ai.messages import ModelRequest, ToolCallPart, UserPromptPart
 
@@ -129,7 +126,6 @@ def close_user_cancelled_tool_calls(messages: Sequence[ModelMessage]) -> list[Mo
     documented `repair_messages` repair) records why the call has no result, so a cancelled
     destructive command is not silently re-run. Results that already existed are left alone.
     """
-    from dataclasses import replace
 
     from pydantic_ai.messages import (
         SYNTHESIZED_TOOL_RETURN_METADATA_KEY,

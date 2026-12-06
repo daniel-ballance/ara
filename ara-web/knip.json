@@ -1,0 +1,13 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "entry": [
+    "public/sw.js",
+    "src/lib/protocol.ts"
+  ],
+  "vitest": {
+    "config": [
+      "vite.config.ts",
+      "vitest*.config.ts"
+    ]
+  }
+}

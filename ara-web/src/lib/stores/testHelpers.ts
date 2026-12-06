@@ -2,7 +2,7 @@ import { afterEach, beforeEach, vi } from 'vitest';
 import type { AGUIEvent } from '../types';
 import { WorkbenchStore } from './workbench.svelte';
 
-export function stream(events: object[]) {
+function stream(events: object[]) {
   return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''));
 }
 

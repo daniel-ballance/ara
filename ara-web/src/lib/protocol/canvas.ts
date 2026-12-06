@@ -1,15 +1,15 @@
 import type { A2UIComponentDef } from './surface';
 export type A2UIComponent = A2UIComponentDef;
 
-export type SurfacePlacement = 'inline' | 'canvas' | 'removed';
+type SurfacePlacement = 'inline' | 'canvas' | 'removed';
 
 export type TileSize = 'compact' | 'normal' | 'wide';
 
-export type OwnerKind = 'model' | 'extension';
+type OwnerKind = 'model' | 'extension';
 
-export type RevealHint = 'none' | 'auto' | 'user';
+type RevealHint = 'none' | 'auto' | 'user';
 
-export interface TranscriptAnchor {
+interface TranscriptAnchor {
   toolCallId?: string | null;
   ordinal: number;
   turnIndex: number;
@@ -22,7 +22,7 @@ export interface SurfaceInteraction {
   at: string;
 }
 
-export interface ToolBindingMeta {
+interface ToolBindingMeta {
   tool: string;
   inputMap?: Record<string, string>;
   resultPath?: string | null;
@@ -61,7 +61,7 @@ export interface CanvasActivityEvent {
   durationMs?: number | null;
 }
 
-export interface A2UISurfacePayload {
+interface A2UISurfacePayload {
   kind: 'a2ui';
   catalogId?: string;
   title?: string | null;
@@ -74,7 +74,7 @@ export interface A2UISurfacePayload {
   sendDataModel?: boolean;
 }
 
-export interface McpAppSurfacePayload {
+interface McpAppSurfacePayload {
   kind: 'mcp-app';
   title?: string | null;
   server_name: string;
@@ -83,7 +83,7 @@ export interface McpAppSurfacePayload {
   descriptor?: Record<string, unknown>;
 }
 
-export type SurfacePayload = A2UISurfacePayload | McpAppSurfacePayload;
+type SurfacePayload = A2UISurfacePayload | McpAppSurfacePayload;
 
 export interface SurfaceRecord {
   instanceId: string;

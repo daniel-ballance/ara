@@ -848,6 +848,48 @@ def test_terminal_display_strips_controls_in_tool_peeks_and_plain_text() -> None
     assert peek.plain == "beforeafter"
 
 
+@pytest.mark.anyio
+async def test_expanded_edit_file_tool_shows_inline_diff_and_diff_result() -> None:
+    """An expanded `edit_file` row renders the path, an inline -/+ diff of its args, and a diff result."""
+    import io
+    import json
+
+    from rich.console import Console
+    from textual.app import App, ComposeResult
+
+    args = {
+        "path": "src/app.py",
+        "old_string": "def greet():\n    return 'hi'\n",
+        "new_string": "def greet():\n    return 'hello'\n",
+    }
+    item = ToolCallItem(
+        id="tc-edit-1",
+        tool_call_id="tc-edit-1",
+        name="edit_file",
+        args_raw=json.dumps(args),
+        args_complete=True,
+        result="--- a/src/app.py\n+++ b/src/app.py\n@@ -1,2 +1,2 @@\n-old line\n+new line",
+        status="done",
+    )
+
+    class _Host(App[None]):
+        def compose(self) -> ComposeResult:
+            yield ToolCallBlock(item, expanded=True)
+
+    host = _Host()
+    async with host.run_test():
+        body = host.query_one(".disclosure-body", Static)
+        console = Console(file=io.StringIO(), width=100, record=True, color_system=None)
+        console.print(body.content)
+        rendered = console.export_text()
+
+    lines = [line.rstrip() for line in rendered.splitlines()]
+    assert "src/app.py" in lines[0]
+    assert "-    return 'hi'" in lines
+    assert "+    return 'hello'" in lines
+    assert "-old line" in lines and "+new line" in lines
+
+
 def test_sanitize_terminal_strips_c1_st_dcs_and_split_chunk_escapes() -> None:
     from pydantic_core import to_json
 
