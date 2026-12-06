@@ -230,7 +230,7 @@ def _exit_status(run_dir: Path, name: str) -> dict[str, Any]:
 def _run_tier_a1_cua_check(
     run_dir: Path, host: str, remote_url: str, token: str,
 ) -> dict[str, Any]:
-    """Execute a real Tier A1 Cua Ghostty launch + input + isolated PNG capture check."""
+    """Execute a real Tier A1 Cua Driver + Ghostty headless-output launch, input, and PNG capture check."""
     win_name = "smoke-a1"
     env = dict(os.environ)
     if token:
@@ -240,12 +240,13 @@ def _run_tier_a1_cua_check(
         "started": False,
         "input_sent": False,
         "capture_ok": False,
+        "frame_changed": False,
     }
     try:
         rc_start, start_json, start_err = _run_json_cmd(
             [
                 str(OMARCHY_CUA_SH), "--host", host, "start",
-                str(run_dir), win_name, "--mode", "bare", "--url", remote_url, "--chat",
+                str(run_dir), win_name, "--mode", "tmux", "--url", remote_url, "--chat",
             ],
             env=env,
         )
@@ -254,38 +255,62 @@ def _run_tier_a1_cua_check(
             detail["error"] = start_err or start_json.get("reason") or "Tier A1 Cua Ghostty failed to start"
             return detail
         detail["started"] = True
-        time.sleep(1.5)
+        detail["input_method"] = start_json.get("input_method")
+        detail["capture_method"] = start_json.get("capture_method")
+        time.sleep(0.6)
+
+        # Capture baseline Ghostty compositor frame before input.
+        r_shot0 = subprocess.run(
+            [str(OMARCHY_CUA_SH), "--host", host, "shot", str(run_dir), win_name, "01-ghostty-ready"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+        )
+        shot0_path = Path(r_shot0.stdout.strip().splitlines()[-1]) if r_shot0.stdout.strip() else None
+        raw0 = shot0_path.read_bytes() if (r_shot0.returncode == 0 and shot0_path and shot0_path.is_file()) else b""
+        png0_valid = raw0.startswith(b"\x89PNG\r\n\x1a\n") and len(raw0) > 500
+        detail["ready_capture_path"] = str(shot0_path) if shot0_path else None
+        detail["ready_capture_bytes"] = len(raw0)
+        if not png0_valid:
+            detail["error"] = f"Tier A1 baseline Ghostty capture failed: {r_shot0.stderr.strip()}"
+            return detail
 
         r_type = subprocess.run(
             [str(OMARCHY_CUA_SH), "--host", host, "type", str(run_dir), win_name, "ara-a1-smoke"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
         )
-        r_keys = subprocess.run(
-            [str(OMARCHY_CUA_SH), "--host", host, "keys", str(run_dir), win_name, "ctrl+g", "ctrl+g"],
+        r_keys_open = subprocess.run(
+            [str(OMARCHY_CUA_SH), "--host", host, "keys", str(run_dir), win_name, "ctrl+g"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
         )
-        if r_type.returncode != 0 or r_keys.returncode != 0:
-            detail["error"] = f"Tier A1 Cua input failed: type={r_type.stderr.strip()} keys={r_keys.stderr.strip()}"
+        if r_type.returncode != 0 or r_keys_open.returncode != 0:
+            detail["error"] = f"Tier A1 input failed: type={r_type.stderr.strip()} keys={r_keys_open.stderr.strip()}"
             return detail
         detail["input_sent"] = True
-        time.sleep(0.5)
+        time.sleep(0.8)
 
-        r_shot = subprocess.run(
-            [str(OMARCHY_CUA_SH), "--host", host, "shot", str(run_dir), win_name, "01-ghostty"],
+        # Capture Ghostty compositor frame after typing + opening Canvas with Ctrl+G.
+        r_shot1 = subprocess.run(
+            [str(OMARCHY_CUA_SH), "--host", host, "shot", str(run_dir), win_name, "02-ghostty-canvas"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
         )
-        shot_path = Path(r_shot.stdout.strip().splitlines()[-1]) if r_shot.stdout.strip() else None
-        png_valid = False
-        png_bytes = 0
-        if r_shot.returncode == 0 and shot_path and shot_path.is_file():
-            raw = shot_path.read_bytes()
-            png_bytes = len(raw)
-            png_valid = raw.startswith(b"\x89PNG\r\n\x1a\n") and png_bytes > 100
-        detail["capture_path"] = str(shot_path) if shot_path else None
-        detail["capture_bytes"] = png_bytes
-        detail["capture_ok"] = png_valid
-        if not png_valid:
-            detail["error"] = f"Tier A1 Cua capture failed or invalid PNG: {r_shot.stderr.strip()}"
+        shot1_path = Path(r_shot1.stdout.strip().splitlines()[-1]) if r_shot1.stdout.strip() else None
+        raw1 = shot1_path.read_bytes() if (r_shot1.returncode == 0 and shot1_path and shot1_path.is_file()) else b""
+        png1_valid = raw1.startswith(b"\x89PNG\r\n\x1a\n") and len(raw1) > 500
+        detail["capture_path"] = str(shot1_path) if shot1_path else None
+        detail["capture_bytes"] = len(raw1)
+        detail["capture_ok"] = png0_valid and png1_valid
+        detail["frame_changed"] = png0_valid and png1_valid and (raw0 != raw1)
+
+        # Close Canvas cleanly inside Ghostty.
+        subprocess.run(
+            [str(OMARCHY_CUA_SH), "--host", host, "keys", str(run_dir), win_name, "ctrl+g"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+        )
+
+        if not detail["capture_ok"]:
+            detail["error"] = f"Tier A1 Cua capture failed or invalid PNG: {r_shot1.stderr.strip()}"
+            return detail
+        if not detail["frame_changed"]:
+            detail["error"] = "Tier A1 Ghostty PNG frame did not change after typing + Ctrl+G"
             return detail
 
         detail["ok"] = True
@@ -316,6 +341,9 @@ def _resolve_tier(
         a2_ready = rc_a2 == 0 and bool(a2_meta.get("tier_a2_ready"))
 
         if cua_meta.get("status") == "available":
+            for gap in cua_meta.get("uncovered_layers") or []:
+                if isinstance(gap, str) and gap and gap not in uncovered:
+                    uncovered.append(gap)
             return "a1", a2_ready, preflight, uncovered, None
         reason = cua_meta.get("reason") or "unknown"
         uncovered.append(f"tier-a1-ghostty-hyprland ({reason})")

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Tier A1 driver: Omarchy Cua Driver + Ghostty on Hyprland (strictly isolated background seat).
+# Tier A1 driver: Omarchy Cua Driver (`omarchy/cua-driver-bin` + `omarchy/cua-hyprland-plugin`)
+# + standalone Ghostty on an isolated ephemeral Hyprland headless output (`HEADLESS-ARA-QA-*`).
 #
 # Usage:
 #   omarchy-cua.sh [--host <ssh-host>] check [--strict]
-#   omarchy-cua.sh [--host <ssh-host>] start <run-dir> <name> [--mode bare|tmux] [--url <url>] [--token <tok>] [--chat] [--cols <c>] [--rows <r>]
+#   omarchy-cua.sh [--host <ssh-host>] start <run-dir> <name> [--mode tmux|bare] [--url <url>] [--token <tok>] [--chat] [--cols <c>] [--rows <r>]
 #   omarchy-cua.sh [--host <ssh-host>] keys  <run-dir> <name> <key-or-hotkey...>
 #   omarchy-cua.sh [--host <ssh-host>] type  <run-dir> <name> <text>
 #   omarchy-cua.sh [--host <ssh-host>] shot  <run-dir> <name> <label>
@@ -12,29 +13,26 @@
 # Env:
 #   ARA_QA_OMARCHY_HOST          SSH host for Omarchy (default: 100.81.54.68)
 #   ARA_QA_OMARCHY_ARA_DIR       Remote Ara checkout path (default: $HOME/Code/ara)
-#   ARA_QA_CUA_SEAT              Optional isolated Cua background seat name
-#   ARA_QA_CUA_WAYLAND_DISPLAY   Optional dedicated headless Wayland display socket name
-#   ARA_QA_CUA_HYPR_SIG          Optional dedicated headless Hyprland instance signature
 #
-# Safety & Fallback Contract:
-#   - NEVER hijacks the user's foreground Hyprland window, workspace, or active input focus.
-#   - Requires BOTH `cua` CLI AND a verified isolated background seat with a dedicated
-#     isolated display / capture path on Omarchy (NO raw substring matching, NO fallback
-#     to the user's primary live Wayland display).
-#   - If `cua` or background seat isolation is unavailable, exits cleanly with structured JSON:
-#       {"tier":"a1","status":"unavailable","reason":"..."}
-#     so callers log an explicit Tier A1 coverage gap and proceed with Tier A2 / Tier B.
-#   - Launches at most ONE uniquely titled QA Ghostty window (`--title="ara-qa-<slug>-<name>"`),
-#     requires a resolved non-empty Hyprland window address (cleaning up and failing if not),
-#     records its window address, seat, display, PID + start time + cmd signature, and nested
-#     tmux socket in <run-dir>/omarchy-manifest.json, and `stop` closes ONLY that owned window.
+# Safety & Isolation Contract:
+#   - NEVER touches the user's physical display(s), active workspace, cursor, or keyboard focus.
+#   - Creates a dedicated ephemeral Hyprland virtual output (`HEADLESS-ARA-QA-<slug>`) and launches
+#     a standalone Ghostty instance (`--gtk-single-instance=false`) silently (`workspace = "<ws> silent"`,
+#     `no_initial_focus = true`) onto that virtual output.
+#   - Runs a per-run ephemeral `cua-driver serve` daemon (`CUA_DRIVER_RS_ENABLE_WAYLAND=1`) to discover
+#     the exact Ghostty window via `list_windows` and capture verified native Wayland PNG screenshots
+#     via `get_window_state` (with exact foreign-toplevel `grim -T <stableId>` as secondary fallback).
+#   - NEVER uses `delivery_mode: "foreground"` (which would steal user focus). Uses `cua-driver`
+#     `delivery_mode: "background"` once `cua-hyprland-plugin` enables compositor agent-seat mutation;
+#     while the plugin is in `discovery_only`, drives the Ghostty-attached `tmux 3.8` client via
+#     `tmux send-keys -K -c <client>` and honestly reports the compositor key-injection gap in
+#     `uncovered_layers`.
+#   - Records all owned handles + PID identities in `<run-dir>/omarchy-manifest.json` and tears down
+#     ONLY those owned handles on `stop` or rollback.
 set -euo pipefail
 
 OMARCHY_HOST="${ARA_QA_OMARCHY_HOST:-100.81.54.68}"
 OMARCHY_ARA_DIR="${ARA_QA_OMARCHY_ARA_DIR:-\$HOME/Code/ara}"
-CUA_SEAT="${ARA_QA_CUA_SEAT:-}"
-CUA_WAYLAND_DISPLAY="${ARA_QA_CUA_WAYLAND_DISPLAY:-}"
-CUA_HYPR_SIG="${ARA_QA_CUA_HYPR_SIG:-}"
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=8)
 
 while [ $# -gt 0 ]; do
@@ -44,7 +42,7 @@ while [ $# -gt 0 ]; do
       shift 2
       ;;
     -h|--help)
-      sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -60,7 +58,6 @@ sh_quote() {
   printf "'%s'" "${1//\'/\'\\\'\'}"
 }
 
-# Run a bash script supplied on stdin on the remote host with safely quoted positional args.
 ssh_bash_s() {
   local host="$1"
   shift
@@ -72,8 +69,6 @@ ssh_bash_s() {
   ssh "${SSH_OPTS[@]}" "$host" "$remote_cmd"
 }
 
-# Run a bash script supplied on stdin with positional args and a secret delivered via stdin JSON
-# (so the secret never appears in SSH remote argv or `ps` output).
 ssh_bash_s_with_secret() {
   local host="$1" secret="$2"
   shift 2
@@ -89,30 +84,33 @@ PY
 
 preflight_json() {
   local raw=""
-  if ! raw="$(ssh_bash_s "$OMARCHY_HOST" "$CUA_SEAT" "$CUA_WAYLAND_DISPLAY" "$CUA_HYPR_SIG" <<'REMOTE_EOF' 2>&1
+  if ! raw="$(ssh_bash_s "$OMARCHY_HOST" <<'REMOTE_EOF' 2>&1
 set -euo pipefail
-REQ_SEAT="${1:-}"
-REQ_WD="${2:-}"
-REQ_HSIG="${3:-}"
+python3 - <<'PY'
+import glob, json, os, shutil, subprocess, sys
 
-python3 - "$REQ_SEAT" "$REQ_WD" "$REQ_HSIG" <<'PY'
-import glob, json, os, shutil, socket, subprocess, sys
-
-req_seat, req_wd, req_hsig = sys.argv[1:4]
 uid = os.getuid()
 runtime_dir = f"/run/user/{uid}"
 
-def run_out(cmd, env=None):
+def run_out(cmd, env=None, timeout=6):
     try:
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=6, env=env)
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout, env=env)
         return res.returncode, res.stdout.strip(), res.stderr.strip()
     except Exception as exc:
         return 127, "", str(exc)
 
-cua_bin = shutil.which("cua")
+cua_bin = shutil.which("cua-driver")
+plugin_loader = shutil.which("cua-hyprland-plugin-load")
 ghostty_bin = shutil.which("ghostty")
 hyprctl_bin = shutil.which("hyprctl")
+tmux_bin = shutil.which("tmux")
 grim_bin = shutil.which("grim")
+
+cua_ver = "missing"
+if cua_bin:
+    rc, out, _ = run_out([cua_bin, "--version"])
+    if rc == 0 and out:
+        cua_ver = out.splitlines()[0].strip()
 
 ghostty_ver = "missing"
 if ghostty_bin:
@@ -126,156 +124,116 @@ wayland_sockets = sorted(
     if not p.endswith(".lock")
 )
 hypr_sigs = sorted(
-    os.path.basename(p)
-    for p in glob.glob(os.path.join(runtime_dir, "hypr", "*"))
-    if os.path.isdir(p)
+    (os.path.basename(p) for p in glob.glob(os.path.join(runtime_dir, "hypr", "*")) if os.path.isdir(p)),
+    key=lambda name: os.path.getmtime(os.path.join(runtime_dir, "hypr", name)),
+    reverse=True,
+)
+x_displays = sorted(
+    ":" + os.path.basename(p)[1:]
+    for p in glob.glob("/tmp/.X11-unix/X*")
+    if os.path.basename(p)[1:].isdigit()
 )
 
-# Inspect each Hyprland instance to identify headless-only compositors vs live user sessions.
-hypr_instances = {}
-if hyprctl_bin:
-    for sig in hypr_sigs:
-        env = dict(os.environ, HYPRLAND_INSTANCE_SIGNATURE=sig)
-        rc, out, _ = run_out([hyprctl_bin, "monitors", "-j"], env=env)
-        monitors = []
-        if rc == 0 and out:
-            try:
-                monitors = json.loads(out)
-            except Exception:
-                monitors = []
-        names = [str(m.get("name") or "") for m in monitors if isinstance(m, dict)]
-        headless_only = bool(names) and all(n.upper().startswith("HEADLESS") or n.upper().startswith("VIRTUAL") for n in names)
-        hypr_instances[sig] = {"monitors": names, "headless_only": headless_only}
+wayland_display = wayland_sockets[0] if wayland_sockets else ""
+hypr_sig = hypr_sigs[0] if hypr_sigs else ""
+x_display = x_displays[0] if x_displays else ""
 
-cua_status_data = None
-cua_seats_data = None
-cua_supports_launch = False
-cua_supports_capture = False
+base_env = dict(os.environ)
+base_env["XDG_RUNTIME_DIR"] = runtime_dir
+base_env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={runtime_dir}/bus"
+base_env["CUA_DRIVER_RS_ENABLE_WAYLAND"] = "1"
+if wayland_display:
+    base_env["WAYLAND_DISPLAY"] = wayland_display
+if hypr_sig:
+    base_env["HYPRLAND_INSTANCE_SIGNATURE"] = hypr_sig
+if x_display:
+    base_env["DISPLAY"] = x_display
 
-if cua_bin:
-    for cmd in ([cua_bin, "status", "--json"],):
-        rc, out, _ = run_out(cmd)
-        if rc == 0 and out:
-            try:
-                cua_status_data = json.loads(out)
-            except Exception:
-                cua_status_data = None
-    for cmd in ([cua_bin, "seat", "list", "--json"],):
-        rc, out, _ = run_out(cmd)
-        if rc == 0 and out:
-            try:
-                cua_seats_data = json.loads(out)
-            except Exception:
-                cua_seats_data = None
-    rc_l, _, _ = run_out([cua_bin, "launch", "--help"])
-    cua_supports_launch = rc_l == 0
-    rc_c, _, _ = run_out([cua_bin, "capture", "--help"])
-    cua_supports_capture = rc_c == 0
+plugin_info = {
+    "loader": plugin_loader or "missing",
+    "loaded": False,
+    "state": None,
+    "abi_match": False,
+    "mutation": None,
+}
+monitors = []
+if hyprctl_bin and hypr_sig:
+    rc_m, out_m, _ = run_out([hyprctl_bin, "monitors", "-j"], env=base_env)
+    if rc_m == 0 and out_m:
+        try:
+            monitors = [m.get("name") for m in json.loads(out_m) if isinstance(m, dict)]
+        except Exception:
+            monitors = []
+    rc_p, out_p, _ = run_out([hyprctl_bin, "-j", "cua:status"], env=base_env)
+    if rc_p == 0 and out_p.startswith("{"):
+        try:
+            pj = json.loads(out_p)
+            plugin_info["loaded"] = pj.get("name") == "cua-hyprland-plugin"
+            plugin_info["state"] = pj.get("state")
+            plugin_info["abi_match"] = bool((pj.get("abi") or {}).get("match"))
+            caps = pj.get("capabilities") or {}
+            plugin_info["mutation"] = caps.get("mutation")
+            plugin_info["enabled_capabilities"] = caps.get("enabled") or []
+        except Exception:
+            pass
 
-def extract_seat_dicts(obj):
-    out = []
-    if isinstance(obj, list):
-        for item in obj:
-            if isinstance(item, dict):
-                out.append(item)
-    elif isinstance(obj, dict):
-        for key in ("seats", "isolated_seats"):
-            val = obj.get(key)
-            if isinstance(val, list):
-                for item in val:
-                    if isinstance(item, dict):
-                        out.append(item)
-        if isinstance(obj.get("seat"), dict):
-            out.append(obj["seat"])
-        if any(k in obj for k in ("name", "id", "seat_name")) and any(
-            k in obj for k in ("isolated", "headless", "background", "mode", "type")
-        ):
-            out.append(obj)
-    return out
+cua_doctor_ok = False
+cua_doctor_summary = ""
+if cua_bin and wayland_display:
+    rc_d, out_d, err_d = run_out([cua_bin, "doctor"], env=base_env, timeout=8)
+    cua_doctor_ok = rc_d == 0 and "[ok  ] AT-SPI:" in out_d
+    cua_doctor_summary = (out_d or err_d)[:300]
 
-ISOLATED_MODES = {"isolated", "background", "headless", "virtual"}
-READY_STATES = {"ready", "active", "running", "available", "ok", "online"}
+mutation_enabled = (
+    plugin_info["loaded"]
+    and plugin_info["abi_match"]
+    and plugin_info.get("mutation") not in (None, "", "disabled", "disabled_pending_rfc_and_agent_seat")
+    and "mutation" in (plugin_info.get("enabled_capabilities") or [])
+)
+input_method = "cua-background" if mutation_enabled else "tmux-send-keys-k-in-ghostty"
+uncovered_layers = []
+if not mutation_enabled:
+    mut_reason = plugin_info.get("mutation") or ("plugin_not_loaded" if not plugin_info["loaded"] else "discovery_only")
+    uncovered_layers.append(f"ghostty-cua-compositor-key-injection (cua-hyprland-plugin mutation={mut_reason})")
 
-def seat_is_strictly_isolated(seat):
-    name = str(seat.get("name") or seat.get("id") or seat.get("seat_name") or "").strip()
-    if not name:
-        return None
-    if req_seat and name != req_seat:
-        return None
-    for flag in ("active", "enabled", "ready"):
-        if flag in seat and seat[flag] is False:
-            return None
-    state = seat.get("state") if "state" in seat else seat.get("status")
-    if isinstance(state, str) and state.strip().lower() not in READY_STATES:
-        return None
-    explicit_iso = (
-        seat.get("isolated") is True
-        or seat.get("headless") is True
-        or seat.get("background") is True
-        or str(seat.get("mode") or "").strip().lower() in ISOLATED_MODES
-        or str(seat.get("type") or "").strip().lower() in ISOLATED_MODES
-    )
-    if not explicit_iso:
-        return None
-    wd = str(seat.get("wayland_display") or seat.get("display") or req_wd or "").strip()
-    hsig = str(seat.get("hyprland_instance_signature") or seat.get("hypr_sig") or req_hsig or "").strip()
-    capture_iso = bool(seat.get("capture_isolated") is True or seat.get("supports_window_capture") is True or cua_supports_capture)
-    return {
-        "name": name,
-        "wayland_display": wd,
-        "hypr_sig": hsig,
-        "capture_isolated": capture_iso,
-    }
+reasons = []
+if not cua_bin:
+    reasons.append("cua-driver missing (install on Omarchy with: omarchy pkg add cua-driver-bin cua-hyprland-plugin)")
+if not ghostty_bin:
+    reasons.append("ghostty binary missing on Omarchy")
+if not hyprctl_bin:
+    reasons.append("hyprctl binary missing on Omarchy")
+if not tmux_bin:
+    reasons.append("tmux binary missing on Omarchy")
+if not wayland_display:
+    reasons.append(f"no Wayland socket under {runtime_dir}")
+if not hypr_sig:
+    reasons.append(f"no Hyprland instance under {runtime_dir}/hypr")
+if cua_bin and wayland_display and not cua_doctor_ok:
+    reasons.append("cua-driver doctor failed under Wayland")
 
-verified_seat = None
-if cua_bin:
-    candidates = extract_seat_dicts(cua_seats_data) + extract_seat_dicts(cua_status_data)
-    for cand in candidates:
-        res = seat_is_strictly_isolated(cand)
-        if not res:
-            continue
-        wd = res["wayland_display"]
-        hsig = res["hypr_sig"]
-        wd_exists = bool(wd) and wd in wayland_sockets
-        hsig_exists = bool(hsig) and hsig in hypr_instances
-        hsig_headless = bool(hsig_exists and hypr_instances[hsig].get("headless_only"))
-
-        # Determine verified isolated launch & capture paths.
-        # NEVER allow launching on or capturing from a non-headless primary foreground session.
-        launch_method = None
-        capture_method = None
-        if wd_exists and hsig_exists and hsig_headless:
-            launch_method = "cua-launch" if cua_supports_launch else "headless-display"
-            capture_method = "cua-capture" if res["capture_isolated"] else ("headless-grim" if grim_bin else None)
-        elif cua_supports_launch and res["capture_isolated"] and wd_exists and hsig_exists:
-            # Dedicated cua seat with distinct isolated compositor & cua-managed window capture
-            primary_wd = wayland_sockets[0] if wayland_sockets else ""
-            if len(wayland_sockets) > 1 and wd != primary_wd:
-                launch_method = "cua-launch"
-                capture_method = "cua-capture"
-
-        if launch_method and capture_method:
-            verified_seat = {
-                "seat": res["name"],
-                "wayland_display": wd,
-                "hypr_sig": hsig,
-                "launch_method": launch_method,
-                "capture_method": capture_method,
-            }
-            break
-
+available = not reasons
 payload = {
-    "hostname": socket.gethostname(),
-    "cua": cua_bin or "missing",
-    "ghostty": ghostty_bin or "missing",
-    "ghostty_ver": ghostty_ver,
+    "tier": "a1",
+    "status": "available" if available else "unavailable",
+    "reason": None if available else "; ".join(reasons),
+    "cua_driver": cua_ver,
+    "cua_bin": cua_bin or "missing",
+    "cua_plugin": plugin_info,
+    "ghostty": ghostty_ver,
     "hyprctl": hyprctl_bin or "missing",
     "grim": grim_bin or "missing",
-    "wayland_sockets": wayland_sockets,
-    "hypr_sigs": hypr_sigs,
-    "verified_seat": verified_seat,
+    "wayland_display": wayland_display or None,
+    "hypr_sig": hypr_sig or None,
+    "x_display": x_display or None,
+    "monitors": monitors,
+    "headless_output_isolation": bool(hyprctl_bin and hypr_sig),
+    "capture_method": "cua-driver:get_window_state" if cua_bin else None,
+    "input_method": input_method if available else None,
+    "uncovered_layers": uncovered_layers,
+    "cua_doctor_ok": cua_doctor_ok,
 }
-print(json.dumps(payload))
+print(json.dumps(payload, indent=2))
 PY
 REMOTE_EOF
 )"; then
@@ -284,171 +242,102 @@ import json, sys
 print(json.dumps({
     "tier": "a1",
     "status": "unavailable",
-    "host": sys.argv[1],
-    "reason": f"Omarchy host unreachable over SSH: {sys.argv[2].strip()}",
-    "checks": {"ssh": False},
+    "reason": f"SSH preflight to {sys.argv[1]} failed: {sys.argv[2].strip()[:300]}",
 }, indent=2))
 PY
     return 0
   fi
-
-  python3 - "$OMARCHY_HOST" "$raw" <<'PY'
-import json, sys
-
-host, raw = sys.argv[1:3]
-try:
-    meta = json.loads(raw)
-except Exception as exc:
-    print(json.dumps({
-        "tier": "a1",
-        "status": "unavailable",
-        "host": host,
-        "reason": f"Failed to parse Omarchy preflight output: {exc}",
-        "checks": {"ssh": True},
-    }, indent=2))
-    sys.exit(0)
-
-cua_ok = meta.get("cua", "missing") != "missing"
-ghostty_ok = meta.get("ghostty", "missing") != "missing"
-hypr_ok = meta.get("hyprctl", "missing") != "missing" and bool(meta.get("hypr_sigs"))
-wayland_ok = bool(meta.get("wayland_sockets"))
-verified = meta.get("verified_seat")
-isolated_seat_ok = isinstance(verified, dict) and bool(verified.get("seat")) and bool(verified.get("wayland_display")) and bool(verified.get("hypr_sig")) and bool(verified.get("capture_method"))
-
-reasons = []
-if not cua_ok:
-    reasons.append("cua CLI not installed on Omarchy host")
-if not ghostty_ok:
-    reasons.append("ghostty binary not found on Omarchy host")
-if not hypr_ok or not wayland_ok:
-    reasons.append("Wayland/Hyprland session not reachable")
-if not isolated_seat_ok:
-    reasons.append("verified isolated Cua seat + dedicated headless compositor display/capture not detected (refusing to hijack user foreground session)")
-
-available = cua_ok and ghostty_ok and hypr_ok and wayland_ok and isolated_seat_ok
-payload = {
-    "tier": "a1",
-    "status": "available" if available else "unavailable",
-    "host": host,
-    "hostname": meta.get("hostname", "unknown"),
-    "ghostty": meta.get("ghostty_ver", "missing"),
-    "reason": "" if available else "; ".join(reasons),
-    "isolated_seat": verified.get("seat") if isolated_seat_ok else None,
-    "isolated_wayland_display": verified.get("wayland_display") if isolated_seat_ok else None,
-    "isolated_hypr_sig": verified.get("hypr_sig") if isolated_seat_ok else None,
-    "launch_method": verified.get("launch_method") if isolated_seat_ok else None,
-    "capture_method": verified.get("capture_method") if isolated_seat_ok else None,
-    "checks": {
-        "ssh": True,
-        "cua_cli": cua_ok,
-        "ghostty": ghostty_ok,
-        "hyprland": hypr_ok,
-        "wayland": wayland_ok,
-        "isolated_background_seat": isolated_seat_ok,
-    },
-}
-print(json.dumps(payload, indent=2))
-PY
+  printf '%s\n' "$raw"
 }
 
-json_field() {
-  python3 - "$1" "$2" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-val = d.get(sys.argv[2])
-if val is not None:
-    print(val)
-PY
-}
-
-is_status_available() {
-  python3 - "$1" <<'PY'
-import json, sys
-d = json.loads(sys.argv[1])
-sys.exit(0 if d.get("status") == "available" else 1)
-PY
-}
-
-update_manifest_cua_window() {
-  local run_dir="$1" action="$2" name="$3"
-  shift 3
-  python3 - "$run_dir/omarchy-manifest.json" "$run_dir" "$action" "$name" "$@" <<'PY'
+manifest_add_window() {
+  local run_dir="$1" entry_json="$2"
+  mkdir -p "$run_dir"
+  python3 - "$run_dir" "$entry_json" <<'PY'
 import fcntl, json, os, sys, tempfile
-
-mpath, run_dir, action, name = sys.argv[1:5]
-rest = sys.argv[5:]
-
+run_dir, entry_raw = sys.argv[1:3]
+entry = json.loads(entry_raw)
+manifest_path = os.path.join(run_dir, "omarchy-manifest.json")
 lock_path = os.path.join(run_dir, ".omarchy-manifest.lock")
 with open(lock_path, "w", encoding="utf-8") as lf:
     fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
     data = {}
-    if os.path.isfile(mpath):
+    if os.path.isfile(manifest_path):
         try:
-            with open(mpath, "r", encoding="utf-8") as f:
-                data = json.load(f)
+            data = json.load(open(manifest_path, "r", encoding="utf-8"))
         except Exception:
             data = {}
     data.setdefault("version", 1)
     data["run_dir"] = run_dir
-    data.setdefault("local_sockets", [])
-    data.setdefault("remote_sockets", [])
-    data.setdefault("local_sessions", [])
-    data.setdefault("remote_sessions", [])
-    data.setdefault("attach_daemons", [])
-    data.setdefault("cua_windows", [])
-    data.setdefault("remote_temp_dirs", [])
-
-    data["cua_windows"] = [w for w in data["cua_windows"] if w.get("name") != name]
-    if action == "add":
-        (
-            host, title, addr, pid, pid_start_ticks, pid_lstart, pid_cmd,
-            sock, seat, wd, hsig, capture_method, rtmp,
-        ) = (rest + [""] * 13)[:13]
-        data["cua_windows"].append({
-            "name": name,
-            "host": host,
-            "title": title,
-            "address": addr or None,
-            "pid": int(pid) if pid.isdigit() else None,
-            "pid_start_ticks": pid_start_ticks or None,
-            "pid_lstart": pid_lstart or None,
-            "pid_cmd": pid_cmd or None,
-            "tmux_socket": sock or None,
-            "seat": seat or None,
-            "wayland_display": wd or None,
-            "hypr_sig": hsig or None,
-            "capture_method": capture_method or None,
-            "remote_temp_dir": rtmp or None,
-        })
-        if rtmp:
-            entry = {"host": host, "path": rtmp}
-            if entry not in data["remote_temp_dirs"]:
-                data["remote_temp_dirs"].append(entry)
-
+    data.setdefault("host", entry.get("host"))
+    for k in ("local_sockets", "remote_sockets", "local_sessions", "remote_sessions", "attach_daemons", "cua_windows", "remote_temp_dirs"):
+        data.setdefault(k, [])
+    data["cua_windows"] = [w for w in data["cua_windows"] if w.get("name") != entry.get("name")]
+    data["cua_windows"].append(entry)
+    r_tmp = entry.get("remote_tmp")
+    if r_tmp and r_tmp.startswith("/tmp/ara-qa-"):
+        t_entry = {"host": entry.get("host"), "path": r_tmp}
+        if t_entry not in data["remote_temp_dirs"]:
+            data["remote_temp_dirs"].append(t_entry)
     fd, tmp = tempfile.mkstemp(prefix=".omarchy-manifest.", dir=run_dir)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, sort_keys=True)
             f.write("\n")
-        os.replace(tmp, mpath)
+        os.replace(tmp, manifest_path)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
 PY
 }
 
-read_window_field() {
-  local run_dir="$1" name="$2" field="$3"
-  python3 - "$run_dir/omarchy-manifest.json" "$name" "$field" <<'PY'
+manifest_get_window() {
+  local run_dir="$1" name="$2"
+  python3 - "$run_dir/omarchy-manifest.json" "$name" <<'PY'
 import json, os, sys
-p, name, field = sys.argv[1:4]
-if os.path.isfile(p):
-    for w in json.load(open(p, "r", encoding="utf-8")).get("cua_windows") or []:
-        if w.get("name") == name:
-            val = w.get(field)
-            if val is not None:
-                print(val)
-            break
+path, name = sys.argv[1:3]
+if not os.path.isfile(path):
+    sys.exit(1)
+data = json.load(open(path, "r", encoding="utf-8"))
+for w in data.get("cua_windows") or []:
+    if w.get("name") == name:
+        print(json.dumps(w))
+        sys.exit(0)
+sys.exit(1)
+PY
+}
+
+manifest_remove_windows() {
+  local run_dir="$1" name="${2:-}"
+  python3 - "$run_dir" "$name" <<'PY'
+import fcntl, json, os, sys, tempfile
+run_dir, name = sys.argv[1:3]
+manifest_path = os.path.join(run_dir, "omarchy-manifest.json")
+if not os.path.isfile(manifest_path):
+    sys.exit(0)
+lock_path = os.path.join(run_dir, ".omarchy-manifest.lock")
+with open(lock_path, "w", encoding="utf-8") as lf:
+    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+    data = json.load(open(manifest_path, "r", encoding="utf-8"))
+    wins = data.get("cua_windows") or []
+    removed = [w for w in wins if (not name or w.get("name") == name)]
+    kept = [w for w in wins if (name and w.get("name") != name)]
+    data["cua_windows"] = kept
+    removed_tmps = {w.get("remote_tmp") for w in removed if w.get("remote_tmp")}
+    data["remote_temp_dirs"] = [
+        t for t in (data.get("remote_temp_dirs") or [])
+        if t.get("path") not in removed_tmps
+    ]
+    fd, tmp = tempfile.mkstemp(prefix=".omarchy-manifest.", dir=run_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, sort_keys=True)
+            f.write("\n")
+        os.replace(tmp, manifest_path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    print(json.dumps(removed))
 PY
 }
 
@@ -461,81 +350,103 @@ case "$CMD" in
         *) echo "Unknown flag: $arg" >&2; exit 2 ;;
       esac
     done
-    OUT="$(preflight_json)"
-    printf '%s\n' "$OUT"
-    if [ "$STRICT" -eq 1 ] && ! is_status_available "$OUT"; then
-      exit 3
+    JSON_OUT="$(preflight_json)"
+    printf '%s\n' "$JSON_OUT"
+    if [ "$STRICT" -eq 1 ]; then
+      python3 - "$JSON_OUT" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+sys.exit(0 if d.get("status") == "available" else 1)
+PY
     fi
-    exit 0
     ;;
 
   start)
-    RUN_DIR="${1:?usage: omarchy-cua.sh start <run-dir> <name> [--mode bare|tmux] [--url <url>] [--token <tok>] [--chat]}"
-    NAME="${2:?missing session name}"
+    RUN_DIR="${1:?missing <run-dir>}"
+    NAME="${2:?missing <name>}"
     shift 2
-    MODE="bare"
+    MODE="tmux"
     URL=""
     TOKEN="${ARA_QA_TOKEN:-}"
-    CHAT_MODE="0"
+    CHAT_FLAG="0"
+    COLS="120"
+    ROWS="35"
     while [ $# -gt 0 ]; do
       case "$1" in
-        --mode) MODE="${2:?missing mode}"; shift 2 ;;
-        --url) URL="${2:?missing url}"; shift 2 ;;
-        --token) TOKEN="${2:?missing token}"; shift 2 ;;
-        --chat) CHAT_MODE="1"; shift ;;
-        --cols|--rows) shift 2 ;; # accepted for CLI parity; Ghostty uses window geometry
-        *) echo "Unknown flag: $1" >&2; exit 2 ;;
+        --mode) MODE="${2:?}"; shift 2 ;;
+        --url) URL="${2:?}"; shift 2 ;;
+        --token) TOKEN="${2:?}"; shift 2 ;;
+        --chat) CHAT_FLAG="1"; shift ;;
+        --cols) COLS="${2:?}"; shift 2 ;;
+        --rows) ROWS="${2:?}"; shift 2 ;;
+        *) echo "Unknown flag for start: $1" >&2; exit 2 ;;
       esac
     done
-
-    OUT="$(preflight_json)"
-    if ! is_status_available "$OUT"; then
-      printf '%s\n' "$OUT"
-      exit 0
+    if [ "$MODE" != "tmux" ] && [ "$MODE" != "bare" ]; then
+      echo "ERROR: --mode must be 'tmux' or 'bare'" >&2
+      exit 2
     fi
 
-    VERIFIED_SEAT="$(json_field "$OUT" isolated_seat)"
-    VERIFIED_WD="$(json_field "$OUT" isolated_wayland_display)"
-    VERIFIED_HSIG="$(json_field "$OUT" isolated_hypr_sig)"
-    LAUNCH_METHOD="$(json_field "$OUT" launch_method)"
-    CAPTURE_METHOD="$(json_field "$OUT" capture_method)"
+    mkdir -p "$RUN_DIR/evidence"
+    RUN_DIR="$(cd "$RUN_DIR" && pwd)"
 
-    if [ -z "$VERIFIED_SEAT" ] || [ -z "$VERIFIED_WD" ] || [ -z "$VERIFIED_HSIG" ] || [ -z "$CAPTURE_METHOD" ]; then
-      echo "ERROR: Preflight reported available without complete isolated seat/display metadata." >&2
+    PF="$(preflight_json)"
+    PF_CHECK="$(python3 - "$PF" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+if d.get("status") != "available":
+    print("UNAVAILABLE")
+    sys.exit(0)
+print("\t".join([
+    str(d.get("wayland_display") or ""),
+    str(d.get("hypr_sig") or ""),
+    str(d.get("x_display") or ""),
+    str(d.get("input_method") or "tmux-send-keys-k-in-ghostty"),
+]))
+PY
+)"
+    if [ "$PF_CHECK" = "UNAVAILABLE" ]; then
+      printf '%s\n' "$PF"
       exit 1
     fi
+    IFS=$'\t' read -r WD HSIG XDISP INPUT_METHOD <<<"$PF_CHECK"
 
-    mkdir -p "$RUN_DIR/evidence" "$RUN_DIR/cua"
-    RUN_DIR="$(cd "$RUN_DIR" && pwd)"
-    RUN_SLUG="$(basename "$RUN_DIR" | tr -cs 'A-Za-z0-9._-' '-' | sed 's/^-//;s/-$//' | cut -c1-24)"
-    TITLE="ara-qa-${RUN_SLUG}-${NAME}"
-    TMUX_SOCK=""
-    if [ "$MODE" = "tmux" ]; then
-      TMUX_SOCK="ara-qa-cua-${RUN_SLUG}-${NAME}"
-    fi
-    REMOTE_TMP="/tmp/ara-qa-cua-${RUN_SLUG}-${NAME}-$$"
+    SLUG="$(python3 - "$RUN_DIR" "$NAME" <<'PY'
+import hashlib, os, re, secrets, sys
+h = hashlib.sha256(f"{sys.argv[1]}:{sys.argv[2]}:{os.getpid()}:{secrets.token_hex(4)}".encode()).hexdigest()[:8]
+clean = re.sub(r"[^a-zA-Z0-9_-]+", "-", sys.argv[2]).strip("-")[:16] or "win"
+print(f"{clean}-{h}")
+PY
+)"
+    WIN_TITLE="ara-qa-${SLUG}"
+    WIN_CLASS="ara.qa.${SLUG//-/_}"
+    TMUX_SOCK="ara-qa-cua-${SLUG}"
+    HEADLESS_OUT="HEADLESS-ARA-QA-${SLUG}"
+    REMOTE_TMP="/tmp/ara-qa-cua-${SLUG}"
 
-    # Pass token via stdin JSON so it never appears in SSH remote argv / ps output.
-    # Remote runner script is written with 0700 perms and avoids all nested shell quoting.
-    LAUNCH_META="$(ssh_bash_s_with_secret "$OMARCHY_HOST" "$TOKEN" \
-      "$VERIFIED_SEAT" "$VERIFIED_WD" "$VERIFIED_HSIG" "$LAUNCH_METHOD" \
-      "$TITLE" "$MODE" "$URL" "$OMARCHY_ARA_DIR" "$TMUX_SOCK" "$REMOTE_TMP" "$NAME" "$CHAT_MODE" <<'REMOTE_EOF'
+    START_OUT=""
+    if ! START_OUT="$(ssh_bash_s_with_secret "$OMARCHY_HOST" "$TOKEN" \
+      "$OMARCHY_ARA_DIR" "$MODE" "$URL" "$CHAT_FLAG" "$COLS" "$ROWS" \
+      "$WD" "$HSIG" "$XDISP" "$WIN_TITLE" "$WIN_CLASS" "$TMUX_SOCK" \
+      "$HEADLESS_OUT" "$REMOTE_TMP" "$INPUT_METHOD" <<'REMOTE_EOF'
 set -euo pipefail
+ARA_DIR_ARG="$1"
+MODE="$2"
+URL="$3"
+CHAT_FLAG="$4"
+COLS="$5"
+ROWS="$6"
+WD="$7"
+HSIG="$8"
+XDISP="$9"
+WIN_TITLE="${10}"
+WIN_CLASS="${11}"
+TMUX_SOCK="${12}"
+HEADLESS_OUT="${13}"
+REMOTE_TMP="${14}"
+INPUT_METHOD="${15}"
 TOKEN_VAL="${ARA_REMOTE_SECRET:-}"
 unset ARA_REMOTE_SECRET
-
-SEAT="$1"
-WD="$2"
-HSIG="$3"
-LAUNCH_METHOD="$4"
-TITLE="$5"
-MODE="$6"
-URL="$7"
-ARA_DIR_ARG="$8"
-TMUX_SOCK="$9"
-REMOTE_TMP="${10}"
-NAME="${11}"
-CHAT_MODE="${12}"
 
 case "$ARA_DIR_ARG" in
   '$HOME'/*) ARA_DIR="$HOME/${ARA_DIR_ARG#\$HOME/}" ;;
@@ -544,363 +455,588 @@ case "$ARA_DIR_ARG" in
   *)         ARA_DIR="$ARA_DIR_ARG" ;;
 esac
 
-mkdir -p -m 0700 "$REMOTE_TMP"
-ENV_FILE="$REMOTE_TMP/env.sh"
-RUNNER="$REMOTE_TMP/run.sh"
-umask 077
-{
-  printf 'export TERM=%q\n' "xterm-256color"
-  if [ -n "$TOKEN_VAL" ]; then
-    printf 'export ARA_TUI_TOKEN=%q\n' "$TOKEN_VAL"
-  fi
-} > "$ENV_FILE"
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+export WAYLAND_DISPLAY="$WD"
+export HYPRLAND_INSTANCE_SIGNATURE="$HSIG"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+export CUA_DRIVER_RS_ENABLE_WAYLAND=1
+if [ -n "$XDISP" ]; then
+  export DISPLAY="$XDISP"
+fi
 
+# Idempotently load Omarchy's ABI-verified Cua Hyprland plugin if installed and not yet loaded.
+if command -v cua-hyprland-plugin-load >/dev/null 2>&1; then
+  cua-hyprland-plugin-load >/dev/null 2>&1 || true
+fi
+
+mkdir -p "$REMOTE_TMP"
+chmod 0700 "$REMOTE_TMP"
+
+CUA_SOCK="${REMOTE_TMP}/cua.sock"
+CUA_PID_FILE="${REMOTE_TMP}/cua.pid"
+CUA_LOG="${REMOTE_TMP}/cua.log"
+TOKEN_ENV="${REMOTE_TMP}/token.env"
+RUNNER="${REMOTE_TMP}/run-ara.sh"
+ATTACH_SCRIPT="${REMOTE_TMP}/attach-ghostty.sh"
+
+GHOSTTY_PID=""
+WIN_ADDR=""
+CUA_PID=""
+CREATED_OUTPUT=0
+
+rollback() {
+  set +e
+  [ -n "$WIN_ADDR" ] && hyprctl dispatch closewindow "address:${WIN_ADDR}" >/dev/null 2>&1 || true
+  [ -n "$GHOSTTY_PID" ] && kill "$GHOSTTY_PID" 2>/dev/null || true
+  tmux -L "$TMUX_SOCK" kill-server 2>/dev/null || true
+  cua-driver stop --socket "$CUA_SOCK" --pid-file "$CUA_PID_FILE" >/dev/null 2>&1 || true
+  [ -n "$CUA_PID" ] && kill "$CUA_PID" 2>/dev/null || true
+  [ "$CREATED_OUTPUT" -eq 1 ] && hyprctl output remove "$HEADLESS_OUT" >/dev/null 2>&1 || true
+  rm -rf -- "$REMOTE_TMP" 2>/dev/null || true
+}
+trap rollback ERR
+
+# Write secret token into 0600 file (never in argv/ps).
+umask 077
+if [ -n "$TOKEN_VAL" ]; then
+  printf 'export ARA_SERVER_TOKEN=%q\n' "$TOKEN_VAL" >"$TOKEN_ENV"
+else
+  : >"$TOKEN_ENV"
+fi
+chmod 0600 "$TOKEN_ENV"
+
+# Build inner Ara TUI runner script.
 {
   printf '#!/usr/bin/env bash\n'
-  printf 'set -euo pipefail\n'
-  printf 'source %q\n' "$ENV_FILE"
-  if [ "$MODE" = "tmux" ]; then
-    printf 'exec tmux -L %q -f "$HOME/.config/tmux/tmux.conf" new-session -s %q %q %q %q %q' \
-      "$TMUX_SOCK" "qa-${NAME}" "$ARA_DIR/.venv/bin/ara" "tui" "--url" "${URL}/ag-ui"
-    if [ "$CHAT_MODE" = "1" ]; then
-      printf ' %q' "--chat"
+  printf 'set -uo pipefail\n'
+  printf 'source %q\n' "$TOKEN_ENV"
+  printf 'export TERM=xterm-256color\n'
+  if [ -n "$URL" ]; then
+    TUI_URL="${URL%/}/ag-ui"
+    if [ "$CHAT_FLAG" = "1" ]; then
+      printf 'exec %q tui --chat --url %q\n' "${ARA_DIR}/.venv/bin/ara" "$TUI_URL"
+    else
+      printf 'exec %q tui --url %q\n' "${ARA_DIR}/.venv/bin/ara" "$TUI_URL"
     fi
-    printf '\n'
   else
-    printf 'exec %q tui --url %q' "$ARA_DIR/.venv/bin/ara" "${URL}/ag-ui"
-    if [ "$CHAT_MODE" = "1" ]; then
-      printf ' %q' "--chat"
+    if [ "$CHAT_FLAG" = "1" ]; then
+      printf 'exec %q tui --chat\n' "${ARA_DIR}/.venv/bin/ara"
+    else
+      printf 'exec %q tui\n' "${ARA_DIR}/.venv/bin/ara"
     fi
-    printf '\n'
   fi
-} > "$RUNNER"
+} >"$RUNNER"
 chmod 0700 "$RUNNER"
 
-export HYPRLAND_INSTANCE_SIGNATURE="$HSIG"
-export WAYLAND_DISPLAY="$WD"
-export CUA_SEAT="$SEAT"
-
-if [ "$LAUNCH_METHOD" = "cua-launch" ]; then
-  nohup cua launch --seat "$SEAT" -- ghostty --title="$TITLE" -e /usr/bin/env bash "$RUNNER" >/dev/null 2>&1 </dev/null &
-else
-  nohup ghostty --title="$TITLE" -e /usr/bin/env bash "$RUNNER" >/dev/null 2>&1 </dev/null &
+# Start ephemeral per-run cua-driver daemon with Wayland backend enabled.
+nohup cua-driver serve --socket "$CUA_SOCK" --pid-file "$CUA_PID_FILE" >"$CUA_LOG" 2>&1 </dev/null &
+CUA_PID=$!
+for _ in $(seq 1 40); do
+  [ -S "$CUA_SOCK" ] && break
+  sleep 0.1
+done
+if [ ! -S "$CUA_SOCK" ]; then
+  echo "ERROR: cua-driver daemon failed to listen on $CUA_SOCK: $(tail -n 20 "$CUA_LOG" 2>/dev/null || true)" >&2
+  exit 1
 fi
-GPID=$!
+if [ -r "$CUA_PID_FILE" ]; then
+  FILE_PID="$(tr -cd '0-9' <"$CUA_PID_FILE" || true)"
+  [ -n "$FILE_PID" ] && CUA_PID="$FILE_PID"
+fi
 
-# Record PID identity immediately (start ticks from /proc/<pid>/stat field 22 + lstart + cmdline)
-PID_TICKS=""
-PID_LSTART=""
-PID_CMD=""
-if [ -r "/proc/$GPID/stat" ]; then
-  PID_TICKS="$(python3 - "/proc/$GPID/stat" <<'PY'
-import sys
-try:
-    s = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read()
-    rp = s.rfind(")")
-    if rp != -1:
-        fields = s[rp + 2:].split()
-        if len(fields) > 19:
-            print(fields[19])
-except Exception:
-    pass
+# Create isolated headless Hyprland output (never touches user's physical display/focus).
+hyprctl output create headless "$HEADLESS_OUT" >/dev/null
+CREATED_OUTPUT=1
+H_WS=""
+for _ in $(seq 1 20); do
+  MON_JSON="$(hyprctl monitors -j 2>/dev/null || echo '[]')"
+  H_WS="$(python3 - "$HEADLESS_OUT" "$MON_JSON" <<'PY'
+import json, sys
+out_name = sys.argv[1]
+for m in json.loads(sys.argv[2] or "[]"):
+    if m.get("name") == out_name:
+        ws = (m.get("activeWorkspace") or {}).get("id")
+        if ws is not None:
+            print(ws)
+            break
 PY
 )"
+  [ -n "$H_WS" ] && break
+  sleep 0.1
+done
+if [ -z "$H_WS" ]; then
+  echo "ERROR: Could not resolve workspace ID for headless output $HEADLESS_OUT" >&2
+  exit 1
 fi
-PID_LSTART="$(ps -o lstart= -p "$GPID" 2>/dev/null | sed 's/^ *//;s/ *$//' || true)"
-PID_CMD="$(ps -o args= -p "$GPID" 2>/dev/null | head -c 200 || true)"
 
-ADDR=""
-for _ in $(seq 1 30); do
-  ADDR="$(hyprctl clients -j 2>/dev/null | python3 - "$TITLE" <<'PY'
+# Start private tmux session with Omarchy tmux.conf (or bare -f /dev/null).
+if [ "$MODE" = "tmux" ] && [ -f "$HOME/.config/tmux/tmux.conf" ]; then
+  tmux -L "$TMUX_SOCK" -f "$HOME/.config/tmux/tmux.conf" new-session -d -s qa -x "$COLS" -y "$ROWS" "$RUNNER"
+else
+  tmux -L "$TMUX_SOCK" -f /dev/null new-session -d -s qa -x "$COLS" -y "$ROWS" "$RUNNER"
+fi
+tmux -L "$TMUX_SOCK" set-option -t qa remain-on-exit on >/dev/null 2>&1 || true
+
+cat >"$ATTACH_SCRIPT" <<EOF_ATT
+#!/usr/bin/env bash
+exec tmux -L $(printf '%q' "$TMUX_SOCK") attach-session -t qa
+EOF_ATT
+chmod 0700 "$ATTACH_SCRIPT"
+
+# Launch standalone Ghostty silently on the isolated headless output (no focus steal).
+GHOSTTY_CMD="$(python3 - "$WIN_CLASS" "$WIN_TITLE" "$ATTACH_SCRIPT" <<'PY'
+import json, shlex, sys
+wclass, wtitle, script = sys.argv[1:4]
+cmd = (
+    f"ghostty --gtk-single-instance=false "
+    f"--class={shlex.quote(wclass)} "
+    f"--title={shlex.quote(wtitle)} "
+    f"-e {shlex.quote(script)}"
+)
+print(json.dumps(cmd))
+PY
+)"
+hyprctl dispatch "hl.dsp.exec_cmd(${GHOSTTY_CMD}, { workspace = \"${H_WS} silent\", float = true, no_initial_focus = true, size = { 1280, 800 } })" >/dev/null
+
+# Wait for Hyprland to map our exact Ghostty window.
+STABLE_ID=""
+for _ in $(seq 1 50); do
+  CLIENTS_JSON="$(hyprctl clients -j 2>/dev/null || echo '[]')"
+  WIN_INFO="$(python3 - "$WIN_CLASS" "$CLIENTS_JSON" <<'PY'
 import json, sys
-title = sys.argv[1]
-try:
-    cs = json.load(sys.stdin)
-except Exception:
-    cs = []
-for c in cs:
-    if isinstance(c, dict) and c.get("title") == title and c.get("address"):
-        print(c["address"])
+target_class = sys.argv[1]
+for c in json.loads(sys.argv[2] or "[]"):
+    if c.get("class") == target_class and c.get("address"):
+        print("\t".join([
+            str(c.get("address") or ""),
+            str(c.get("stableId") or ""),
+            str(c.get("pid") or ""),
+        ]))
         break
 PY
 )"
-  [ -n "$ADDR" ] && break
-  sleep 0.2
+  if [ -n "$WIN_INFO" ]; then
+    IFS=$'\t' read -r WIN_ADDR STABLE_ID GHOSTTY_PID <<<"$WIN_INFO"
+    break
+  fi
+  sleep 0.15
 done
-
-if [ -z "$ADDR" ]; then
-  # Clean up failed launch strictly by verified PID identity before failing.
-  if [ -n "$PID_TICKS" ] && [ -r "/proc/$GPID/stat" ]; then
-    LIVE_TICKS="$(python3 - "/proc/$GPID/stat" <<'PY'
-import sys
-try:
-    s = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read()
-    rp = s.rfind(")")
-    if rp != -1:
-        fields = s[rp + 2:].split()
-        if len(fields) > 19:
-            print(fields[19])
-except Exception:
-    pass
-PY
-)"
-    if [ "$LIVE_TICKS" = "$PID_TICKS" ]; then
-      kill -TERM "$GPID" 2>/dev/null || true
-    fi
-  fi
-  if [ -n "$TMUX_SOCK" ]; then
-    tmux -L "$TMUX_SOCK" kill-server 2>/dev/null || true
-  fi
-  rm -rf -- "$REMOTE_TMP"
-  echo "ERROR: Ghostty QA window '$TITLE' failed to resolve a Hyprland window address on isolated display $WD" >&2
+if [ -z "$WIN_ADDR" ] || [ -z "$GHOSTTY_PID" ]; then
+  echo "ERROR: Ghostty window (class=$WIN_CLASS) did not map on $HEADLESS_OUT" >&2
   exit 1
 fi
 
-python3 - "$GPID" "$ADDR" "$PID_TICKS" "$PID_LSTART" "$PID_CMD" <<'PY'
+# Verify cua-driver Wayland discovery observes our exact Ghostty PID.
+CUA_WIN_ID=""
+for _ in $(seq 1 30); do
+  LW_JSON="$(cua-driver call list_windows --socket "$CUA_SOCK" --args '{}' 2>/dev/null || echo '{}')"
+  CUA_WIN_ID="$(python3 - "$GHOSTTY_PID" "$LW_JSON" <<'PY'
 import json, sys
-gpid, addr, ticks, lstart, cmd = sys.argv[1:6]
-print(json.dumps({
-    "pid": int(gpid) if gpid.isdigit() else None,
-    "address": addr,
-    "pid_start_ticks": ticks,
-    "pid_lstart": lstart,
-    "pid_cmd": cmd,
-}))
+pid = int(sys.argv[1])
+try:
+    data = json.loads(sys.argv[2] or "{}")
+except Exception:
+    sys.exit(0)
+for w in data.get("windows") or []:
+    if w.get("pid") == pid:
+        print(w.get("window_id") or "")
+        break
 PY
-REMOTE_EOF
 )"
+  [ -n "$CUA_WIN_ID" ] && break
+  sleep 0.15
+done
+if [ -z "$CUA_WIN_ID" ]; then
+  echo "ERROR: cua-driver list_windows did not discover Ghostty pid=$GHOSTTY_PID" >&2
+  exit 1
+fi
 
-    GPID="$(json_field "$LAUNCH_META" pid)"
-    ADDR="$(json_field "$LAUNCH_META" address)"
-    PID_TICKS="$(json_field "$LAUNCH_META" pid_start_ticks)"
-    PID_LSTART="$(json_field "$LAUNCH_META" pid_lstart)"
-    PID_CMD="$(json_field "$LAUNCH_META" pid_cmd)"
-
-    if [ -z "$ADDR" ]; then
-      echo "ERROR: Remote start returned empty window address for '$TITLE'" >&2
-      exit 1
+# Wait for Ara TUI alt-screen + rendered frame inside the Ghostty-attached tmux pane.
+TUI_READY=0
+for _ in $(seq 1 80); do
+  PINFO="$(tmux -L "$TMUX_SOCK" display-message -t qa -p '#{alternate_on}|#{pane_dead}' 2>/dev/null || true)"
+  if [ "$PINFO" = "1|0" ]; then
+    CAP="$(tmux -L "$TMUX_SOCK" capture-pane -t qa -p 2>/dev/null || true)"
+    NON_EMPTY="$(printf '%s\n' "$CAP" | grep -c '[^[:space:]]' || true)"
+    if [ "${NON_EMPTY:-0}" -ge 3 ]; then
+      TUI_READY=1
+      break
     fi
+  fi
+  if [[ "$PINFO" == *'|1' ]]; then
+    echo "ERROR: ara tui exited prematurely inside Ghostty" >&2
+    tmux -L "$TMUX_SOCK" capture-pane -t qa -p >&2 || true
+    exit 1
+  fi
+  sleep 0.25
+done
+if [ "$TUI_READY" -ne 1 ]; then
+  echo "ERROR: ara tui did not reach ready alt-screen inside Ghostty within 20s" >&2
+  exit 1
+fi
 
-    update_manifest_cua_window "$RUN_DIR" add "$NAME" \
-      "$OMARCHY_HOST" "$TITLE" "$ADDR" "$GPID" "$PID_TICKS" "$PID_LSTART" "$PID_CMD" \
-      "$TMUX_SOCK" "$VERIFIED_SEAT" "$VERIFIED_WD" "$VERIFIED_HSIG" "$CAPTURE_METHOD" "$REMOTE_TMP"
+# Capture PID identities for safe teardown.
+pid_ident() {
+  python3 - "$1" <<'PY'
+import subprocess, sys
+pid = int(sys.argv[1])
+ticks = ""
+try:
+    s = open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace").read()
+    rp = s.rfind(")")
+    if rp != -1:
+        f = s[rp + 2:].split()
+        if len(f) > 19:
+            ticks = f[19]
+except OSError:
+    pass
+def ps(fmt):
+    r = subprocess.run(["ps", "-o", fmt, "-p", str(pid)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    return r.stdout.strip() if r.returncode == 0 else ""
+print("\t".join([ticks, ps("lstart="), ps("args=")[:200]]))
+PY
+}
+IFS=$'\t' read -r G_TICKS G_LSTART G_CMD <<<"$(pid_ident "$GHOSTTY_PID")"
+IFS=$'\t' read -r C_TICKS C_LSTART C_CMD <<<"$(pid_ident "$CUA_PID")"
 
-    python3 - "$OMARCHY_HOST" "$NAME" "$MODE" "$TITLE" "$ADDR" "$GPID" "$TMUX_SOCK" "$VERIFIED_SEAT" "$VERIFIED_WD" "$CAPTURE_METHOD" <<'PY'
+trap - ERR
+
+python3 - "$WIN_TITLE" "$WIN_CLASS" "$WIN_ADDR" "$STABLE_ID" "$GHOSTTY_PID" \
+  "$G_TICKS" "$G_LSTART" "$G_CMD" "$CUA_WIN_ID" "$CUA_SOCK" "$CUA_PID_FILE" \
+  "$CUA_PID" "$C_TICKS" "$C_LSTART" "$C_CMD" "$TMUX_SOCK" "$HEADLESS_OUT" \
+  "$H_WS" "$HSIG" "$WD" "$XDISP" "$REMOTE_TMP" "$MODE" "$INPUT_METHOD" <<'PY'
 import json, sys
-host, name, mode, title, addr, pid, sock, seat, wd, cap = sys.argv[1:11]
+(
+    title, wclass, addr, stable_id, gpid, gticks, glstart, gcmd,
+    cua_wid, cua_sock, cua_pidf, cpid, cticks, clstart, ccmd,
+    tmux_sock, headless_out, h_ws, hsig, wd, xdisp, remote_tmp, mode, input_method,
+) = sys.argv[1:25]
 print(json.dumps({
-    "tier": "a1",
     "status": "started",
-    "host": host,
-    "name": name,
-    "mode": mode,
     "title": title,
+    "window_class": wclass,
     "address": addr,
-    "pid": int(pid) if pid.isdigit() else None,
-    "tmux_socket": sock or None,
-    "seat": seat,
+    "stable_id": stable_id,
+    "pid": int(gpid),
+    "pid_start_ticks": gticks or None,
+    "pid_lstart": glstart or None,
+    "pid_cmd": gcmd or None,
+    "cua_window_id": cua_wid,
+    "cua_sock": cua_sock,
+    "cua_pid_file": cua_pidf,
+    "cua_pid": int(cpid),
+    "cua_pid_start_ticks": cticks or None,
+    "cua_pid_lstart": clstart or None,
+    "cua_pid_cmd": ccmd or None,
+    "tmux_socket": tmux_sock,
+    "tmux_session": "qa",
+    "headless_output": headless_out,
+    "headless_workspace": h_ws,
+    "hypr_sig": hsig,
     "wayland_display": wd,
-    "capture_method": cap,
+    "x_display": xdisp or None,
+    "remote_tmp": remote_tmp,
+    "mode": mode,
+    "input_method": input_method,
+    "capture_method": "cua-driver:get_window_state",
 }, indent=2))
 PY
-    ;;
-
-  keys|type)
-    RUN_DIR="${1:?usage: omarchy-cua.sh $CMD <run-dir> <name> <args...>}"
-    NAME="${2:?missing session name}"
-    shift 2
-    OUT="$(preflight_json)"
-    if ! is_status_available "$OUT"; then
-      printf '%s\n' "$OUT"
-      exit 0
-    fi
-    RUN_DIR="$(cd "$RUN_DIR" && pwd)"
-    TITLE="$(read_window_field "$RUN_DIR" "$NAME" title)"
-    SEAT="$(read_window_field "$RUN_DIR" "$NAME" seat)"
-    [ -z "$SEAT" ] && SEAT="$(json_field "$OUT" isolated_seat)"
-    if [ -z "$TITLE" ] || [ -z "$SEAT" ]; then
-      echo "ERROR: No owned isolated Cua QA window/seat recorded for '$NAME' in $RUN_DIR/omarchy-manifest.json" >&2
+REMOTE_EOF
+)"; then
+      echo "$START_OUT" >&2
       exit 1
     fi
-    if [ "$CMD" = "type" ]; then
-      TEXT="${1:?missing text}"
-      ssh_bash_s "$OMARCHY_HOST" "$SEAT" "$TITLE" "$TEXT" <<'REMOTE_EOF'
+
+    ENTRY_JSON="$(python3 - "$START_OUT" "$NAME" "$OMARCHY_HOST" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+d["name"] = sys.argv[2]
+d["host"] = sys.argv[3]
+print(json.dumps(d))
+PY
+)"
+    manifest_add_window "$RUN_DIR" "$ENTRY_JSON"
+    printf '%s\n' "$ENTRY_JSON"
+    ;;
+
+  keys)
+    RUN_DIR="${1:?missing <run-dir>}"
+    NAME="${2:?missing <name>}"
+    shift 2
+    [ $# -gt 0 ] || { echo "ERROR: keys requires at least one key token" >&2; exit 2; }
+    RUN_DIR="$(cd "$RUN_DIR" && pwd)"
+    WIN_JSON="$(manifest_get_window "$RUN_DIR" "$NAME")" || { echo "ERROR: unknown Tier A1 window '$NAME'" >&2; exit 1; }
+    META_LINE="$(python3 - "$WIN_JSON" <<'PY'
+import json, sys
+w = json.loads(sys.argv[1])
+print("\t".join([
+    str(w.get("host") or ""),
+    str(w.get("input_method") or "tmux-send-keys-k-in-ghostty"),
+    str(w.get("tmux_socket") or ""),
+    str(w.get("tmux_session") or "qa"),
+    str(w.get("cua_sock") or ""),
+    str(w.get("pid") or ""),
+    str(w.get("wayland_display") or ""),
+    str(w.get("hypr_sig") or ""),
+]))
+PY
+)"
+    IFS=$'\t' read -r WHOST WINPUT WSOCK WSESS WCUA_SOCK WPID WWD WHSIG <<<"$META_LINE"
+    ssh_bash_s "${WHOST:-$OMARCHY_HOST}" "$WINPUT" "$WSOCK" "$WSESS" "$WCUA_SOCK" "$WPID" "$WWD" "$WHSIG" "$@" <<'REMOTE_EOF'
 set -euo pipefail
-cua do type --seat "$1" --window "$2" "$3"
-REMOTE_EOF
+INPUT_METHOD="$1"
+TMUX_SOCK="$2"
+TMUX_SESS="$3"
+CUA_SOCK="$4"
+WPID="$5"
+WD="$6"
+HSIG="$7"
+shift 7
+
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+export WAYLAND_DISPLAY="$WD"
+export HYPRLAND_INSTANCE_SIGNATURE="$HSIG"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+export CUA_DRIVER_RS_ENABLE_WAYLAND=1
+
+map_tmux_key() {
+  case "${1,,}" in
+    ctrl+*) printf 'C-%s' "${1#*[+]}" ;;
+    alt+*)  printf 'M-%s' "${1#*[+]}" ;;
+    enter|return) printf 'Enter' ;;
+    escape|esc)   printf 'Escape' ;;
+    tab)          printf 'Tab' ;;
+    shift+tab|btab) printf 'BTab' ;;
+    space)        printf 'Space' ;;
+    backspace)    printf 'BSpace' ;;
+    up)           printf 'Up' ;;
+    down)         printf 'Down' ;;
+    left)         printf 'Left' ;;
+    right)        printf 'Right' ;;
+    *)            printf '%s' "$1" ;;
+  esac
+}
+
+if [ "$INPUT_METHOD" = "cua-background" ] && [ -S "$CUA_SOCK" ]; then
+  for tok in "$@"; do
+    ARGS_JSON="$(python3 - "$WPID" "$tok" <<'PY'
+import json, sys
+pid = int(sys.argv[1])
+tok = sys.argv[2]
+if "+" in tok:
+    parts = [p.strip().lower() for p in tok.split("+") if p.strip()]
+    print(json.dumps({"pid": pid, "keys": parts, "delivery_mode": "background"}))
+else:
+    print(json.dumps({"pid": pid, "key": tok.lower(), "delivery_mode": "background"}))
+PY
+)"
+    if [[ "$tok" == *+* ]]; then
+      cua-driver call hotkey --socket "$CUA_SOCK" --args "$ARGS_JSON" >/dev/null
     else
-      ssh_bash_s "$OMARCHY_HOST" "$SEAT" "$TITLE" "$@" <<'REMOTE_EOF'
-set -euo pipefail
-SEAT="$1"
-TITLE="$2"
-shift 2
-for k in "$@"; do
-  if [[ "$k" == *"+"* ]]; then
-    cua do hotkey --seat "$SEAT" --window "$TITLE" "$k"
+      cua-driver call press_key --socket "$CUA_SOCK" --args "$ARGS_JSON" >/dev/null
+    fi
+    sleep 0.1
+  done
+  exit 0
+fi
+
+# Deliver through Ghostty's attached tmux client (`send-keys -K -c` routes through Omarchy -T root table).
+CLIENT="$(tmux -L "$TMUX_SOCK" list-clients -t "$TMUX_SESS" -F '#{client_name}' 2>/dev/null | head -n 1 || true)"
+for tok in "$@"; do
+  TKEY="$(map_tmux_key "$tok")"
+  if [ -n "$CLIENT" ]; then
+    tmux -L "$TMUX_SOCK" send-keys -K -c "$CLIENT" "$TKEY"
   else
-    cua do key --seat "$SEAT" --window "$TITLE" "$k"
+    tmux -L "$TMUX_SOCK" send-keys -t "$TMUX_SESS" "$TKEY"
   fi
+  sleep 0.12
 done
 REMOTE_EOF
-    fi
+    ;;
+
+  type)
+    RUN_DIR="${1:?missing <run-dir>}"
+    NAME="${2:?missing <name>}"
+    TEXT="${3:?missing <text>}"
+    RUN_DIR="$(cd "$RUN_DIR" && pwd)"
+    WIN_JSON="$(manifest_get_window "$RUN_DIR" "$NAME")" || { echo "ERROR: unknown Tier A1 window '$NAME'" >&2; exit 1; }
+    META_LINE="$(python3 - "$WIN_JSON" <<'PY'
+import json, sys
+w = json.loads(sys.argv[1])
+print("\t".join([
+    str(w.get("host") or ""),
+    str(w.get("input_method") or "tmux-send-keys-k-in-ghostty"),
+    str(w.get("tmux_socket") or ""),
+    str(w.get("tmux_session") or "qa"),
+    str(w.get("cua_sock") or ""),
+    str(w.get("pid") or ""),
+    str(w.get("wayland_display") or ""),
+    str(w.get("hypr_sig") or ""),
+]))
+PY
+)"
+    IFS=$'\t' read -r WHOST WINPUT WSOCK WSESS WCUA_SOCK WPID WWD WHSIG <<<"$META_LINE"
+    ssh_bash_s "${WHOST:-$OMARCHY_HOST}" "$WINPUT" "$WSOCK" "$WSESS" "$WCUA_SOCK" "$WPID" "$WWD" "$WHSIG" "$TEXT" <<'REMOTE_EOF'
+set -euo pipefail
+INPUT_METHOD="$1"
+TMUX_SOCK="$2"
+TMUX_SESS="$3"
+CUA_SOCK="$4"
+WPID="$5"
+WD="$6"
+HSIG="$7"
+TEXT="$8"
+
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+export WAYLAND_DISPLAY="$WD"
+export HYPRLAND_INSTANCE_SIGNATURE="$HSIG"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+export CUA_DRIVER_RS_ENABLE_WAYLAND=1
+
+if [ "$INPUT_METHOD" = "cua-background" ] && [ -S "$CUA_SOCK" ]; then
+  ARGS_JSON="$(python3 - "$WPID" "$TEXT" <<'PY'
+import json, sys
+print(json.dumps({"pid": int(sys.argv[1]), "text": sys.argv[2], "delivery_mode": "background"}))
+PY
+)"
+  cua-driver call type_text --socket "$CUA_SOCK" --args "$ARGS_JSON" >/dev/null
+  exit 0
+fi
+
+tmux -L "$TMUX_SOCK" send-keys -t "$TMUX_SESS" -l -- "$TEXT"
+REMOTE_EOF
     ;;
 
   shot)
-    RUN_DIR="${1:?usage: omarchy-cua.sh shot <run-dir> <name> <label>}"
-    NAME="${2:?missing session name}"
-    LABEL="${3:?missing label}"
-    OUT="$(preflight_json)"
-    if ! is_status_available "$OUT"; then
-      printf '%s\n' "$OUT"
-      exit 0
-    fi
+    RUN_DIR="${1:?missing <run-dir>}"
+    NAME="${2:?missing <name>}"
+    LABEL="${3:?missing <label>}"
     RUN_DIR="$(cd "$RUN_DIR" && pwd)"
     mkdir -p "$RUN_DIR/evidence"
-    DEST="$RUN_DIR/evidence/${NAME}-${LABEL}.png"
-    TMP_DEST="${DEST}.tmp.$$"
-
-    WIN_ADDR="$(read_window_field "$RUN_DIR" "$NAME" address)"
-    WIN_TITLE="$(read_window_field "$RUN_DIR" "$NAME" title)"
-    WIN_SEAT="$(read_window_field "$RUN_DIR" "$NAME" seat)"
-    WIN_WD="$(read_window_field "$RUN_DIR" "$NAME" wayland_display)"
-    WIN_HSIG="$(read_window_field "$RUN_DIR" "$NAME" hypr_sig)"
-    WIN_CAP="$(read_window_field "$RUN_DIR" "$NAME" capture_method)"
-
-    if [ -z "$WIN_ADDR" ] || [ -z "$WIN_SEAT" ] || [ -z "$WIN_WD" ] || [ -z "$WIN_HSIG" ]; then
-      echo "ERROR: Incomplete owned Cua QA window metadata for '$NAME'" >&2
-      exit 1
-    fi
-
-    if ! ssh_bash_s "$OMARCHY_HOST" "$WIN_CAP" "$WIN_SEAT" "$WIN_TITLE" "$WIN_ADDR" "$WIN_WD" "$WIN_HSIG" <<'REMOTE_EOF' > "$TMP_DEST"
-set -euo pipefail
-CAP_METHOD="$1"
-SEAT="$2"
-TITLE="$3"
-ADDR="$4"
-WD="$5"
-HSIG="$6"
-
-export HYPRLAND_INSTANCE_SIGNATURE="$HSIG"
-export WAYLAND_DISPLAY="$WD"
-
-if [ "$CAP_METHOD" = "cua-capture" ]; then
-  exec cua capture --seat "$SEAT" --window "$TITLE" --stdout
-fi
-
-if [ "$CAP_METHOD" != "headless-grim" ]; then
-  echo "ERROR: Refusing non-isolated screenshot capture (method='$CAP_METHOD')." >&2
-  exit 1
-fi
-
-# Verify compositor has ONLY headless/virtual monitors and no non-QA window overlaps the target geometry.
-MONS="$(hyprctl monitors -j)"
-CLIENTS="$(hyprctl clients -j)"
-GEOM="$(python3 - "$ADDR" "$MONS" "$CLIENTS" <<'PY'
+    WIN_JSON="$(manifest_get_window "$RUN_DIR" "$NAME")" || { echo "ERROR: unknown Tier A1 window '$NAME'" >&2; exit 1; }
+    META_LINE="$(python3 - "$WIN_JSON" <<'PY'
 import json, sys
-
-addr, mons_raw, clients_raw = sys.argv[1:4]
-try:
-    mons = json.loads(mons_raw)
-    clients = json.loads(clients_raw)
-except Exception as exc:
-    sys.stderr.write(f"ERROR: Failed to parse hyprctl JSON: {exc}\n")
-    sys.exit(1)
-
-mon_names = [str(m.get("name") or "") for m in mons if isinstance(m, dict)]
-if not mon_names or not all(n.upper().startswith(("HEADLESS", "VIRTUAL")) for n in mon_names):
-    sys.stderr.write(f"ERROR: Refusing grim capture on non-headless monitors: {mon_names}\n")
-    sys.exit(1)
-
-target = next((c for c in clients if isinstance(c, dict) and c.get("address") == addr), None)
-if not target:
-    sys.stderr.write(f"ERROR: Owned window {addr} not found on isolated display\n")
-    sys.exit(1)
-
-tx, ty = int(target["at"][0]), int(target["at"][1])
-tw, th = int(target["size"][0]), int(target["size"][1])
-t_ws = (target.get("workspace") or {}).get("id")
-if tw <= 0 or th <= 0:
-    sys.stderr.write("ERROR: Target window has empty geometry\n")
-    sys.exit(1)
-
-# Refuse capture if any other mapped window on the same workspace overlaps our QA window.
-for other in clients:
-    if not isinstance(other, dict) or other.get("address") == addr:
-        continue
-    if other.get("hidden") or not other.get("mapped", True):
-        continue
-    if (other.get("workspace") or {}).get("id") != t_ws:
-        continue
-    ox, oy = int(other["at"][0]), int(other["at"][1])
-    ow, oh = int(other["size"][0]), int(other["size"][1])
-    if ox < tx + tw and ox + ow > tx and oy < ty + th and oy + oh > ty:
-        sys.stderr.write(
-            f"ERROR: Refusing grim capture because overlapping window {other.get('address')} "
-            f"({other.get('title')!r}) intersects target {addr}\n"
-        )
-        sys.exit(1)
-
-print(f"{tx},{ty} {tw}x{th}")
+w = json.loads(sys.argv[1])
+print("\t".join([
+    str(w.get("host") or ""),
+    str(w.get("cua_sock") or ""),
+    str(w.get("pid") or ""),
+    str(w.get("stable_id") or ""),
+    str(w.get("wayland_display") or ""),
+    str(w.get("hypr_sig") or ""),
+]))
 PY
 )"
-[ -n "$GEOM" ] || exit 1
-exec grim -g "$GEOM" -
-REMOTE_EOF
-    then
-      rm -f "$TMP_DEST"
-      exit 1
-    fi
+    IFS=$'\t' read -r WHOST WCUA_SOCK WPID WSTABLE WWD WHSIG <<<"$META_LINE"
+    OUT_PNG="${RUN_DIR}/evidence/${NAME}-${LABEL}.png"
+    TMP_PNG="${OUT_PNG}.tmp.$$"
 
-    if [ ! -s "$TMP_DEST" ]; then
-      rm -f "$TMP_DEST"
-      echo "ERROR: Isolated screenshot produced empty file for '$NAME'" >&2
-      exit 1
-    fi
-    mv -f "$TMP_DEST" "$DEST"
-    echo "$DEST"
+    B64_OUT="$(ssh_bash_s "${WHOST:-$OMARCHY_HOST}" "$WCUA_SOCK" "$WPID" "$WSTABLE" "$WWD" "$WHSIG" <<'REMOTE_EOF'
+set -euo pipefail
+CUA_SOCK="$1"
+WPID="$2"
+STABLE_ID="$3"
+WD="$4"
+HSIG="$5"
+
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+export WAYLAND_DISPLAY="$WD"
+export HYPRLAND_INSTANCE_SIGNATURE="$HSIG"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+export CUA_DRIVER_RS_ENABLE_WAYLAND=1
+
+if [ -S "$CUA_SOCK" ] && command -v cua-driver >/dev/null 2>&1; then
+  RES="$(cua-driver call get_window_state --socket "$CUA_SOCK" \
+    --args "{\"pid\":${WPID},\"include_accessibility_tree\":false}" 2>/dev/null || true)"
+  B64="$(printf '%s' "$RES" | python3 -c '
+import json, sys
+try:
+    d = json.loads(sys.stdin.read() or "{}")
+except Exception:
+    sys.exit(0)
+if d.get("screenshot_frame_valid") and d.get("screenshot_png_b64"):
+    print(d["screenshot_png_b64"])
+')"
+  if [ -n "$B64" ]; then
+    printf 'cua-driver\n%s\n' "$B64"
+    exit 0
+  fi
+fi
+
+# Secondary exact-window fallback: Hyprland foreign-toplevel capture via `grim -T <stableId>`.
+if [ -n "$STABLE_ID" ] && command -v grim >/dev/null 2>&1; then
+  TMP_F="$(mktemp --suffix=.png /tmp/ara-qa-shot-XXXXXX)"
+  trap 'rm -f -- "$TMP_F"' EXIT
+  if timeout 5 grim -T "$STABLE_ID" "$TMP_F" >/dev/null 2>&1 && [ -s "$TMP_F" ]; then
+    printf 'grim-toplevel\n'
+    base64 -w 0 "$TMP_F"
+    printf '\n'
+    exit 0
+  fi
+fi
+
+echo "ERROR: Both cua-driver get_window_state and grim -T failed for pid=$WPID stableId=$STABLE_ID" >&2
+exit 1
+REMOTE_EOF
+)"
+
+    python3 - "$B64_OUT" "$TMP_PNG" "$OUT_PNG" <<'PY'
+import base64, os, sys
+raw_out, tmp_path, out_path = sys.argv[1:4]
+lines = [ln.strip() for ln in raw_out.splitlines() if ln.strip()]
+if len(lines) < 2:
+    sys.stderr.write("ERROR: Empty screenshot payload from Omarchy\n")
+    sys.exit(1)
+png = base64.b64decode(lines[1])
+if not png.startswith(b"\x89PNG\r\n\x1a\n") or len(png) < 200:
+    sys.stderr.write(f"ERROR: Invalid PNG payload ({len(png)} bytes)\n")
+    sys.exit(1)
+with open(tmp_path, "wb") as f:
+    f.write(png)
+os.replace(tmp_path, out_path)
+PY
+    printf '%s\n' "$OUT_PNG"
     ;;
 
   stop)
-    RUN_DIR="${1:?usage: omarchy-cua.sh stop <run-dir> [name]}"
+    RUN_DIR="${1:?missing <run-dir>}"
     NAME="${2:-}"
     RUN_DIR="$(cd "$RUN_DIR" && pwd)"
-    [ -f "$RUN_DIR/omarchy-manifest.json" ] || exit 0
-    python3 - "$RUN_DIR/omarchy-manifest.json" "$RUN_DIR" "$NAME" <<'PY'
-import fcntl, json, os, shlex, subprocess, sys, tempfile
+    REMOVED_JSON="$(manifest_remove_windows "$RUN_DIR" "$NAME")"
+    [ -n "$REMOVED_JSON" ] || exit 0
+    python3 - "$REMOVED_JSON" "$OMARCHY_HOST" <<'PY'
+import json, shlex, subprocess, sys
+removed = json.loads(sys.argv[1])
+default_host = sys.argv[2]
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]
 
-mpath, run_dir, target = sys.argv[1:4]
-ssh_opts = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=6"]
-
-def ssh_run_script(host, script, args):
-    remote_cmd = "bash -s -- " + " ".join(shlex.quote(str(a)) for a in args)
-    return subprocess.run(
-        ["ssh", *ssh_opts, host, remote_cmd],
-        input=script.encode("utf-8"),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-
-CLOSE_WIN_SCRIPT = r"""
+TEARDOWN_SCRIPT = r"""
 set -euo pipefail
 HSIG="$1"
 ADDR="$2"
-[ -n "$HSIG" ] && [ -n "$ADDR" ] || exit 0
-HYPRLAND_INSTANCE_SIGNATURE="$HSIG" hyprctl dispatch closewindow "address:${ADDR}" >/dev/null 2>&1 || true
-"""
+GPID="$3"
+GTICKS="$4"
+GLSTART="$5"
+TMUX_SOCK="$6"
+CUA_SOCK="$7"
+CUA_PIDF="$8"
+CPID="$9"
+CTICKS="${10}"
+CLSTART="${11}"
+HEADLESS_OUT="${12}"
+REMOTE_TMP="${13}"
 
-KILL_PID_SCRIPT = r"""
-set -euo pipefail
-PID="$1"
-EXP_TICKS="$2"
-EXP_LSTART="$3"
-EXP_CMD="$4"
-[[ "$PID" =~ ^[0-9]+$ ]] && [ "$PID" -gt 1 ] || exit 0
-[ -n "$EXP_TICKS" ] || [ -n "$EXP_LSTART" ] || exit 0
-kill -0 "$PID" 2>/dev/null || exit 0
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+[ -n "$HSIG" ] && export HYPRLAND_INSTANCE_SIGNATURE="$HSIG"
 
-if [ -n "$EXP_TICKS" ]; then
-  [ -r "/proc/$PID/stat" ] || exit 0
-  LIVE_TICKS="$(python3 - "/proc/$PID/stat" <<'STAT_PY'
+kill_verified() {
+  local pid="$1" ticks="$2" lstart="$3"
+  [[ "$pid" =~ ^[0-9]+$ ]] && [ "$pid" -gt 1 ] || return 0
+  [ -n "$ticks" ] || [ -n "$lstart" ] || return 0
+  kill -0 "$pid" 2>/dev/null || return 0
+  if [ -n "$ticks" ] && [ -r "/proc/$pid/stat" ]; then
+    local live_ticks
+    live_ticks="$(python3 - "/proc/$pid/stat" <<'STAT_PY'
 import sys
 s = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read()
 rp = s.rfind(")")
@@ -910,89 +1046,65 @@ if rp != -1:
         print(f[19])
 STAT_PY
 )"
-  [ "$LIVE_TICKS" = "$EXP_TICKS" ] || exit 0
-elif [ -n "$EXP_LSTART" ]; then
-  LIVE_LSTART="$(ps -o lstart= -p "$PID" 2>/dev/null | sed 's/^ *//;s/ *$//' || true)"
-  [ "$LIVE_LSTART" = "$EXP_LSTART" ] || exit 0
+    [ "$live_ticks" = "$ticks" ] || return 0
+  elif [ -n "$lstart" ]; then
+    local live_lstart
+    live_lstart="$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/^ *//;s/ *$//' || true)"
+    [ "$live_lstart" = "$lstart" ] || return 0
+  fi
+  kill -TERM "$pid" 2>/dev/null || true
+}
+
+[ -n "$HSIG" ] && [ -n "$ADDR" ] && hyprctl dispatch closewindow "address:${ADDR}" >/dev/null 2>&1 || true
+kill_verified "$GPID" "$GTICKS" "$GLSTART"
+[ -n "$TMUX_SOCK" ] && tmux -L "$TMUX_SOCK" kill-server >/dev/null 2>&1 || true
+if [ -n "$CUA_SOCK" ] && command -v cua-driver >/dev/null 2>&1; then
+  cua-driver stop --socket "$CUA_SOCK" ${CUA_PIDF:+--pid-file "$CUA_PIDF"} >/dev/null 2>&1 || true
 fi
-
-if [ -n "$EXP_CMD" ]; then
-  LIVE_CMD="$(ps -o args= -p "$PID" 2>/dev/null | head -c 200 || true)"
-  [[ "$LIVE_CMD" == *ghostty* || "$LIVE_CMD" == *cua* || "$LIVE_CMD" == "$EXP_CMD" ]] || exit 0
+kill_verified "$CPID" "$CTICKS" "$CLSTART"
+if [ -n "$HSIG" ] && [[ "$HEADLESS_OUT" == HEADLESS-ARA-QA-* ]]; then
+  hyprctl output remove "$HEADLESS_OUT" >/dev/null 2>&1 || true
 fi
-
-kill -TERM "$PID" 2>/dev/null || true
-"""
-
-KILL_TMUX_SCRIPT = r"""
-set -euo pipefail
-SOCK="$1"
-[ -n "$SOCK" ] && tmux -L "$SOCK" kill-server 2>/dev/null || true
-"""
-
-RM_TMP_SCRIPT = r"""
-set -euo pipefail
-P="$1"
-case "$P" in
+case "$REMOTE_TMP" in
   /tmp/ara-qa-*)
-    case "$P" in
-      *..*) exit 0 ;;
+    case "$REMOTE_TMP" in
+      *..*) ;;
+      *) rm -rf -- "$REMOTE_TMP" 2>/dev/null || true ;;
     esac
-    rm -rf -- "$P"
     ;;
 esac
 """
 
-lock_path = os.path.join(run_dir, ".omarchy-manifest.lock")
-with open(lock_path, "w", encoding="utf-8") as lf:
-    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-    with open(mpath, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    kept = []
-    removed_tmps = set()
-    for w in data.get("cua_windows") or []:
-        if target and w.get("name") != target:
-            kept.append(w)
-            continue
-        host = w.get("host") or data.get("host")
-        addr = w.get("address")
-        hsig = w.get("hypr_sig")
-        pid = w.get("pid")
-        sock = w.get("tmux_socket")
-        rtmp = w.get("remote_temp_dir")
-        if host and addr and hsig:
-            ssh_run_script(host, CLOSE_WIN_SCRIPT, [hsig, addr])
-        elif host and isinstance(pid, int) and pid > 1:
-            ssh_run_script(
-                host,
-                KILL_PID_SCRIPT,
-                [str(pid), str(w.get("pid_start_ticks") or ""), str(w.get("pid_lstart") or ""), str(w.get("pid_cmd") or "")],
-            )
-        if host and sock:
-            ssh_run_script(host, KILL_TMUX_SCRIPT, [sock])
-        if host and rtmp:
-            ssh_run_script(host, RM_TMP_SCRIPT, [rtmp])
-            removed_tmps.add((host, rtmp))
-    data["cua_windows"] = kept
-    if removed_tmps:
-        data["remote_temp_dirs"] = [
-            e for e in (data.get("remote_temp_dirs") or [])
-            if (e.get("host") or data.get("host"), e.get("path")) not in removed_tmps
-        ]
-    fd, tmp = tempfile.mkstemp(prefix=".omarchy-manifest.", dir=run_dir)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, sort_keys=True)
-            f.write("\n")
-        os.replace(tmp, mpath)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+for w in removed:
+    host = w.get("host") or default_host
+    args = [
+        str(w.get("hypr_sig") or ""),
+        str(w.get("address") or ""),
+        str(w.get("pid") or ""),
+        str(w.get("pid_start_ticks") or ""),
+        str(w.get("pid_lstart") or ""),
+        str(w.get("tmux_socket") or ""),
+        str(w.get("cua_sock") or ""),
+        str(w.get("cua_pid_file") or ""),
+        str(w.get("cua_pid") or ""),
+        str(w.get("cua_pid_start_ticks") or ""),
+        str(w.get("cua_pid_lstart") or ""),
+        str(w.get("headless_output") or ""),
+        str(w.get("remote_tmp") or ""),
+    ]
+    remote_cmd = "bash -s -- " + " ".join(shlex.quote(a) for a in args)
+    subprocess.run(
+        ["ssh", *SSH_OPTS, host, remote_cmd],
+        input=TEARDOWN_SCRIPT.encode("utf-8"),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
 PY
     ;;
 
   *)
-    echo "usage: omarchy-cua.sh [--host <ssh-host>] check [--strict] | start|keys|type|shot|stop ..." >&2
+    echo "usage: omarchy-cua.sh [--host <host>] check [--strict] | start <run-dir> <name> [...] | keys|type|shot|stop ..." >&2
     exit 2
     ;;
 esac

@@ -35,7 +35,7 @@ If a test injects `M-Enter` or `M-Up` via plain `tmux send-keys -t <session>`, t
 
 | Tier | Driver | Input path | Layers exercised | Uncovered layers |
 |------|--------|------------|------------------|------------------|
-| **Tier A1** | `omarchy-cua.sh` | OS/Wayland key events via `cua do key`/`hotkey` into a dedicated Ghostty window on an isolated background seat | Hyprland + Ghostty (`extended-keys`/CSI-u, font/glyphs, clipboard) + optional nested Omarchy `tmux.conf` + remote `ara tui` | None (full stack) |
+| **Tier A1** | `omarchy-cua.sh` | Omarchy `cua-driver` (`CUA_DRIVER_RS_ENABLE_WAYLAND=1`) + `cua-hyprland-plugin` + standalone Ghostty on an ephemeral Hyprland headless output (`HEADLESS-ARA-QA-*`, `no_initial_focus=true`); `cua-driver` `get_window_state` PNG capture (with `grim -T <stableId>` fallback); `cua-driver` `delivery_mode="background"` when plugin mutation is enabled, else Ghostty-attached `tmux 3.8` `send-keys -K -c` | Hyprland compositor + Ghostty GPU rendering, fonts/glyphs & theme + real Omarchy `tmux.conf` + remote `ara tui` | None when `cua-hyprland-plugin` enables compositor agent-seat mutation; while in `discovery_only`, honestly logs `ghostty-cua-compositor-key-injection` |
 | **Tier A2** | `omarchy-tmux.py` + `omarchy-host.sh` | Attached SSH PTY raw bytes + tmux 3.8 `send-keys -K -c <client>` against real `~/.config/tmux/tmux.conf` on Omarchy | Real Omarchy tmux 3.8 `-T root` bindings, `extended-keys-format csi-u`, reverse SSH tunnel, remote `ara tui` binary | Hyprland compositor binds, Ghostty keyboard encoding & GPU rendering |
 | **Tier B** | `tui.sh --tier b` (`omarchy-tmux.py --local-clean` or `--local-fixture`) | Attached local PTY + private socket (`tmux -L ara-qa-<id>`) | Local `ara tui`, Textual rendering, resize, paste; with `--omarchy-fixture`, also exercises pinned `fixtures/omarchy-tmux.conf` `-T root` bindings | Real Omarchy host checkout, Hyprland, Ghostty |
 
@@ -70,20 +70,21 @@ REMOTE_URL="$(.agents/skills/ui-qa-tui/scripts/omarchy-host.sh tunnel start "$RU
 
 ## Tier A1 Cua Driver setup & safety gates
 
+Install on Omarchy using Omarchy's official repo packages (per Omarchy's built-in `omarchy` skill — never bypass pacman with vendor `curl | sh`):
+
+```bash
+omarchy pkg add cua-driver-bin cua-hyprland-plugin
+cua-hyprland-plugin-load
+# Persist across reboots in ~/.config/hypr/autostart.lua:
+#   o.exec_on_start("cua-hyprland-plugin-load")
+```
+
 Tier A1 (`omarchy-cua.sh`) enforces **zero foreground interference**:
 
-1. **Preflight gate:** Verifies SSH reachability, `cua` CLI, `ghostty`, `hyprctl` + active Hyprland/Wayland socket, AND an **isolated background seat/plugin** (via `ARA_QA_CUA_SEAT`, Hyprland plugin list, or `cua` seat list).
-2. **Graceful fallback:** If `cua` or background seat isolation is absent, `omarchy-cua.sh` exits cleanly (`0` by default; `3` with `--strict`) and prints:
-   ```json
-   {
-     "tier": "a1",
-     "status": "unavailable",
-     "host": "100.81.54.68",
-     "reason": "cua CLI not installed on Omarchy host; isolated background seat/plugin not detected (refusing to hijack user foreground focus)"
-   }
-   ```
-   Callers MUST log this as an explicit Tier A1 coverage gap in `REPORT.md` and proceed with Tier A2 / Tier B. Never bypass the isolated-seat check to send blind keystrokes into the user's active desktop.
-3. **Single owned window:** When available, `omarchy-cua.sh start` launches ONE uniquely titled Ghostty window (`--title="ara-qa-<slug>-<name>"`), supports `--mode bare` (direct Ghostty → Ara) and `--mode tmux` (Ghostty → private Omarchy tmux → Ara), records the window address/PID in `omarchy-manifest.json`, and `stop` closes ONLY that recorded address/PID.
+1. **Preflight gate:** Verifies SSH reachability, `cua-driver` (with `CUA_DRIVER_RS_ENABLE_WAYLAND=1`), `ghostty`, `hyprctl` + active Hyprland/Wayland socket, `tmux`, and `hyprctl -j cua:status` plugin state.
+2. **Headless virtual output isolation:** `omarchy-cua.sh start` creates an ephemeral virtual Hyprland output (`hyprctl output create headless HEADLESS-ARA-QA-<slug>`), launches ONE standalone Ghostty window (`--gtk-single-instance=false --class=ara.qa.<slug> --title=ara-qa-<slug>`) silently onto that virtual output's workspace (`workspace = "<ws> silent", float = true, no_initial_focus = true`), starts a per-run ephemeral `cua-driver serve` daemon, verifies `cua-driver call list_windows` observes the Ghostty PID, and captures verified native Wayland PNG screenshots via `cua-driver call get_window_state` (never touching physical monitors or user focus).
+3. **Never steals focus for input:** `omarchy-cua.sh` NEVER escalates to `delivery_mode: "foreground"`. While `cua-hyprland-plugin` is in `discovery_only` (`mutation: "disabled_pending_rfc_and_agent_seat"`), keys are routed through the live Ghostty-attached `tmux 3.8` client (`send-keys -K -c <client>`, exercising real `~/.config/tmux/tmux.conf` `-T root` bindings and rendering live inside Ghostty) and the compositor key-injection gap is honestly listed in `uncovered_layers`.
+4. **Scoped rollback & teardown:** Every handle (`address`, `stable_id`, Ghostty PID identity, `cua-driver` daemon socket/PID identity, private tmux socket, `HEADLESS-ARA-QA-*` output, `/tmp/ara-qa-cua-*`) is recorded in `omarchy-manifest.json` and cleaned up on `stop` or `omarchy-host.sh cleanup`.
 
 ## Evidence & readiness rules
 

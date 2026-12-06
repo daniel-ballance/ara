@@ -411,7 +411,16 @@ echo "arch=$(uname -m)"
 echo "tmux=$(tmux -V 2>/dev/null || echo missing)"
 echo "ghostty=$(ghostty --version 2>/dev/null | head -n 1 || echo missing)"
 echo "hyprctl=$(command -v hyprctl 2>/dev/null || echo missing)"
-echo "cua=$(command -v cua 2>/dev/null || echo missing)"
+CUA_DRIVER_BIN="$(command -v cua-driver 2>/dev/null || command -v cua 2>/dev/null || true)"
+if [ -n "$CUA_DRIVER_BIN" ]; then
+  CUA_VER="$("$CUA_DRIVER_BIN" --version 2>/dev/null | head -n 1 || echo "$CUA_DRIVER_BIN")"
+  echo "cua=${CUA_VER}"
+  echo "cua_bin=${CUA_DRIVER_BIN}"
+else
+  echo "cua=missing"
+  echo "cua_bin=missing"
+fi
+echo "cua_plugin_loader=$(command -v cua-hyprland-plugin-load 2>/dev/null || echo missing)"
 echo "tmux_conf=$([ -f "$HOME/.config/tmux/tmux.conf" ] && echo "$HOME/.config/tmux/tmux.conf" || echo missing)"
 echo "ara_dir=$ARA_DIR"
 echo "ara_dir_exists=$([ -d "$ARA_DIR" ] && echo yes || echo no)"
@@ -420,7 +429,14 @@ echo "ara_dirty=$([ -d "$ARA_DIR/.git" ] && [ -n "$(git -C "$ARA_DIR" status --p
 echo "ara_bin=$([ -x "$ARA_DIR/.venv/bin/ara" ] && echo "$ARA_DIR/.venv/bin/ara" || echo missing)"
 echo "python3=$(command -v python3 2>/dev/null || echo missing)"
 echo "wayland=$(ls "/run/user/$(id -u)"/wayland-* 2>/dev/null | grep -v '\.lock$' | head -n 1 || echo missing)"
-echo "hypr_sig=$(ls "/run/user/$(id -u)/hypr" 2>/dev/null | head -n 1 || echo missing)"
+HYPR_SIG_VAL="$(ls -1t "/run/user/$(id -u)/hypr" 2>/dev/null | head -n 1 || echo missing)"
+echo "hypr_sig=${HYPR_SIG_VAL}"
+if [ "$HYPR_SIG_VAL" != "missing" ] && command -v hyprctl >/dev/null 2>&1; then
+  CUA_PLUGIN_JSON="$(HYPRLAND_INSTANCE_SIGNATURE="$HYPR_SIG_VAL" hyprctl -j cua:status 2>/dev/null | tr '\n' ' ' || true)"
+  echo "cua_plugin_json=${CUA_PLUGIN_JSON}"
+else
+  echo "cua_plugin_json="
+fi
 REMOTE_EOF
 )"; then
       if [ "$AS_JSON" -eq 1 ]; then
@@ -462,6 +478,17 @@ tier_a2_ready = (
     and meta.get("ara_bin", "missing") != "missing"
 )
 cua_installed = meta.get("cua", "missing") != "missing"
+cua_plugin = {"loader": meta.get("cua_plugin_loader", "missing"), "loaded": False, "state": None, "abi_match": False}
+raw_plugin_json = meta.get("cua_plugin_json", "")
+if raw_plugin_json.startswith("{"):
+    try:
+        pj = json.loads(raw_plugin_json)
+        cua_plugin["loaded"] = pj.get("name") == "cua-hyprland-plugin"
+        cua_plugin["state"] = pj.get("state")
+        cua_plugin["abi_match"] = bool((pj.get("abi") or {}).get("match"))
+        cua_plugin["mutation"] = (pj.get("capabilities") or {}).get("mutation")
+    except Exception:
+        pass
 sha_matches_local = (
     meta.get("ara_sha", "missing") == local_sha
     and local_sha != "unknown"
@@ -481,6 +508,8 @@ payload = {
     "hyprland_signature_present": meta.get("hypr_sig", "missing") != "missing",
     "wayland_socket": meta.get("wayland", "missing"),
     "cua": meta.get("cua", "missing"),
+    "cua_bin": meta.get("cua_bin", "missing"),
+    "cua_plugin": cua_plugin,
     "ara_dir": meta.get("ara_dir", ""),
     "ara_sha": meta.get("ara_sha", "missing"),
     "ara_dirty": meta.get("ara_dirty", "no") == "yes",
@@ -500,11 +529,12 @@ else:
     )
     print(f"  tmux_conf: {payload['tmux_conf']} (send-keys -K: {'yes' if tmux_send_keys_k else 'no'})")
     print(f"  hyprctl:   {payload['hyprctl']} (wayland: {payload['wayland_socket']})")
-    print(f"  cua:       {payload['cua']}")
+    plugin_note = f"plugin={cua_plugin['state']} abi_match={cua_plugin['abi_match']}" if cua_plugin["loaded"] else f"plugin_loader={cua_plugin['loader']}"
+    print(f"  cua:       {payload['cua']} ({plugin_note})")
     sha_note = "matches local" if sha_matches_local else f"DIFFERS from local {local_sha}"
     dirty_note = " (dirty)" if payload["ara_dirty"] else ""
     print(f"  ara:       {payload['ara_bin']} @ {payload['ara_sha']}{dirty_note} [{sha_note}]")
-    print(f"  tiers:     A2={'ready' if tier_a2_ready else 'NOT READY'}, A1={'cua-present (verify isolated seat via omarchy-cua.sh)' if cua_installed else 'unavailable (cua missing)'}")
+    print(f"  tiers:     A2={'ready' if tier_a2_ready else 'NOT READY'}, A1={'ready (omarchy cua-driver + headless Ghostty)' if cua_installed else 'unavailable (cua-driver missing)'}")
 
 if not tier_a2_ready:
     sys.exit(1)
@@ -755,6 +785,25 @@ ADDR="$2"
 HYPRLAND_INSTANCE_SIGNATURE="$HSIG" hyprctl dispatch closewindow "address:${ADDR}" >/dev/null 2>&1 || true
 """
 
+STOP_CUA_DAEMON_SCRIPT = r"""
+set -euo pipefail
+SOCK="$1"
+PIDF="$2"
+if [ -n "$SOCK" ] && command -v cua-driver >/dev/null 2>&1; then
+  cua-driver stop --socket "$SOCK" ${PIDF:+--pid-file "$PIDF"} >/dev/null 2>&1 || true
+fi
+[ -n "$SOCK" ] && case "$SOCK" in /tmp/ara-qa-*) rm -f -- "$SOCK" ;; esac
+[ -n "$PIDF" ] && case "$PIDF" in /tmp/ara-qa-*) rm -f -- "$PIDF" ;; esac
+"""
+
+REMOVE_HEADLESS_OUTPUT_SCRIPT = r"""
+set -euo pipefail
+HSIG="$1"
+OUT="$2"
+[ -n "$HSIG" ] && [[ "$OUT" == HEADLESS-ARA-QA-* ]] || exit 0
+HYPRLAND_INSTANCE_SIGNATURE="$HSIG" hyprctl output remove "$OUT" >/dev/null 2>&1 || true
+"""
+
 KILL_REMOTE_PID_SCRIPT = r"""
 set -euo pipefail
 PID="$1"
@@ -843,16 +892,20 @@ with open(lock_path, "w", encoding="utf-8") as lf:
                 pass
     data["attach_daemons"] = []
 
-    # 2. Close owned Cua / Ghostty QA windows ONLY by recorded isolated hsig+address or identity-verified PID.
+    # 2. Close owned Cua / Ghostty QA windows, ephemeral cua-driver daemons, and HEADLESS-ARA-QA-* outputs.
     for win in data.get("cua_windows") or []:
         host = win.get("host") or data.get("host")
         addr = win.get("address")
         hsig = win.get("hypr_sig")
         pid = win.get("pid")
         sock = win.get("tmux_socket")
+        cua_sock = win.get("cua_sock")
+        cua_pid_file = win.get("cua_pid_file")
+        cua_pid = win.get("cua_pid")
+        headless_output = win.get("headless_output")
         if host and addr and hsig:
             ssh_run_script(host, CLOSE_WIN_SCRIPT, [hsig, addr])
-        elif host and isinstance(pid, int) and pid > 1:
+        if host and isinstance(pid, int) and pid > 1:
             ssh_run_script(
                 host,
                 KILL_REMOTE_PID_SCRIPT,
@@ -860,6 +913,16 @@ with open(lock_path, "w", encoding="utf-8") as lf:
             )
         if host and sock:
             ssh_run_script(host, KILL_REMOTE_SOCKET_SCRIPT, [sock])
+        if host and cua_sock:
+            ssh_run_script(host, STOP_CUA_DAEMON_SCRIPT, [str(cua_sock), str(cua_pid_file or "")])
+        if host and isinstance(cua_pid, int) and cua_pid > 1:
+            ssh_run_script(
+                host,
+                KILL_REMOTE_PID_SCRIPT,
+                [str(cua_pid), str(win.get("cua_pid_start_ticks") or ""), str(win.get("cua_pid_lstart") or ""), str(win.get("cua_pid_cmd") or "cua-driver")],
+            )
+        if host and hsig and headless_output:
+            ssh_run_script(host, REMOVE_HEADLESS_OUTPUT_SCRIPT, [hsig, str(headless_output)])
     data["cua_windows"] = []
 
     # 3. Terminate owned individual tmux sessions by exact session_id (safe even on shared sockets).
