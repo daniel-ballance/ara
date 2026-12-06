@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Any
 
+from conftest import wait_for_ui
 from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
@@ -70,7 +70,7 @@ def test_tui_slash_and_at_autocomplete_popup(tmp_path: Path) -> None:
             # 2. Typing `@RE` opens file autocomplete; Enter inserts `@README.md ` without submitting
             composer.editor.load_text("read @RE")
             composer.editor.move_cursor((0, 8))
-            await pilot.pause()
+            await wait_for_ui(pilot, lambda: popup.is_open)
             assert popup.is_open
             assert popup.selected_item is not None
             assert popup.selected_item.value == "README.md"
@@ -148,11 +148,11 @@ def test_tui_model_picker_switches_model_live(tmp_path: Path) -> None:
         async with app.run_test(size=(100, 30)) as pilot:
             await pilot.pause()
             await app.execute_slash_command("/model")
-            await pilot.pause()
-            await asyncio.sleep(0.05)
-            await pilot.pause()
-
             picker = app.query_one(InlinePickerPanel)
+            await wait_for_ui(
+                pilot,
+                lambda: picker.is_open and any("claude" in opt.value for opt in picker._all_options),
+            )
             assert picker.is_open
             assert picker.kind == "model"
 

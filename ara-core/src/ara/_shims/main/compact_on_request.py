@@ -10,8 +10,9 @@ from dataclasses import dataclass
 from typing import Any
 
 lazy import pydantic_ai_harness as harness
-from pydantic_ai.agent.spec import CapabilitySpec
 from pydantic_ai.capabilities import AbstractCapability
+
+from ara._shims.main.fallback_compaction import resolve_compaction_strategy
 
 
 def build_compact_on_request_type() -> type[AbstractCapability[Any]]:
@@ -25,19 +26,7 @@ def build_compact_on_request_type() -> type[AbstractCapability[Any]]:
 
         @classmethod
         def from_spec(cls, *, strategy: Any, **kwargs: Any) -> harness.CompactOnRequest:
-            from ara._shims.main import resolve_capability_type
-
-            cs = CapabilitySpec.model_validate(strategy)
-            sub_cls = resolve_capability_type(cs.name)
-            if sub_cls is None:
-                raise ValueError(f"Unknown compaction strategy capability: {cs.name!r}")
-            args = cs.arguments
-            if isinstance(args, dict):
-                parsed_strategy = sub_cls.from_spec(**args)
-            elif args is None:
-                parsed_strategy = sub_cls.from_spec()
-            else:
-                parsed_strategy = sub_cls.from_spec(args)
+            parsed_strategy = resolve_compaction_strategy(strategy)
             return harness.CompactOnRequest(strategy=parsed_strategy, **kwargs)
 
     return _SpecCompactOnRequest

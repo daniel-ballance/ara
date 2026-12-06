@@ -104,10 +104,10 @@ class ActivityBar(Horizontal):
 
     running: reactive[bool] = reactive(False)
     scrolled_up: reactive[bool] = reactive(False)
-    _frame: reactive[int] = reactive(0)
 
     def __init__(self) -> None:
         super().__init__()
+        self._frame: int = 0
         self._started_at: float = 0.0
         self._timer = None
         self._left = Static("", id="activity-status", classes="activity-left")
@@ -403,11 +403,12 @@ class ComposerContextMenu(Vertical):
             items.append(("clear_attachments", "Clear attachments"))
 
         self.remove_children()
-        buttons: list[Button] = []
-        for action, label in items:
-            btn = Button(label, id=f"ctx-{action}", classes="context-menu-item")
-            buttons.append(btn)
-            self.mount(btn)
+        buttons = [
+            Button(label, id=f"ctx-{action}", classes="context-menu-item")
+            for action, label in items
+        ]
+        if buttons:
+            self.mount(*buttons)
 
         menu_width = 22
         menu_height = len(items) + 2
@@ -485,8 +486,8 @@ class Composer(Vertical):
         if not self.is_mounted:
             return
         self._attachment_strip.remove_children()
-        for att in self._attachments:
-            self._attachment_strip.mount(_AttachmentChip(att))
+        if self._attachments:
+            self._attachment_strip.mount(*[_AttachmentChip(att) for att in self._attachments])
         self._attachment_strip.display = bool(self._attachments)
 
     def add_attachments(self, items: Sequence[ClipboardAttachment]) -> tuple[int, int]:

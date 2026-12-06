@@ -8,7 +8,8 @@ them without pulling in optional provider dependencies (`fastmcp`, `acp`, etc.).
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+import os
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 lazy from pydantic_ai.messages import (
@@ -23,6 +24,14 @@ lazy from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+
+
+def strip_env_vars(keys: Iterable[str]) -> dict[str, str]:
+    """Return a copy of `os.environ` with every variable in `keys` removed."""
+    env = dict(os.environ)
+    for var in keys:
+        env.pop(var, None)
+    return env
 
 
 @dataclass(frozen=True)
@@ -135,7 +144,7 @@ def serialize_history_seed(messages: Sequence[ModelMessage]) -> str:
     """Serialize prior turns into a compact transcript when seeding a fresh backend session.
 
     Used when starting a brand-new stateful subprocess session mid-conversation
-    (for example after `FallbackCompaction`, `/rewind`, or resuming a saved Pax session).
+    (for example after `FallbackCompaction`, `/rewind`, or resuming a saved Ara session).
     """
     if len(messages) <= 1:
         return extract_latest_user_prompt(messages)

@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -22,6 +21,7 @@ from rich.console import Console
 
 from pydantic_ai.exceptions import UserError
 
+from ara.providers._common import strip_env_vars
 from ara.settings import ClaudeProviderSettings
 
 PROVIDER_NAME = "claude"
@@ -95,10 +95,7 @@ def subprocess_env() -> dict[str, str]:
     Removes Anthropic API key env vars completely so `claude:` strictly uses the
     signed-in Claude subscription (use `anthropic:` for `ANTHROPIC_API_KEY`).
     """
-    env = dict(os.environ)
-    for var in _API_KEY_ENV_VARS:
-        env.pop(var, None)
-    return env
+    return strip_env_vars(_API_KEY_ENV_VARS)
 
 
 def sdk_env() -> dict[str, str]:

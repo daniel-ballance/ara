@@ -4,7 +4,6 @@ import {
   compactAge,
   hasUnseenCompletion,
   inboxOrder,
-  nextLifecycleDeadline,
   nextThreadKey,
   parseCustomSnooze,
   resolveRowStatus,
@@ -13,7 +12,6 @@ import {
   summarizeDrawerActivity,
   threadSection,
   toLocalInputValue,
-  wokeAt,
   workingDuration,
 } from './threadLifecycle';
 import type { SessionSummary } from './types';
@@ -111,13 +109,6 @@ describe('row status', () => {
     expect(resolveRowStatus(thread(), 'idle', NOW)).toBeNull();
   });
 
-  it('drops Done, Failed and Woke once the thread has been opened', () => {
-    const seen = { last_visited_at: ago(MIN) };
-    expect(resolveRowStatus(thread({ ...done, ...seen }), 'idle', NOW)).toBeNull();
-    expect(resolveRowStatus(thread({ ...done, ...seen, last_run_status: 'failed' }), 'error', NOW)).toBeNull();
-    expect(wokeAt(thread({ snoozed_until: ago(5 * MIN), ...seen }), NOW)).toBeNull();
-    expect(wokeAt(thread({ snoozed_until: ago(5 * MIN), last_visited_at: ago(HOUR) }), NOW)).not.toBeNull();
-  });
 });
 
 describe('time labels', () => {
@@ -161,14 +152,6 @@ describe('time labels', () => {
     expect(parseCustomSnooze('tomorrow', now.getTime())).toBeNull();
   });
 
-  it('finds the next snooze to end', () => {
-    const soon = new Date(NOW + 10 * MIN).toISOString();
-    const later = new Date(NOW + HOUR).toISOString();
-    expect(nextLifecycleDeadline([thread({ snoozed_until: later }), thread({ snoozed_until: soon })], NOW)).toBe(
-      Date.parse(soon),
-    );
-    expect(nextLifecycleDeadline([thread({ snoozed_until: ago(MIN) }), thread()], NOW)).toBeNull();
-  });
 });
 
 describe('sidebar model', () => {

@@ -292,6 +292,8 @@ class AskUserCard(Vertical):
                     radio = self._single_widgets[q.header]
                     idx = radio.pressed_index
                     if use_highlight and radio.has_focus:
+                        # SHIM(textual): Textual's RadioSet has no public highlighted_index property.
+                        # Remove when: Textual exposes a public highlighted_index on RadioSet.
                         highlighted = radio.query(RadioButton).filter(".-selected")
                         if highlighted:
                             idx = list(radio.children).index(highlighted.first())

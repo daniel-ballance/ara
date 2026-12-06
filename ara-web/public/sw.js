@@ -28,15 +28,16 @@ function extractHtmlShellPaths(html) {
   return [...paths];
 }
 
-// Discover relative lazy JS chunks (e.g. `./purify.es-<hash>.js`) imported by an entry bundle.
-function extractRelativeChunks(jsText) {
-  const chunks = new Set();
-  const chunkRe = /import\(\s*["'`]\.\/([A-Za-z0-9._-]+\.js)["'`]\s*\)/g;
-  let match;
-  while ((match = chunkRe.exec(jsText)) !== null) {
-    chunks.add(`/assets/${match[1]}`);
+// Vite emits relative dynamic imports and static links between hashed chunks.
+function extractRelativeChunks(jsText, includeDynamic = false) {
+  const paths = new Set();
+  const staticImport = /(?:^|[;\n])\s*(?:import|export)\s*(?:[^;"'`]*?\bfrom\s*)?["'`]\.\/([\w.-]+\.js)["'`]/g;
+  for (const [, name] of jsText.matchAll(staticImport)) paths.add(`/assets/${name}`);
+  if (includeDynamic) {
+    const dynamicImport = /\bimport\(\s*["'`]\.\/([\w.-]+\.js)["'`]\s*\)/g;
+    for (const [, name] of jsText.matchAll(dynamicImport)) paths.add(`/assets/${name}`);
   }
-  return [...chunks];
+  return paths;
 }
 
 function canonicalCacheKey(pathname) {
@@ -109,26 +110,20 @@ async function syncShellFromHtml(cache, html, { includeStatic = false, notify = 
   }
 
   const keepPaths = new Set([...STATIC_SHELL_PATHS, ...discovered]);
-  const lazyChunks = new Set();
-
-  await Promise.allSettled(
-    discoveredAssets.map(async (path) => {
-      const resp = await cacheAssetPath(cache, path, { immutable: true });
-      if (resp && path.endsWith('.js')) {
-        const jsText = await resp.clone().text().catch(() => '');
-        for (const chunk of extractRelativeChunks(jsText)) {
-          lazyChunks.add(chunk);
-          keepPaths.add(chunk);
-        }
-      }
-    }),
-  );
-
-  if (lazyChunks.size > 0) {
+  const visited = new Set();
+  async function precacheAsset(path, isEntry = false) {
+    if (visited.has(path)) return;
+    visited.add(path);
+    keepPaths.add(path);
+    const response = await cacheAssetPath(cache, path, { immutable: true });
+    if (!response || !path.endsWith('.js')) return;
+    const js = await response.text();
     await Promise.allSettled(
-      [...lazyChunks].map((chunk) => cacheAssetPath(cache, chunk, { immutable: true })),
+      [...extractRelativeChunks(js, isEntry)].map((dependency) => precacheAsset(dependency)),
     );
   }
+
+  await Promise.allSettled(discoveredAssets.map((path) => precacheAsset(path, true)));
 
   if (includeStatic) {
     const staticToFetch = [...new Set([...STATIC_SHELL_PATHS, ...discovered])].filter(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -14,10 +15,16 @@ from textual import events
 from ara.core.sessions import SessionStore
 from ara.tui.app import AraTuiApp
 from ara.tui.transport import InProcessAGUITransport
-from ara.tui.widgets.composer import Composer
+from ara.tui.widgets.composer import Composer, PromptSubmitted
 
 
-def _make_app(tmp_path: Path, *, permission_mode: str = "auto") -> tuple[AraTuiApp, list[str]]:
+def _make_app(
+    tmp_path: Path,
+    *,
+    permission_mode: str = "auto",
+    gate: asyncio.Event | None = None,
+    started: asyncio.Event | None = None,
+) -> tuple[AraTuiApp, list[str]]:
     seen_prompts: list[str] = []
 
     async def _stream(messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
@@ -30,6 +37,10 @@ def _make_app(tmp_path: Path, *, permission_mode: str = "auto") -> tuple[AraTuiA
                         seen_prompts.append(p.content)
                         break
                 break
+        if started is not None:
+            started.set()
+        if gate is not None:
+            await gate.wait()
         yield "ok"
 
     agent: Agent[None, str] = Agent(FunctionModel(stream_function=_stream), name="tui-pi-test")
@@ -70,23 +81,32 @@ async def test_paste_folding_and_expand(tmp_path: Path) -> None:
 
 @pytest.mark.anyio
 async def test_shift_tab_cycles_effort_and_alt_up_recalls_queue(tmp_path: Path) -> None:
-    app, _ = _make_app(tmp_path)
+    gate = asyncio.Event()
+    started = asyncio.Event()
+    app, _ = _make_app(tmp_path, gate=gate, started=started)
     async with app.run_test() as pilot:
-        assert app.transport.reasoning_effort is None  # type: ignore[attr-defined]
+        assert app.transport.reasoning_effort is None
         await pilot.press("shift+tab")
         await pilot.pause()
-        assert app.transport.reasoning_effort == "none"  # type: ignore[attr-defined]
+        assert app.transport.reasoning_effort == "none"
         await pilot.press("shift+tab")
         await pilot.pause()
-        assert app.transport.reasoning_effort == "low"  # type: ignore[attr-defined]
+        assert app.transport.reasoning_effort == "low"
 
-        # Test Alt+Up recalls queued prompt into composer
-        app._queued_prompts.append(("queued follow-up prompt", None))
-        app.query_one(Composer).set_queue_count(1)
+        # Submit a real turn, queue a real follow-up while busy, then recall via Alt+Up.
+        await app.on_prompt_submitted(PromptSubmitted("first turn"))
+        await asyncio.wait_for(started.wait(), 2.0)
+        await app.on_prompt_submitted(PromptSubmitted("queued follow-up prompt", mode="followUp"))
+        assert len(app._queued_prompts) == 1
+
         await pilot.press("alt+up")
         await pilot.pause()
         assert len(app._queued_prompts) == 0
         assert "queued follow-up prompt" in app.query_one(Composer).editor.text
+
+        gate.set()
+        if app._active_run_task is not None:
+            await asyncio.wait_for(app._active_run_task, 2.0)
 
 
 @pytest.mark.anyio

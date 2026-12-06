@@ -6,8 +6,9 @@
     isCoarsePointer,
     restoreOpener,
     watchMedia,
+    attachBackdropLightDismiss,
   } from '../lib/sheet';
-  import { attachBackdropLightDismiss, formatTokens } from '../lib/timeline';
+  import { formatTokens } from '../lib/timeline';
   import type { ModelChoice } from '../lib/types';
   import Icon from './Icon.svelte';
 

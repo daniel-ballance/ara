@@ -10,19 +10,24 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from ara.fs_utils import file_lock
 from ara.settings import user_config_dir
 
 logger = logging.getLogger(__name__)
 
 
-def _slugify(name: str) -> str:
+def slugify(name: str) -> str:
+    """Return a URL- and filesystem-safe lowercase ASCII slug (max 24 chars)."""
     return re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")[:24] or "project"
+
+
+_slugify = slugify
 
 
 def project_id_for_path(path: Path) -> str:
     resolved = path.resolve()
     digest = hashlib.sha256(str(resolved).encode()).hexdigest()[:6]
-    return f"{_slugify(resolved.name)}-{digest}"
+    return f"{slugify(resolved.name)}-{digest}"
 
 
 def _linked_worktree_root(workspace: Path) -> Path:
@@ -107,11 +112,7 @@ def migrate_legacy_dbs(workspace_dir: Path, layout: StateLayout) -> None:
     ]
     if not any(src.is_file() and not dst.exists() for src, dst in pairs):
         return
-    with os.fdopen(os.open(layout.state_dir / ".migrate.lock", os.O_CREAT | os.O_RDWR, 0o600)) as lock:
-        if os.name == "posix":
-            import fcntl
-
-            fcntl.flock(lock, fcntl.LOCK_EX)
+    with file_lock(layout.state_dir / ".migrate.lock"):
         for src, dst in pairs:
             if not src.is_file() or dst.exists():
                 continue

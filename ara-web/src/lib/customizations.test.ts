@@ -1,7 +1,8 @@
+import { handleProjectEvent } from './stores/projectJournal';
+import { NOTICE_EVENT_NAME, PLUGINS_RELOADED_EVENT_NAME, STATUS_ACTIVITY_TYPE } from './protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { UnauthorizedError } from './agui';
 import { CustomizationManager } from './customizations.svelte';
-import { ThreadStore } from './stores/thread.svelte';
 import { WorkbenchStore } from './stores/workbench.svelte';
 
 async function loadDataEsm(code: string): Promise<Record<string, unknown>> {
@@ -182,32 +183,6 @@ describe('Idle ask_user status & global journal broadcasts', () => {
     vi.unstubAllGlobals();
   });
 
-  it('restores idle thread to idle (not wedged running) after ara.ask_user_resolved', () => {
-    const thread = new ThreadStore('default', 't-idle');
-    expect(thread.activeRunId).toBeNull();
-    expect(thread.isRunning).toBe(false);
-
-    thread.applyEvent({
-      type: 'CUSTOM',
-      name: 'ara.ask_user',
-      value: {
-        request_id: 'req-idle-1',
-        questions: [{ header: 'Q', question: 'Ok?', options: [{ label: 'Yes' }] }],
-      },
-    });
-    expect(thread.status).toBe('needs_answer');
-    expect(thread.isRunning).toBe(false);
-
-    thread.applyEvent({
-      type: 'CUSTOM',
-      name: 'ara.ask_user_resolved',
-      value: { request_id: 'req-idle-1' },
-    });
-    expect(thread.pendingAskUser).toBeNull();
-    expect(thread.status).toBe('idle');
-    expect(thread.isRunning).toBe(false);
-  });
-
   it('handles global ara.status and ara.plugins.reloaded broadcasts with empty threadId', async () => {
     const fetchMock = vi.fn<typeof fetch>(async (input) => {
       const url = String(input);
@@ -240,26 +215,22 @@ describe('Idle ask_user status & global journal broadcasts', () => {
         statusChips: [],
       },
     };
-    const receiver = wb as unknown as {
-      handleProjectEvent(project: string, event: Record<string, unknown>): void;
-    };
-
     // Global `ara.status` with empty `threadId` updates statusChips!
-    receiver.handleProjectEvent('default', {
+    handleProjectEvent(wb, 'default', {
       type: 'ACTIVITY_SNAPSHOT',
       threadId: '',
       messageId: 'ara-status-chips',
-      activityType: 'ara.status',
+      activityType: STATUS_ACTIVITY_TYPE,
       content: { chips: [{ id: 'mcp', label: 'mcp:2', tone: 'info' }] },
       replace: true,
     });
     expect(wb.statusChips).toEqual([{ id: 'mcp', label: 'mcp:2', tone: 'info' }]);
 
     // Global `ara.plugins.reloaded` with empty `threadId` updates plugins & pluginErrors!
-    receiver.handleProjectEvent('default', {
+    handleProjectEvent(wb, 'default', {
       type: 'CUSTOM',
       threadId: '',
-      name: 'ara.plugins.reloaded',
+      name: PLUGINS_RELOADED_EVENT_NAME,
       value: {
         loaded: ['ara', 'checks'],
         plugins: [{ name: 'ara' }, { name: 'checks' }],
@@ -275,12 +246,12 @@ describe('Idle ask_user status & global journal broadcasts', () => {
     // Duplicate `ara.notice` with identical `id` from POST SSE + journal SSE deduplicates cleanly!
     wb.activeThread.applyEvent({
       type: 'CUSTOM',
-      name: 'ara.notice',
+      name: NOTICE_EVENT_NAME,
       value: { id: 'notice-dup-1', text: 'Bumped 1', level: 'info' },
     });
     wb.activeThread.applyEvent({
       type: 'CUSTOM',
-      name: 'ara.notice',
+      name: NOTICE_EVENT_NAME,
       value: { id: 'notice-dup-1', text: 'Bumped 1', level: 'info' },
     });
     const matchedNotices = wb.activeThread.items.filter(

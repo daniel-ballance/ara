@@ -33,5 +33,13 @@ export const MAX_SURFACE_DEPTH = 32;
 export const SURFACE_ACTION_PREFIX = '[[ara:surface-action ';
 export const SURFACE_ACTION_SUFFIX = ']]';
 
-export const REASONING_EFFORT_LEVELS = ['minimal', 'low', 'medium', 'high', 'xhigh'] as const;
+export const REASONING_EFFORT_LEVELS = [
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+] as const;
 export const EFFORT_CYCLE = ['low', 'medium', 'high', 'xhigh'] as const;

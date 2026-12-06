@@ -8,7 +8,6 @@ Discovery order:
 from __future__ import annotations
 
 import asyncio
-import os
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +16,7 @@ from rich.console import Console
 
 from pydantic_ai.exceptions import UserError
 
+from ara.providers._common import strip_env_vars
 from ara.settings import GoogleAIProviderSettings
 
 PROVIDER_NAME = "google-ai"
@@ -58,17 +58,17 @@ def resolve_antigravity_binary(cli_path: str | Path | None = None) -> Antigravit
     )
 
 
+_API_KEY_ENV_VARS: tuple[str, ...] = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
+
+
 def subprocess_env() -> dict[str, str]:
     """Build subprocess env for `agy acp`, unconditionally stripping Gemini API keys.
 
     Keeps `google-ai:` strictly authenticated through your Antigravity Google
     account while leaving `GEMINI_API_KEY` / `GOOGLE_API_KEY` untouched in the
-    parent Ara/Pax process for Pydantic AI's built-in `google:` provider.
+    parent Ara process for Pydantic AI's built-in `google:` provider.
     """
-    env = dict(os.environ)
-    env.pop("GEMINI_API_KEY", None)
-    env.pop("GOOGLE_API_KEY", None)
-    return env
+    return strip_env_vars(_API_KEY_ENV_VARS)
 
 
 def has_antigravity_credentials() -> bool:

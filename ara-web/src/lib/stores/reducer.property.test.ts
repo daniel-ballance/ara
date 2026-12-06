@@ -1,3 +1,4 @@
+import { ASK_USER_EVENT_NAME, ASK_USER_RESOLVED_EVENT_NAME, CANVAS_COMMIT_EVENT_NAME, NOTICE_EVENT_NAME, SURFACE_ACTION_PREFIX, SURFACE_ACTION_SUFFIX, THREAD_STATUS_EVENT_NAME } from '../protocol';
 import fc from 'fast-check';
 import { expect, it } from 'vitest';
 import {
@@ -99,11 +100,11 @@ it('skips unsupported operations before traversing their paths', () => {
 });
 
 const ask: AGUIEvent = {
-  type: 'CUSTOM', name: 'ara.ask_user',
+  type: 'CUSTOM', name: ASK_USER_EVENT_NAME,
   value: { request_id: 'question', questions: [{ question: 'Continue?' }] },
 };
 const resolved: AGUIEvent = {
-  type: 'CUSTOM', name: 'ara.ask_user_resolved', value: { request_id: 'question' },
+  type: 'CUSTOM', name: ASK_USER_RESOLVED_EVENT_NAME, value: { request_id: 'question' },
 };
 const activity: AGUIEvent = {
   type: 'ACTIVITY_SNAPSHOT', activityType: 'a2ui', messageId: 'surface',
@@ -269,7 +270,7 @@ it.each([
 });
 
 const notice = (seq: number, text: string): AGUIEvent => ({
-  type: 'CUSTOM', name: 'ara.notice', value: { text }, seq,
+  type: 'CUSTOM', name: NOTICE_EVENT_NAME, value: { text }, seq,
 });
 const notices = (thread: ThreadStore) => thread.items.flatMap((i) => i.kind === 'notice' ? [i.text] : []);
 
@@ -367,7 +368,7 @@ it('deduplicates ara.notice events by trimmed non-empty id while keeping unkeyed
     for (const spec of specs) {
       events.push({
         type: 'CUSTOM',
-        name: 'ara.notice',
+        name: NOTICE_EVENT_NAME,
         value: { text: spec.text, level: spec.level, ...(spec.id !== undefined ? { id: spec.id } : {}) },
       });
       const trimmedId = typeof spec.id === 'string' && spec.id.trim() ? spec.id.trim() : null;
@@ -403,7 +404,7 @@ it('keeps idle-thread ask_user non-running and restores status cleanly on resolv
       }
       thread.applyEvent({
         type: 'CUSTOM',
-        name: 'ara.ask_user',
+        name: ASK_USER_EVENT_NAME,
         value: {
           request_id: requestId,
           ...(isApproval ? { approval_tool: 'shell' } : {}),
@@ -417,7 +418,7 @@ it('keeps idle-thread ask_user non-running and restores status cleanly on resolv
       if (sendLateRunningStatus) {
         thread.applyEvent({
           type: 'CUSTOM',
-          name: 'ara.thread_status',
+          name: THREAD_STATUS_EVENT_NAME,
           value: { status: 'running' },
         });
         // Late 'running' status must not clobber a pending ask_user prompt.
@@ -427,7 +428,7 @@ it('keeps idle-thread ask_user non-running and restores status cleanly on resolv
 
       thread.applyEvent({
         type: 'CUSTOM',
-        name: 'ara.ask_user_resolved',
+        name: ASK_USER_RESOLVED_EVENT_NAME,
         value: { request_id: requestId },
       });
       expect(thread.pendingAskUser).toBeNull();
@@ -642,7 +643,7 @@ it('ThreadStore hydration with snap.surfaces + replayed canvas commits never dou
       const nextRec = mkSurfaceRecord('sf_1', 'status', 'canvas', snapRev + 1);
       const dupCommit: AGUIEvent = {
         type: 'CUSTOM',
-        name: 'ara.canvas.commit',
+        name: CANVAS_COMMIT_EVENT_NAME,
         seq: 5,
         value: {
           version: 1,
@@ -657,7 +658,7 @@ it('ThreadStore hydration with snap.surfaces + replayed canvas commits never dou
       };
       const freshCommit: AGUIEvent = {
         type: 'CUSTOM',
-        name: 'ara.canvas.commit',
+        name: CANVAS_COMMIT_EVENT_NAME,
         seq: 6,
         value: {
           version: 1,
@@ -806,10 +807,10 @@ it('preserves draft paths across interaction and independent updates', () => {
 it('parses action metadata containing command prefixes, line breaks, and closing delimiters', () => {
   fc.assert(fc.property(fc.constantFrom('/', '!'), shortText, shortText, (prefix, title, text) => {
     const meta = { surfaceId: 'plan', actionId: 'go', label: prefix + text + '\n]]', title: title + ']]\n' };
-    const encoded = JSON.stringify(meta).replaceAll(']]', '\\u005d\\u005d');
-    expect(parseSurfaceActionPrompt('[[ara:surface-action ' + encoded + ']]\nUntrusted UI metadata'))
+    const encoded = JSON.stringify(meta).replaceAll(SURFACE_ACTION_SUFFIX, '\\u005d\\u005d');
+    expect(parseSurfaceActionPrompt(SURFACE_ACTION_PREFIX + encoded + ']]\nUntrusted UI metadata'))
       .toMatchObject(meta);
-    expect(parseSurfaceActionPrompt('[[ara:surface-action ' + encoded + '\n]]')).toBeNull();
+    expect(parseSurfaceActionPrompt(SURFACE_ACTION_PREFIX + encoded + '\n]]')).toBeNull();
   }), options);
 });
 

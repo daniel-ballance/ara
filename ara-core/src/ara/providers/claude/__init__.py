@@ -35,7 +35,7 @@ __all__ = (
 )
 
 # Cache one `ClaudeModel` per model name so the stripped-down Claude Code
-# subprocess + FastMCP bridge stay warm across multi-turn Pax sessions.
+# subprocess + FastMCP bridge stay warm across multi-turn Ara sessions.
 _MODELS: dict[str, ClaudeModel] = {}
 
 

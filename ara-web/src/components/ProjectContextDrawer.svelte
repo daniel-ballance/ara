@@ -6,7 +6,7 @@
   } from '../lib/agui';
   import { safeMarkdown } from '../lib/markdown';
   import { captureOpener, restoreOpener, watchMedia } from '../lib/sheet';
-  import { attachBackdropLightDismiss } from '../lib/timeline';
+  import { attachBackdropLightDismiss } from '../lib/sheet';
   import type { ContextFileEntry, ContextSnapshot } from '../lib/types';
   import Icon from './Icon.svelte';
 

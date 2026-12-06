@@ -88,3 +88,41 @@ export function watchMedia(query: string, onChange: (matches: boolean) => void):
   mql.addEventListener('change', listener);
   return () => mql.removeEventListener('change', listener);
 }
+
+/**
+ * Safari fallback for `<dialog closedby="any">`: closes the dialog only when both
+ * pointerdown and pointerup occur outside the dialog bounding box (prevents drag-select closes).
+ */
+export function attachBackdropLightDismiss(dialog: HTMLDialogElement): () => void {
+  if ('closedBy' in HTMLDialogElement.prototype) {
+    return () => {};
+  }
+  let startedOutside = false;
+
+  const isOutside = (ev: PointerEvent) => {
+    const rect = dialog.getBoundingClientRect();
+    return (
+      ev.clientX < rect.left ||
+      ev.clientX > rect.right ||
+      ev.clientY < rect.top ||
+      ev.clientY > rect.bottom
+    );
+  };
+
+  const onDown = (ev: PointerEvent) => {
+    startedOutside = ev.target === dialog && isOutside(ev);
+  };
+  const onUp = (ev: PointerEvent) => {
+    if (startedOutside && ev.target === dialog && isOutside(ev)) {
+      dialog.close();
+    }
+    startedOutside = false;
+  };
+
+  dialog.addEventListener('pointerdown', onDown);
+  dialog.addEventListener('pointerup', onUp);
+  return () => {
+    dialog.removeEventListener('pointerdown', onDown);
+    dialog.removeEventListener('pointerup', onUp);
+  };
+}

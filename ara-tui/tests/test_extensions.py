@@ -9,6 +9,7 @@ from pathlib import Path
 
 import httpx2
 import pytest
+from conftest import wait_for_ui
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
@@ -212,19 +213,13 @@ A2UI_COMPONENTS = {
             assert app.theme == "midnight"
 
             await app.execute_slash_command("/checks")
-            for _ in range(40):
-                if app.query(A2UISurfaceBlock):
-                    break
-                await pilot.pause(0.05)
+            await wait_for_ui(pilot, lambda: bool(app.query(A2UISurfaceBlock)))
             assert footer.status_chips == (StatusChip(id="checks", label="checks:ok", tone="success"),)
             assert "Checks v1" in str(app.query_one(A2UISurfaceBlock)._item.operations)
 
             # Prompt template `/review` expands {{args}} and runs through ara-core.
             await app.execute_slash_command("/review src/ara/cli.py")
-            for _ in range(40):
-                if app.state.last_assistant_text == "Reviewed!":
-                    break
-                await pilot.pause(0.05)
+            await wait_for_ui(pilot, lambda: app.state.last_assistant_text == "Reviewed!")
             assert any("Review this: src/ara/cli.py" in p for p in seen_prompts)
             assert app.state.last_assistant_text == "Reviewed!"
 
@@ -236,14 +231,13 @@ A2UI_COMPONENTS = {
                 encoding="utf-8",
             )
             await app.execute_slash_command("/reload")
-            await pilot.pause(0.05)
+            await pilot.pause()
             assert footer.status_chips == (StatusChip(id="checks", label="checks:v2", tone="muted"),)
 
             await app.execute_slash_command("/checks")
-            for _ in range(40):
-                if "Checks v2" in str(app.query_one(A2UISurfaceBlock)._item.operations):
-                    break
-                await pilot.pause(0.05)
+            await wait_for_ui(
+                pilot, lambda: "Checks v2" in str(app.query_one(A2UISurfaceBlock)._item.operations)
+            )
             assert "Checks v2" in str(app.query_one(A2UISurfaceBlock)._item.operations)
 
     asyncio.run(_run())
@@ -314,18 +308,12 @@ async def ping(host: Host, arg: str) -> None:
 
             # Remote core plugin command streams A2UI surface over HTTP SSE!
             await app.execute_slash_command("/ping hi")
-            for _ in range(40):
-                if app.query(A2UISurfaceBlock):
-                    break
-                await pilot.pause(0.05)
+            await wait_for_ui(pilot, lambda: bool(app.query(A2UISurfaceBlock)))
             assert "Pong from ara serve" in str(app.query_one(A2UISurfaceBlock)._item.operations)
 
             # Regular prompt runs through POST /ag-ui SSE!
             await app._submit_user_input("Say hi")
-            for _ in range(40):
-                if app.state.last_assistant_text == "Hello over AG-UI HTTP!":
-                    break
-                await pilot.pause(0.05)
+            await wait_for_ui(pilot, lambda: app.state.last_assistant_text == "Hello over AG-UI HTTP!")
             assert app.state.last_assistant_text == "Hello over AG-UI HTTP!"
 
         await client.aclose()

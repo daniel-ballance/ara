@@ -1,16 +1,14 @@
-<script lang="ts">
+<script lang="ts" generics="ChildProps extends object">
   import type { Component } from 'svelte';
 
-  type Loader = () => Promise<{ default: Component<any> }>;
-
   interface Props {
-    loader: Loader;
-    props: Record<string, unknown>;
+    loader: () => Promise<{ default: Component<ChildProps> }>;
+    props: NoInfer<ChildProps>;
     label?: string;
   }
 
   let { loader, props: childProps, label = 'Loading visualization…' }: Props = $props();
-  let Loaded = $state<Component<any> | null>(null);
+  let Loaded = $state<Component<ChildProps> | null>(null);
   let error = $state('');
 
   $effect(() => {

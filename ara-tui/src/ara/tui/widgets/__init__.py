@@ -27,6 +27,7 @@ from ara.tui.widgets.composer import (
     FilesPasted,
     OpenExternalEditorRequested,
     PromptSubmitted,
+    PromptTextArea,
     WithdrawQueuedRequested,
 )
 from ara.tui.widgets.footer import StatusFooter
@@ -74,6 +75,7 @@ __all__ = [
     "PickerSelected",
     "PickerToggleScope",
     "PromptSubmitted",
+    "PromptTextArea",
     "ReasoningBlock",
     "StatusFooter",
     "SuggestionItem",

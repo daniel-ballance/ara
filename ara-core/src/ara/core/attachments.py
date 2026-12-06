@@ -33,6 +33,7 @@ from ag_ui.core import (
     VideoInputContent,
 )
 
+from ara.fs_utils import atomic_write_bytes
 from ara.settings import get_settings
 
 UserMessageContent = str | list[InputContent]
@@ -271,18 +272,7 @@ def _write_attachment_file(
         pass
     safe_name = sanitize_attachment_filename(filename, mime_type=mime_type)
     target = target_dir / f"{uuid4().hex[:8]}-{safe_name}"
-    tmp = target.with_suffix(target.suffix + f".{uuid4().hex[:6]}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(raw)
-        os.replace(tmp, target)
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    atomic_write_bytes(target, raw, mode=0o600)
     return target
 
 
@@ -395,6 +385,8 @@ def agui_content_to_user_content(content: UserMessageContent) -> list[Any]:
             raw = _decode_base64_bounded(source.value)
             items.append(BinaryContent(data=raw, media_type=mime))
         elif isinstance(source, InputContentUrlSource):
+            # SHIM(pydantic-ai): `multimodal_input_to_content` is only exposed in private `pydantic_ai.ui.ag_ui._multimodal`.
+            # Remove when: `pydantic_ai.ui.ag_ui` exports a public AG-UI multimodal-to-content converter.
             from pydantic_ai.ui.ag_ui._multimodal import multimodal_input_to_content
 
             converted = multimodal_input_to_content(part)

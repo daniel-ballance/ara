@@ -18,8 +18,10 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
+from ara.fs_utils import atomic_write_text
+from ara.git_utils import resolve_git_metadata
 from ara.settings import user_config_dir
-from ara.state_paths import _slugify as _slugify, project_id_for_path as project_id_for_path
+from ara.state_paths import _slugify as _slugify, project_id_for_path as project_id_for_path, slugify
 
 SCRATCH_PROJECT_ID = "scratch"
 
@@ -140,31 +142,16 @@ class ProjectRegistry:
             return []
 
     def _write_all(self, projects: list[Project]) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
         payload = _RegistryFile(
             projects=[p for p in projects if not p.is_scratch and p.id != SCRATCH_PROJECT_ID]
         ).model_dump_json(indent=2)
-        tmp = self._path.with_suffix(f".{uuid4().hex[:8]}.tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(payload)
-                fh.write("\n")
-            os.replace(tmp, self._path)
-        except Exception:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
+        atomic_write_text(self._path, payload + "\n", mode=0o600)
 
     def _hydrate_git(self, proj: Project, *, primary_id: str | None = None) -> Project:
-        from ara.core.server import _resolve_git_metadata
-
         p = Path(proj.path)
         branch: str | None = None
         if proj.mode == "code" and not proj.is_scratch and p.is_dir():
-            _name, branch = _resolve_git_metadata(p)
+            _name, branch = resolve_git_metadata(p)
         return proj.model_copy(
             update={
                 "git_branch": branch,
@@ -192,9 +179,7 @@ class ProjectRegistry:
                 self._write_all(projects)
                 return self._hydrate_git(updated, primary_id=updated.id)
 
-        from ara.core.server import _resolve_git_metadata
-
-        ws_name, branch = _resolve_git_metadata(resolved)
+        ws_name, branch = resolve_git_metadata(resolved)
         pid = project_id_for_path(resolved)
         proj = Project(
             id=pid,
@@ -258,9 +243,7 @@ class ProjectRegistry:
                 self._write_all(projects)
                 return self._hydrate_git(updated)
 
-        from ara.core.server import _resolve_git_metadata
-
-        ws_name, branch = _resolve_git_metadata(resolved) if mode == "code" else (resolved.name, None)
+        ws_name, branch = resolve_git_metadata(resolved) if mode == "code" else (resolved.name, None)
         pid = project_id_for_path(resolved)
         proj = Project(
             id=pid,
@@ -389,7 +372,7 @@ async def create_project(
             raise ValueError("A name is required for managed chat projects.")
         if git_init:
             raise ValueError("git_init is only supported for new code projects.")
-        resolved = config / "projects" / f"{_slugify(name)}-{uuid4().hex[:8]}"
+        resolved = config / "projects" / f"{slugify(name)}-{uuid4().hex[:8]}"
     else:
         if not raw_path:
             raise ValueError("Path is required for code projects.")

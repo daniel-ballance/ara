@@ -40,7 +40,15 @@ MAX_SURFACE_DEPTH = 32
 
 # ── Shared thread & reasoning-effort enums ───────────────────────────────────
 ThreadStatus = Literal["idle", "running", "needs_approval", "needs_answer", "error"]
-REASONING_EFFORT_LEVELS: tuple[str, ...] = ("minimal", "low", "medium", "high", "xhigh")
+REASONING_EFFORT_LEVELS: tuple[str, ...] = (
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+)
 EFFORT_CYCLE: tuple[str, ...] = ("low", "medium", "high", "xhigh")
 
 # ── Surface-action prompt envelope codec (`[[ara:surface-action {...}]]`) ────

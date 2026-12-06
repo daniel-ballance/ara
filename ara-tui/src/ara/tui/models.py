@@ -7,11 +7,12 @@ lightweight slotted dataclasses.
 
 from __future__ import annotations
 
-import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
+from pydantic_core import from_json
 
 from ara.core import (
     AskUserOption,
@@ -20,10 +21,10 @@ from ara.core import (
     InterruptDecision,
     StatusChip,
 )
+from ara.core.protocol import BASIC_CATALOG_ID
 
 __all__ = [
     "A2UISurfaceItem",
-    "RemoveItemAction",
     "AppendItemAction",
     "AskUserOption",
     "AskUserPrompt",
@@ -31,6 +32,7 @@ __all__ = [
     "AskUserRequestedAction",
     "AskUserResolvedAction",
     "AssistantMessageItem",
+    "CanvasUpdatedAction",
     "ClearTranscriptAction",
     "InterruptDecision",
     "InterruptPrompt",
@@ -38,6 +40,7 @@ __all__ = [
     "McpAppItem",
     "NoticeItem",
     "ReasoningItem",
+    "RemoveItemAction",
     "RunStateChangedAction",
     "StatusChip",
     "StatusChipsUpdatedAction",
@@ -49,6 +52,7 @@ __all__ = [
     "UsageUpdatedAction",
     "UserAttachmentSummary",
     "UserPromptItem",
+    "summarize_input_content",
 ]
 
 
@@ -125,8 +129,8 @@ class ToolCallItem(BaseModel):
         if not self.args_raw.strip():
             return None
         try:
-            loaded = json.loads(self.args_raw)
-        except json.JSONDecodeError:
+            loaded = from_json(self.args_raw)
+        except ValueError:
             return None
         return loaded if isinstance(loaded, dict) else None
 
@@ -170,7 +174,7 @@ class A2UISurfaceItem(BaseModel):
 
     kind: Literal["a2ui"] = "a2ui"
     id: str
-    catalog_id: str = "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"
+    catalog_id: str = BASIC_CATALOG_ID
     operations: list[dict[str, Any]] = Field(default_factory=list)
     revision: int = 0
     surface_id: str | None = None
@@ -295,6 +299,53 @@ UIAction = (
     | ClearTranscriptAction
     | CanvasUpdatedAction
 )
+
+
+def summarize_input_content(
+    parts: Sequence[Any],
+    *,
+    estimate_data_size: bool = False,
+) -> tuple[str, list[UserAttachmentSummary]]:
+    """Extract joined display text and attachment summaries from AG-UI `InputContent` parts."""
+    texts: list[str] = []
+    summaries: list[UserAttachmentSummary] = []
+    for part in parts:
+        ptype = getattr(part, "type", None)
+        if ptype == "text":
+            t = getattr(part, "text", "")
+            if isinstance(t, str) and t:
+                texts.append(t)
+            continue
+        meta = getattr(part, "metadata", None)
+        meta_dict = meta if isinstance(meta, dict) else {}
+        src = getattr(part, "source", None)
+        mime = str(
+            getattr(src, "mime_type", None)
+            or getattr(part, "mime_type", None)
+            or "application/octet-stream"
+        )
+        kind: Literal["image", "audio", "video", "document"] = (
+            ptype if ptype in ("image", "audio", "video", "document") else "document"
+        )
+        fname = (
+            str(meta_dict.get("filename") or meta_dict.get("name") or "").strip()
+            or f"{kind} ({mime})"
+        )
+        size_val = meta_dict.get("sizeBytes")
+        size_bytes = int(size_val) if isinstance(size_val, int) else None
+        if estimate_data_size and size_bytes is None and getattr(src, "type", None) == "data":
+            val = getattr(src, "value", "")
+            if isinstance(val, str) and val:
+                size_bytes = max(0, (len(val.strip()) * 3) // 4)
+        summaries.append(
+            UserAttachmentSummary(
+                kind=kind,
+                name=fname,
+                mime_type=mime,
+                size_bytes=size_bytes,
+            )
+        )
+    return "\n\n".join(texts), summaries
 
 
 def _truncate(text: str, limit: int) -> str:

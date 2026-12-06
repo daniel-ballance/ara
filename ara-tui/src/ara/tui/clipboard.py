@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import json
 import os
 import re
 import shlex
@@ -30,26 +29,22 @@ from urllib.parse import unquote, urlparse
 from uuid import uuid4
 
 from ag_ui.core import (
-    AudioInputContent,
-    DocumentInputContent,
-    ImageInputContent,
-    InputContent,
-    InputContentDataSource,
-    TextInputContent,
-    VideoInputContent,
+    AudioInputContent, DocumentInputContent, ImageInputContent,
+    InputContent, InputContentDataSource, TextInputContent, VideoInputContent,
 )
 from pydantic import BaseModel, Field
+from pydantic_core import from_json
 
 from ara.core.attachments import (
-    MAX_ATTACHMENT_BYTES,
-    MAX_TEXT_ATTACHMENT_BYTES,
-    MODEL_NATIVE_IMAGE_MIMES,
-    UserMessageContent,
-    format_byte_size,
-    normalize_mime_type,
+    MAX_ATTACHMENT_BYTES, MAX_TEXT_ATTACHMENT_BYTES, MODEL_NATIVE_IMAGE_MIMES,
+    TEXT_LIKE_MIMES, UserMessageContent, format_byte_size, normalize_mime_type,
 )
 
 AttachmentKind = Literal["image", "text", "document", "audio", "video"]
+_BINARY_INPUT_CLS: dict[str, type[Any]] = {
+    "image": ImageInputContent, "audio": AudioInputContent,
+    "video": VideoInputContent, "document": DocumentInputContent,
+}
 
 _COMMAND_TIMEOUT_S = 5.0
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
@@ -63,117 +58,50 @@ _TEXT_EXTENSIONS: frozenset[str] = frozenset({
     ".vue", ".dockerfile", ".makefile", ".log", ".diff", ".patch",
 })
 
-_TEXT_MIMES: frozenset[str] = frozenset({
-    "application/json",
-    "application/ld+json",
-    "application/xml",
-    "application/xhtml+xml",
-    "application/javascript",
-    "application/typescript",
-    "application/yaml",
-    "application/x-yaml",
-    "application/toml",
-    "application/sql",
-    "application/x-sh",
-    "image/svg+xml",
-})
-
 # JXA script using built-in macOS AppKit `NSPasteboard` to read files, images (converting
 # TIFF screenshots cleanly to PNG), or plain text in a single subprocess call.
 _MACOS_JXA_CLIPBOARD_SCRIPT = r"""
-ObjC.import('AppKit');
-ObjC.import('Foundation');
-
+ObjC.import('AppKit'); ObjC.import('Foundation');
 function readClipboard() {
   var pb = $.NSPasteboard.generalPasteboard;
-  var typesObj = pb.types;
-  var types = [];
-  if (typesObj) {
-    for (var i = 0; i < typesObj.count; i++) {
-      types.push(ObjC.unwrap(typesObj.objectAtIndex(i)));
-    }
-  }
-
-  // 1. Copied files from Finder / file managers
-  var urls = pb.readObjectsForClassesOptions(
-    $([$.NSURL]),
-    $({ NSPasteboardURLReadingFileURLsOnlyKey: $(true) })
-  );
+  var urls = pb.readObjectsForClassesOptions($([$.NSURL]), $({ NSPasteboardURLReadingFileURLsOnlyKey: $(true) }));
   if (urls && urls.count > 0) {
     var paths = [];
     for (var j = 0; j < urls.count; j++) {
       var u = urls.objectAtIndex(j);
-      if (u && u.isFileURL) {
-        var p = ObjC.unwrap(u.path);
-        if (p) paths.push(p);
-      }
+      if (u && u.isFileURL) { var p = ObjC.unwrap(u.path); if (p) paths.push(p); }
     }
-    if (paths.length > 0) {
-      return JSON.stringify({ kind: 'files', paths: paths });
-    }
+    if (paths.length > 0) return JSON.stringify({ kind: 'files', paths: paths });
   }
-
-  // 2. Direct PNG / JPEG / WebP / GIF image bytes
-  var directTypes = [
-    ['public.png', 'image/png'],
-    ['public.jpeg', 'image/jpeg'],
-    ['org.webmproject.webp', 'image/webp'],
-    ['com.compuserve.gif', 'image/gif']
-  ];
-  for (var k = 0; k < directTypes.length; k++) {
-    var uti = directTypes[k][0];
-    var mime = directTypes[k][1];
-    var rawData = pb.dataForType(uti);
-    if (rawData && rawData.length > 0) {
-      var b64 = ObjC.unwrap(rawData.base64EncodedStringWithOptions(0));
-      return JSON.stringify({ kind: 'image', mime: mime, data: b64 });
-    }
+  var direct = [['public.png','image/png'],['public.jpeg','image/jpeg'],['org.webmproject.webp','image/webp'],['com.compuserve.gif','image/gif']];
+  for (var k = 0; k < direct.length; k++) {
+    var rawData = pb.dataForType(direct[k][0]);
+    if (rawData && rawData.length > 0) return JSON.stringify({ kind: 'image', mime: direct[k][1], data: ObjC.unwrap(rawData.base64EncodedStringWithOptions(0)) });
   }
-
-  // 3. TIFF screenshots (macOS Cmd+Ctrl+Shift+4) -> convert to PNG via NSBitmapImageRep
   var tiffData = pb.dataForType('public.tiff');
   if (tiffData && tiffData.length > 0) {
     var rep = $.NSBitmapImageRep.imageRepWithData(tiffData);
-    if (rep) {
-      var pngData = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}));
-      if (pngData && pngData.length > 0) {
-        var pngB64 = ObjC.unwrap(pngData.base64EncodedStringWithOptions(0));
-        return JSON.stringify({ kind: 'image', mime: 'image/png', data: pngB64 });
-      }
-    }
+    var pngData = rep ? rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({})) : null;
+    if (pngData && pngData.length > 0) return JSON.stringify({ kind: 'image', mime: 'image/png', data: ObjC.unwrap(pngData.base64EncodedStringWithOptions(0)) });
   }
-
-  // 4. Plain text
   var str = pb.stringForType($.NSPasteboardTypeString);
-  if (str) {
-    return JSON.stringify({ kind: 'text', text: ObjC.unwrap(str) });
-  }
-  return JSON.stringify({ kind: 'empty' });
+  return str ? JSON.stringify({ kind: 'text', text: ObjC.unwrap(str) }) : JSON.stringify({ kind: 'empty' });
 }
-
 readClipboard();
 """
 
 _WINDOWS_PS_CLIPBOARD_SCRIPT = r"""
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing
 if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {
-  $list = @([System.Windows.Forms.Clipboard]::GetFileDropList())
-  @{ kind = 'files'; paths = $list } | ConvertTo-Json -Compress
+  @{ kind = 'files'; paths = @([System.Windows.Forms.Clipboard]::GetFileDropList()) } | ConvertTo-Json -Compress
 } elseif ([System.Windows.Forms.Clipboard]::ContainsImage()) {
-  $img = [System.Windows.Forms.Clipboard]::GetImage()
-  $ms = New-Object System.IO.MemoryStream
+  $img = [System.Windows.Forms.Clipboard]::GetImage(); $ms = New-Object System.IO.MemoryStream
   $img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
-  $b64 = [Convert]::ToBase64String($ms.ToArray())
-  $ms.Dispose()
-  $img.Dispose()
+  $b64 = [Convert]::ToBase64String($ms.ToArray()); $ms.Dispose(); $img.Dispose()
   @{ kind = 'image'; mime = 'image/png'; data = $b64 } | ConvertTo-Json -Compress
 } elseif ([System.Windows.Forms.Clipboard]::ContainsText()) {
-  $txt = [System.Windows.Forms.Clipboard]::GetText()
-  @{ kind = 'text'; text = $txt } | ConvertTo-Json -Compress
-} else {
-  @{ kind = 'empty' } | ConvertTo-Json -Compress
-}
+  @{ kind = 'text'; text = [System.Windows.Forms.Clipboard]::GetText() } | ConvertTo-Json -Compress
+} else { @{ kind = 'empty' } | ConvertTo-Json -Compress }
 """
 
 
@@ -300,7 +228,7 @@ def load_attachment_from_bytes(
     suffix = Path(resolved_name).suffix.lower()
     is_text_hint = (
         resolved_mime.startswith("text/")
-        or resolved_mime in _TEXT_MIMES
+        or resolved_mime in TEXT_LIKE_MIMES
         or suffix in _TEXT_EXTENSIONS
     )
     if (is_text_hint or resolved_mime == "application/octet-stream") and b"\x00" not in raw[:MAX_TEXT_ATTACHMENT_BYTES]:
@@ -358,7 +286,6 @@ def _uri_to_local_path(raw: str) -> Path | None:
     decoded = unquote(parsed.path)
     if not decoded:
         return None
-    # Handle Windows `file:///C:/...`
     if sys.platform == "win32" and len(decoded) >= 3 and decoded[0] == "/" and decoded[2] == ":":
         decoded = decoded[1:]
     return Path(decoded)
@@ -405,17 +332,11 @@ def parse_uri_list(raw_text: str) -> list[Path]:
 
 
 def parse_pasted_file_paths(text: str) -> list[Path]:
-    """Detect whether bracketed-paste text consists purely of existing local file path(s).
-
-    Handles `file://` URIs, single/multi-line paths, quoted paths, and shell-escaped
-    paths (e.g. `/Users/me/Screen\\ Shot.png`) sent by terminals on paste or drag-drop.
-    Returns `[]` for any normal text paste.
-    """
+    """Detect whether bracketed-paste text consists purely of existing local file path(s)."""
     stripped = text.strip()
     if not stripped or len(stripped) > 8192:
         return []
 
-    # Fast path: single path or newline-separated paths/URIs (handles unescaped spaces on a single line).
     lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
     if lines:
         line_paths: list[Path] = []
@@ -429,7 +350,6 @@ def parse_pasted_file_paths(text: str) -> list[Path]:
         if all_lines_files and line_paths:
             return line_paths
 
-    # Shell-tokenized path(s): e.g. `/tmp/a\ b.png /tmp/c.pdf` or `'/tmp/a b.png'`
     try:
         tokens = shlex.split(stripped, posix=(sys.platform != "win32"))
     except ValueError:
@@ -462,6 +382,46 @@ def _load_paths_into_payload(paths: Sequence[Path], *, backend: str) -> Clipboar
     )
 
 
+def _parse_script_clipboard_payload(
+    raw: str,
+    *,
+    backend: str,
+    resolve_path: Callable[[str], Path | None] = Path,
+) -> ClipboardPayload:
+    """Parse JSON payload returned by macOS JXA or Windows PowerShell clipboard scripts."""
+    if not raw:
+        return ClipboardPayload(backend=backend)
+    try:
+        data = from_json(raw)
+    except ValueError:
+        return ClipboardPayload(backend=backend, text=raw)
+    if not isinstance(data, dict):
+        return ClipboardPayload(backend=backend)
+    kind = data.get("kind")
+    if kind == "files":
+        raw_paths = data.get("paths") or []
+        if isinstance(raw_paths, str):
+            raw_paths = [raw_paths]
+        paths: list[Path] = []
+        for item in raw_paths:
+            if not isinstance(item, str) or not item.strip():
+                continue
+            p = resolve_path(item)
+            if p is not None and p.is_file():
+                paths.append(p)
+        return _load_paths_into_payload(paths, backend=backend)
+    if kind == "image" and isinstance(data.get("data"), str):
+        try:
+            img_bytes = base64.b64decode(data["data"])
+            att = load_attachment_from_bytes(img_bytes, mime_type=data.get("mime") or "image/png")
+            return ClipboardPayload(attachments=[att], backend=backend)
+        except Exception as exc:
+            return ClipboardPayload(backend=backend, error=str(exc))
+    if kind == "text" and isinstance(data.get("text"), str):
+        return ClipboardPayload(text=data["text"], backend=backend)
+    return ClipboardPayload(backend=backend)
+
+
 def _read_macos_clipboard(runner: CommandRunner) -> ClipboardPayload:
     rc, stdout, stderr = runner(
         ["osascript", "-l", "JavaScript", "-e", _MACOS_JXA_CLIPBOARD_SCRIPT],
@@ -470,102 +430,9 @@ def _read_macos_clipboard(runner: CommandRunner) -> ClipboardPayload:
     if rc != 0:
         detail = stderr.decode("utf-8", errors="replace").strip()
         return ClipboardPayload(backend="macos", error=detail or "Could not read macOS clipboard")
-    raw = stdout.decode("utf-8", errors="replace").strip()
-    if not raw:
-        return ClipboardPayload(backend="macos")
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
-        return ClipboardPayload(backend="macos", text=raw)
-    kind = data.get("kind")
-    if kind == "files":
-        paths = [Path(p) for p in (data.get("paths") or []) if isinstance(p, str)]
-        return _load_paths_into_payload([p for p in paths if p.is_file()], backend="macos")
-    if kind == "image" and isinstance(data.get("data"), str):
-        try:
-            img_bytes = base64.b64decode(data["data"])
-            att = load_attachment_from_bytes(img_bytes, mime_type=data.get("mime") or "image/png")
-            return ClipboardPayload(attachments=[att], backend="macos")
-        except Exception as exc:
-            return ClipboardPayload(backend="macos", error=str(exc))
-    if kind == "text" and isinstance(data.get("text"), str):
-        return ClipboardPayload(text=data["text"], backend="macos")
-    return ClipboardPayload(backend="macos")
-
-
-def _read_wayland_clipboard(runner: CommandRunner) -> ClipboardPayload:
-    rc, stdout, _ = runner(["wl-paste", "--list-types"], _COMMAND_TIMEOUT_S)
-    if rc != 0:
-        return ClipboardPayload(backend="wl-paste")
-    types = {ln.strip().lower() for ln in stdout.decode("utf-8", errors="replace").splitlines() if ln.strip()}
-
-    # 1. File list (Nautilus / Dolphin / Thunar)
-    for uri_mime in ("text/uri-list", "x-special/gnome-copied-files"):
-        if uri_mime in types:
-            rc2, data, _ = runner(["wl-paste", "--no-newline", "--type", uri_mime], _COMMAND_TIMEOUT_S)
-            if rc2 == 0 and data:
-                paths = parse_uri_list(data.decode("utf-8", errors="replace"))
-                if paths:
-                    return _load_paths_into_payload(paths, backend="wl-paste")
-
-    # 2. Screenshots / images
-    for img_mime in ("image/png", "image/jpeg", "image/webp", "image/gif"):
-        if img_mime in types:
-            rc2, data, _ = runner(["wl-paste", "--type", img_mime], _COMMAND_TIMEOUT_S)
-            if rc2 == 0 and data:
-                try:
-                    att = load_attachment_from_bytes(data, mime_type=img_mime)
-                    return ClipboardPayload(attachments=[att], backend="wl-paste")
-                except Exception as exc:
-                    return ClipboardPayload(backend="wl-paste", error=str(exc))
-
-    # 3. Plain text
-    rc2, data, _ = runner(["wl-paste", "--no-newline"], _COMMAND_TIMEOUT_S)
-    if rc2 == 0 and data:
-        return ClipboardPayload(text=data.decode("utf-8", errors="replace"), backend="wl-paste")
-    return ClipboardPayload(backend="wl-paste")
-
-
-def _read_xclip_clipboard(runner: CommandRunner) -> ClipboardPayload:
-    rc, stdout, _ = runner(
-        ["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"], _COMMAND_TIMEOUT_S
+    return _parse_script_clipboard_payload(
+        stdout.decode("utf-8", errors="replace").strip(), backend="macos"
     )
-    if rc != 0:
-        return ClipboardPayload(backend="xclip")
-    raw_types = [ln.strip() for ln in stdout.decode("utf-8", errors="replace").splitlines() if ln.strip()]
-    lower_map = {t.lower(): t for t in raw_types}
-
-    # 1. File list
-    for uri_mime in ("text/uri-list", "x-special/gnome-copied-files"):
-        if uri_mime in lower_map:
-            rc2, data, _ = runner(
-                ["xclip", "-selection", "clipboard", "-t", lower_map[uri_mime], "-o"],
-                _COMMAND_TIMEOUT_S,
-            )
-            if rc2 == 0 and data:
-                paths = parse_uri_list(data.decode("utf-8", errors="replace"))
-                if paths:
-                    return _load_paths_into_payload(paths, backend="xclip")
-
-    # 2. Screenshots / images
-    for img_mime in ("image/png", "image/jpeg", "image/webp", "image/gif"):
-        if img_mime in lower_map:
-            rc2, data, _ = runner(
-                ["xclip", "-selection", "clipboard", "-t", lower_map[img_mime], "-o"],
-                _COMMAND_TIMEOUT_S,
-            )
-            if rc2 == 0 and data:
-                try:
-                    att = load_attachment_from_bytes(data, mime_type=img_mime)
-                    return ClipboardPayload(attachments=[att], backend="xclip")
-                except Exception as exc:
-                    return ClipboardPayload(backend="xclip", error=str(exc))
-
-    # 3. Plain text
-    rc2, data, _ = runner(["xclip", "-selection", "clipboard", "-o"], _COMMAND_TIMEOUT_S)
-    if rc2 == 0 and data:
-        return ClipboardPayload(text=data.decode("utf-8", errors="replace"), backend="xclip")
-    return ClipboardPayload(backend="xclip")
 
 
 def _read_windows_clipboard(runner: CommandRunner, *, is_wsl: bool = False) -> ClipboardPayload:
@@ -578,42 +445,58 @@ def _read_windows_clipboard(runner: CommandRunner, *, is_wsl: bool = False) -> C
     if rc != 0:
         detail = stderr.decode("utf-8", errors="replace").strip()
         return ClipboardPayload(backend=backend, error=detail or "Could not read Windows clipboard")
-    raw = stdout.decode("utf-8", errors="replace").strip()
-    if not raw:
+
+    def _resolve_win_path(item: str) -> Path | None:
+        if not is_wsl:
+            return Path(item)
+        rc_p, out_p, _ = runner(["wslpath", "-u", item], 2.0)
+        if rc_p == 0 and out_p.strip():
+            return Path(out_p.decode("utf-8", errors="replace").strip())
+        return None
+
+    return _parse_script_clipboard_payload(
+        stdout.decode("utf-8", errors="replace").strip(),
+        backend=backend,
+        resolve_path=_resolve_win_path,
+    )
+
+
+def _read_mime_clipboard(
+    runner: CommandRunner,
+    *,
+    backend: str,
+    list_argv: Sequence[str],
+    read_type_argv: Callable[[str, bool], Sequence[str]],
+    read_text_argv: Sequence[str],
+) -> ClipboardPayload:
+    """Shared MIME-negotiated reader for Linux Wayland (`wl-paste`) and X11 (`xclip`)."""
+    rc, stdout, _ = runner(list_argv, _COMMAND_TIMEOUT_S)
+    if rc != 0:
         return ClipboardPayload(backend=backend)
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
-        return ClipboardPayload(backend=backend, text=raw)
-    kind = data.get("kind")
-    if kind == "files":
-        raw_paths = data.get("paths") or []
-        if isinstance(raw_paths, str):
-            raw_paths = [raw_paths]
-        paths: list[Path] = []
-        for item in raw_paths:
-            if not isinstance(item, str) or not item.strip():
-                continue
-            if is_wsl:
-                rc_p, out_p, _ = runner(["wslpath", "-u", item], 2.0)
-                if rc_p == 0 and out_p.strip():
-                    p = Path(out_p.decode("utf-8", errors="replace").strip())
-                    if p.is_file():
-                        paths.append(p)
-            else:
-                p = Path(item)
-                if p.is_file():
-                    paths.append(p)
-        return _load_paths_into_payload(paths, backend=backend)
-    if kind == "image" and isinstance(data.get("data"), str):
-        try:
-            img_bytes = base64.b64decode(data["data"])
-            att = load_attachment_from_bytes(img_bytes, mime_type=data.get("mime") or "image/png")
-            return ClipboardPayload(attachments=[att], backend=backend)
-        except Exception as exc:
-            return ClipboardPayload(backend=backend, error=str(exc))
-    if kind == "text" and isinstance(data.get("text"), str):
-        return ClipboardPayload(text=data["text"], backend=backend)
+    raw_types = [ln.strip() for ln in stdout.decode("utf-8", errors="replace").splitlines() if ln.strip()]
+    lower_map = {t.lower(): t for t in raw_types}
+
+    for uri_mime in ("text/uri-list", "x-special/gnome-copied-files"):
+        if uri_mime in lower_map:
+            rc2, data, _ = runner(read_type_argv(lower_map[uri_mime], True), _COMMAND_TIMEOUT_S)
+            if rc2 == 0 and data:
+                paths = parse_uri_list(data.decode("utf-8", errors="replace"))
+                if paths:
+                    return _load_paths_into_payload(paths, backend=backend)
+
+    for img_mime in ("image/png", "image/jpeg", "image/webp", "image/gif"):
+        if img_mime in lower_map:
+            rc2, data, _ = runner(read_type_argv(lower_map[img_mime], False), _COMMAND_TIMEOUT_S)
+            if rc2 == 0 and data:
+                try:
+                    att = load_attachment_from_bytes(data, mime_type=img_mime)
+                    return ClipboardPayload(attachments=[att], backend=backend)
+                except Exception as exc:
+                    return ClipboardPayload(backend=backend, error=str(exc))
+
+    rc2, data, _ = runner(read_text_argv, _COMMAND_TIMEOUT_S)
+    if rc2 == 0 and data:
+        return ClipboardPayload(text=data.decode("utf-8", errors="replace"), backend=backend)
     return ClipboardPayload(backend=backend)
 
 
@@ -638,13 +521,26 @@ def read_system_clipboard(
             return _read_windows_clipboard(runner, is_wsl=False)
         return ClipboardPayload(error="PowerShell is not available to read the clipboard")
 
-    # Linux / BSD / WSL
     if environ.get("WAYLAND_DISPLAY") and which("wl-paste"):
-        return _read_wayland_clipboard(runner)
+        return _read_mime_clipboard(
+            runner,
+            backend="wl-paste",
+            list_argv=["wl-paste", "--list-types"],
+            read_type_argv=lambda mime, no_nl: (
+                ["wl-paste", "--no-newline", "--type", mime] if no_nl else ["wl-paste", "--type", mime]
+            ),
+            read_text_argv=["wl-paste", "--no-newline"],
+        )
 
     if environ.get("DISPLAY"):
         if which("xclip"):
-            return _read_xclip_clipboard(runner)
+            return _read_mime_clipboard(
+                runner,
+                backend="xclip",
+                list_argv=["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"],
+                read_type_argv=lambda mime, _no_nl: ["xclip", "-selection", "clipboard", "-t", mime, "-o"],
+                read_text_argv=["xclip", "-selection", "clipboard", "-o"],
+            )
         if which("xsel"):
             rc, data, _ = runner(["xsel", "--clipboard", "--output"], _COMMAND_TIMEOUT_S)
             if rc == 0 and data:
@@ -654,7 +550,6 @@ def read_system_clipboard(
     if (environ.get("WSL_DISTRO_NAME") or environ.get("WSL_INTEROP")) and which("powershell.exe"):
         return _read_windows_clipboard(runner, is_wsl=True)
 
-    # Headless or missing clipboard tool — offer a clear hint.
     if environ.get("WAYLAND_DISPLAY"):
         return ClipboardPayload(error="Install `wl-clipboard` (`wl-paste`) to paste screenshots or files from the clipboard.")
     if environ.get("DISPLAY"):
@@ -697,19 +592,9 @@ def build_tui_prompt_payload(
         parts.append(TextInputContent(text=combined_text))
 
     for att in binary_attachments:
-        source = InputContentDataSource(
-            type="data",
-            value=att.data_b64 or "",
-            mime_type=att.mime_type,
-        )
+        source = InputContentDataSource(type="data", value=att.data_b64 or "", mime_type=att.mime_type)
         meta: dict[str, Any] = {"filename": att.name, "sizeBytes": att.size_bytes}
-        if att.kind == "image":
-            parts.append(ImageInputContent(source=source, metadata=meta))
-        elif att.kind == "audio":
-            parts.append(AudioInputContent(source=source, metadata=meta))
-        elif att.kind == "video":
-            parts.append(VideoInputContent(source=source, metadata=meta))
-        else:
-            parts.append(DocumentInputContent(source=source, metadata=meta))
+        content_cls = _BINARY_INPUT_CLS.get(att.kind, DocumentInputContent)
+        parts.append(content_cls(source=source, metadata=meta))
 
     return parts, combined_text

@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-import pytest
 from ag_ui.core import ImageInputContent, InputContentDataSource, MessagesSnapshotEvent, TextInputContent, UserMessage
+from conftest import wait_for_ui
 from pydantic_ai import Agent
 from pydantic_ai.messages import BinaryContent, ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -18,7 +18,6 @@ from textual import events
 
 from ara.tui.app import AraTuiApp
 from ara.tui.clipboard import (
-    ClipboardAttachment,
     ClipboardPayload,
     build_tui_prompt_payload,
     load_attachment_from_bytes,
@@ -192,7 +191,7 @@ def test_tui_ctrl_v_pastes_screenshot_and_submits_multimodal(tmp_path: Path) -> 
         return ClipboardPayload(attachments=[att], backend="test")
 
     async def _run() -> None:
-        with patch("ara.tui.app.read_system_clipboard_async", side_effect=_fake_clipboard):
+        with patch("ara.tui.clipboard_controller.read_system_clipboard_async", side_effect=_fake_clipboard):
             async with app.run_test(size=(100, 30)) as pilot:
                 await pilot.pause()
                 composer = app.query_one(Composer)
@@ -205,10 +204,7 @@ def test_tui_ctrl_v_pastes_screenshot_and_submits_multimodal(tmp_path: Path) -> 
 
                 composer.editor.insert("Analyze this screenshot")
                 await pilot.press("enter")
-                for _ in range(20):
-                    await pilot.pause(0.02)
-                    if seen:
-                        break
+                await wait_for_ui(pilot, lambda: bool(seen))
 
                 assert len(composer.attachments) == 0
                 assert len(seen) == 1
@@ -229,7 +225,7 @@ def test_tui_right_click_context_menu_paste_attaches_file(tmp_path: Path) -> Non
         return ClipboardPayload(attachments=[att], backend="test")
 
     async def _run() -> None:
-        with patch("ara.tui.app.read_system_clipboard_async", side_effect=_fake_clipboard):
+        with patch("ara.tui.clipboard_controller.read_system_clipboard_async", side_effect=_fake_clipboard):
             async with app.run_test(size=(100, 30)) as pilot:
                 await pilot.pause()
                 composer = app.query_one(Composer)
@@ -261,7 +257,7 @@ def test_tui_bracketed_paste_file_path_and_empty_paste(tmp_path: Path) -> None:
         return ClipboardPayload(attachments=[clip_img], backend="test")
 
     async def _run() -> None:
-        with patch("ara.tui.app.read_system_clipboard_async", side_effect=_fake_clipboard):
+        with patch("ara.tui.clipboard_controller.read_system_clipboard_async", side_effect=_fake_clipboard):
             async with app.run_test(size=(100, 30)) as pilot:
                 await pilot.pause()
                 composer = app.query_one(Composer)

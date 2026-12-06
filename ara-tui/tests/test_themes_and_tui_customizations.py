@@ -10,13 +10,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart
+from conftest import wait_for_ui
+from pydantic_ai import Agent, ModelMessage
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai_harness.ask_user import AskUserRequest, Question, QuestionOption
 from textual.widgets import Button
 
 from ara.core import ActionEvent, AraRuntime, Extension, Host, PluginRegistry, ui
-from ara.themes import AraTheme, discover_themes, load_theme_file
+from ara.themes import discover_themes, load_theme_file
 from ara.trust import trust_workspace
 from ara.tui.app import AraTuiApp
 from ara.tui.customizations import TuiCustomizations
@@ -144,7 +145,6 @@ def test_tui_reload_cleanly_replaces_css_themes_split_keybindings_and_protects_b
     monkeypatch.setenv("PYDANTIC_AI_NO_BANNER", "1")
     monkeypatch.setenv("ARA_NO_OVERLAY", "1")
 
-    disposed: list[str] = []
     marker_file = tmp_path / "disposed.log"
 
     (tui_dir / "custom.tcss").write_text("Screen { background: #102030; }\n", encoding="utf-8")
@@ -268,10 +268,7 @@ def setup(app):
 
             # Render card -> `kaboom` falls back cleanly without crashing AND `button` is real Button!
             await app.execute_slash_command("/cards")
-            for _ in range(30):
-                if app.query(A2UISurfaceBlock):
-                    break
-                await pilot.pause(0.05)
+            await wait_for_ui(pilot, lambda: bool(app.query(A2UISurfaceBlock)))
             surface = app.query_one(A2UISurfaceBlock)
             assert surface.query(".a2ui-custom-error")
             btn = next(b for b in surface.query(Button) if not b.has_class("a2ui-canvas-chrome"))
@@ -280,16 +277,16 @@ def setup(app):
             # Click the plugin button -> triggers `@ext.action("ask_now")` in background task
             # -> opens AskUserCard WITHOUT deadlocking Textual's message pump!
             btn.press()
-            for _ in range(40):
-                if app.query(AskUserCard):
-                    break
-                await pilot.pause(0.05)
+            await wait_for_ui(pilot, lambda: bool(app.query(AskUserCard)))
             assert app.query(AskUserCard), "AskUserCard did not open (possible message-pump deadlock!)"
             runtime.answer_ask_user("tui-act-ask-1", {"Choice": ["Alpha"]})
-            for _ in range(40):
-                if any("action-answered:Alpha" in str(getattr(item, "text", "")) for item in app.state.items):
-                    break
-                await pilot.pause(0.05)
+            await wait_for_ui(
+                pilot,
+                lambda: any(
+                    "action-answered:Alpha" in str(getattr(item, "text", ""))
+                    for item in app.state.items
+                ),
+            )
             assert any(
                 "action-answered:Alpha" in str(getattr(item, "text", "")) for item in app.state.items
             )

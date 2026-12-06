@@ -34,7 +34,7 @@ def build_skills_type() -> type[AbstractCapability[Any]]:
             scanner: bool | dict[str, Any] | None = None,
             **kwargs: Any,
         ) -> harness.Skills:
-            from ara._shims.main._spec import _SPEC_READ_ONLY_VAR
+            from ara.agent_spec import _SPEC_READ_ONLY_VAR
             from ara.packages import discover_resource_subdirs
 
             if isinstance(directories, (str, Path)):

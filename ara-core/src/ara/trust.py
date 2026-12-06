@@ -15,14 +15,12 @@ Legacy MCP-only approvals (`trusted_mcp.json`, `ARA_TRUST_PROJECT_MCP=1`, or
 from __future__ import annotations
 
 import os
-import tempfile
 import tomllib
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 
 from pydantic_core import from_json, to_json
 
+from ara.fs_utils import atomic_write_bytes, file_lock
 from ara.settings import user_config_dir
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
@@ -54,29 +52,6 @@ def _legacy_trusted_mcp_path() -> Path:
     return user_config_dir() / "trusted_mcp.json"
 
 
-@contextmanager
-def _file_lock(lock_path: Path) -> Iterator[None]:
-    """Best-effort advisory lock for concurrent Hub worker trust file updates."""
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        try:
-            import fcntl
-
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        except (ImportError, OSError):
-            pass
-        yield
-    finally:
-        try:
-            import fcntl
-
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        except (ImportError, OSError):
-            pass
-        os.close(fd)
-
-
 def _read_path_list(path: Path) -> list[str]:
     if not path.is_file():
         return []
@@ -90,22 +65,7 @@ def _read_path_list(path: Path) -> list[str]:
 
 
 def _write_path_list_atomic(path: Path, entries: list[str]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.stem}-", suffix=".tmp", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        os.chmod(tmp_path, 0o600)
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(to_json(entries))
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, path)
-    except BaseException:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    atomic_write_bytes(path, to_json(entries), mode=0o600, fsync=True)
 
 
 def trusted_workspaces() -> list[str]:
@@ -125,7 +85,7 @@ def trust_workspace(workspace_dir: Path) -> Path:
     """Persist operator approval for `workspace_dir` in `trusted_workspaces.json`."""
     resolved = str(workspace_dir.resolve())
     store = _trusted_workspaces_path()
-    with _file_lock(store.with_suffix(".lock")):
+    with file_lock(store.with_suffix(".lock")):
         entries = _read_path_list(store)
         if resolved not in entries:
             entries.append(resolved)
@@ -140,7 +100,7 @@ def revoke_workspace_trust(workspace_dir: Path) -> bool:
     for store in (_trusted_workspaces_path(), _legacy_trusted_mcp_path()):
         if not store.is_file():
             continue
-        with _file_lock(store.with_suffix(".lock")):
+        with file_lock(store.with_suffix(".lock")):
             entries = _read_path_list(store)
             kept = [item for item in entries if item != resolved]
             if len(kept) != len(entries):
@@ -163,7 +123,7 @@ def trust_project_mcp(workspace_dir: Path) -> Path:
     """Persist MCP-only approval for `<workspace>/.mcp.json` in `trusted_mcp.json`."""
     resolved = str(workspace_dir.resolve())
     store = _legacy_trusted_mcp_path()
-    with _file_lock(store.with_suffix(".lock")):
+    with file_lock(store.with_suffix(".lock")):
         entries = _read_path_list(store)
         if resolved not in entries:
             entries.append(resolved)

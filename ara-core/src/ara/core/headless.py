@@ -7,7 +7,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Any, TextIO, cast
+from typing import TextIO, cast
 
 from ag_ui.core import (
     ActivitySnapshotEvent,

@@ -34,13 +34,16 @@ def build_model_fallback_type() -> type[AbstractCapability[Any]]:
             models: str | dict[str, Any] | list[str | dict[str, Any]],
             *,
             settings: dict[str, Any] | None = None,
-            fallback_on: str | list[str] = (
+            fallback_on: str | list[str] | tuple[str, ...] = (
                 "ModelAPIError",
                 "ContentFilterError",
                 "OutputTokenLimitExceeded",
             ),
             sticky: bool = False,
         ) -> core_caps.ModelFallback:
+            # SHIM(pydantic-ai): `_SPEC_FALLBACK_ERRORS` is private to `pydantic_ai.capabilities.model_fallback`
+            # because `ModelFallback.from_spec` only accepts bare model name strings and rejects `{model, settings}` dicts.
+            # Remove when: `ModelFallback.from_spec` accepts `Model` objects or `{model, settings}` entries natively.
             from pydantic_ai.capabilities.model_fallback import (
                 _SPEC_FALLBACK_ERRORS,
                 spec_exception_types,

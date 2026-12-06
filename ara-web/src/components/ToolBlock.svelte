@@ -1,45 +1,28 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import { copyTextToClipboard } from '../lib/format';
-  import { highlightToHtml, inferLanguageFromPath } from '../lib/highlight';
+  import { inferLanguageFromPath, loadHighlighter } from '../lib/highlight';
   import {
     REVEAL_STEP_EVENT,
-    describeToolIntent,
-    extractStructuredDiff,
     formatDuration,
   } from '../lib/timeline';
+  import { analyzeToolStep, type ToolStep } from '../lib/toolStep';
   import Icon from './Icon.svelte';
 
   interface Props {
-    id: string;
-    name: string;
-    argsRaw: string;
-    argsComplete: boolean;
-    result: string | null;
-    status: 'running' | 'done' | 'error';
-    startedAtMs?: number | null;
-    endedAtMs?: number | null;
+    step: ToolStep;
     defaultOpen?: boolean;
     onCopied?: (msg: string) => void;
   }
 
   let {
-    id,
-    name,
-    argsRaw,
-    argsComplete,
-    result,
-    status,
-    startedAtMs = null,
-    endedAtMs = null,
+    step,
     defaultOpen = false,
     onCopied,
   }: Props = $props();
 
-  const intent = $derived(describeToolIntent(name, argsRaw));
-  const diff = $derived(
-    status === 'error' ? null : extractStructuredDiff(name, argsRaw, result, status),
-  );
+  const { id, name, argsRaw, argsComplete, result, status, startedAtMs, endedAtMs } = $derived(step);
+  const { intent, diff } = $derived(analyzeToolStep(step));
   const showOutput = $derived(
     result !== null && (!diff || result.trimStart().startsWith('Runtime error:')),
   );
@@ -84,19 +67,25 @@
     }
   });
 
-  const highlightedArgsHtml = $derived.by(() => {
-    if (!formattedArgs || !argsComplete) return null;
-    return highlightToHtml(formattedArgs, name === 'run_code' ? 'python' : 'json');
+  let highlight = $state<Awaited<ReturnType<typeof loadHighlighter>>>();
+  const diffLang = $derived(diff ? inferLanguageFromPath(diff.path) : null);
+  const needsHighlighter = $derived(Boolean(diffLang || (formattedArgs && argsComplete)));
+
+  $effect(() => {
+    if (needsHighlighter) void loadHighlighter().then((loaded) => { highlight = loaded; });
   });
 
-  const diffLang = $derived(diff ? inferLanguageFromPath(diff.path) : null);
+  const highlightedArgsHtml = $derived.by(() => {
+    if (!formattedArgs || !argsComplete) return null;
+    return highlight?.(formattedArgs, name === 'run_code' ? 'python' : 'json') ?? null;
+  });
 
   function highlightDiffLine(kind: string, text: string): string | null {
     if (!diffLang || kind === 'header' || kind === 'hunk') return null;
     if (text.length < 2) return null;
     const prefix = text[0];
     if (prefix !== '+' && prefix !== '-' && prefix !== ' ') return null;
-    const bodyHtml = highlightToHtml(text.slice(1), diffLang);
+    const bodyHtml = highlight?.(text.slice(1), diffLang);
     if (!bodyHtml) return null;
     const escapedPrefix = prefix === '+' ? '+' : prefix === '-' ? '-' : ' ';
     return `${escapedPrefix}${bodyHtml}`;

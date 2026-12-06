@@ -3,8 +3,6 @@
  * helpers for Ara's extended A2UI visualization components.
  */
 
-export type VizTone = 'neutral' | 'positive' | 'negative' | 'warning' | 'accent';
-export type VizValueFormat = 'number' | 'percent' | 'currency' | 'compact';
 
 export const VIZ_SERIES_PALETTE = [
   '#3b7ddd',

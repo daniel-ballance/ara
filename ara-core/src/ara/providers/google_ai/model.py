@@ -25,7 +25,7 @@ import json
 import logging
 import tempfile
 from collections.abc import AsyncIterator, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -37,19 +37,18 @@ from acp import Client, schema
 from pydantic_ai.exceptions import ModelAPIError, UserError
 from pydantic_ai.messages import (
     ModelMessage,
-    ModelResponse,
     ModelResponseStreamEvent,
     NativeToolCallPart,
     NativeToolReturnPart,
 )
-from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
+from pydantic_ai.models import ModelRequestParameters, StreamedResponse
 from pydantic_ai.native_tools import AbstractNativeTool, WebSearchTool
 from pydantic_ai.profiles import ModelProfileSpec
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RequestUsage
 
 from ara.perf import measure_startup, measure_step
+from ara.providers._bridged_model import BridgedAgentModel
 from ara.providers._common import (
     extract_instructions,
     extract_latest_tool_returns,
@@ -825,7 +824,7 @@ class _GoogleAIStreamedResponse(StreamedResponse):
                 self._usage += item.usage
 
 
-class GoogleAIModel(Model):
+class GoogleAIModel(BridgedAgentModel):
     """Pydantic AI `Model` backed by Google Antigravity over ACP (`google-ai:<model>`)."""
 
     @classmethod
@@ -842,76 +841,25 @@ class GoogleAIModel(Model):
         profile: ModelProfileSpec | None = None,
         settings: ModelSettings | None = None,
     ) -> None:
-        self._model_name = model_name
-        self._provider = GoogleAIProvider() if provider == "google-ai" else provider
+        resolved_provider = GoogleAIProvider() if provider == "google-ai" else provider
         super().__init__(
+            model_name,
+            provider=resolved_provider,
+            session=_AntigravityACPSession(model_name=model_name, provider=resolved_provider),
+            profile=profile,
             settings=settings,
-            profile=profile or self._provider.model_profile(model_name),
-        )
-        self._session = _AntigravityACPSession(
-            model_name=model_name, provider=self._provider
         )
 
-    @property
-    def model_name(self) -> str:
-        return self._model_name
-
-    @property
-    def system(self) -> str:
-        # Distinct from `google` so telemetry/metrics separate Antigravity from API usage.
-        return self._provider.name
-
-    @property
-    def base_url(self) -> str | None:
-        return self._provider.base_url
-
-    async def __aexit__(self, *_: object) -> None:
-        await self._session.reset()
-
-    async def request(
-        self,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-    ) -> ModelResponse:
-        async with self.request_stream(
-            messages, model_settings, model_request_parameters
-        ) as stream:
-            async for _ in stream:
-                pass
-            return stream.get()
-
-    @asynccontextmanager
-    async def request_stream(
-        self,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-        run_context: RunContext[Any] | None = None,
-    ) -> AsyncIterator[StreamedResponse]:
-        model_settings, model_request_parameters = self.prepare_request(
-            model_settings, model_request_parameters
-        )
-        await self._session.start_or_resume_step(
-            messages=messages,
-            model_settings=model_settings,
-            model_request_parameters=model_request_parameters,
-        )
-        response = _GoogleAIStreamedResponse(
+    def _build_streamed_response(
+        self, model_request_parameters: ModelRequestParameters
+    ) -> StreamedResponse:
+        return _GoogleAIStreamedResponse(
             model_request_parameters=model_request_parameters,
             _model_name=self._model_name,
             _provider_name=self._provider.name,
             _provider_url=self._provider.base_url,
             _session=self._session,
         )
-        response.canonical_system = self._provider.canonical_system
-        completed = False
-        try:
-            yield response
-            completed = response._step_complete
-        finally:
-            if not completed:
-                await self._session.reset()
 
 
 async def discover_models(provider: GoogleAIProvider | None = None) -> list[str]:

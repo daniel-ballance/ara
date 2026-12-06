@@ -1,3 +1,4 @@
+import { ASK_USER_EVENT_NAME, ASK_USER_RESOLVED_EVENT_NAME, CANVAS_COMMIT_EVENT_NAME, QUEUE_UPDATED_EVENT_NAME, STEER_DELIVERED_EVENT_NAME, THREAD_STATUS_EVENT_NAME, USER_SUBMITTED_EVENT_NAME } from '../protocol';
 import { parseWireUserContent } from '../attachments';
 import {
   applyAguiEvent,
@@ -224,7 +225,7 @@ export class ThreadStore implements ReducerState, CanvasSliceState {
       const name = String(ev.name || '');
       const val = (ev.value as Record<string, unknown> | undefined) ?? {};
 
-      if (name === 'ara.canvas.commit') {
+      if (name === CANVAS_COMMIT_EVENT_NAME) {
         const commit = val as unknown as CanvasCommitValue;
         const status = applyCanvasCommit(this, commit);
         if (status !== 'duplicate') {
@@ -233,7 +234,7 @@ export class ThreadStore implements ReducerState, CanvasSliceState {
         return;
       }
 
-      if (name === 'ara.user.submitted') {
+      if (name === USER_SUBMITTED_EVENT_NAME) {
         const rawContent = val.content;
         const msgId = typeof val.messageId === 'string' && val.messageId ? val.messageId : undefined;
         if (typeof rawContent === 'string' && rawContent) {
@@ -244,13 +245,13 @@ export class ThreadStore implements ReducerState, CanvasSliceState {
         return;
       }
 
-      if (name === 'ara.queue.updated') {
+      if (name === QUEUE_UPDATED_EVENT_NAME) {
         const rawQueue = Array.isArray(val.queue) ? (val.queue as QueuedPrompt[]) : [];
         this.queue = rawQueue;
         return;
       }
 
-      if (name === 'ara.steer.delivered') {
+      if (name === STEER_DELIVERED_EVENT_NAME) {
         const rawContent = val.content;
         const text = typeof val.text === 'string' ? val.text : '';
         const steerId = typeof val.id === 'string' ? `steer-${val.id}` : defaultMakeId('steer');
@@ -262,7 +263,7 @@ export class ThreadStore implements ReducerState, CanvasSliceState {
         return;
       }
 
-      if (name === 'ara.thread.status') {
+      if (name === THREAD_STATUS_EVENT_NAME) {
         const st = val.status as ThreadStatus | undefined;
         if (st) {
           // A late status from a second stream can arrive after the prompt itself.
@@ -290,7 +291,7 @@ export class ThreadStore implements ReducerState, CanvasSliceState {
     });
     recordWireEvent(this, ev);
 
-    if (ev.name === 'ara.ask_user_resolved' && previousPrompt && !this.pendingAskUser) {
+    if (ev.name === ASK_USER_RESOLVED_EVENT_NAME && previousPrompt && !this.pendingAskUser) {
       if (this.activeRunId !== null) {
         this.status = 'running';
       } else {
@@ -314,7 +315,7 @@ export class ThreadStore implements ReducerState, CanvasSliceState {
       this.activeRunId = null;
       this.status = 'error';
       if (!opts?.isActive) this.unread = true;
-    } else if (type === 'CUSTOM' && String(ev.name || '') === 'ara.ask_user') {
+    } else if (type === 'CUSTOM' && String(ev.name || '') === ASK_USER_EVENT_NAME) {
       this.isRunning = this.activeRunId !== null;
       this.status = this.pendingAskUser?.approval_tool ? 'needs_approval' : 'needs_answer';
       if (!opts?.isActive) this.unread = true;

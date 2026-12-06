@@ -3,7 +3,7 @@
   import { formatAttachmentSize } from '../lib/attachments';
   import { copyTextToClipboard } from '../lib/format';
   import { safeMarkdown } from '../lib/markdown';
-  import { attachBackdropLightDismiss } from '../lib/timeline';
+  import { attachBackdropLightDismiss } from '../lib/sheet';
   import type { UserAttachmentPreview } from '../lib/types';
   import Icon from './Icon.svelte';
 

@@ -17,8 +17,12 @@ from typing import Literal
 from pydantic_ai import Agent
 from pydantic_ai.models import Model
 
-from ara._shims.main._spec import (
-    AGENTS_DIR, WorkspaceSpecBinding, _build_agent_from_spec, bind_agent_spec, load_agent_spec,
+from ara._shims.main._spec import load_agent_spec
+from ara.agent_spec import (
+    AGENTS_DIR,
+    WorkspaceSpecBinding,
+    _build_agent_from_spec,
+    bind_agent_spec,
 )
 from ara.perf import measure_operation
 

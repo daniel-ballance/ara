@@ -1,0 +1,220 @@
+import { reqOptsFor } from './connection.svelte';
+import { workbenchInternals } from './workbenchInternals';
+import type { WorkbenchStore } from './workbench.svelte';
+import { EFFORT_CYCLE } from '../protocol';
+import {
+  UnauthorizedError,
+  compactThread,
+  createThreadWorktree,
+  exportThreadBlob,
+  fetchModels,
+  setPermissionMode,
+  setReasoningEffort,
+  switchModel,
+} from '../agui';
+import { formatEffortLabel, formatPermissionMode, formatPrettyModel } from '../format';
+import type { PermissionMode, ReasoningEffort } from '../types';
+import { defaultMakeId as makeId } from './reducer';
+
+const UI_EFFORT_CYCLE: ReadonlyArray<ReasoningEffort | null> = [null, 'none', ...EFFORT_CYCLE, 'max'];
+
+export async function compactActiveThread(this: WorkbenchStore, focus?: string | null) {
+  const projectId = this.activeProjectId;
+  const thread = this.activeThread;
+  if (thread.isRunning) {
+    this.showToast('Cannot compact while a turn is running', 'warning');
+    return;
+  }
+  try {
+    const data = await compactThread(reqOptsFor(this, projectId), thread.id, focus);
+    await this.hydrateThread(projectId, thread.id);
+    this[workbenchInternals].registry.versionCounter++;
+    const r = data.result;
+    const noticeText = r.compacted
+      ? `Compacted ${r.before_messages} → ${r.after_messages} msgs (~${r.before_tokens} → ~${r.after_tokens} tok)`
+      : 'History already compact';
+    thread.items.push({
+      kind: 'notice',
+      id: makeId('notice'),
+      text: noticeText,
+      level: 'info',
+      category: 'system',
+    });
+    this.announce(noticeText);
+  } catch (err) {
+    this.showToast(err instanceof Error ? err.message : String(err), 'error');
+  }
+}
+
+export async function exportActiveThread(this: WorkbenchStore, format: 'html' | 'jsonl' = 'html') {
+  const projectId = this.activeProjectId;
+  const thread = this.activeThread;
+  try {
+    const { blob, filename } = await exportThreadBlob(
+      reqOptsFor(this, projectId),
+      thread.id,
+      format,
+    );
+    if (typeof document !== 'undefined') {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    }
+    this.showToast(`Exported ${filename}`, 'info');
+  } catch (err) {
+    this.showToast(err instanceof Error ? err.message : String(err), 'error');
+  }
+}
+
+export async function isolateActiveThreadWorktree(this: WorkbenchStore, branch?: string | null) {
+  const projectId = this.activeProjectId;
+  const thread = this.activeThread;
+  if (this.projectMode === 'chat') {
+    this.showToast('Git worktrees are only supported in code projects', 'warning');
+    return;
+  }
+  try {
+    const info = await createThreadWorktree(reqOptsFor(this, projectId), thread.id, branch);
+    thread.worktreePath = info.worktree_path;
+    thread.branch = info.branch;
+    this[workbenchInternals].registry.versionCounter++;
+    await this.refreshSessionsForProject(projectId);
+    this.announce(`Isolated thread in worktree (${info.branch})`);
+  } catch (err) {
+    this.showToast(err instanceof Error ? err.message : String(err), 'error');
+  }
+}
+
+export async function refreshModels(this: WorkbenchStore, projectId = this.activeProjectId) {
+  this.modelsLoading = true;
+  try {
+    if (this.hubEnabled && this.projectHealth[projectId]?.workerStatus === 'stopped') {
+      if (!await this.connectProject(projectId, { wake: true })) return;
+    }
+    const data = await fetchModels(reqOptsFor(this, projectId));
+    this.projectModels = { ...this.projectModels, [projectId]: data.models };
+    const health = this.projectHealth[projectId];
+    if (health && data.active) {
+      this.projectHealth = {
+        ...this.projectHealth,
+        [projectId]: {
+          ...health,
+          model: data.active,
+          modelDisplayName: data.activeDisplayName ?? health.modelDisplayName,
+        },
+      };
+    }
+  } catch (err) {
+    if (err instanceof UnauthorizedError) this.authRequired = true;
+  } finally {
+    this.modelsLoading = false;
+  }
+}
+
+export async function selectModel(this: WorkbenchStore, modelRef: string): Promise<boolean> {
+  const projectId = this.activeProjectId;
+  const thread = this.activeThread;
+  try {
+    const data = await switchModel(reqOptsFor(this, projectId), modelRef);
+    thread.modelLabel = data.model;
+    thread.modelDisplayName = data.modelDisplayName ?? null;
+    if (data.reasoningEffort !== undefined) thread.reasoningEffort = data.reasoningEffort ?? null;
+    thread.contextWindow = data.contextWindow;
+    const health = this.projectHealth[projectId];
+    if (health) {
+      this.projectHealth = {
+        ...this.projectHealth,
+        [projectId]: {
+          ...health,
+          model: data.model,
+          modelDisplayName: data.modelDisplayName ?? health.modelDisplayName,
+          contextWindow: data.contextWindow,
+        },
+      };
+    }
+    this[workbenchInternals].registry.versionCounter++;
+    this.announce(`Switched model to ${formatPrettyModel(data.model, data.modelDisplayName)}`);
+    return true;
+  } catch (err) {
+    if (err instanceof UnauthorizedError) {
+      this.authRequired = true;
+      return false;
+    }
+    this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    return false;
+  }
+}
+
+export async function selectReasoningEffort(this: WorkbenchStore, effort: ReasoningEffort | null): Promise<boolean> {
+  const projectId = this.activeProjectId;
+  const thread = this.activeThread;
+  try {
+    const data = await setReasoningEffort(reqOptsFor(this, projectId), effort);
+    thread.reasoningEffort = data.reasoningEffort;
+    const health = this.projectHealth[projectId];
+    if (health) {
+      this.projectHealth = {
+        ...this.projectHealth,
+        [projectId]: { ...health, reasoningEffort: data.reasoningEffort },
+      };
+    }
+    this[workbenchInternals].registry.versionCounter++;
+    this.announce(`Reasoning effort: ${formatEffortLabel(data.reasoningEffort)}`);
+    return true;
+  } catch (err) {
+    if (err instanceof UnauthorizedError) {
+      this.authRequired = true;
+      return false;
+    }
+    this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    return false;
+  }
+}
+
+export async function cycleReasoningEffort(this: WorkbenchStore) {
+  const current = this.reasoningEffort;
+  const idx = UI_EFFORT_CYCLE.indexOf(current);
+  const next = UI_EFFORT_CYCLE[(idx + 1) % UI_EFFORT_CYCLE.length];
+  await this.selectReasoningEffort(next);
+}
+
+export async function selectPermissionMode(this: WorkbenchStore, mode: PermissionMode): Promise<boolean> {
+  const projectId = this.activeProjectId;
+  const thread = this.activeThread;
+  try {
+    const data = await setPermissionMode(reqOptsFor(this, projectId), mode);
+    thread.permissionMode = data.permissionMode;
+    const health = this.projectHealth[projectId];
+    if (health) {
+      this.projectHealth = {
+        ...this.projectHealth,
+        [projectId]: { ...health, permissionMode: data.permissionMode },
+      };
+    }
+    this[workbenchInternals].registry.versionCounter++;
+    this.announce(`Permissions: ${formatPermissionMode(data.permissionMode)}`);
+    return true;
+  } catch (err) {
+    if (err instanceof UnauthorizedError) {
+      this.authRequired = true;
+      return false;
+    }
+    this.showToast(err instanceof Error ? err.message : String(err), 'error');
+    return false;
+  }
+}
+
+export async function loadActiveCustomizations(store: WorkbenchStore, projectId: string, force = false): Promise<void> {
+  try {
+    await store.customizations.loadForProject(projectId, reqOptsFor(store, projectId), { force });
+  } catch (err) {
+    if (err instanceof UnauthorizedError) {
+      store.authRequired = true;
+    }
+  }
+}

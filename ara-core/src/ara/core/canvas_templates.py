@@ -17,9 +17,7 @@ from __future__ import annotations
 
 import copy
 import json
-import os
 import re
-import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,6 +28,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from ara.core.a2ui import BASIC_CATALOG_ID
 from ara.core.canvas_bindings import ToolBinding
+from ara.fs_utils import atomic_write_text
 from ara.core.canvas import (
     A2UIPayload,
     CanvasError,
@@ -55,7 +54,6 @@ TILE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 TemplateSource = Literal["workspace", "user", "package"]
 TemplateScope = Literal["workspace", "user"]
 TemplateApplyMode = Literal["replace", "append", "new_page"]
-TemplateConflictPolicy = Literal["replace", "suffix", "error"]
 
 
 class CanvasTemplateError(CanvasError):
@@ -970,18 +968,7 @@ def save_canvas_template_file(
 
     validate_canvas_template_spec(spec)
     content = dump_canvas_template_yaml(spec)
-
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{norm_name}-", suffix=".tmp", dir=str(target_dir))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
-        os.replace(tmp_name, target_path)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    atomic_write_text(target_path, content)
 
     # Clean up alternate-extension sibling (.yml/.json) when overwriting cleanly as .yaml.
     for sibling in existing_siblings:

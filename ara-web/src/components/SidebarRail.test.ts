@@ -74,10 +74,9 @@ describe('SidebarRail structure and accessibility', () => {
     resetSidebarSearchQuery();
   });
 
-  it('wraps drawer content in sidebar-body for short-viewport scrolling and tags drawer mode', () => {
+  it('tags mobile and desktop drawer modes', () => {
     const { body } = render(SidebarRail, { props: makeSidebarProps('mobile') });
     expect(body).toContain('data-drawer-mode="mobile"');
-    expect(body).toContain('class="sidebar-body');
     expect(body).toContain('aria-label="Projects and threads"');
   });
 

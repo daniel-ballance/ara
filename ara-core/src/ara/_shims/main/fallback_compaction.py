@@ -15,6 +15,22 @@ from pydantic_ai.agent.spec import CapabilitySpec
 from pydantic_ai.capabilities import AbstractCapability
 
 
+def resolve_compaction_strategy(spec_item: Any) -> Any:
+    """Resolve one YAML compaction strategy capability entry into a live instance."""
+    from ara._shims.main import resolve_capability_type
+
+    cs = CapabilitySpec.model_validate(spec_item)
+    sub_cls = resolve_capability_type(cs.name)
+    if sub_cls is None:
+        raise ValueError(f"Unknown compaction strategy capability: {cs.name!r}")
+    args = cs.arguments
+    if isinstance(args, dict):
+        return sub_cls.from_spec(**args)
+    if args is None:
+        return sub_cls.from_spec()
+    return sub_cls.from_spec(args)
+
+
 def build_fallback_compaction_type() -> type[AbstractCapability[Any]]:
     """Build a YAML-loadable adapter for `FallbackCompaction` on demand."""
 
@@ -30,19 +46,7 @@ def build_fallback_compaction_type() -> type[AbstractCapability[Any]]:
         def from_spec(
             cls, *, fallback_chain: list[Any], **kwargs: Any
         ) -> harness.FallbackCompaction:
-            # Recursively convert each nested YAML entry (e.g. SummarizingCompaction,
-            # SlidingWindowCompaction) into a real Harness strategy instance.
-            strategies = []
-            for item in fallback_chain:
-                cs = CapabilitySpec.model_validate(item)
-                sub_cls = getattr(harness, cs.name)
-                args = cs.arguments
-                if isinstance(args, dict):
-                    strategies.append(sub_cls.from_spec(**args))
-                elif args is None:
-                    strategies.append(sub_cls.from_spec())
-                else:
-                    strategies.append(sub_cls.from_spec(args))
+            strategies = [resolve_compaction_strategy(item) for item in fallback_chain]
             return harness.FallbackCompaction(fallback_chain=strategies, **kwargs)
 
     return _SpecFallbackCompaction

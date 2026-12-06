@@ -33,7 +33,7 @@ __all__ = (
 )
 
 # Cache one `GoogleAIModel` per model name so the ACP subprocess + FastMCP bridge
-# stay warm across multi-turn Pax sessions.
+# stay warm across multi-turn Ara sessions.
 _MODELS: dict[str, GoogleAIModel] = {}
 
 

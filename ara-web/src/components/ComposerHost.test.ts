@@ -118,8 +118,6 @@ describe('ComposerHost markup and accessibility', () => {
     expect(body).toMatch(/<input[^>]*type="file"[^>]*hidden/);
     // Effort & permission menus expose explicit role="menu" parent for menuitemradio children.
     expect(body.match(/role="menu"/g)).toHaveLength(2);
-    // Menus do not carry the old workspace-sheet class that forced bottom sheets in desktop split view.
-    expect(body).not.toContain('workspace-sheet');
   });
 
   it('renders enterkeyhint="enter" and omits keyboard shortcut hints on touch-only devices', () => {

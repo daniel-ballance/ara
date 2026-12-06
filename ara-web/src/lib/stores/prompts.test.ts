@@ -1,22 +1,25 @@
+import { handleProjectEvent } from './projectJournal';
+import type { AGUIEvent } from '../types';
+import { ASK_USER_EVENT_NAME, ASK_USER_RESOLVED_EVENT_NAME, JOURNAL_GAP_EVENT_NAME, THREAD_STATUS_EVENT_NAME } from '../protocol';
 import { afterEach, expect, it, vi } from 'vitest';
 import { ThreadStore } from './thread.svelte';
 import { WorkbenchStore } from './workbench.svelte';
 import type { ThreadSnapshotResponse } from '../types';
 
 const prompt = { request_id: 'new', approval_tool: 'shell', questions: [] };
-const ask = { type: 'CUSTOM', name: 'ara.ask_user', value: prompt, seq: 4 };
-const resolve = { type: 'CUSTOM', name: 'ara.ask_user_resolved', value: { request_id: 'new' }, seq: 5 };
+const ask = { type: 'CUSTOM', name: ASK_USER_EVENT_NAME, value: prompt, seq: 4 };
+const resolve = { type: 'CUSTOM', name: ASK_USER_RESOLVED_EVENT_NAME, value: { request_id: 'new' }, seq: 5 };
 
 afterEach(() => vi.unstubAllGlobals());
 
 it.each(['RUN_FINISHED', 'RUN_ERROR', 'idle', 'error'])('keeps the current prompt until %s', (end) => {
   const thread = new ThreadStore('project', 'thread');
   thread.applyEvent(ask);
-  thread.applyEvent({ type: 'CUSTOM', name: 'ara.thread.status', value: { status: 'running' } });
+  thread.applyEvent({ type: 'CUSTOM', name: THREAD_STATUS_EVENT_NAME, value: { status: 'running' } });
   thread.applyEvent({ ...resolve, seq: undefined, value: { request_id: 'old' } });
   expect(thread.pendingAskUser).toEqual(prompt);
   thread.applyEvent(end.startsWith('RUN_') ? { type: end } :
-    { type: 'CUSTOM', name: 'ara.thread.status', value: { status: end } });
+    { type: 'CUSTOM', name: THREAD_STATUS_EVENT_NAME, value: { status: end } });
   expect(thread.pendingAskUser).toBeNull();
 });
 
@@ -41,8 +44,8 @@ it.each(['Approve', 'Deny'])('submits %s only once and announces the approval de
   const store = new WorkbenchStore();
   store.activeThread.applyEvent(ask);
   const answers = { Approval: [decision] };
-  const first = store.answerAskUser('new', answers, {});
-  await store.answerAskUser('new', answers, {});
+  const first = store.submitAskUser(answers, {}, false, 'new');
+  await store.submitAskUser(answers, {}, false, 'new');
   expect(store.activeThread.submittingRequestId).toBe('new');
   expect(post).toHaveBeenCalledTimes(1);
   finish(new Response());
@@ -70,7 +73,7 @@ it.each([404, 503])('handles HTTP %i when answering the current prompt', async (
       status: 'needs_approval', lastSeq: 6, pendingAskUser: replacement, queue: [],
     }));
   vi.stubGlobal('fetch', fetch);
-  await store.answerAskUser('new', {}, {});
+  await store.submitAskUser({}, {}, false, 'new');
   if (status === 404) {
     expect(store.toast).toMatchObject({ tone: 'warning', text: 'Prompt expired on server.' });
     expect(fetch.mock.calls[1][0]).toContain('/snapshot');
@@ -89,7 +92,7 @@ it('ignores a late 404 for an earlier prompt', async () => {
   const fetch = vi.fn(() => new Promise<Response>(resolve => { finish = resolve; }));
   vi.stubGlobal('fetch', fetch);
   store.activeThread.applyEvent(ask);
-  const answer = store.answerAskUser('new', {}, {});
+  const answer = store.submitAskUser({}, {}, false, 'new');
   const next = { ...prompt, request_id: 'next' };
   store.activeThread.applyEvent({ ...ask, seq: 5, value: next });
   finish(new Response('', { status: 404 }));
@@ -102,14 +105,12 @@ it('ignores a late 404 for an earlier prompt', async () => {
 it('applies events from a restarted server after a restart gap', async () => {
   vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 404 })));
   const store = new WorkbenchStore();
-  const handle = (ev: Record<string, unknown>) =>
-    (store as unknown as { handleProjectEvent(p: string, e: unknown): void })
-      .handleProjectEvent(store.activeProjectId, ev);
+  const handle = (ev: AGUIEvent) => handleProjectEvent(store, store.activeProjectId, ev);
   const threadId = store.activeThreadId;
   handle({ type: 'RUN_STARTED', threadId, runId: 'old', seq: 900 });
   expect(store.getThreadStatus(store.activeProjectId, threadId)).toBe('running');
 
-  handle({ type: 'CUSTOM', name: 'ara.journal.gap',
+  handle({ type: 'CUSTOM', name: JOURNAL_GAP_EVENT_NAME,
     value: { requestedAfter: 900, lastSeq: 2, restarted: true } });
   expect(store.getThreadStatus(store.activeProjectId, threadId)).toBe('idle');
 
@@ -122,19 +123,40 @@ it('applies events from a restarted server after a restart gap', async () => {
 });
 
 it.each([false, true])('settles an expired prompt without a snapshot (stream open: %s)', async (streamOpen) => {
-  vi.stubGlobal('fetch', vi.fn(async () => new Response('', { status: 404 })));
   const store = new WorkbenchStore();
   const thread = store.activeThread;
-  thread.applyEvent({ type: 'RUN_STARTED', runId: 'r', seq: 3 });
-  thread.applyEvent(ask);
-  expect(thread.status).toBe('needs_approval');
+  let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+  const fetchMock = vi.fn(async (url) => {
+    if (url === '/ag-ui') {
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          streamController = controller;
+          const events = [{ type: 'RUN_STARTED' }, ask];
+          const frames = events.map((event) => 'data: ' + JSON.stringify(event) + '\n\n').join('');
+          controller.enqueue(new TextEncoder().encode(frames));
+        },
+      }), { headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    return new Response('', { status: 404 });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  let run: Promise<void> | undefined;
   if (streamOpen) {
-    (store as unknown as { fallbackRunAborts: Map<string, AbortController> })
-      .fallbackRunAborts.set(`${thread.projectId}:${thread.id}`, new AbortController());
+    run = store.sendPrompt('requires approval');
+    await vi.waitFor(() => expect(thread.status).toBe('needs_approval'));
+  } else {
+    thread.applyEvent({ type: 'RUN_STARTED', runId: 'r', seq: 3 });
+    thread.applyEvent(ask);
   }
-  await store.answerAskUser('new', {}, {});
-  expect(store.pendingAskUser).toBeNull();
-  expect(thread.status).toBe(streamOpen ? 'running' : 'idle');
-  expect(thread.isRunning).toBe(streamOpen);
-  expect(store.getThreadStatus(thread.projectId, thread.id)).toBe(thread.status);
+  try {
+    await store.submitAskUser({}, {}, false, 'new');
+    expect(store.pendingAskUser).toBeNull();
+    expect(thread.status).toBe(streamOpen ? 'running' : 'idle');
+    expect(thread.isRunning).toBe(streamOpen);
+    expect(store.getThreadStatus(thread.projectId, thread.id)).toBe(thread.status);
+  } finally {
+    streamController?.close();
+    await run;
+    store.disconnect();
+  }
 });

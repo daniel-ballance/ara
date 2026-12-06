@@ -4,7 +4,7 @@ Strictly scoped to `ara-tui` — never imported by `ara-core`, and never imports
 `pydantic_ai` or `ara.core.plugins` so remote `--url` TUI stays lightweight.
 
 Supports:
-  - Custom Textual A2UI widget renderers (`A2UI_COMPONENTS` dict; cannot override `button`)
+  - Custom Textual A2UI widget renderers (`A2UI_COMPONENTS` dict; cannot override `button`/`action`)
   - Unified TOML themes (`.ara/themes/`, `~/.ara/themes/`, package `themes/`, plus legacy `tui/themes/`)
     and Textual `THEMES`/`THEME` objects (built-in names non-shadowable)
   - Custom Textual CSS (`CSS` global in `.py` or `.tcss` files)
@@ -32,7 +32,53 @@ from ara.plugin_config import is_plugin_enabled, read_plugin_configs
 from ara.themes import BUILTIN_THEME_NAMES, discover_themes
 from ara.trust import is_workspace_trusted
 
-_PROTECTED_A2UI_KINDS: frozenset[str] = frozenset({"button", "action"})
+PROTECTED_A2UI_KINDS: frozenset[str] = frozenset({"button", "action"})
+_PROTECTED_A2UI_KINDS = PROTECTED_A2UI_KINDS
+
+
+def _remove_stylesheet_sources(stylesheet: Any, keys: list[tuple[str, str]]) -> None:
+    """Remove previously added CSS source entries and mark the stylesheet dirty."""
+    # SHIM(textual): Textual's Stylesheet has no public `remove_source(read_from)` API.
+    # Remove when: Textual provides public `Stylesheet.remove_source()`.
+    if stylesheet is None or not keys:
+        return
+    for key in keys:
+        stylesheet.source.pop(key, None)
+    keys.clear()
+    stylesheet._require_parse = True
+    stylesheet._rules_map = None
+
+
+def _unbind_app_keys(app: Any, bindings: list[tuple[str, str, str]]) -> None:
+    """Remove only the exact `(key, action, description)` entries registered on `app`."""
+    # SHIM(textual): Textual's `App.bind()` has no public `unbind()` API; remove only
+    # the exact `(key, action, description)` entries we registered per split key.
+    # Remove when: Textual exposes public `App.unbind()` / dynamic binding removal.
+    bindings_map = getattr(app, "_bindings", None)
+    if bindings_map is None or not bindings:
+        return
+    k2b = getattr(bindings_map, "key_to_bindings", None)
+    if isinstance(k2b, dict):
+        for key, action, desc in bindings:
+            existing = k2b.get(key)
+            if not existing:
+                continue
+            filtered = [
+                b
+                for b in existing
+                if not (b.key == key and b.action == action and b.description == desc)
+            ]
+            if filtered:
+                k2b[key] = filtered
+            else:
+                k2b.pop(key, None)
+    bindings.clear()
+    refresh_b = getattr(app, "refresh_bindings", None)
+    if callable(refresh_b):
+        try:
+            refresh_b()
+        except Exception:
+            pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,7 +118,7 @@ class TuiCustomizations:
         self._extra_components = {
             k.lower(): v
             for k, v in (extra_components or {}).items()
-            if k.lower() not in _PROTECTED_A2UI_KINDS
+            if k.lower() not in PROTECTED_A2UI_KINDS
         }
         self._extra_themes = [t for t in extra_themes if t.name not in BUILTIN_THEME_NAMES]
         self._load_entry_points = load_entry_points
@@ -141,7 +187,7 @@ class TuiCustomizations:
             if isinstance(raw_comps, dict):
                 for kind, fn in raw_comps.items():
                     norm_kind = str(kind).lower()
-                    if norm_kind in _PROTECTED_A2UI_KINDS:
+                    if norm_kind in PROTECTED_A2UI_KINDS:
                         errors.append(
                             CustomizationError(
                                 source=source_label,
@@ -289,43 +335,8 @@ class TuiCustomizations:
                 pass
         self._disposers.clear()
 
-        # SHIM(textual): Textual's Stylesheet has no public `remove_source(read_from)` API.
-        # Remove when: Textual provides public `Stylesheet.remove_source()`.
-        stylesheet = getattr(app, "stylesheet", None)
-        if stylesheet is not None and self._applied_css_keys:
-            for key in self._applied_css_keys:
-                stylesheet.source.pop(key, None)
-            stylesheet._require_parse = True
-            stylesheet._rules_map = None
-            self._applied_css_keys.clear()
-
-        # SHIM(textual): Textual's `App.bind()` has no public `unbind()` API; remove only
-        # the exact `(key, action, description)` entries we registered per split key.
-        # Remove when: Textual exposes public `App.unbind()` / dynamic binding removal.
-        bindings_map = getattr(app, "_bindings", None)
-        if bindings_map is not None and self._applied_bindings:
-            k2b = getattr(bindings_map, "key_to_bindings", None)
-            if isinstance(k2b, dict):
-                for key, action, desc in self._applied_bindings:
-                    existing = k2b.get(key)
-                    if not existing:
-                        continue
-                    filtered = [
-                        b
-                        for b in existing
-                        if not (b.key == key and b.action == action and b.description == desc)
-                    ]
-                    if filtered:
-                        k2b[key] = filtered
-                    else:
-                        k2b.pop(key, None)
-            self._applied_bindings.clear()
-            refresh_b = getattr(app, "refresh_bindings", None)
-            if callable(refresh_b):
-                try:
-                    refresh_b()
-                except Exception:
-                    pass
+        _remove_stylesheet_sources(getattr(app, "stylesheet", None), self._applied_css_keys)
+        _unbind_app_keys(app, self._applied_bindings)
 
         # Unregister removed custom themes using Textual 8's public `unregister_theme()`.
         if self._applied_themes:
@@ -373,12 +384,7 @@ class TuiCustomizations:
             try:
                 stylesheet.parse()
             except Exception as exc:
-                # Roll back newly added CSS keys if parse fails so app CSS stays healthy.
-                for key in self._applied_css_keys:
-                    stylesheet.source.pop(key, None)
-                self._applied_css_keys.clear()
-                stylesheet._require_parse = True
-                stylesheet._rules_map = None
+                _remove_stylesheet_sources(stylesheet, self._applied_css_keys)
                 try:
                     stylesheet.parse()
                 except Exception:

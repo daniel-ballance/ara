@@ -5,8 +5,7 @@ Modeled directly on Pydantic AI's `OpenAICodexOAuthFlow` and `GitHubCopilotOAuth
   on their own so they stay easy to test and compose.
 - `StoredXCredentialSource` persists credentials via Ara's `JsonCredentialStore`
   (OS keyring with automatic `0600` JSON fallback).
-- `login_interactive()` drives the terminal login experience for both `ara login x`
-  and Pax's `/login x` slash command.
+- `login_interactive()` drives the terminal login experience for `ara login x`.
 """
 
 from __future__ import annotations
@@ -41,8 +40,6 @@ PROVIDER_NAME = "x"
 
 # Single source of truth in `XProviderSettings` (overridable via `ARA_X_*`, `.env`, or TOML).
 DEFAULT_AUTH_ISSUER: str = str(XProviderSettings.model_fields["auth_url"].default)
-DEFAULT_DEVICE_URL: str = f"{DEFAULT_AUTH_ISSUER}/oauth2/device/code"
-DEFAULT_TOKEN_URL: str = f"{DEFAULT_AUTH_ISSUER}/oauth2/token"
 DEFAULT_BASE_URL: str = str(XProviderSettings.model_fields["base_url"].default)
 DEFAULT_CLIENT_ID: str = str(XProviderSettings.model_fields["client_id"].default)
 DEFAULT_SCOPE: str = str(XProviderSettings.model_fields["scope"].default)

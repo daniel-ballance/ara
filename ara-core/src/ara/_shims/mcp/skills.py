@@ -28,9 +28,10 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 
+from ara._shims.mcp import _extract_mcp_text
+
 try:
     from fastmcp import Client
-    from fastmcp.skills.client import SkillsClientExtension
 except ImportError as exc:  # pragma: no cover - guarded optional extra
     raise ImportError(
         "MCP Skills shim requires the `mcp` extra (`fastmcp>=4.0.0`). "
@@ -60,15 +61,7 @@ class MCPSkillContent(BaseModel):
 
 def _extract_resource_text(contents: Any) -> str:
     """Normalize FastMCP `read_resource` return blocks into a single UTF-8 string."""
-    parts: list[str] = []
-    for item in contents or ():
-        text = getattr(item, "text", None)
-        if isinstance(text, str):
-            parts.append(text)
-            continue
-        blob = getattr(item, "blob", None)
-        if isinstance(blob, (bytes, bytearray)):
-            parts.append(blob.decode("utf-8", errors="replace"))
+    parts = [text for item in (contents or ()) if (text := _extract_mcp_text(item, fallback_str=False)) is not None]
     return "\n".join(parts)
 
 
@@ -180,8 +173,3 @@ class MCPSkillsCapability(AbstractCapability[Any]):
             )
 
         return toolset
-
-
-def make_skills_client_extension() -> SkillsClientExtension:
-    """Helper returning `SkillsClientExtension()` for configuring `fastmcp.Client`."""
-    return SkillsClientExtension()

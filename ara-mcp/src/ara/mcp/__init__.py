@@ -4,11 +4,11 @@ Servers in this package speak **pure, standard MCP 2.0 (`2026-07-28`)** with
 zero Ara-specific hacks so they work identically with:
   - `fastmcp.Client` (in-process, stdio, or Streamable HTTP)
   - `pydantic_ai.mcp.MCPToolset` + `CodeMode` + `IncludeToolReturnSchemas`
-  - Pax's built-in `/mcp` plugin (`.mcp.json` / `.clai/mcp_servers.json`)
+  - Ara's built-in `/mcp` extension (`.mcp.json` / `~/.config/ara/mcp.json`)
   - Any third-party MCP 2.0 host (Claude Code, Cursor, etc.)
 
 Optional client/host shims that light up bleeding-edge extensions (SEP-3415
-Events push wakeups, `ctx.elicit` -> Pax UI, MCP Skills, Resources/Prompts)
+Events push wakeups, `ctx.elicit` -> AskUser UI, MCP Skills, Resources/Prompts)
 live strictly quarantined under `ara-core/src/ara/_shims/mcp/`.
 """
 

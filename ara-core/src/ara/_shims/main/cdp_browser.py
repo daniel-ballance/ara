@@ -18,6 +18,17 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.tools import RunContext
 
 
+def _cdp_toolset_kwargs(source: Any) -> dict[str, Any]:
+    return {
+        "headless": source.headless,
+        "chrome_path": source.chrome_path,
+        "chrome_sandbox": source.chrome_sandbox,
+        "allowed_methods": tuple(source.allowed_methods),
+        "policy": source.policy,
+        "id": source.id,
+    }
+
+
 def build_cdp_browser_type() -> type[AbstractCapability[Any]]:
     """Build a YAML-loadable `CDPBrowser` that starts Chrome lazily on first `browser_cdp` call."""
     from pydantic_ai_harness.cdp_browser import CDPBrowser, CDPBrowserToolset
@@ -30,14 +41,7 @@ def build_cdp_browser_type() -> type[AbstractCapability[Any]]:
             self._start_lock = asyncio.Lock()
 
         async def for_run(self, ctx: RunContext[Any]) -> _LazyCDPBrowserToolset:
-            return _LazyCDPBrowserToolset(
-                headless=self.headless,
-                chrome_path=self.chrome_path,
-                chrome_sandbox=self.chrome_sandbox,
-                allowed_methods=tuple(self.allowed_methods),
-                policy=self.policy,
-                id=self.id,
-            )
+            return _LazyCDPBrowserToolset(**_cdp_toolset_kwargs(self))
 
         async def __aenter__(self) -> Self:
             self._lazy_entered += 1
@@ -71,14 +75,6 @@ def build_cdp_browser_type() -> type[AbstractCapability[Any]]:
             return "CDPBrowser"
 
         def get_toolset(self) -> _LazyCDPBrowserToolset:
-            base = super().get_toolset()
-            return _LazyCDPBrowserToolset(
-                headless=base.headless,
-                chrome_path=base.chrome_path,
-                chrome_sandbox=base.chrome_sandbox,
-                allowed_methods=tuple(base.allowed_methods),
-                policy=base.policy,
-                id=base.id,
-            )
+            return _LazyCDPBrowserToolset(**_cdp_toolset_kwargs(super().get_toolset()))
 
     return _SpecCDPBrowser

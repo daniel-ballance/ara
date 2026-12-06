@@ -33,22 +33,23 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ara.core.projects import SCRATCH_PROJECT_ID, Project, ProjectRegistry
+from ara.core.protocol import JOURNAL_GAP_EVENT_NAME
 from ara.perf_summary import PerfQuery, PerfReport, SpawnRow, TurnStats, WorkerPerf, summarize
 from ara.providers._http import create_async_http_client
 from ara.settings import TelemetrySettings, get_settings
 from ara.telemetry import (
-    _normalize_http_method,
-    _normalize_http_route,
-    _skip_http_route,
     client_perf_enabled,
     inject_trace_headers,
     log_event,
+    normalize_http_method,
+    normalize_http_route,
     otel_active,
     perf_enabled,
     record_span_cancelled,
     record_span_error,
     record_span_ok,
     safe_log_name,
+    skip_http_route,
     start_active_span,
     telemetry_status,
 )
@@ -584,7 +585,7 @@ class ProjectHub:
                 worker = self._workers.get(project.id)
                 if worker is not None and worker.is_alive:
                     payload = to_json({
-                        "type": "CUSTOM", "name": "ara.journal.gap",
+                        "type": "CUSTOM", "name": JOURNAL_GAP_EVENT_NAME,
                         "value": {"lastSeq": 0, "restarted": True, "runtimeId": worker.runtime_id},
                     })
                     yield b"data: " + payload + b"\n\n"
@@ -604,9 +605,9 @@ class ProjectHub:
     ) -> ASGIApp:
         """Return an ASGI relay that owns the upstream connection for the full response."""
         normalized_sub = "/" + subpath.lstrip("/")
-        route = _normalize_http_route(f"/p/{project_id}{normalized_sub}")
-        passive = _skip_http_route(route)
-        method = _normalize_http_method(request.method)
+        route = normalize_http_route(f"/p/{project_id}{normalized_sub}")
+        passive = skip_http_route(route)
+        method = normalize_http_method(request.method)
 
         async def __call__(scope: Scope, receive: Receive, send: Send) -> None:
             span_context = nullcontext() if passive else start_active_span(

@@ -98,7 +98,7 @@ def build_sub_agents_type() -> type[AbstractCapability[Any]]:
             if not any(isinstance(cap, AraModelResolver) for cap in shared):
                 shared.append(AraModelResolver())
 
-            from ara._shims.main._spec import _ACTIVE_SPEC_BINDING_VAR
+            from ara.agent_spec import _ACTIVE_SPEC_BINDING_VAR
 
             binding = _ACTIVE_SPEC_BINDING_VAR.get()
             if expanded_folders and binding is not None and binding.mode == "chat":

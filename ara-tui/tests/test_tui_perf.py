@@ -1,5 +1,7 @@
 """Textual turn metrics through the real run, Markdown, and refresh lifecycle."""
 
+from __future__ import annotations
+
 import asyncio
 
 import pytest
@@ -14,6 +16,7 @@ from ag_ui.core import (
     TextMessageEndEvent,
     TextMessageStartEvent,
 )
+from conftest import FakeAGUITransport, wait_for_ui
 from textual.await_complete import AwaitComplete
 from textual.screen import Screen
 
@@ -22,7 +25,6 @@ from ara.telemetry import configure_telemetry, read_recent_logs, shutdown_teleme
 from ara.tui.app import AraTuiApp
 from ara.tui.widgets.blocks import _MeasuredMarkdown
 from ara.tui.widgets.composer import PromptSubmitted
-from test_tui_app import FakeAGUITransport
 
 IDS = {"thread_id": "thread-test", "run_id": "stream-fixture"}
 PRIVATE = "fixture message body"
@@ -53,7 +55,7 @@ def local_perf(tmp_path):
 
 
 @pytest.mark.anyio
-async def test_measured_markdown_visible_refresh_and_span(tmp_path, local_perf):
+async def test_measured_markdown_visible_refresh_and_span(local_perf):
     pytest.importorskip("opentelemetry.sdk")
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -93,7 +95,7 @@ async def test_measured_markdown_visible_refresh_and_span(tmp_path, local_perf):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("covered", ["offscreen", "other-screen"])
-async def test_coalesced_stall_probe_and_hidden_widget(tmp_path, local_perf, monkeypatch, covered):
+async def test_coalesced_stall_probe_and_hidden_widget(local_perf, monkeypatch, covered):
     if covered == "offscreen":
         monkeypatch.setattr(_MeasuredMarkdown, "is_on_screen", property(lambda _: False))
     else:
@@ -138,7 +140,7 @@ async def test_turn_finish_emitted_once_on_early_exit(local_perf, mode):
     cancelled = asyncio.Event()
 
     class EarlyExit(FakeAGUITransport):
-        async def stream_run(self, prompt=None, *, resume=None):
+        async def stream_run(self, prompt=None, *, resume=None, forwarded_props=None):
             yield RunStartedEvent(**IDS)
             reached.set()
             if mode == "error":
@@ -179,7 +181,7 @@ async def test_locally_queued_prompt_retains_submission_time(local_perf):
     started = asyncio.Event()
 
     class Queued(FakeAGUITransport):
-        async def stream_run(self, prompt=None, *, resume=None):
+        async def stream_run(self, prompt=None, *, resume=None, forwarded_props=None):
             if prompt == "first":
                 started.set()
                 await release.wait()
@@ -193,7 +195,5 @@ async def test_locally_queued_prompt_retains_submission_time(local_perf):
         await app.on_prompt_submitted(PromptSubmitted("queued", mode="followUp"))
         await asyncio.sleep(0.025)
         release.set()
-        async with asyncio.timeout(3):
-            while len(finished(local_perf)) < 2:
-                await pilot.pause(0.010)
+        await wait_for_ui(pilot, lambda: len(finished(local_perf)) >= 2)
     assert sorted(row.fields["queue_wait_ms"] for row in finished(local_perf))[1] >= 20

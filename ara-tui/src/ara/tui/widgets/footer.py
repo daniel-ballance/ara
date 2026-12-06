@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 
 from rich.markup import escape
@@ -12,9 +11,12 @@ from textual.reactive import reactive
 from textual.widgets import Static
 
 from ara.core import StatusChip, format_reasoning_effort
+from ara.git_utils import detect_git_branch
 from ara.providers import format_model_display_name
 from ara.tui.models import UsageTotals
 from ara.tui.terminal import sanitize_terminal
+
+_UNSET: object = object()
 
 _TONE_COLOR: dict[str, str] = {
     "muted": "$text-muted",
@@ -31,7 +33,6 @@ class StatusFooter(Horizontal):
 
     DEFAULT_CLASSES = "status-footer"
 
-    running: reactive[bool] = reactive(False)
     model_label: reactive[str] = reactive("default")
     reasoning_effort: reactive[str | None] = reactive(None)
     context_window: reactive[int | None] = reactive(None)
@@ -44,13 +45,18 @@ class StatusFooter(Horizontal):
         *,
         workspace_dir: Path,
         model_label: str,
+        branch: str | None | object = _UNSET,
         reasoning_effort: str | None = None,
         context_window: int | None = None,
         permission_mode: str = "auto",
     ) -> None:
         super().__init__()
         self.workspace_dir = workspace_dir.resolve()
-        self.branch = detect_git_branch(self.workspace_dir)
+        self.branch: str | None = (
+            detect_git_branch(self.workspace_dir)
+            if branch is _UNSET
+            else (branch if isinstance(branch, str) else None)
+        )
         self.project_label = short_project_name(self.workspace_dir)
         self._left = Static("", id="footer-left", classes="footer-left")
         self._right = Static("", id="footer-right", classes="footer-right")
@@ -145,23 +151,6 @@ def short_project_name(path: Path) -> str:
     except ValueError:
         text = str(resolved)
     return _middle_truncate(text, 24)
-
-
-def detect_git_branch(cwd: Path) -> str | None:
-    try:
-        proc = subprocess.run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=1.5,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0:
-        return None
-    return proc.stdout.strip() or None
 
 
 def _short_model_name(model_label: str) -> str:

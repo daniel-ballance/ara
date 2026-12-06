@@ -31,6 +31,8 @@ from pydantic import BaseModel, Field
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 
+from ara._shims.mcp import _extract_mcp_text
+
 try:
     from fastmcp import Client
 except ImportError as exc:  # pragma: no cover - guarded optional extra
@@ -100,15 +102,7 @@ class MCPPromptRendered(BaseModel):
 
 
 def _extract_content_text(block: Any) -> str:
-    if isinstance(block, str):
-        return block
-    text = getattr(block, "text", None)
-    if isinstance(text, str):
-        return text
-    blob = getattr(block, "blob", None)
-    if isinstance(blob, (bytes, bytearray)):
-        return blob.decode("utf-8", errors="replace")
-    return str(block)
+    return _extract_mcp_text(block, fallback_str=True) or ""
 
 
 @dataclass(kw_only=True)

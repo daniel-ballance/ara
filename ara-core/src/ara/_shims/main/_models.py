@@ -25,7 +25,7 @@ class AraModelResolver(AbstractCapability[Any]):
 
     Attached to top-level agents, `SubAgents.shared_capabilities`, and
     `DynamicWorkflow` sub-agents so any capability calling `resolve_model_id`
-    supports Ara-prefixed models in Pax, remote web, headless `-p`, and Python.
+    supports Ara-prefixed models in Ara TUI, remote web, headless `-p`, and Python.
     """
 
     async def resolve_model_id(
@@ -65,6 +65,9 @@ def resolve_model_spec(
         return resolve_model(model_id, settings=model_settings)
     if model_settings is not None:
         inferred = infer_model(model_id)
+        # SHIM(pydantic-ai): `infer_model()` does not accept `settings=` directly, so we attach
+        # per-model `ModelSettings` via private `_settings` for YAML capability model entries.
+        # Remove when: `pydantic_ai.models.infer_model` accepts a `settings=` parameter.
         inferred._settings = model_settings
         return inferred
     return model_id

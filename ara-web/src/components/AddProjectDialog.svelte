@@ -5,9 +5,10 @@
     isCoarsePointer,
     restoreOpener,
     watchMedia,
+    attachBackdropLightDismiss,
   } from '../lib/sheet';
-  import { attachBackdropLightDismiss } from '../lib/timeline';
   import type { AddProjectInput, AgentChoice, DirectoryListing, ProjectMode } from '../lib/types';
+  import DirectoryBrowser from './DirectoryBrowser.svelte';
   import Icon from './Icon.svelte';
 
   interface Props {
@@ -67,18 +68,22 @@
     return attachBackdropLightDismiss(dialogEl);
   });
 
+  let directoryRequest = 0;
+
   async function loadDir(target?: string | null) {
+    const request = ++directoryRequest;
     loading = true;
     errorText = null;
     try {
       const data = await onBrowse(target);
+      if (request !== directoryRequest || !needsPath) return;
       listing = data;
       pathInput = data.path;
       void loadAgents(data.path);
     } catch (err) {
-      errorText = err instanceof Error ? err.message : String(err);
+      if (request === directoryRequest && needsPath) errorText = err instanceof Error ? err.message : String(err);
     } finally {
-      loading = false;
+      if (request === directoryRequest) loading = false;
     }
   }
 
@@ -100,6 +105,9 @@
   });
 
   function handleDialogClose() {
+    directoryRequest++;
+    agentRequest++;
+    loading = false;
     if (dialogEl) dialogEl.returnValue = '';
     const opener = openerEl;
     openerEl = null;
@@ -212,43 +220,7 @@
         </div>
       </div>
 
-      <div class="browser-box" aria-label="Folder browser">
-        <div class="browser-bar">
-          <span class="browser-cwd">{listing?.path ?? 'Loading folders…'}</span>
-          {#if listing?.parent}
-            <button
-              type="button"
-              class="ghost-btn xs"
-              onclick={() => void loadDir(listing?.parent)}
-            >
-              Up ↑
-            </button>
-          {/if}
-        </div>
-        {#if loading && !listing}
-          <p class="browser-empty">Loading…</p>
-        {:else if listing && listing.entries.length === 0}
-          <p class="browser-empty">No visible subdirectories.</p>
-        {:else if listing}
-          <ul class="dir-list">
-            {#each listing.entries as entry (entry.path)}
-              <li>
-                <button
-                  type="button"
-                  class="dir-item"
-                  onclick={() => void loadDir(entry.path)}
-                >
-                  <Icon name={entry.isGit ? 'git-branch' : 'folder'} size={14} />
-                  <span class="dir-name">{entry.name}</span>
-                  {#if entry.isGit}
-                    <span class="git-tag">git</span>
-                  {/if}
-                </button>
-              </li>
-            {/each}
-          </ul>
-        {/if}
-      </div>
+      <DirectoryBrowser {listing} {loading} onBrowse={(path) => void loadDir(path)} />
 
       <label class="check-field"><input type="checkbox" bind:checked={createDir} /> Create folder if missing</label>
       {#if mode === 'code' && createDir && pathInput.trim() !== listing?.path}
@@ -464,113 +436,6 @@
     pointer-events: none;
   }
 
-  .browser-box {
-    flex: 0 0 auto;
-    border: 1px solid var(--border);
-    border-radius: var(--r-md);
-    background: var(--canvas);
-    display: flex;
-    flex-direction: column;
-    max-block-size: clamp(10rem, 42dvh, 14rem);
-    overflow: clip;
-  }
-
-  .browser-bar {
-    flex-shrink: 0;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--sp-2);
-    padding: var(--sp-1h) var(--sp-2h, 0.625rem);
-    border-bottom: 1px solid var(--border-faint);
-    background: var(--surface-raised);
-  }
-
-  .browser-cwd {
-    flex: 1;
-    min-inline-size: 0;
-    font-family: var(--font-mono);
-    font-size: var(--text-2xs);
-    color: var(--text-muted);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .browser-bar .ghost-btn {
-    flex-shrink: 0;
-  }
-
-  .browser-empty {
-    margin: 0;
-    padding: var(--sp-3);
-    font-size: var(--text-xs);
-    color: var(--text-muted);
-  }
-
-  .dir-list {
-    flex: 1 1 auto;
-    min-block-size: 0;
-    list-style: none;
-    margin: 0;
-    padding: var(--sp-1);
-    overflow-y: auto;
-    overscroll-behavior-y: contain;
-    scrollbar-gutter: stable;
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-  }
-
-  .dir-item {
-    all: unset;
-    display: flex;
-    align-items: center;
-    gap: var(--sp-2);
-    inline-size: 100%;
-    min-block-size: max(2rem, var(--target-size));
-    box-sizing: border-box;
-    padding: var(--sp-1h) var(--sp-2h, 0.625rem);
-    border-radius: var(--r-sm);
-    font-size: var(--text-sm);
-    color: var(--text);
-    cursor: pointer;
-    transition: background-color var(--dur-1) var(--ease-out);
-  }
-
-  @media (hover: hover) {
-    .dir-item:hover {
-      background: var(--wash-hover);
-    }
-  }
-
-  .dir-item:active {
-    background: var(--wash-press);
-  }
-
-  .dir-item:focus-visible {
-    outline: 2px solid var(--ring);
-    outline-offset: -2px;
-  }
-
-  .dir-name {
-    flex: 1;
-    min-inline-size: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .git-tag {
-    flex-shrink: 0;
-    font-family: var(--font-mono);
-    font-size: 0.65rem;
-    color: var(--accent-text);
-    background: var(--accent-surface);
-    padding: 0.05rem 0.35rem;
-    border-radius: var(--r-full);
-  }
-
   .meta-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -632,13 +497,6 @@
     color: var(--text);
   }
 
-  .ghost-btn.xs {
-    min-block-size: max(var(--h-control-sm), var(--target-size));
-    block-size: auto;
-    min-inline-size: var(--target-size);
-    padding-inline: var(--sp-2);
-    font-size: var(--text-xs);
-  }
 
   .primary-btn {
     background: var(--accent);
@@ -675,10 +533,6 @@
     gap: var(--sp-2);
   }
 
-  :global(:root[data-keyboard-open='true']) .browser-box,
-  :global(:root[data-vv-pinned='true']) .browser-box {
-    max-block-size: 8.5rem;
-  }
 
   :global(:root[data-keyboard-open='true']) .dlg-foot,
   :global(:root[data-vv-pinned='true']) .dlg-foot {

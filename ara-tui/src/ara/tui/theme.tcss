@@ -82,7 +82,6 @@ Screen {
     height: auto;
 }
 
-.user-text,
 .user-markdown {
     color: $text;
     text-style: none;
@@ -280,15 +279,11 @@ MarkdownFence {
     height: auto;
 }
 
-.a2ui-title,
-.a2ui-heading {
+.a2ui-title {
     margin: 0;
 }
 
-.a2ui-kv,
-.a2ui-table,
 .a2ui-progress,
-.a2ui-checklist,
 .a2ui-custom {
     margin: 0;
     height: auto;
@@ -297,7 +292,6 @@ MarkdownFence {
 .a2ui-row,
 .a2ui-field,
 .a2ui-modal,
-.a2ui-modal-content,
 .a2ui-tabs-container,
 .a2ui-choice,
 .a2ui-card,
@@ -332,22 +326,6 @@ MarkdownFence {
 
 .a2ui-validation-err {
     height: auto;
-}
-
-.a2ui-callout {
-    border-left: outer $accent;
-    padding: 0 1;
-    margin: 0;
-}
-
-.a2ui-callout-warning {
-    border-left: outer $warning;
-    color: $warning;
-}
-
-.a2ui-callout-error {
-    border-left: outer $error;
-    color: $error;
 }
 
 /* Inline autocomplete popup above composer (`/` commands & `@` workspace files) */

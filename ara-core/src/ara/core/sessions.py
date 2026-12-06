@@ -16,10 +16,8 @@ import logging
 import os
 import re
 import time
-from collections import Counter
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
-from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import RLock
@@ -27,13 +25,23 @@ from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
-from pydantic_core import from_json, to_json
+from pydantic_core import from_json
 
+from ara.core.session_transforms import (
+    TurnNode,
+    _derive_title,
+    derive_title_from_text,
+    export_session_html,
+    list_user_turns,
+    messages_to_agui_snapshot,
+    sanitize_resumed_messages,
+    slice_messages_through_turn,
+)
+from ara.fs_utils import atomic_write_bytes, atomic_write_text
 from ara.perf import current_turn, measure_operation
 from ara.settings import get_settings
 
 if TYPE_CHECKING:
-    from ag_ui.core import MessagesSnapshotEvent
     from pydantic_ai.messages import ModelMessage
 
     from ara.core.canvas import ThreadSurfaceState
@@ -121,13 +129,16 @@ class _SessionSurfaceRecord(BaseModel):
 _MESSAGES_JSON_PREFIX = b'{"type":"messages","messages":'
 
 
-def _validate_session_id(session_id: str) -> str:
+def validate_session_id(session_id: str) -> str:
     """Strictly validate a session ID or prefix (blocks glob & path traversal)."""
     if not _VALID_SESSION_ID_RE.fullmatch(session_id):
         raise ValueError(
             f"Invalid session id {session_id!r}; expected only letters, digits, '-' or '_'."
         )
     return session_id
+
+
+_validate_session_id = validate_session_id
 
 
 class SessionStore:
@@ -146,12 +157,15 @@ class SessionStore:
             return self._explicit_dir
         return get_settings().resolved_config_dir / "sessions"
 
-    def _path_for(self, session_id: str) -> Path:
-        safe_id = _validate_session_id(session_id)
+    def session_path(self, session_id: str) -> Path:
+        """Return the canonical JSONL path for a validated `session_id`."""
+        safe_id = validate_session_id(session_id)
         return self.sessions_dir / f"{safe_id}.jsonl"
 
+    _path_for = session_path
+
     def _surfaces_path_for(self, session_id: str) -> Path:
-        safe_id = _validate_session_id(session_id)
+        safe_id = validate_session_id(session_id)
         return self.sessions_dir / f"{safe_id}.surfaces.json"
 
     def save_surfaces(self, state: ThreadSurfaceState) -> bool:
@@ -170,28 +184,14 @@ class SessionStore:
             return True
 
     def _write_surfaces(self, state: ThreadSurfaceState) -> None:
-        directory = self.sessions_dir
-        directory.mkdir(parents=True, exist_ok=True)
         target = self._surfaces_path_for(state.thread_id)
-        payload = state.model_dump_json().encode("utf-8")
-        tmp_path = target.with_suffix(f".{uuid4().hex[:8]}.tmp")
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(payload)
-            os.replace(tmp_path, target)
-        except Exception:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
+        atomic_write_text(target, state.model_dump_json(), mode=0o600)
 
     def load_surfaces(self, session_id: str) -> ThreadSurfaceState:
         """Load `<session_id>.surfaces.json` if present, else return an empty state."""
         from ara.core.canvas import ThreadSurfaceState
 
-        safe_id = _validate_session_id(session_id)
+        safe_id = validate_session_id(session_id)
         target = self.sessions_dir / f"{safe_id}.surfaces.json"
         if not target.is_file():
             return ThreadSurfaceState(thread_id=safe_id)
@@ -258,7 +258,7 @@ class SessionStore:
 
             directory = self.sessions_dir
             directory.mkdir(parents=True, exist_ok=True)
-            target = self._path_for(session_id)
+            target = self.session_path(session_id)
 
             existing = self._read_meta(target)
             if create_only and existing is not None:
@@ -342,37 +342,37 @@ class SessionStore:
                 # compacted history must not resurrect them via the from_history fallback.
                 if model_surfaces is not None else None
             )
-            tmp_path = target.with_suffix(f".{uuid4().hex[:8]}.tmp")
-            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            try:
-                with os.fdopen(fd, "wb") as fh:
-                    fh.write(meta_bytes)
-                    fh.write(b"\n")
-                    fh.write(_MESSAGES_JSON_PREFIX)
-                    fh.write(messages_bytes)
-                    fh.write(b"}\n")
-                    if surface_line is not None:
-                        fh.write(surface_line + b"\n")
-                    if timing is not None:
-                        fh.flush()
-                        size = os.fstat(fh.fileno()).st_size
-                with self._surface_write_lock:
-                    if create_only:
+            payload_parts = [meta_bytes, b"\n", _MESSAGES_JSON_PREFIX, messages_bytes, b"}\n"]
+            if surface_line is not None:
+                payload_parts.append(surface_line + b"\n")
+            payload = b"".join(payload_parts)
+            size = len(payload)
+
+            if create_only:
+                tmp_path = target.with_suffix(f".{uuid4().hex[:8]}.tmp")
+                fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                try:
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(payload)
+                    with self._surface_write_lock:
                         try:
                             os.link(tmp_path, target)
                         except FileExistsError:
                             return self.load_meta(session_id, exact=True)
                         finally:
                             tmp_path.unlink(missing_ok=True)
-                    else:
-                        os.replace(tmp_path, target)
+                        self._deleted_surface_sessions.discard(session_id)
+                except Exception:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
+            else:
+                with self._surface_write_lock:
+                    atomic_write_bytes(target, payload, mode=0o600)
                     self._deleted_surface_sessions.discard(session_id)
-            except Exception:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise
+
             if timing is not None:
                 duration = (time.monotonic() - started) * 1000
                 timing.update(session_bytes=size, session_messages_count=len(messages), session_save_ms=duration)
@@ -405,7 +405,7 @@ class SessionStore:
 
     def load_model_surfaces(self, session_id: str) -> list[dict[str, Any]] | None:
         """Read the optional surface checkpoint without deserializing model history."""
-        path = self._path_for(session_id)
+        path = self.session_path(session_id)
         try:
             with path.open("rb") as fh:
                 fh.readline()  # Metadata header
@@ -420,7 +420,7 @@ class SessionStore:
     def load_meta(self, session_id: str, *, exact: bool = False) -> SessionSummary:
         """Read only the O(1) metadata header line for `session_id` without parsing messages."""
         if exact:
-            target = self._path_for(session_id)
+            target = self.session_path(session_id)
             if not target.is_file():
                 raise FileNotFoundError(f"Session not found: {session_id}")
         else:
@@ -492,7 +492,7 @@ class SessionStore:
         `lifecycle` sets thread lifecycle fields verbatim (`None` clears a field), unlike the
         keyword arguments where `None` means "leave unchanged".
         """
-        target = self._path_for(session_id) if exact else self._resolve_path(session_id)
+        target = self.session_path(session_id) if exact else self._resolve_path(session_id)
         if not target.is_file():
             raise FileNotFoundError(f"Session not found: {session_id}")
         with target.open("rb") as fh:
@@ -524,20 +524,7 @@ class SessionStore:
         started = time.monotonic()
         updated = meta.model_copy(update=updates)
         meta_line = _SessionMetaRecord(summary=updated).model_dump_json().encode("utf-8")
-        tmp_path = target.with_suffix(f".{uuid4().hex[:8]}.tmp")
-        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(meta_line)
-                fh.write(b"\n")
-                fh.write(body)
-            os.replace(tmp_path, target)
-        except Exception:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
+        atomic_write_bytes(target, meta_line + b"\n" + body, mode=0o600)
         # A metadata rewrite during a turn (e.g. stamping the run's completion) is part of
         # that turn's persistence cost and leaves the file at a new size.
         if (turn := current_turn()) is not None:
@@ -630,7 +617,7 @@ class SessionStore:
         """Delete a session (and any `.surfaces.json` sidecar) by exact ID or unambiguous prefix."""
         try:
             target = (
-                self._path_for(session_id)
+                self.session_path(session_id)
                 if exact
                 else self._resolve_path(session_id)
             )
@@ -645,8 +632,12 @@ class SessionStore:
             sidecar_existed = self.delete_surfaces(target.stem)
             return existed or sidecar_existed
 
+    def resolve_session_id(self, session_id: str) -> str:
+        """Resolve an exact session ID or unambiguous prefix to its full session ID."""
+        return self._resolve_path(session_id).stem
+
     def _resolve_path(self, session_id: str) -> Path:
-        cleaned = _validate_session_id(session_id)
+        cleaned = validate_session_id(session_id)
         direct = self.sessions_dir / f"{cleaned}.jsonl"
         if direct.is_file():
             return direct
@@ -676,415 +667,18 @@ class SessionStore:
             return None
 
 
-def sanitize_resumed_messages(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
-    """Close unanswered calls throughout a saved history, preserving user turn boundaries."""
-    from pydantic_ai.messages import (
-        SYNTHESIZED_TOOL_RETURN_METADATA_KEY,
-        ModelRequest,
-        RetryPromptPart,
-        ToolCallPart,
-        ToolReturnPart,
-    )
-
-    # Match later answers to the nearest response with the same ID, as Pydantic AI
-    # does. Its full repair also merges requests, which changes Ara fork indexes.
-    available: Counter[str] = Counter()
-    missing: dict[int, list[ToolReturnPart]] = {}
-    for index in reversed(range(len(messages))):
-        message = messages[index]
-        if isinstance(message, ModelRequest):
-            available.update(
-                part.tool_call_id for part in message.parts
-                if isinstance(part, ToolReturnPart)
-                or (isinstance(part, RetryPromptPart) and part.tool_name is not None)
-            )
-            continue
-        calls = [part for part in message.parts if isinstance(part, ToolCallPart)]
-        for call in calls:
-            if available[call.tool_call_id] > 0:
-                available[call.tool_call_id] -= 1
-                continue
-            missing.setdefault(index, []).append(ToolReturnPart(
-                tool_name=call.tool_name,
-                content="Cancelled: prior session ended before this tool call completed.",
-                tool_call_id=call.tool_call_id,
-                tool_kind=call.tool_kind,
-                ui_visibility=call.ui_visibility,
-                metadata={SYNTHESIZED_TOOL_RETURN_METADATA_KEY: True},
-                timestamp=message.timestamp,
-                outcome="interrupted",
-            ))
-        for call in calls:
-            available.pop(call.tool_call_id, None)
-
-    if not missing:
-        return list(messages)
-
-    cleaned: list[ModelMessage] = []
-    pending: list[ToolReturnPart] = []
-    for index, message in enumerate(messages):
-        if pending:
-            if isinstance(message, ModelRequest):
-                cleaned.append(replace(message, parts=[*pending, *message.parts]))
-                pending = []
-                continue
-            cleaned.append(ModelRequest(parts=pending))
-        cleaned.append(message)
-        pending = missing.get(index, [])
-    if pending:
-        cleaned.append(ModelRequest(parts=pending))
-    return cleaned
-
-
-def derive_title_from_text(raw: str, *, max_chars: int = 80) -> str:
-    """Collapse whitespace and truncate a user prompt into a concise single-line title."""
-    text = " ".join(raw.split())
-    if not text:
-        return ""
-    return text[: max_chars - 1] + "…" if len(text) > max_chars else text
-
-
-def _derive_title(messages: Sequence[ModelMessage], *, max_chars: int = 80) -> str:
-    """Extract a concise single-line title from the first user prompt."""
-    from pydantic_ai.messages import BinaryContent, ModelRequest, UserPromptPart
-
-    for msg in messages:
-        if isinstance(msg, ModelRequest):
-            for part in msg.parts:
-                if isinstance(part, UserPromptPart):
-                    raw = part.content
-                    if isinstance(raw, str):
-                        text = derive_title_from_text(raw, max_chars=max_chars)
-                    else:
-                        text = derive_title_from_text(
-                            " ".join(str(x) for x in raw if isinstance(x, str)),
-                            max_chars=max_chars,
-                        )
-                        if not text:
-                            media_types = [
-                                getattr(x, "media_type", "")
-                                for x in raw
-                                if isinstance(x, BinaryContent) or hasattr(x, "media_type")
-                            ]
-                            if media_types:
-                                kind = "Image" if any(str(m).startswith("image/") for m in media_types) else "File"
-                                suffix = "attachments" if len(media_types) > 1 else "attachment"
-                                text = f"{kind} {suffix}"
-                    if text:
-                        return text
-    return "(untitled session)"
-
-
-def messages_to_agui_snapshot(messages: Sequence[ModelMessage]) -> MessagesSnapshotEvent:
-    """Convert Pydantic AI `ModelMessage` history into an AG-UI 1.0 `MessagesSnapshotEvent`."""
-    from ag_ui.core import (
-        AssistantMessage,
-        FunctionCall,
-        MessagesSnapshotEvent,
-        TextInputContent,
-        ToolCall,
-        ToolMessage,
-        UserMessage,
-    )
-    from pydantic_ai.messages import (
-        AudioUrl,
-        BinaryContent,
-        DocumentUrl,
-        ImageUrl,
-        ModelRequest,
-        ModelResponse,
-        RetryPromptPart,
-        TextPart,
-        ToolCallPart,
-        ToolReturnPart,
-        UserPromptPart,
-        VideoUrl,
-    )
-    from pydantic_ai.ui.ag_ui._multimodal import media_url_to_multimodal
-
-    from ara.core.attachments import binary_content_to_agui_part
-
-    agui_messages: list[Any] = []
-    for idx, msg in enumerate(messages):
-        if isinstance(msg, ModelRequest):
-            user_text_chunks: list[str] = []
-            user_parts: list[Any] = []
-            has_multimodal = False
-            for part in msg.parts:
-                if isinstance(part, UserPromptPart):
-                    if isinstance(part.content, str):
-                        user_text_chunks.append(part.content)
-                        user_parts.append(TextInputContent(text=part.content))
-                    else:
-                        for item in part.content:
-                            if isinstance(item, str):
-                                user_text_chunks.append(item)
-                                user_parts.append(TextInputContent(text=item))
-                            elif isinstance(item, BinaryContent):
-                                has_multimodal = True
-                                user_parts.append(binary_content_to_agui_part(item))
-                            elif isinstance(item, (ImageUrl, AudioUrl, VideoUrl, DocumentUrl)):
-                                has_multimodal = True
-                                user_parts.append(media_url_to_multimodal(item))
-                elif isinstance(part, ToolReturnPart):
-                    content = (
-                        part.content
-                        if isinstance(part.content, str)
-                        else to_json(part.content).decode("utf-8")
-                    )
-                    agui_messages.append(
-                        ToolMessage(
-                            id=f"resume-tool-{idx}-{part.tool_call_id}",
-                            role="tool",
-                            tool_call_id=part.tool_call_id,
-                            content=content,
-                        )
-                    )
-                elif isinstance(part, RetryPromptPart) and part.tool_name is not None:
-                    content = (
-                        part.content
-                        if isinstance(part.content, str)
-                        else to_json(part.content).decode("utf-8")
-                    )
-                    agui_messages.append(
-                        ToolMessage(
-                            id=f"resume-retry-{idx}-{part.tool_call_id}",
-                            role="tool",
-                            tool_call_id=part.tool_call_id,
-                            content=f"Error: {content}",
-                        )
-                    )
-            if has_multimodal and user_parts:
-                agui_messages.append(
-                    UserMessage(
-                        id=f"resume-user-{idx}",
-                        role="user",
-                        content=user_parts,
-                    )
-                )
-            elif user_text_chunks:
-                agui_messages.append(
-                    UserMessage(
-                        id=f"resume-user-{idx}",
-                        role="user",
-                        content="\n".join(user_text_chunks),
-                    )
-                )
-        elif isinstance(msg, ModelResponse):
-            text_chunks: list[str] = []
-            tool_calls: list[ToolCall] = []
-            for part in msg.parts:
-                if isinstance(part, TextPart) and part.content:
-                    text_chunks.append(part.content)
-                elif isinstance(part, ToolCallPart):
-                    args_str = part.args_as_json_str()
-                    tool_calls.append(
-                        ToolCall(
-                            id=part.tool_call_id,
-                            type="function",
-                            function=FunctionCall(name=part.tool_name, arguments=args_str),
-                        )
-                    )
-            if text_chunks or tool_calls:
-                agui_messages.append(
-                    AssistantMessage(
-                        id=f"resume-asst-{idx}",
-                        role="assistant",
-                        content="\n".join(text_chunks) if text_chunks else None,
-                        tool_calls=tool_calls or None,
-                    )
-                )
-
-    return MessagesSnapshotEvent(messages=agui_messages)
-
-
-class TurnNode(BaseModel):
-    """Summary of one user turn inside a conversation (for `/tree` and turn-level fork)."""
-
-    turn_index: int
-    message_index: int
-    preview: str
-
-
-def list_user_turns(messages: Sequence[ModelMessage]) -> list[TurnNode]:
-    """Enumerate user prompt turns in `messages` for `/tree` navigation & branching."""
-    from pydantic_ai.messages import BinaryContent, ModelRequest, UserPromptPart
-
-    turns: list[TurnNode] = []
-    for msg_idx, msg in enumerate(messages):
-        if not isinstance(msg, ModelRequest):
-            continue
-        texts: list[str] = []
-        media_labels: list[str] = []
-        for part in msg.parts:
-            if isinstance(part, UserPromptPart):
-                if isinstance(part.content, str):
-                    texts.append(part.content)
-                else:
-                    for x in part.content:
-                        if isinstance(x, str):
-                            texts.append(x)
-                        elif isinstance(x, BinaryContent):
-                            media_labels.append(x.media_type)
-        joined = " ".join(" ".join(texts).split()).strip()
-        if not joined and media_labels:
-            joined = f"[{', '.join(media_labels[:3])} attachment]"
-        if joined:
-            turns.append(
-                TurnNode(
-                    turn_index=len(turns),
-                    message_index=msg_idx,
-                    preview=joined[:120],
-                )
-            )
-    return turns
-
-
-def slice_messages_through_turn(
-    messages: Sequence[ModelMessage], turn_index: int
-) -> list[ModelMessage]:
-    """Return `messages` truncated cleanly through the end of `turn_index` (inclusive)."""
-    from pydantic_ai.messages import ModelRequest, RetryPromptPart, ToolReturnPart
-
-    turns = list_user_turns(messages)
-    if not turns:
-        return list(messages)
-    if turn_index < 0 or turn_index >= len(turns):
-        raise ValueError(f"Turn index {turn_index} out of range (0..{len(turns) - 1}).")
-    if turn_index + 1 < len(turns):
-        end_idx = turns[turn_index + 1].message_index
-        sliced = list(messages[:end_idx])
-        boundary = messages[end_idx]
-        if isinstance(boundary, ModelRequest):
-            # A request can carry both the previous turn's tool outputs and the
-            # next user prompt. Keep the outputs when cutting at that boundary.
-            results = [
-                part for part in boundary.parts
-                if isinstance(part, ToolReturnPart)
-                or (isinstance(part, RetryPromptPart) and part.tool_name is not None)
-            ]
-            if results:
-                sliced.append(ModelRequest(parts=results, timestamp=boundary.timestamp))
-    else:
-        sliced = list(messages)
-    return sanitize_resumed_messages(sliced)
-
-
-def export_session_html(summary: SessionSummary, messages: Sequence[ModelMessage]) -> str:
-    """Render a self-contained HTML transcript (light/dark via `prefers-color-scheme`)."""
-    import html as _html
-
-    from pydantic_ai.messages import (
-        BinaryContent,
-        ModelRequest,
-        ModelResponse,
-        TextPart,
-        ThinkingPart,
-        ToolCallPart,
-        ToolReturnPart,
-        UserPromptPart,
-    )
-    from ara.core.attachments import MODEL_NATIVE_IMAGE_MIMES, format_byte_size
-
-    blocks: list[str] = []
-    for msg in messages:
-        if isinstance(msg, ModelRequest):
-            for part in msg.parts:
-                if isinstance(part, UserPromptPart):
-                    if isinstance(part.content, str):
-                        body_html_frag = f"<pre>{_html.escape(part.content)}</pre>"
-                    else:
-                        frags: list[str] = []
-                        for item in part.content:
-                            if isinstance(item, str):
-                                if item.strip():
-                                    frags.append(f"<pre>{_html.escape(item)}</pre>")
-                            elif isinstance(item, BinaryContent):
-                                if item.media_type in MODEL_NATIVE_IMAGE_MIMES:
-                                    frags.append(
-                                        f'<img class="attach-img" src="data:{item.media_type};base64,{item.base64}" '
-                                        f'alt="Attached {item.media_type}" loading="lazy" />'
-                                    )
-                                else:
-                                    frags.append(
-                                        f'<span class="attach-badge">{_html.escape(item.media_type)} · '
-                                        f"{_html.escape(format_byte_size(len(item.data)))}</span>"
-                                    )
-                            else:
-                                frags.append(f"<pre>{_html.escape(str(item))}</pre>")
-                        body_html_frag = "".join(frags)
-                    blocks.append(
-                        f'<article class="msg user"><header>User</header>{body_html_frag}</article>'
-                    )
-                elif isinstance(part, ToolReturnPart):
-                    content = (
-                        part.content
-                        if isinstance(part.content, str)
-                        else to_json(part.content).decode("utf-8")
-                    )
-                    blocks.append(
-                        f'<details class="tool-return"><summary>Tool result · '
-                        f"{_html.escape(part.tool_name)}</summary>"
-                        f"<pre>{_html.escape(content[:8000])}</pre></details>"
-                    )
-        elif isinstance(msg, ModelResponse):
-            for part in msg.parts:
-                if isinstance(part, ThinkingPart) and part.content:
-                    blocks.append(
-                        f'<details class="thinking"><summary>Reasoning</summary>'
-                        f"<pre>{_html.escape(part.content)}</pre></details>"
-                    )
-                elif isinstance(part, ToolCallPart):
-                    args_str = part.args_as_json_str()
-                    blocks.append(
-                        f'<details class="tool-call"><summary>Tool call · '
-                        f"{_html.escape(part.tool_name)}</summary>"
-                        f"<pre>{_html.escape(args_str[:4000])}</pre></details>"
-                    )
-                elif isinstance(part, TextPart) and part.content:
-                    blocks.append(
-                        f'<article class="msg assistant"><header>Assistant</header>'
-                        f"<pre>{_html.escape(part.content)}</pre></article>"
-                    )
-
-    title = _html.escape(summary.title or f"Ara Session {summary.session_id[:8]}")
-    meta_bits = " · ".join(
-        bit
-        for bit in (
-            summary.model,
-            summary.agent_name,
-            summary.branch,
-            f"{summary.message_count} messages",
-        )
-        if bit
-    )
-    body_html = "\n".join(blocks) or "<p>Empty session.</p>"
-    return f"""<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>{title}</title>
-<style>
-  :root {{ color-scheme: light dark; --bg: #0f1115; --fg: #e7e9ee; --muted: #8b949e; --card: #171a21; --border: #2a2f3a; --user: #1e2636; }}
-  @media (prefers-color-scheme: light) {{ :root {{ --bg: #f8f9fb; --fg: #14171f; --muted: #5c6472; --card: #ffffff; --border: #d8dee9; --user: #eef3ff; }} }}
-  * {{ box-sizing: border-box; }}
-  body {{ margin: 0 auto; max-width: 56rem; padding: 2rem 1.25rem; background: var(--bg); color: var(--fg); font: 14px/1.55 ui-sans-serif, system-ui, sans-serif; }}
-  header.doc {{ border-bottom: 1px solid var(--border); padding-bottom: 1rem; margin-bottom: 1.5rem; }}
-  header.doc h1 {{ margin: 0 0 .35rem; font-size: 1.25rem; }}
-  header.doc p {{ margin: 0; color: var(--muted); font-size: 0.85rem; }}
-  article.msg, details {{ background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: .85rem 1rem; margin: .75rem 0; }}
-  article.msg.user {{ background: var(--user); }}
-  article.msg header {{ font-size: 0.72rem; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin-bottom: .4rem; }}
-  summary {{ cursor: pointer; color: var(--muted); font-size: 0.82rem; font-weight: 600; }}
-  pre {{ margin: .35rem 0 0; white-space: pre-wrap; word-break: break-word; font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }}
-  img.attach-img {{ display: block; max-width: min(100%, 32rem); max-height: 24rem; border-radius: 8px; margin: .5rem 0; border: 1px solid var(--border); }}
-  .attach-badge {{ display: inline-block; padding: .2rem .55rem; margin: .3rem .3rem .3rem 0; border-radius: 999px; border: 1px solid var(--border); font: 12px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted); }}
-</style>
-</head>
-<body>
-<header class="doc"><h1>{title}</h1><p>{_html.escape(meta_bits)}</p></header>
-<main>{body_html}</main>
-</body>
-</html>
-"""
+__all__ = [
+    "RunOutcome",
+    "SessionStore",
+    "SessionSummary",
+    "TurnNode",
+    "_derive_title",
+    "_validate_session_id",
+    "derive_title_from_text",
+    "export_session_html",
+    "list_user_turns",
+    "messages_to_agui_snapshot",
+    "sanitize_resumed_messages",
+    "slice_messages_through_turn",
+    "validate_session_id",
+]

@@ -8,17 +8,17 @@ allowing a malformed plugin table to break `get_settings()`.
 
 from __future__ import annotations
 
-import os
-import tempfile
 import tomllib
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from ara.fs_utils import atomic_write_text
 from ara.settings import user_config_dir
 
 
-def _read_plugins_table(path: Path) -> dict[str, Any]:
+def read_plugins_table(path: Path) -> dict[str, Any]:
+    """Read the `[plugins]` table from a TOML file, returning `{}` if missing or invalid."""
     if not path.is_file():
         return {}
     try:
@@ -27,6 +27,9 @@ def _read_plugins_table(path: Path) -> dict[str, Any]:
         return {}
     raw = data.get("plugins")
     return dict(raw) if isinstance(raw, dict) else {}
+
+
+_read_plugins_table = read_plugins_table
 
 
 def read_plugin_configs(
@@ -39,9 +42,9 @@ def read_plugin_configs(
     Untrusted project `.ara.toml` files are intentionally ignored so a cloned
     repository cannot disable user plugins or inject configuration into them.
     """
-    merged = _read_plugins_table(user_config_dir() / "config.toml")
+    merged = read_plugins_table(user_config_dir() / "config.toml")
     if project_dir is not None and trusted:
-        proj_plugins = _read_plugins_table(project_dir.resolve() / ".ara.toml")
+        proj_plugins = read_plugins_table(project_dir.resolve() / ".ara.toml")
         for name, entry in proj_plugins.items():
             prev = merged.get(name)
             if isinstance(prev, dict) and isinstance(entry, dict):
@@ -108,26 +111,11 @@ def set_plugin_enabled(
         plugins_tbl[name] = entry
     entry["enabled"] = bool(enabled)
 
-    rendered = tomlkit.dumps(doc).encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.stem}-", suffix=".tmp", dir=str(target.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        os.chmod(tmp_path, 0o600)
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(rendered)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, target)
-    except BaseException:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    atomic_write_text(target, tomlkit.dumps(doc), mode=0o600, fsync=True)
 
     warning: str | None = None
     if not workspace_scope and project_dir is not None:
-        proj_tbl = _read_plugins_table(project_dir.resolve() / ".ara.toml")
+        proj_tbl = read_plugins_table(project_dir.resolve() / ".ara.toml")
         proj_entry = proj_tbl.get(name)
         if isinstance(proj_entry, dict) and "enabled" in proj_entry and proj_entry["enabled"] is not enabled:
             warning = (

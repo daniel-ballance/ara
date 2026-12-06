@@ -42,7 +42,7 @@ from pydantic_ai.external_events import (
     wait_for_external_event,
 )
 from pydantic_ai.tools import RunContext
-from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
+from pydantic_ai.toolsets import ToolsetTool, WrapperToolset
 
 try:
     from fastmcp import Client

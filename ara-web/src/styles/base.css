@@ -1,0 +1,403 @@
+@layer base {
+  :root {
+    scrollbar-color: var(--scroll-thumb) transparent;
+  }
+
+  * {
+    scrollbar-width: thin;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    font-size: var(--text-base);
+    line-height: var(--leading-ui);
+    color: var(--text);
+    background-color: var(--canvas);
+    -webkit-font-smoothing: antialiased;
+    font-variant-numeric: tabular-nums;
+  }
+
+  ::selection {
+    background: color-mix(in oklab, var(--accent) 30%, transparent);
+  }
+
+  ::placeholder {
+    color: var(--text-muted);
+    opacity: 1;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    text-wrap: balance;
+    font-weight: 600;
+    letter-spacing: var(--tracking-tight);
+    line-height: 1.25;
+    margin-block: 0;
+  }
+
+  p,
+  li {
+    text-wrap: pretty;
+  }
+
+  :where(a, code) {
+    overflow-wrap: anywhere;
+  }
+
+  a {
+    color: var(--accent-text);
+    text-underline-offset: 0.18em;
+    text-decoration-color: var(--accent-border);
+  }
+
+  @media (hover: hover) {
+    a:hover {
+      text-decoration-color: currentColor;
+    }
+  }
+
+  :where(button, select, textarea, input:not([type='checkbox'], [type='radio']), [role='button']) {
+    font: inherit;
+    color: inherit;
+    min-block-size: var(--target-size);
+    min-inline-size: var(--target-size);
+    touch-action: manipulation;
+  }
+
+  :where(button, a, [role='button'], [role='tab'], summary) {
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  :where(button, [role='button'], [role='tab']) {
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  :where(label:has(input[type='checkbox'], input[type='radio'])) {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-2);
+    min-block-size: var(--target-size);
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+
+  .visually-hidden {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .skip-link {
+    position: fixed;
+    inset-block-start: -4rem;
+    inset-inline-start: 0.75rem;
+    z-index: 100;
+    padding: var(--sp-2) var(--sp-3);
+    background: var(--accent);
+    color: var(--accent-ink);
+    border-radius: var(--r-sm);
+    text-decoration: none;
+    font-weight: 600;
+  }
+
+  .skip-link:focus-visible {
+    inset-block-start: 0.75rem;
+  }
+}
+
+@layer layout {
+  .app-shell {
+    position: fixed;
+    inset: 0;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+    min-block-size: 0;
+    inline-size: 100%;
+    overflow: clip;
+    background: var(--canvas);
+  }
+
+  .app-shell[data-vv-pinned='true'] {
+    position: fixed;
+    inset-inline: 0;
+    inset-block-start: var(--vv-top, var(--shell-top, 0px));
+    inset-block-end: auto;
+    block-size: var(--vv-height, var(--shell-height, 100dvh));
+  }
+
+  /* On ultra-cramped phone landscape in Safari with full keyboard (< 180px visual height),
+   * collapse the topbar while typing in the composer so typed text and Send stay visible. */
+  :root[data-vv-cramped='true'] .topbar {
+    display: none;
+  }
+
+  /* With the topbar gone the column has two children; drop its row too, or the transcript lands in
+   * the `auto` track, grows to its full height and pushes the composer out of view. */
+  :root[data-vv-cramped='true'] .workspace-column {
+    grid-template-rows: minmax(0, 1fr) auto;
+  }
+
+  @media (min-width: 60rem) {
+    .app-shell {
+      grid-template-columns: var(--sidebar-track, var(--sidebar-width)) minmax(0, 1fr);
+      transition: grid-template-columns var(--dur-2) var(--ease-out);
+    }
+
+    .app-shell[data-sidebar-collapsed='true'] {
+      --sidebar-track: 0px;
+    }
+
+    .app-shell[data-has-rail='true'] {
+      grid-template-columns: 3rem 0px minmax(0, 1fr);
+    }
+  }
+
+  /* Foldables in landscape (e.g. iPhone Duo unfolded 951x537) gain a persistent sidebar
+   * whenever Canvas is closed, while keeping full-width Canvas + Chat split when Canvas opens. */
+  @media (min-width: 56rem) and (max-width: 59.999rem) {
+    .app-shell[data-stage-open='false'] {
+      --sidebar-width: 15rem;
+      grid-template-columns: var(--sidebar-track, var(--sidebar-width)) minmax(0, 1fr);
+      transition: grid-template-columns var(--dur-2) var(--ease-out);
+    }
+
+    .app-shell[data-stage-open='false'][data-sidebar-collapsed='true'] {
+      --sidebar-track: 0px;
+    }
+
+    .app-shell[data-stage-open='false'][data-has-rail='true'] {
+      grid-template-columns: 3rem 0px minmax(0, 1fr);
+    }
+
+    .app-shell[data-stage-open='false'] .desktop-sidebar {
+      display: flex;
+      flex-direction: column;
+      min-block-size: 0;
+      min-inline-size: 0;
+      overflow: clip;
+      background: var(--sidebar);
+      border-inline-end: 1px solid var(--border-faint);
+    }
+
+    .app-shell[data-stage-open='false'][data-sidebar-collapsed='true'] .desktop-sidebar {
+      border-inline-end-color: transparent;
+      visibility: hidden;
+    }
+  }
+
+  .workspace-body {
+    display: flex;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow: clip;
+    position: relative;
+  }
+
+  .stage-split-slot {
+    flex: 0 0 var(--stage-width, 56%);
+    min-inline-size: 22rem;
+    max-inline-size: calc(100% - 24rem);
+    min-block-size: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: clip;
+  }
+
+  .stage-tab-slot {
+    min-block-size: 0;
+    min-inline-size: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: clip;
+  }
+
+  .timeline-stage {
+    position: relative;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+    min-block-size: 0;
+    min-inline-size: 0;
+    overflow: clip;
+  }
+
+  .stage-tab-slot[hidden],
+  .timeline-stage[hidden],
+  .timeline-viewport[hidden] {
+    display: none;
+  }
+
+  .desktop-sidebar {
+    display: none;
+  }
+
+  @media (min-width: 60rem) {
+    .desktop-sidebar {
+      display: flex;
+      flex-direction: column;
+      min-block-size: 0;
+      min-inline-size: 0;
+      overflow: clip;
+      background: var(--sidebar);
+      border-inline-end: 1px solid var(--border-faint);
+    }
+
+    .app-shell[data-sidebar-collapsed='true'] .desktop-sidebar {
+      border-inline-end-color: transparent;
+      visibility: hidden;
+    }
+  }
+
+  .workspace-column {
+    flex: 1;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr) auto;
+    min-block-size: 0;
+    min-inline-size: 0;
+    position: relative;
+    overflow: clip;
+    container: workspace / inline-size;
+  }
+
+  .topbar {
+    position: relative;
+    z-index: 10;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-2);
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    overflow: clip;
+    min-block-size: calc(var(--h-topbar) + env(safe-area-inset-top, 0px));
+    padding-block: env(safe-area-inset-top, 0px) 0;
+    padding-inline: max(var(--sp-3), env(safe-area-inset-left, 0px))
+      max(var(--sp-3), env(safe-area-inset-right, 0px));
+    background: var(--canvas);
+    border-block-end: 1px solid var(--border-faint);
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  .timeline-viewport {
+    min-block-size: 0;
+    min-inline-size: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior-y: contain;
+    scrollbar-gutter: stable;
+    scroll-padding-bottom: 1.5rem;
+    padding-block: var(--sp-5) var(--sp-6);
+    padding-inline: max(var(--sp-4), env(safe-area-inset-left, 0px))
+      max(var(--sp-4), env(safe-area-inset-right, 0px));
+  }
+
+  .transcript-inner {
+    inline-size: min(100%, var(--content-max));
+    margin-inline: auto;
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-4);
+  }
+
+  @container workspace (inline-size < 34rem) {
+    .topbar {
+      min-block-size: calc(2.75rem + env(safe-area-inset-top, 0px));
+      padding-inline: max(var(--sp-1h), env(safe-area-inset-left, 0px))
+        max(var(--sp-1h), env(safe-area-inset-right, 0px));
+    }
+
+    .timeline-viewport {
+      padding-block: var(--sp-3) var(--sp-4);
+      padding-inline: max(var(--sp-2h), env(safe-area-inset-left, 0px))
+        max(var(--sp-2h), env(safe-area-inset-right, 0px));
+    }
+
+    .transcript-inner {
+      gap: var(--sp-3);
+    }
+  }
+
+  .composer-dock {
+    min-inline-size: 0;
+    padding-block: var(--sp-1) max(var(--sp-3), env(safe-area-inset-bottom, 0px));
+    padding-inline: max(var(--sp-4), env(safe-area-inset-left, 0px))
+      max(var(--sp-4), env(safe-area-inset-right, 0px));
+    background: var(--canvas);
+  }
+
+  @container workspace (inline-size < 34rem) {
+    .composer-dock {
+      padding-block: var(--sp-1) max(var(--sp-2), env(safe-area-inset-bottom, 0px));
+      padding-inline: max(var(--sp-2h), env(safe-area-inset-left, 0px))
+        max(var(--sp-2h), env(safe-area-inset-right, 0px));
+    }
+  }
+
+  /* Center empty-thread landing hero + composer together on viewports with vertical breathing room. */
+  .workspace-column[data-empty-landing='true'] .timeline-viewport {
+    display: flex;
+    flex-direction: column;
+    padding-block: var(--sp-4) var(--sp-2);
+  }
+
+  .workspace-column[data-empty-landing='true'] .transcript-inner {
+    margin-block: auto 0;
+  }
+
+  @media (min-height: 30rem) {
+    .workspace-column[data-empty-landing='true'] .composer-dock {
+      padding-block-end: clamp(var(--sp-4), 16dvh, 16rem);
+    }
+  }
+
+  @media (min-height: 40rem) {
+    .workspace-column[data-empty-landing='true'] .composer-dock {
+      padding-block-end: clamp(var(--sp-6), 25dvh, 16rem);
+    }
+  }
+
+  @media (max-height: 29.999rem) {
+    .workspace-column[data-empty-landing='true'] .transcript-inner {
+      margin-block: 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .composer-dock {
+      transition: padding-block-end var(--dur-2) var(--ease-out);
+    }
+  }
+
+  :root[data-vv-pinned='true'] .composer-dock,
+  :root[data-keyboard-open='true'] .composer-dock,
+  .app-shell[data-vv-pinned='true'] .composer-dock,
+  .app-shell[data-keyboard-open='true'] .composer-dock {
+    padding-block: var(--sp-1) var(--sp-1);
+  }
+
+  .composer-inner {
+    inline-size: min(100%, var(--content-max));
+    margin-inline: auto;
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+    position: relative;
+  }
+}

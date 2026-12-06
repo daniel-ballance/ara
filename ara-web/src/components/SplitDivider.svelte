@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { CANVAS_SPLIT_MIN, CANVAS_SPLIT_MAX, CANVAS_SPLIT_DEFAULT } from '../lib/canvasSplit';
   import { onDestroy } from 'svelte';
 
   interface Props {
@@ -66,13 +67,13 @@
       onChangeRatio(ratio + 0.03, true);
     } else if (event.key === 'Home') {
       event.preventDefault();
-      onChangeRatio(0.32, true);
+      onChangeRatio(CANVAS_SPLIT_MIN, true);
     } else if (event.key === 'End') {
       event.preventDefault();
-      onChangeRatio(0.72, true);
+      onChangeRatio(CANVAS_SPLIT_MAX, true);
     } else if (event.key === 'Enter') {
       event.preventDefault();
-      onChangeRatio(0.56, true);
+      onChangeRatio(CANVAS_SPLIT_DEFAULT, true);
     }
   }
 </script>
@@ -85,8 +86,8 @@
   role="separator"
   aria-orientation="vertical"
   aria-label="Resize Canvas and Chat panes"
-  aria-valuemin={32}
-  aria-valuemax={72}
+  aria-valuemin={CANVAS_SPLIT_MIN * 100}
+  aria-valuemax={CANVAS_SPLIT_MAX * 100}
   aria-valuenow={Math.round(ratio * 100)}
   tabindex="0"
   onpointerdown={handlePointerDown}

@@ -1,0 +1,194 @@
+@layer overlays {
+  /* Mandatory scroll containment for native modal <dialog> */
+  dialog:modal {
+    overscroll-behavior: contain;
+  }
+
+  dialog::backdrop {
+    overflow: hidden;
+    overscroll-behavior: contain;
+    background-color: transparent;
+    transition-property: background-color, display, overlay;
+    transition-duration: var(--dur-3);
+    transition-behavior: allow-discrete;
+  }
+
+  dialog[open]::backdrop {
+    background-color: var(--backdrop);
+    @starting-style {
+      background-color: transparent;
+    }
+  }
+
+  dialog.modal-dialog,
+  dialog.drawer-dialog {
+    opacity: 0;
+    transition-property: opacity, translate, scale, display, overlay;
+    transition-duration: var(--dur-3);
+    transition-timing-function: var(--ease-out);
+    transition-behavior: allow-discrete;
+  }
+
+  dialog.modal-dialog {
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: var(--r-xl);
+    background: var(--surface-overlay);
+    color: var(--text);
+    box-shadow: var(--shadow-modal);
+    inline-size: min(92vw, 34rem);
+    max-block-size: min(85dvh, 42rem);
+    overflow: hidden;
+  }
+
+  dialog.modal-dialog.palette-dialog {
+    margin-block-start: min(14vh, 7rem);
+    inline-size: min(92vw, 36rem);
+  }
+
+  dialog.modal-dialog[open],
+  dialog.drawer-dialog[open] {
+    display: flex;
+    flex-direction: column;
+    opacity: 1;
+    @starting-style {
+      opacity: 0;
+    }
+  }
+
+  dialog.drawer-dialog {
+    padding: env(safe-area-inset-top, 0px) 0 env(safe-area-inset-bottom, 0px)
+      env(safe-area-inset-left, 0px);
+    margin: 0;
+    border: 0;
+    border-inline-end: 1px solid var(--border-faint);
+    background: var(--sidebar);
+    color: var(--text);
+    inline-size: min(86vw, 19rem);
+    max-inline-size: 19rem;
+    block-size: 100dvh;
+    max-block-size: 100dvh;
+    box-shadow: var(--shadow-modal);
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    dialog.modal-dialog {
+      translate: 0 8px;
+      scale: 0.985;
+    }
+    dialog.modal-dialog[open] {
+      translate: 0 0;
+      scale: 1;
+      @starting-style {
+        translate: 0 8px;
+        scale: 0.985;
+      }
+    }
+    dialog.drawer-dialog {
+      translate: -100% 0;
+    }
+    dialog.drawer-dialog[open] {
+      translate: 0 0;
+      @starting-style {
+        translate: -100% 0;
+      }
+    }
+  }
+}
+
+@layer motion {
+  .transcript-inner > * {
+    transition:
+      opacity var(--dur-2) var(--ease-out),
+      translate var(--dur-2) var(--ease-out);
+    @starting-style {
+      opacity: 0;
+      translate: 0 4px;
+    }
+  }
+
+  details::details-content {
+    block-size: 0;
+    overflow: clip;
+    opacity: 0;
+    transition:
+      block-size var(--dur-2) var(--ease-out),
+      opacity var(--dur-2) var(--ease-out),
+      content-visibility var(--dur-2);
+    transition-behavior: allow-discrete;
+  }
+
+  details[open]::details-content {
+    block-size: auto;
+    opacity: 1;
+  }
+
+  .spin {
+    animation: ara-spin 0.9s linear infinite;
+  }
+
+  .shimmer {
+    color: transparent;
+    background-clip: text;
+    -webkit-background-clip: text;
+    background-image: linear-gradient(
+      90deg,
+      var(--text-muted) 0 35%,
+      var(--text) 50%,
+      var(--text-muted) 65% 100%
+    );
+    background-size: 200% 100%;
+    animation: ara-shimmer 1.6s linear infinite;
+  }
+
+  .status-dot[data-state='running'] {
+    animation: ara-pulse 1.6s var(--ease-out) infinite;
+  }
+
+  @keyframes ara-spin {
+    to {
+      rotate: 1turn;
+    }
+  }
+
+  @keyframes ara-shimmer {
+    to {
+      background-position: -200% 0;
+    }
+  }
+
+  @keyframes ara-pulse {
+    from {
+      box-shadow: 0 0 0 0 var(--accent-border);
+    }
+    to {
+      box-shadow: 0 0 0 5px transparent;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    :root {
+      --dur-1: 0ms;
+      --dur-2: 80ms;
+      --dur-3: 100ms;
+    }
+    .transcript-inner > * {
+      translate: none;
+      transition-property: opacity;
+    }
+    .spin,
+    .status-dot[data-state='running'] {
+      animation: none;
+    }
+    .shimmer {
+      animation: none;
+      color: var(--text-muted);
+      background: none;
+    }
+  }
+}
+
+.notice-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

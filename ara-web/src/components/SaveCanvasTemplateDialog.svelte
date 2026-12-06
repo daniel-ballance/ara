@@ -1,6 +1,6 @@
 <script lang="ts">
   import { captureOpener, isCoarsePointer, restoreOpener } from '../lib/sheet';
-  import { attachBackdropLightDismiss } from '../lib/timeline';
+  import { attachBackdropLightDismiss } from '../lib/sheet';
   import type { CanvasPage, CanvasTemplateSummary, SaveCanvasTemplateInput } from '../lib/types';
   import Icon from './Icon.svelte';
 

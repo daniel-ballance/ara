@@ -7,7 +7,7 @@ How the queue-suspended FastMCP bridge works:
    `setting_sources=[]`, `skills=[]`, `plugins=[]`, `strict_mcp_config=True`,
    `verbatim_prompts=True`, `system_prompt=<ara instructions>`).
 2. `ClaudeSDKClient` streams `StreamEvent` deltas (`thinking_delta`, `text_delta`,
-   `input_json_delta`) directly into Pydantic AI's `StreamedResponse`, so Pax
+   `input_json_delta`) directly into Pydantic AI's `StreamedResponse`, so Ara
    renders live output and `CodeMode(eager=True, speculate='declared')` runs
    concurrently while Claude writes code.
 3. When Claude emits `ToolUseBlock`(s) for `mcp__ara__*`, `ClaudeModel` ends the
@@ -26,7 +26,6 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, Sequence
-from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -51,19 +50,18 @@ lazy from claude_agent_sdk import (
 from pydantic_ai.exceptions import ModelAPIError, UserError
 from pydantic_ai.messages import (
     ModelMessage,
-    ModelResponse,
     ModelResponseStreamEvent,
     NativeToolCallPart,
     NativeToolReturnPart,
 )
-from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
+from pydantic_ai.models import ModelRequestParameters, StreamedResponse
 from pydantic_ai.native_tools import AbstractNativeTool, WebFetchTool, WebSearchTool
 from pydantic_ai.profiles import ModelProfileSpec
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.tools import RunContext
 from pydantic_ai.usage import RequestUsage
 
 from ara.perf import measure_startup, measure_step
+from ara.providers._bridged_model import BridgedAgentModel
 from ara.providers._common import (
     extract_instructions,
     extract_latest_tool_returns,
@@ -77,7 +75,7 @@ from ara.providers.claude.provider import ClaudeProvider
 
 logger = logging.getLogger(__name__)
 
-# Suggested Claude model slugs shown in Pax `/model add` and as offline fallback.
+# Suggested Claude model slugs shown in Ara `/model` and as offline fallback.
 DEFAULT_MODELS: tuple[str, ...] = (
     "claude-opus-5-5",
     "claude-sonnet-5-5",
@@ -198,7 +196,7 @@ def _usage_from_dict(usage: dict[str, Any] | None) -> RequestUsage:
 def _resolve_claude_settings(
     model_settings: ModelSettings | None, *, default_effort: str | None
 ) -> tuple[str | None, dict[str, Any] | None]:
-    """Map Pydantic AI / Pax `ModelSettings` into Claude Agent SDK `(effort, thinking)`."""
+    """Map Pydantic AI / Ara `ModelSettings` into Claude Agent SDK `(effort, thinking)`."""
     if not model_settings:
         return default_effort, None
 
@@ -769,7 +767,7 @@ class _ClaudeStreamedResponse(StreamedResponse):
                     self._usage += _usage_from_dict(item.usage)
 
 
-class ClaudeModel(Model):
+class ClaudeModel(BridgedAgentModel):
     """Pydantic AI `Model` backed by a stripped-down Claude Code session (`claude:<model>`)."""
 
     @classmethod
@@ -786,71 +784,22 @@ class ClaudeModel(Model):
         profile: ModelProfileSpec | None = None,
         settings: ModelSettings | None = None,
     ) -> None:
-        self._model_name = model_name
-        self._provider = ClaudeProvider() if provider == "claude" else provider
+        resolved_provider = ClaudeProvider() if provider == "claude" else provider
         super().__init__(
+            model_name,
+            provider=resolved_provider,
+            session=_ClaudeSession(model_name=model_name, provider=resolved_provider),
+            profile=profile,
             settings=settings,
-            profile=profile or self._provider.model_profile(model_name),
         )
-        self._session = _ClaudeSession(model_name=model_name, provider=self._provider)
 
-    @property
-    def model_name(self) -> str:
-        return self._model_name
-
-    @property
-    def system(self) -> str:
-        # Distinct from `anthropic` so reporting/metrics separate subscription from API usage.
-        return self._provider.name
-
-    @property
-    def base_url(self) -> str | None:
-        return self._provider.base_url
-
-    async def __aexit__(self, *_: object) -> None:
-        await self._session.reset()
-
-    async def request(
-        self,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-    ) -> ModelResponse:
-        async with self.request_stream(
-            messages, model_settings, model_request_parameters
-        ) as stream:
-            async for _ in stream:
-                pass
-            return stream.get()
-
-    @asynccontextmanager
-    async def request_stream(
-        self,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-        run_context: RunContext[Any] | None = None,
-    ) -> AsyncIterator[StreamedResponse]:
-        model_settings, model_request_parameters = self.prepare_request(
-            model_settings, model_request_parameters
-        )
-        await self._session.start_or_resume_step(
-            messages=messages,
-            model_settings=model_settings,
-            model_request_parameters=model_request_parameters,
-        )
-        response = _ClaudeStreamedResponse(
+    def _build_streamed_response(
+        self, model_request_parameters: ModelRequestParameters
+    ) -> StreamedResponse:
+        return _ClaudeStreamedResponse(
             model_request_parameters=model_request_parameters,
             _model_name=self._model_name,
             _provider_name=self._provider.name,
             _provider_url=self._provider.base_url,
             _session=self._session,
         )
-        response.canonical_system = self._provider.canonical_system
-        completed = False
-        try:
-            yield response
-            completed = response._step_complete
-        finally:
-            if not completed:
-                await self._session.reset()

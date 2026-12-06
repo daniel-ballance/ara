@@ -23,8 +23,11 @@ from pydantic_ai.workspaces import ReadOnlyWorkspace
 from pydantic_core import to_jsonable_python
 
 from ara._shims.main._models import resolve_model_spec
-from ara._shims.main._spec import (
-    _ACTIVE_SPEC_BINDING_VAR, _build_agent_from_spec, bind_agent_spec, load_agent_spec,
+from ara._shims.main._spec import load_agent_spec
+from ara.agent_spec import (
+    _ACTIVE_SPEC_BINDING_VAR,
+    _build_agent_from_spec,
+    bind_agent_spec,
 )
 
 _EMPTY_CAPABILITY: CombinedCapability[Any] = CombinedCapability([])
@@ -128,6 +131,9 @@ def _build_workflow_agent(entry: dict[str, Any]) -> tuple[Any, bool]:
 def build_dynamic_workflow_type() -> type[AbstractCapability[Any]]:
     """Build a YAML-loadable `DynamicWorkflow` that forwards `ctx.workspace` to sub-agents."""
     from pydantic_ai_harness.dynamic_workflow import DynamicWorkflow, DynamicWorkflowToolset
+    # SHIM(pydantic-ai-harness): `_run_sub_agent` override needs internal helpers from private `_toolset`
+    # to mirror upstream error filtering, serving-model recording, and resumable-output cancellation.
+    # Remove when: `DynamicWorkflowToolset._run_sub_agent` forwards `ctx.workspace` natively.
     from pydantic_ai_harness.dynamic_workflow._toolset import (
         _MODEL_SAFE_EXCEPTION_MESSAGE_TYPES,
         ServingModelRecorder,

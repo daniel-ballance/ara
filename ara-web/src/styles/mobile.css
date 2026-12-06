@@ -1,0 +1,62 @@
+/* Keep modal headers/search bars pinned when top-layer dialogs shrink above a touch keyboard.
+ * Pin top-layer drawers & centered modals inside the visual viewport when data-vv-pinned='true'.
+ * Kept unlayered so it wins over scoped Svelte component dialog sizing. */
+dialog.modal-dialog > header,
+dialog.modal-dialog > :first-child {
+  flex-shrink: 0;
+}
+
+:root[data-vv-pinned='true'] dialog.drawer-dialog {
+  position: fixed;
+  inset-block-start: var(--vv-top, 0px);
+  inset-block-end: auto;
+  block-size: var(--vv-height, 100dvh);
+  max-block-size: var(--vv-height, 100dvh);
+  padding-block-end: 0;
+}
+
+@media (width > 34rem) {
+  :root[data-vv-pinned='true'] dialog.modal-dialog {
+    position: fixed;
+    inset-block-start: calc(var(--vv-top, 0px) + max(env(safe-area-inset-top, 0px), 0.75rem));
+    inset-block-end: auto;
+    inset-inline: 0;
+    margin-block: 0;
+    margin-inline: auto;
+    max-block-size: calc(
+      var(--vv-height, 100dvh) - max(env(safe-area-inset-top, 0px), 0.75rem) - 0.75rem
+    );
+  }
+
+  :root[data-vv-pinned='true'] dialog.files-dialog {
+    position: fixed;
+    inset-block-start: var(--vv-top, 0px);
+    inset-block-end: auto;
+    block-size: var(--vv-height, 100dvh);
+    max-block-size: var(--vv-height, 100dvh);
+    padding-block-end: 0;
+  }
+}
+
+/* Prevent iOS Safari / mobile WebKit auto-zoom on focus (requires computed font-size >= 16px).
+ * Kept unlayered so it overrides both @layer components and scoped Svelte component styles
+ * without disabling accessible pinch-zoom in the viewport meta tag. */
+@media (pointer: coarse), (hover: none) {
+  :is(
+    textarea,
+    select,
+    input:not([type='checkbox'], [type='radio'], [type='range'], [type='color'], [type='file'], [type='hidden'])
+  ) {
+    font-size: max(1rem, 1em) !important;
+  }
+}
+
+@supports (-webkit-touch-callout: none) {
+  :is(
+    textarea,
+    select,
+    input:not([type='checkbox'], [type='radio'], [type='range'], [type='color'], [type='file'], [type='hidden'])
+  ) {
+    font-size: max(1rem, 1em) !important;
+  }
+}

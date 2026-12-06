@@ -48,11 +48,7 @@
         var t = localStorage.getItem('ara.web.theme');
         var p = localStorage.getItem('ara.web.preset');
         var meta = document.querySelector('meta[name="color-scheme"]');
-        var presetCanvas = {
-          't3-slate': ['#fcfcfc', '#0a0a0a'],
-          omarchy: ['#e6e7ed', '#1a1b26'],
-          paper: ['#faf8f3', '#1c1a17'],
-        };
+        var presetCanvas = /* @theme-preset-colors */ {};
         var lightBg = presetCanvas['t3-slate'][0];
         var darkBg = presetCanvas['t3-slate'][1];
         var effectiveMode = t === 'light' || t === 'dark' ? t : null;

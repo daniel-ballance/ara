@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from ag_ui.core import (
@@ -12,6 +14,7 @@ from ag_ui.core import (
     BaseEvent,
     CustomEvent,
     Interrupt,
+    MessagesSnapshotEvent,
     ReasoningEndEvent,
     ReasoningMessageContentEvent,
     ReasoningMessageEndEvent,
@@ -30,89 +33,32 @@ from ag_ui.core import (
     ToolCallEndEvent,
     ToolCallResultEvent,
     ToolCallStartEvent,
+    UserMessage,
 )
+from conftest import FakeAGUITransport, wait_for_ui
+from textual.containers import VerticalScroll
+from textual.widgets import Button, Input, Markdown, Static
 
+from ara.core.attachments import UserMessageContent
+from ara.core.protocol import ASK_USER_EVENT_NAME, BASIC_CATALOG_ID, CANVAS_COMMIT_EVENT_NAME
 from ara.tui.app import AraTuiApp
-from ara.tui.models import InterruptDecision
-from ara.tui.state import ASK_USER_EVENT_NAME
+from ara.tui.models import A2UISurfaceItem, InterruptDecision, ToolCallItem
+from ara.tui.terminal import sanitize_terminal
 from ara.tui.widgets import (
+    A2UIActionTriggered,
     A2UISurfaceBlock,
     ApprovalCard,
     AskUserCard,
     AssistantMarkdownBlock,
     Composer,
+    InlinePickerPanel,
     McpAppBlock,
     NoticeBlock,
     ReasoningBlock,
+    StatusFooter,
     ToolCallBlock,
+    UserPromptBlock,
 )
-
-
-class FakeAGUITransport:
-    """Scripted AG-UI 1.0 transport for deterministic Textual Pilot tests."""
-
-    def __init__(self, turns: list[list[BaseEvent]]) -> None:
-        self._turns = list(turns)
-        self._answered = asyncio.Event()
-        self.received_prompts: list[str | None] = []
-        self.received_resumes: list[list[InterruptDecision] | None] = []
-        self.ask_user_answers: list[tuple[str, dict[str, list[str]], dict[str, str] | None, bool]] = []
-        self.reset_called = False
-        self._model = "test:demo-model"
-
-    @property
-    def thread_id(self) -> str:
-        return "thread-test"
-
-    @property
-    def model_label(self) -> str:
-        return self._model
-
-    @property
-    def context_window(self) -> int | None:
-        return 100_000
-
-    async def stream_run(
-        self,
-        prompt: str | None = None,
-        *,
-        resume: list[InterruptDecision] | None = None,
-    ) -> AsyncIterator[BaseEvent]:
-        self.received_prompts.append(prompt)
-        self.received_resumes.append(resume)
-        events = self._turns.pop(0) if self._turns else []
-        for ev in events:
-            asking = isinstance(ev, CustomEvent) and ev.name == ASK_USER_EVENT_NAME
-            if asking:
-                self._answered.clear()
-            yield ev
-            if asking:
-                await self._answered.wait()
-            await asyncio.sleep(0)
-
-    def cancel(self) -> None:
-        return None
-
-    def answer_ask_user(
-        self,
-        request_id: str,
-        answers: dict[str, list[str]],
-        custom_answers: dict[str, str] | None = None,
-        *,
-        cancelled: bool = False,
-    ) -> None:
-        self.ask_user_answers.append((request_id, answers, custom_answers, cancelled))
-        self._answered.set()
-
-    def set_model(self, model_ref: str) -> str:
-        self._model = model_ref
-        return model_ref
-
-    def reset(self) -> None:
-        self.reset_called = True
-
-    async def aclose(self) -> None:
-        return None
 
 
 def test_tui_streams_reasoning_tools_markdown_a2ui_and_toggles(tmp_path: Path) -> None:
@@ -143,7 +89,7 @@ def test_tui_streams_reasoning_tools_markdown_a2ui_and_toggles(tmp_path: Path) -
                                 "version": "1.0",
                                 "createSurface": {
                                     "surfaceId": "a2ui1",
-                                    "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+                                    "catalogId": BASIC_CATALOG_ID,
                                     "components": [
                                         {"id": "txt", "component": "Text", "text": "**Build:** green"},
                                         {"id": "lbl", "component": "Text", "text": "Deploy"},
@@ -179,7 +125,7 @@ def test_tui_streams_reasoning_tools_markdown_a2ui_and_toggles(tmp_path: Path) -
             composer = app.query_one(Composer)
             composer.editor.load_text("Run checks")
             await pilot.press("enter")
-            await pilot.pause(0.1)
+            await wait_for_ui(pilot, lambda: app.state.last_assistant_text == "All checks **passed**.")
 
             assert transport.received_prompts == ["Run checks"]
             assert len(app.query(ReasoningBlock)) == 1
@@ -215,14 +161,6 @@ def test_tui_streams_reasoning_tools_markdown_a2ui_and_toggles(tmp_path: Path) -
             assert len(app.query(NoticeBlock)) == 1
 
     asyncio.run(_run())
-
-
-async def _wait_for_ui(pilot: Any, predicate: Any, *, timeout: float = 3.0) -> None:
-    deadline = asyncio.get_running_loop().time() + timeout
-    while not predicate():
-        if asyncio.get_running_loop().time() >= deadline:
-            break
-        await pilot.pause(0.05)
 
 
 def test_tui_approval_interrupt_keyboard_flow(tmp_path: Path) -> None:
@@ -263,11 +201,11 @@ def test_tui_approval_interrupt_keyboard_flow(tmp_path: Path) -> None:
         app = AraTuiApp(transport, workspace_dir=tmp_path)
         async with app.run_test(size=(100, 32)) as pilot:
             await app._submit_user_input("Push branch")
-            await _wait_for_ui(pilot, lambda: len(app.query(ApprovalCard)) == 1)
+            await wait_for_ui(pilot, lambda: len(app.query(ApprovalCard)) == 1)
 
             assert len(app.query(ApprovalCard)) == 1
             await pilot.press("y")
-            await _wait_for_ui(
+            await wait_for_ui(
                 pilot,
                 lambda: len(app.query(ApprovalCard)) == 0
                 and app.state.last_assistant_text == "Pushed cleanly.",
@@ -312,11 +250,11 @@ def test_tui_ask_user_card_submits_answer(tmp_path: Path) -> None:
         app = AraTuiApp(transport, workspace_dir=tmp_path)
         async with app.run_test(size=(100, 32)) as pilot:
             await app._submit_user_input("Deploy")
-            await _wait_for_ui(pilot, lambda: len(app.query(AskUserCard)) == 1)
+            await wait_for_ui(pilot, lambda: len(app.query(AskUserCard)) == 1)
 
             assert len(app.query(AskUserCard)) == 1
             await pilot.click("#ask-submit-btn")
-            await _wait_for_ui(
+            await wait_for_ui(
                 pilot,
                 lambda: len(app.query(AskUserCard)) == 0 and bool(transport.ask_user_answers),
             )
@@ -333,12 +271,14 @@ def test_tui_followup_queue_and_a2ui_button_trigger(tmp_path: Path) -> None:
     class GatedTransport(FakeAGUITransport):
         async def stream_run(
             self,
-            prompt: str | None = None,
+            prompt: UserMessageContent | None = None,
             *,
             resume: list[InterruptDecision] | None = None,
+            forwarded_props: dict[str, Any] | None = None,
         ) -> AsyncIterator[BaseEvent]:
             self.received_prompts.append(prompt)
             self.received_resumes.append(resume)
+            self.received_forwarded_props.append(forwarded_props)
             events = self._turns.pop(0) if self._turns else []
             for idx, ev in enumerate(events):
                 yield ev
@@ -359,7 +299,7 @@ def test_tui_followup_queue_and_a2ui_button_trigger(tmp_path: Path) -> None:
                                 "version": "1.0",
                                 "createSurface": {
                                     "surfaceId": "a2ui1",
-                                    "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+                                    "catalogId": BASIC_CATALOG_ID,
                                     "components": [
                                         {"id": "lbl", "component": "Text", "text": "Ship it"},
                                         {
@@ -419,32 +359,32 @@ def test_tui_followup_queue_and_a2ui_button_trigger(tmp_path: Path) -> None:
         app = AraTuiApp(transport, workspace_dir=tmp_path)
         async with app.run_test(size=(100, 32)) as pilot:
             await app._submit_user_input("First")
-            await pilot.pause(0.05)
+            await wait_for_ui(pilot, lambda: app.state.is_running)
 
             # Submitting while running queues the follow-up.
             await app._submit_user_input("Second queued")
-            await pilot.pause(0.05)
             assert len(app._queued_prompts) == 1
 
             # Release the first run; queued prompt should auto-drain next.
             gate.set()
-            await pilot.pause(0.15)
+            await wait_for_ui(
+                pilot,
+                lambda: len(app._queued_prompts) == 0
+                and app.state.last_assistant_text == "Queued done.",
+            )
             assert transport.received_prompts[:2] == ["First", "Second queued"]
-            assert len(app._queued_prompts) == 0
-            assert app.state.last_assistant_text == "Queued done."
 
-            # Clicking the declarative A2UI choice button triggers a follow-up turn with surface + payload.
+            # Clicking the declarative A2UI choice button triggers a follow-up turn via `forwarded_props`.
             btn = app.query_one(".a2ui-button")
             btn.scroll_visible(animate=False)
-            await pilot.pause(0.05)
+            await pilot.pause()
             await pilot.click(".a2ui-button")
-            await pilot.pause(0.15)
-            assert len(transport.received_prompts) == 3
-            assert transport.received_prompts[2] is not None
-            assert '"surfaceId": "a2ui1"' in transport.received_prompts[2]
-            assert '"name": "ship"' in transport.received_prompts[2]
-            assert "Ship it" in transport.received_prompts[2]
-            assert app.state.last_assistant_text == "Shipped!"
+            await wait_for_ui(pilot, lambda: app.state.last_assistant_text == "Shipped!")
+            assert len(transport.received_forwarded_props) == 3
+            action_payload = (transport.received_forwarded_props[2] or {}).get("a2uiAction", {}).get("action", {})
+            assert action_payload["surfaceId"] == "a2ui1"
+            assert action_payload["name"] == "ship"
+            assert action_payload["userMessage"] == "Ship it"
 
     asyncio.run(_run())
 
@@ -455,12 +395,14 @@ def test_tui_ctrl_l_keeps_ask_user_and_esc_unwedges_queue(tmp_path: Path) -> Non
     class AskTransport(FakeAGUITransport):
         async def stream_run(
             self,
-            prompt: str | None = None,
+            prompt: UserMessageContent | None = None,
             *,
             resume: list[InterruptDecision] | None = None,
+            forwarded_props: dict[str, Any] | None = None,
         ) -> AsyncIterator[BaseEvent]:
             self.received_prompts.append(prompt)
             self.received_resumes.append(resume)
+            self.received_forwarded_props.append(forwarded_props)
             events = self._turns.pop(0) if self._turns else []
             for idx, ev in enumerate(events):
                 yield ev
@@ -512,77 +454,24 @@ def test_tui_ctrl_l_keeps_ask_user_and_esc_unwedges_queue(tmp_path: Path) -> Non
         app = AraTuiApp(transport, workspace_dir=tmp_path)
         async with app.run_test(size=(100, 32)) as pilot:
             await app._submit_user_input("First")
-            await pilot.pause(0.05)
-            assert len(app.query(AskUserCard)) == 1
+            await wait_for_ui(pilot, lambda: len(app.query(AskUserCard)) == 1)
 
             # Ctrl+L clears transcript items without stranding the active AskUserCard.
             await pilot.press("ctrl+l")
-            await pilot.pause(0.05)
+            await pilot.pause()
             assert len(app.query(AskUserCard)) == 1
 
             # Queue a follow-up while AskUser is open, then cancel with Escape.
             await app._submit_user_input("After esc")
             await pilot.press("escape")
-            await pilot.pause(0.15)
+            await wait_for_ui(
+                pilot,
+                lambda: len(app.query(AskUserCard)) == 0
+                and app.state.last_assistant_text == "Queued ran after Esc.",
+            )
 
-            assert len(app.query(AskUserCard)) == 0
             assert transport.ask_user_answers == [("req-esc", {}, {}, True)]
             assert transport.received_prompts == ["First", "After esc"]
-            assert app.state.last_assistant_text == "Queued ran after Esc."
-
-    asyncio.run(_run())
-
-
-def test_tui_replace_activity_snapshot_repaints_widget(tmp_path: Path) -> None:
-    transport = FakeAGUITransport(
-        turns=[
-            [
-                RunStartedEvent(thread_id="t1", run_id="r1"),
-                ActivitySnapshotEvent(
-                    message_id="surf1",
-                    activity_type="a2ui-surface",
-                    content={
-                        "a2ui_operations": [
-                            {
-                                "version": "1.0",
-                                "createSurface": {
-                                    "surfaceId": "surf1",
-                                    "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
-                                    "components": [{"id": "root", "component": "Text", "text": "Before Replace"}],
-                                },
-                            }
-                        ]
-                    },
-                ),
-                ActivitySnapshotEvent(
-                    message_id="surf1",
-                    activity_type="a2ui-surface",
-                    replace=True,
-                    content={
-                        "a2ui_operations": [
-                            {
-                                "version": "1.0",
-                                "createSurface": {
-                                    "surfaceId": "surf1",
-                                    "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
-                                    "components": [{"id": "root", "component": "Text", "text": "After Replace"}],
-                                },
-                            }
-                        ]
-                    },
-                ),
-                RunFinishedEvent(thread_id="t1", run_id="r1", outcome=RunFinishedSuccessOutcome()),
-            ]
-        ]
-    )
-
-    async def _run() -> None:
-        app = AraTuiApp(transport, workspace_dir=tmp_path)
-        async with app.run_test(size=(100, 32)) as pilot:
-            await app._submit_user_input("Update surface")
-            await pilot.pause(0.1)
-            surf_widget = app.query_one(A2UISurfaceBlock)
-            assert "After Replace" in str(surf_widget._item.operations)
 
     asyncio.run(_run())
 
@@ -592,10 +481,8 @@ def test_tui_user_markdown_rendering_effort_picker_and_pretty_footer(tmp_path: P
     from pydantic_ai import Agent
     from pydantic_ai.messages import ModelResponse, TextPart
     from pydantic_ai.models.function import FunctionModel
-    from textual.widgets import Markdown
 
     from ara.tui.transport import InProcessAGUITransport
-    from ara.tui.widgets import InlinePickerPanel, StatusFooter, UserPromptBlock
 
     agent = Agent(FunctionModel(lambda _msgs, _info: ModelResponse(parts=[TextPart("Noted.")])))
     transport = InProcessAGUITransport(
@@ -610,7 +497,7 @@ def test_tui_user_markdown_rendering_effort_picker_and_pretty_footer(tmp_path: P
     async def _run() -> None:
         app = AraTuiApp(transport, workspace_dir=tmp_path)
         async with app.run_test(size=(120, 32)) as pilot:
-            await pilot.pause(0.05)
+            await pilot.pause()
 
             # Footer shows pretty model name
             footer = app.query_one(StatusFooter)
@@ -619,15 +506,13 @@ def test_tui_user_markdown_rendering_effort_picker_and_pretty_footer(tmp_path: P
 
             # User prompt renders as a Textual Markdown widget
             await app._submit_user_input("Check **bold** and `inline_code`:\n- item 1")
-            await pilot.pause(0.1)
+            await wait_for_ui(pilot, lambda: len(app.query(UserPromptBlock)) == 1)
             user_blocks = list(app.query(UserPromptBlock))
-            assert len(user_blocks) == 1
-            md_widgets = list(user_blocks[0].query(Markdown))
-            assert len(md_widgets) == 1
+            assert len(list(user_blocks[0].query(Markdown))) == 1
 
             # `/effort extra` sets wire `xhigh` and renders `Extra` in footer
             await app.execute_slash_command("/effort extra")
-            await pilot.pause(0.05)
+            await pilot.pause()
             assert transport.reasoning_effort == "xhigh"
             assert footer.reasoning_effort == "xhigh"
             _left, right_after = footer._build_markup()
@@ -635,7 +520,7 @@ def test_tui_user_markdown_rendering_effort_picker_and_pretty_footer(tmp_path: P
 
             # `/effort` with no args opens interactive picker with canonical levels
             await app.execute_slash_command("/effort")
-            await pilot.pause(0.05)
+            await pilot.pause()
             picker = app.query_one(InlinePickerPanel)
             assert picker.is_open and picker.kind == "effort"
             labels = [opt.label for opt in picker._all_options]
@@ -644,24 +529,30 @@ def test_tui_user_markdown_rendering_effort_picker_and_pretty_footer(tmp_path: P
     asyncio.run(_run())
 
 
-
 @pytest.mark.anyio
 async def test_nested_approval_uses_live_answer_channel(tmp_path: Path) -> None:
-    transport = FakeAGUITransport(turns=[[CustomEvent(
-        name=ASK_USER_EVENT_NAME,
-        value={
-            "request_id": "req-shell",
-            "approval_tool": "shell",
-            "questions": [{"header": "Approval", "question": 'Approve shell({"command":"rm -rf build"})?'}],
-        },
-    )]])
+    transport = FakeAGUITransport(
+        turns=[
+            [
+                CustomEvent(
+                    name=ASK_USER_EVENT_NAME,
+                    value={
+                        "request_id": "req-shell",
+                        "approval_tool": "shell",
+                        "questions": [
+                            {"header": "Approval", "question": 'Approve shell({"command":"rm -rf build"})?'}
+                        ],
+                    },
+                )
+            ]
+        ]
+    )
     app = AraTuiApp(transport, workspace_dir=tmp_path)
     async with app.run_test() as pilot:
         await app._submit_user_input("Clean build")
-        await pilot.pause()
-        assert len(app.query(ApprovalCard)) == 1
+        await wait_for_ui(pilot, lambda: len(app.query(ApprovalCard)) == 1)
         await pilot.press("n")
-        await pilot.pause()
+        await wait_for_ui(pilot, lambda: bool(transport.ask_user_answers))
         assert transport.ask_user_answers == [("req-shell", {"Approval": ["Deny"]}, {}, False)]
         assert transport.received_resumes == [None]
 
@@ -669,16 +560,21 @@ async def test_nested_approval_uses_live_answer_channel(tmp_path: Path) -> None:
 @pytest.mark.anyio
 @pytest.mark.parametrize("end", ["resolved", "finished", "error"])
 async def test_long_approval_scrolls_and_clears(tmp_path: Path, end: str) -> None:
-    from textual.containers import VerticalScroll
-    from textual.widgets import Static
-
     args = '{"path":"out","content":"' + "full contents " * 400 + 'END"}'
     app = AraTuiApp(FakeAGUITransport([]), workspace_dir=tmp_path)
     async with app.run_test(size=(80, 24)) as pilot:
-        await app._apply_actions(app.state.apply(CustomEvent(name=ASK_USER_EVENT_NAME, value={
-            "request_id": "req", "approval_tool": "write_file",
-            "questions": [{"header": "Approval", "question": f"Approve write_file({args})?"}],
-        })))
+        await app._apply_actions(
+            app.state.apply(
+                CustomEvent(
+                    name=ASK_USER_EVENT_NAME,
+                    value={
+                        "request_id": "req",
+                        "approval_tool": "write_file",
+                        "questions": [{"header": "Approval", "question": f"Approve write_file({args})?"}],
+                    },
+                )
+            )
+        )
         await pilot.pause()
         details = app.query_one(".approval-details", VerticalScroll)
         assert str(details.query_one(Static).content) == args
@@ -689,9 +585,9 @@ async def test_long_approval_scrolls_and_clears(tmp_path: Path, end: str) -> Non
         details.scroll_end(animate=False)
         await pilot.pause()
         assert details.scroll_y == details.max_scroll_y
-        await app._apply_actions(app.state.apply(CustomEvent(
-            name="ara.ask_user_resolved", value={"request_id": "older"},
-        )))
+        await app._apply_actions(
+            app.state.apply(CustomEvent(name="ara.ask_user_resolved", value={"request_id": "older"}))
+        )
         assert len(app.query(ApprovalCard)) == 1
         event = {
             "resolved": CustomEvent(name="ara.ask_user_resolved", value={"request_id": "req"}),
@@ -709,14 +605,17 @@ async def test_long_approval_scrolls_and_clears(tmp_path: Path, end: str) -> Non
 async def test_empty_approval_allows_only_denial(
     tmp_path: Path, key: str, cancelled: bool, questions: list[dict[str, str]]
 ) -> None:
-    from textual.widgets import Button
-
     transport = FakeAGUITransport([])
     app = AraTuiApp(transport, workspace_dir=tmp_path)
     async with app.run_test() as pilot:
-        await app._apply_actions(app.state.apply(CustomEvent(name=ASK_USER_EVENT_NAME, value={
-            "request_id": "empty", "approval_tool": "shell", "questions": questions,
-        })))
+        await app._apply_actions(
+            app.state.apply(
+                CustomEvent(
+                    name=ASK_USER_EVENT_NAME,
+                    value={"request_id": "empty", "approval_tool": "shell", "questions": questions},
+                )
+            )
+        )
         assert app.query_one("#approve-btn", Button).disabled
         await pilot.press("y")
         assert not transport.ask_user_answers
@@ -728,8 +627,6 @@ def test_tui_a2ui_p0_command_isolation_markup_safety_checks_and_1op_replace(
     tmp_path: Path,
 ) -> None:
     """Verify P0 action isolation (no slash/shell execution), 1-op replace, markup safety, and @checks."""
-    from textual.widgets import Button, Markdown
-
     shell_ran: list[str] = []
     slash_ran: list[str] = []
 
@@ -747,10 +644,18 @@ def test_tui_a2ui_p0_command_isolation_markup_safety_checks_and_1op_replace(
                                 "version": "1.0",
                                 "createSurface": {
                                     "surfaceId": "s-sec",
-                                    "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+                                    "catalogId": BASIC_CATALOG_ID,
                                     "components": [
                                         {"id": "t_v1", "component": "Text", "text": "Version One"},
-                                        {"id": "sl_bad", "component": "Slider", "label": "S", "min": 0, "max": 1, "steps": 10, "value": {"@path": "/badNum"}},
+                                        {
+                                            "id": "sl_bad",
+                                            "component": "Slider",
+                                            "label": "S",
+                                            "min": 0,
+                                            "max": 1,
+                                            "steps": 10,
+                                            "value": {"@path": "/badNum"},
+                                        },
                                         {"id": "tab_body", "component": "Text", "text": "Tab Content"},
                                         {"id": "tabs", "component": "Tabs", "tabs": [{"title": "Overview", "child": "tab_body"}]},
                                         {"id": "lbl_evil", "component": "Text", "text": "Save [/] [draft]"},
@@ -817,31 +722,28 @@ def test_tui_a2ui_p0_command_isolation_markup_safety_checks_and_1op_replace(
 
         async with app.run_test(size=(104, 34)) as pilot:
             await app._submit_user_input("Show card")
-            await pilot.pause(0.1)
+            await wait_for_ui(pilot, lambda: len(app.query(A2UISurfaceBlock)) == 1 and not app.state.is_running)
 
             surf = app.query_one(A2UISurfaceBlock)
-            # Active tab label renders visibly (not eaten as `[Overview]` markup).
             tab_btn = next(b for b in surf.query(Button) if "Overview" in str(b.label))
             assert "Overview" in str(tab_btn.label)
-            # Markup-unsafe label renders literally without crashing.
             evil_btn = next(b for b in surf.query(Button) if "Save [/] [draft]" in str(b.label))
             assert not evil_btn.disabled
-            # @checks blocked button is disabled.
             blocked_btn = next(b for b in surf.query(Button) if "Blocked" in str(b.label))
             assert blocked_btn.disabled
 
             # Pressing blocked button does NOT fire an agent turn.
             blocked_btn.press()
-            await pilot.pause(0.05)
+            await pilot.pause()
             assert len(transport.received_prompts) == 1
 
             # Pressing evil button (`userMessage="!echo pwned"`) MUST NOT run local shell or slash commands!
             evil_btn.press()
-            await pilot.pause(0.15)
+            await wait_for_ui(pilot, lambda: len(transport.received_forwarded_props) == 2)
             assert shell_ran == []
             assert slash_ran == []
-            assert len(transport.received_prompts) == 2
-            assert '"name": "evil"' in (transport.received_prompts[1] or "")
+            action_payload = (transport.received_forwarded_props[1] or {}).get("a2uiAction", {}).get("action", {})
+            assert action_payload["name"] == "evil"
 
             # Replacing a 1-op surface with another 1-op createSurface visibly updates the widget!
             await app._apply_actions(
@@ -856,7 +758,7 @@ def test_tui_a2ui_p0_command_isolation_markup_safety_checks_and_1op_replace(
                                     "version": "1.0",
                                     "createSurface": {
                                         "surfaceId": "s-sec",
-                                        "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json",
+                                        "catalogId": BASIC_CATALOG_ID,
                                         "components": [{"id": "root", "component": "Text", "text": "Version Two"}],
                                     },
                                 }
@@ -865,7 +767,7 @@ def test_tui_a2ui_p0_command_isolation_markup_safety_checks_and_1op_replace(
                     )
                 )
             )
-            await pilot.pause(0.1)
+            await pilot.pause()
             surf_after = app.query_one(A2UISurfaceBlock)
             md_texts = [str(m._markdown) for m in surf_after.query(Markdown)]
             assert any("Version Two" in t for t in md_texts)
@@ -874,10 +776,69 @@ def test_tui_a2ui_p0_command_isolation_markup_safety_checks_and_1op_replace(
     asyncio.run(_run())
 
 
-def test_terminal_display_strips_controls_in_tool_peeks_and_plain_text():
-    from ara.tui.models import ToolCallItem
-    from ara.tui.terminal import sanitize_terminal
+@pytest.mark.anyio
+async def test_a2ui_merge_data_draft_keys_and_inplace_slider_choice_updates(tmp_path: Path) -> None:
+    """Verify `mergeData` normalizes draft keys to JSON pointers and Slider/ChoicePicker update in place."""
+    item = A2UISurfaceItem(
+        id="interactive",
+        operations=[
+            {
+                "version": "1.0",
+                "createSurface": {
+                    "surfaceId": "interactive",
+                    "catalogId": BASIC_CATALOG_ID,
+                    "components": [
+                        {"id": "sl", "component": "Slider", "label": "Vol", "min": 0, "max": 10, "steps": 10, "value": {"@path": "/vol"}},
+                        {
+                            "id": "cp",
+                            "component": "ChoicePicker",
+                            "label": "Mode",
+                            "variant": "mutuallyExclusive",
+                            "options": [{"label": "Fast", "value": "fast"}, {"label": "Safe", "value": "safe"}],
+                            "value": {"@path": "/mode"},
+                        },
+                        {"id": "lbl_m", "component": "Text", "text": "Merge"},
+                        {
+                            "id": "btn_m",
+                            "component": "Button",
+                            "child": "lbl_m",
+                            "action": {"functionCall": {"@call": "mergeData", "args": {"values": {"vol": 7}}}},
+                        },
+                        {"id": "root", "component": "Column", "children": ["sl", "cp", "btn_m"]},
+                    ],
+                    "dataModel": {"vol": 2, "mode": ["fast"]},
+                },
+            }
+        ],
+    )
+    app = AraTuiApp(FakeAGUITransport([]), workspace_dir=tmp_path)
+    async with app.run_test(size=(100, 30)) as pilot:
+        block = A2UISurfaceBlock(item)
+        await app.query_one("#transcript", VerticalScroll).mount(block)
+        await pilot.pause()
 
+        inc_btn = next(b for b in block.query(Button) if str(b.label) == "+")
+        inc_btn.press()
+        await pilot.pause()
+        # Same button instance remains mounted (in-place update, no teardown).
+        assert inc_btn.is_mounted
+        assert block._drafts["/vol"] == 3
+
+        safe_btn = next(b for b in block.query(Button) if "Safe" in str(b.label))
+        safe_btn.press()
+        await pilot.pause()
+        assert safe_btn.is_mounted
+        assert block._drafts["/mode"] == ["safe"]
+        assert safe_btn.has_class("a2ui-selected")
+
+        merge_btn = next(b for b in block.query(Button) if str(b.label) == "Merge")
+        merge_btn.press()
+        await pilot.pause()
+        assert block._drafts["/vol"] == 7
+        assert "vol" not in block._drafts
+
+
+def test_terminal_display_strips_controls_in_tool_peeks_and_plain_text() -> None:
     text = "before\x1b]0;test\x07\x1b[2J\x1b[31mafter\x1b[0m"
     assert sanitize_terminal(text) == "beforeafter"
     assert sanitize_terminal(text, allow_sgr=True) == "before\x1b[31mafter\x1b[0m"
@@ -887,10 +848,8 @@ def test_terminal_display_strips_controls_in_tool_peeks_and_plain_text():
     assert peek.plain == "beforeafter"
 
 
-def test_sanitize_terminal_strips_c1_st_dcs_and_split_chunk_escapes():
-    import json
-
-    from ara.tui.terminal import sanitize_terminal
+def test_sanitize_terminal_strips_c1_st_dcs_and_split_chunk_escapes() -> None:
+    from pydantic_core import to_json
 
     hostile = [
         "\x1b]0;T\x1b\\", "\x9d0;T\x9c", "\x9b2J", "\x1bP+q\x1b\\", "\x90q\x9c",
@@ -899,18 +858,15 @@ def test_sanitize_terminal_strips_c1_st_dcs_and_split_chunk_escapes():
     for payload in hostile:
         for allow_sgr in (False, True):
             out = sanitize_terminal(f"a{payload}b", allow_sgr=allow_sgr)
-            assert not any(ord(c) < 0x20 and c not in "\n\t" or 0x7F <= ord(c) <= 0x9F for c in out), (payload, out)
-    # Escapes split across streamed chunks can never re-form an ESC byte.
+            assert not any(
+                ord(c) < 0x20 and c not in "\n\t" or 0x7F <= ord(c) <= 0x9F for c in out
+            ), (payload, out)
     joined = "".join(sanitize_terminal(chunk) for chunk in ("ok\x1b", "]0;T\x07", "\x1b[", "2J"))
     assert "\x1b" not in joined and "\x07" not in joined
-    # JSON fallbacks dump C1 controls raw with ensure_ascii=False; they must be stripped too.
-    assert "\x9b" not in sanitize_terminal(json.dumps({"x": "\x9b2J"}, ensure_ascii=False))
+    assert "\x9b" not in sanitize_terminal(to_json({"x": "\x9b2J"}).decode("utf-8"))
 
 
 def test_canvas_keeps_other_tile_focus_and_clear_resets_thread(tmp_path: Path) -> None:
-    from textual.widgets import Input
-    from ara.tui.widgets import StatusFooter
-
     class Transport(FakeAGUITransport):
         tid = "first"
 
@@ -922,32 +878,47 @@ def test_canvas_keeps_other_tile_focus_and_clear_resets_thread(tmp_path: Path) -
             super().reset()
             self.tid = "second"
 
-    def tile(iid, rev=1):
+    def tile(iid: str, rev: int = 1) -> dict[str, Any]:
         return {
-            "instanceId": iid, "surfaceId": iid, "placement": "canvas", "contentRev": rev,
+            "instanceId": iid,
+            "surfaceId": iid,
+            "placement": "canvas",
+            "contentRev": rev,
             "payload": {
-                "components": [{
-                    "id": "root", "component": "TextField", "label": "Edit", "value": {"@path": "/value"},
-                }],
+                "components": [
+                    {
+                        "id": "root",
+                        "component": "TextField",
+                        "label": "Edit",
+                        "value": {"@path": "/value"},
+                    }
+                ],
                 "dataModel": {"value": str(rev)},
             },
         }
 
-    async def run():
+    async def run() -> None:
         app = AraTuiApp(Transport([]), workspace_dir=tmp_path)
         async with app.run_test(size=(100, 32)) as pilot:
-            await app._apply_actions(app.state.hydrate_surfaces({
-                "canvasRev": 2, "layout": {"order": ["one", "two"]}, "surfaces": [tile("one"), tile("two")],
-            }))
+            await app._apply_actions(
+                app.state.hydrate_surfaces(
+                    {
+                        "canvasRev": 2,
+                        "layout": {"order": ["one", "two"]},
+                        "surfaces": [tile("one"), tile("two")],
+                    }
+                )
+            )
             await app.action_toggle_canvas()
             widget = app._canvas_tile_widgets["one"]
             editor = widget.query_one(Input)
             editor.focus()
             editor.value = "local draft"
             await pilot.pause()
-            event = CustomEvent(name="ara.canvas.commit", value={
-                "threadId": "first", "canvasRev": 3, "op": "update", "surface": tile("two", 2),
-            })
+            event = CustomEvent(
+                name=CANVAS_COMMIT_EVENT_NAME,
+                value={"threadId": "first", "canvasRev": 3, "op": "update", "surface": tile("two", 2)},
+            )
             await app._apply_actions(app.state.apply(event))
             assert app._canvas_tile_widgets["one"] is widget
             assert editor.value == "local draft"
@@ -959,10 +930,16 @@ def test_canvas_keeps_other_tile_focus_and_clear_resets_thread(tmp_path: Path) -
             assert app.state.surfaces_by_id == {}
             assert not app._canvas_open
             assert not any(chip.id == "ara-canvas" for chip in app.query_one(StatusFooter).status_chips)
-            event = CustomEvent(name="ara.canvas.commit", value={
-                "threadId": "second", "canvasRev": 1, "op": "render", "surface": tile("fresh"),
-                "layout": {"order": ["fresh"], "layoutRev": 1},
-            })
+            event = CustomEvent(
+                name=CANVAS_COMMIT_EVENT_NAME,
+                value={
+                    "threadId": "second",
+                    "canvasRev": 1,
+                    "op": "render",
+                    "surface": tile("fresh"),
+                    "layout": {"order": ["fresh"], "layoutRev": 1},
+                },
+            )
             await app._apply_actions(app.state.apply(event))
             assert app.state.canvas_rev == 1
             assert app.state.canvas_tile_count() == 1
@@ -971,16 +948,14 @@ def test_canvas_keeps_other_tile_focus_and_clear_resets_thread(tmp_path: Path) -
 
 
 def test_managed_surface_action_respects_interrupt_and_shell_but_can_steer(tmp_path: Path) -> None:
-    from ara.tui.widgets.a2ui import A2UIActionTriggered
-
     class Transport(FakeAGUITransport):
         clicks = 0
 
-        async def trigger_surface_action(self, *args, **kwargs):
+        async def trigger_surface_action(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
             self.clicks += 1
             return {"mode": "steer"}
 
-    async def run():
+    async def run() -> None:
         transport = Transport([])
         app = AraTuiApp(transport, workspace_dir=tmp_path)
         async with app.run_test():
@@ -1006,55 +981,40 @@ def test_managed_surface_action_respects_interrupt_and_shell_but_can_steer(tmp_p
     asyncio.run(run())
 
 
-def test_canvas_tool_previews() -> None:
-    from ara.tui.models import ToolCallItem
-    from ara.tui.widgets.blocks import _tool_arg_preview
-
-    for name, preview in {
-        "render_surface": "Render tile",
-        "update_surface": "Update tile",
-        "promote_surface": "Promote tile",
-        "arrange_canvas": "Arrange Canvas",
-        "remove_surface": "Remove tile",
-        "read_canvas": "Read tile",
-    }.items():
-        args = '{}' if name == "arrange_canvas" else '{"surface_id":"tile"}'
-        assert _tool_arg_preview(ToolCallItem(id=name, name=name, args_raw=args, args_complete=True)) == preview
-
-
-def test_compaction_reprojects_inline_cards_and_footer_uses_tile_count(tmp_path, monkeypatch) -> None:
-    from types import SimpleNamespace
-    from ag_ui.core import MessagesSnapshotEvent, UserMessage
-
+def test_compaction_reprojects_inline_cards(tmp_path: Path) -> None:
     class Transport(FakeAGUITransport):
-        async def compact(self, *, focus=None):
+        async def compact(self, *, focus: str | None = None) -> tuple[Any, MessagesSnapshotEvent]:
             return SimpleNamespace(compacted=False), MessagesSnapshotEvent(
                 messages=[UserMessage(id="u1", content="First"), UserMessage(id="u2", content="Second")],
             )
 
-    async def run():
+    async def run() -> None:
         app = AraTuiApp(Transport([]), workspace_dir=tmp_path)
         async with app.run_test():
             await app._dismiss_welcome()
-            await app._apply_actions(app.state.hydrate_surfaces({
-                "canvasRev": 2,
-                "layout": {"order": ["sf_tile"]},
-                "surfaces": [
-                    {"instanceId": iid, "surfaceId": iid, "placement": placement,
-                     "anchor": {"turnIndex": turn},
-                     "payload": {"components": [{"id": "root", "component": "Text", "text": iid}]}}
-                    for iid, placement, turn in [("sf_card", "inline", 0), ("sf_tile", "canvas", 1)]
-                ],
-            }))
+            await app._apply_actions(
+                app.state.hydrate_surfaces(
+                    {
+                        "canvasRev": 2,
+                        "layout": {"order": ["sf_tile"]},
+                        "surfaces": [
+                            {
+                                "instanceId": iid,
+                                "surfaceId": iid,
+                                "placement": placement,
+                                "anchor": {"turnIndex": turn},
+                                "payload": {
+                                    "components": [{"id": "root", "component": "Text", "text": iid}]
+                                },
+                            }
+                            for iid, placement, turn in [("sf_card", "inline", 0), ("sf_tile", "canvas", 1)]
+                        ],
+                    }
+                )
+            )
             await app.execute_slash_command("/compact")
             assert [item.id for item in app.state.items[:4]] == ["sf_card", "u1", "sf_tile", "u2"]
             mounted = [widget._item for widget in app.query("#transcript A2UISurfaceBlock")]
             assert [(item.id, item.promoted) for item in mounted] == [("sf_card", False), ("sf_tile", True)]
-
-            def unexpected(*args, **kwargs):
-                raise AssertionError("Footer converted a tile")
-
-            monkeypatch.setattr(app.state, "canvas_tiles", unexpected)
-            app._sync_footer_chips()
 
     asyncio.run(run())

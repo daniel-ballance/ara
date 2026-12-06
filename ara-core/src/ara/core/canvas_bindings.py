@@ -24,7 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_core import to_json, to_jsonable_python
 
 if TYPE_CHECKING:
-    from ara.core.canvas import CanvasCommit, SurfaceRecord, ThreadSurfaceState
+    from ara.core.canvas import SurfaceRecord, ThreadSurfaceState
 
 logger = logging.getLogger(__name__)
 

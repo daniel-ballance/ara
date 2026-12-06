@@ -1,3 +1,5 @@
+import { A2UI_OPERATIONS_KEY, ASK_USER_EVENT_NAME, ASK_USER_RESOLVED_EVENT_NAME, BASIC_CATALOG_ID } from '../protocol';
+import type { SurfaceRecord } from '../types';
 import { describe, expect, it } from 'vitest';
 import {
   applyAguiEvent,
@@ -7,6 +9,21 @@ import {
   recordWireEvent,
   updateCanvasDraft,
 } from './reducer';
+
+function surfaceRecord(
+  options: Pick<SurfaceRecord, 'instanceId' | 'surfaceId' | 'payload'> & Partial<SurfaceRecord>,
+): SurfaceRecord {
+  return {
+    ownerKind: 'model',
+    placement: 'canvas',
+    contentRev: 1,
+    size: 'normal',
+    stale: false,
+    createdAt: '2026-12-05T00:00:00Z',
+    updatedAt: '2026-12-05T00:00:00Z',
+    ...options,
+  };
+}
 
 describe('AG-UI transcript reducer', () => {
   it('streams reasoning, tool call, tool result, and assistant text with usage', () => {
@@ -54,7 +71,7 @@ describe('AG-UI transcript reducer', () => {
     applyAguiEvent(state, { type: 'RUN_STARTED' });
     applyAguiEvent(state, {
       type: 'CUSTOM',
-      name: 'ara.ask_user',
+      name: ASK_USER_EVENT_NAME,
       value: {
         request_id: 'req-1',
         questions: [{ question: 'Proceed?', options: [{ label: 'Yes' }] }],
@@ -62,7 +79,7 @@ describe('AG-UI transcript reducer', () => {
     });
     expect(state.pendingAskUser?.request_id).toBe('req-1');
 
-    applyAguiEvent(state, { type: 'CUSTOM', name: 'ara.ask_user_resolved', value: { request_id: 'req-1' } });
+    applyAguiEvent(state, { type: 'CUSTOM', name: ASK_USER_RESOLVED_EVENT_NAME, value: { request_id: 'req-1' } });
     expect(state.pendingAskUser).toBeNull();
 
     applyAguiEvent(state, {
@@ -94,12 +111,12 @@ describe('AG-UI transcript reducer', () => {
           role: 'activity',
           activityType: 'a2ui-surface',
           content: {
-            a2ui_operations: [
+            [A2UI_OPERATIONS_KEY]: [
               {
                 version: '1.0',
                 createSurface: {
                   surfaceId: 'hydrated-surf',
-                  catalogId: 'https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json',
+                  catalogId: BASIC_CATALOG_ID,
                   components: [{ id: 'root', component: 'Text', text: 'Restored!' }],
                 },
               },
@@ -118,12 +135,12 @@ describe('AG-UI transcript reducer', () => {
       messageId: 'surf-1',
       replace: true,
       content: {
-        a2ui_operations: [
+        [A2UI_OPERATIONS_KEY]: [
           {
             version: '1.0',
             createSurface: {
               surfaceId: 'surf-1',
-              catalogId: 'https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json',
+              catalogId: BASIC_CATALOG_ID,
               components: [{ id: 'root', component: 'Text', text: { '@path': '/label' } }],
               dataModel: { count: 1, label: 'Initial' },
             },
@@ -137,7 +154,7 @@ describe('AG-UI transcript reducer', () => {
       messageId: 'surf-1',
       replace: false,
       content: {
-        a2ui_operations: [
+        [A2UI_OPERATIONS_KEY]: [
           {
             version: '1.0',
             updateDataModel: {
@@ -158,7 +175,7 @@ describe('AG-UI transcript reducer', () => {
       messageId: 'surf-1',
       replace: false,
       content: {
-        a2ui_operations: [
+        [A2UI_OPERATIONS_KEY]: [
           {
             version: '1.0',
             deleteSurface: { surfaceId: 'surf-1' },
@@ -180,22 +197,15 @@ describe('AG-UI transcript reducer', () => {
       actor: 'model',
       revealHint: 'auto',
       layout: { order: ['sf_1'], layoutRev: 1, userArranged: false },
-      surface: {
+      surface: surfaceRecord({
         instanceId: 'sf_1',
         surfaceId: 'quiz',
-        ownerKind: 'model',
-        placement: 'canvas',
-        contentRev: 1,
-        size: 'normal',
-        stale: false,
-        createdAt: '2026-12-05T00:00:00Z',
-        updatedAt: '2026-12-05T00:00:00Z',
         payload: {
           kind: 'a2ui',
           components: [{ id: 'root', component: 'Column', children: [] }],
           dataModel: baselineModel,
         },
-      },
+      }),
     });
 
     // User selects an answer locally (creating a draft baseline)
@@ -214,22 +224,17 @@ describe('AG-UI transcript reducer', () => {
       actor: 'user',
       revealHint: 'none',
       layout: { order: ['sf_1'], layoutRev: 1, userArranged: false },
-      surface: {
+      surface: surfaceRecord({
         instanceId: 'sf_1',
         surfaceId: 'quiz',
-        ownerKind: 'model',
-        placement: 'canvas',
         contentRev: 2,
-        size: 'normal',
-        stale: false,
-        createdAt: '2026-12-05T00:00:00Z',
         updatedAt: '2026-12-05T00:00:01Z',
         payload: {
           kind: 'a2ui',
           components: [{ id: 'root', component: 'Column', children: [] }],
           dataModel: baselineModel,
         },
-      },
+      }),
     });
 
     expect(slice.surfacesById['sf_1'].payload.kind === 'a2ui' && slice.surfacesById['sf_1'].payload.dataModel).toEqual(
@@ -248,22 +253,15 @@ describe('AG-UI transcript reducer', () => {
       actor: 'model',
       revealHint: 'auto',
       layout: { order: ['sf_old'], layoutRev: 1, userArranged: false },
-      surface: {
+      surface: surfaceRecord({
         instanceId: 'sf_old',
         surfaceId: 'old',
-        ownerKind: 'model',
-        placement: 'canvas',
-        contentRev: 1,
-        size: 'normal',
-        stale: false,
-        createdAt: '2026-12-05T00:00:00Z',
-        updatedAt: '2026-12-05T00:00:00Z',
         payload: {
           kind: 'a2ui',
           components: [{ id: 'root', component: 'Column', children: [] }],
           dataModel: {},
         },
-      },
+      }),
     });
 
     const res = applyCanvasCommit(slice, {
@@ -275,30 +273,21 @@ describe('AG-UI transcript reducer', () => {
       revealHint: 'user',
       layout: { order: ['sf_t1', 'sf_t2'], layoutRev: 2, userArranged: false },
       surfaces: [
-        {
+        surfaceRecord({
           instanceId: 'sf_old',
           surfaceId: 'old',
-          ownerKind: 'model',
           placement: 'removed',
-          contentRev: 1,
-          size: 'normal',
-          stale: false,
-          createdAt: '2026-12-05T00:00:00Z',
           updatedAt: '2026-12-05T00:00:01Z',
           payload: {
             kind: 'a2ui',
             components: [{ id: 'root', component: 'Column', children: [] }],
             dataModel: {},
           },
-        },
-        {
+        }),
+        surfaceRecord({
           instanceId: 'sf_t1',
           surfaceId: 'overview',
-          ownerKind: 'model',
-          placement: 'canvas',
-          contentRev: 1,
           size: 'wide',
-          stale: false,
           createdAt: '2026-12-05T00:00:01Z',
           updatedAt: '2026-12-05T00:00:01Z',
           payload: {
@@ -307,15 +296,11 @@ describe('AG-UI transcript reducer', () => {
             components: [{ id: 'root', component: 'Column', children: [] }],
             dataModel: { ok: true },
           },
-        },
-        {
+        }),
+        surfaceRecord({
           instanceId: 'sf_t2',
           surfaceId: 'metrics',
-          ownerKind: 'model',
-          placement: 'canvas',
-          contentRev: 1,
           size: 'compact',
-          stale: false,
           createdAt: '2026-12-05T00:00:01Z',
           updatedAt: '2026-12-05T00:00:01Z',
           payload: {
@@ -324,7 +309,7 @@ describe('AG-UI transcript reducer', () => {
             components: [{ id: 'root', component: 'Column', children: [] }],
             dataModel: { count: 7 },
           },
-        },
+        }),
       ],
     });
 
@@ -356,40 +341,27 @@ describe('AG-UI transcript reducer', () => {
         userArranged: false,
       },
       surfaces: [
-        {
+        surfaceRecord({
           instanceId: 'sf_1',
           surfaceId: 'overview',
-          ownerKind: 'model',
-          placement: 'canvas',
-          contentRev: 1,
           size: 'wide',
           pageId: 'main',
-          stale: false,
-          createdAt: '2026-12-05T00:00:00Z',
-          updatedAt: '2026-12-05T00:00:00Z',
           payload: {
             kind: 'a2ui',
             components: [{ id: 'root', component: 'Column', children: [] }],
             dataModel: {},
           },
-        },
-        {
+        }),
+        surfaceRecord({
           instanceId: 'sf_2',
           surfaceId: 'bench',
-          ownerKind: 'model',
-          placement: 'canvas',
-          contentRev: 1,
-          size: 'normal',
           pageId: 'metrics',
-          stale: false,
-          createdAt: '2026-12-05T00:00:00Z',
-          updatedAt: '2026-12-05T00:00:00Z',
           payload: {
             kind: 'a2ui',
             components: [{ id: 'root', component: 'Column', children: [] }],
             dataModel: {},
           },
-        },
+        }),
       ],
     });
 

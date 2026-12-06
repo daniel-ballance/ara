@@ -157,10 +157,6 @@ class CanvasPresenceStore:
         buf = self._events.get(thread_id)
         return list(buf) if buf else []
 
-    def clear_thread(self, thread_id: str) -> None:
-        self._presence.pop(thread_id, None)
-        self._events.pop(thread_id, None)
-
     def format_presence_manifest(self, thread_id: str) -> str:
         """Render a compact, prompt-cache-friendly manifest block of user presence & recent solo activity."""
         presence = self._presence.get(thread_id)

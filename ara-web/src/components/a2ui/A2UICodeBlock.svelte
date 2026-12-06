@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { copyTextToClipboard } from '../../lib/format';
   import { highlightCodeElement } from '../../lib/highlight';
   import Icon from '../Icon.svelte';
@@ -15,6 +16,13 @@
   let { code, language = '', filename = '', maxHeight, onCopied, style }: Props = $props();
   let codeEl: HTMLElement | undefined = $state();
   let copied = $state(false);
+  let copyTimer: number | undefined;
+  let copyRequest = 0;
+
+  onDestroy(() => {
+    copyRequest++;
+    if (copyTimer !== undefined) window.clearTimeout(copyTimer);
+  });
 
   const safeLang = $derived((language || '').replace(/[^a-z0-9_+-]/gi, ''));
 
@@ -27,10 +35,13 @@
   });
 
   async function handleCopy() {
-    if (await copyTextToClipboard(code)) {
+    const request = ++copyRequest;
+    if (await copyTextToClipboard(code) && request === copyRequest) {
+      if (copyTimer !== undefined) window.clearTimeout(copyTimer);
       copied = true;
       onCopied?.('Copied code');
-      window.setTimeout(() => {
+      copyTimer = window.setTimeout(() => {
+        copyTimer = undefined;
         copied = false;
       }, 1500);
     }

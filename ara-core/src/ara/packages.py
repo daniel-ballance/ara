@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
+from ara.fs_utils import atomic_write_text
 from ara.plugin_config import is_plugin_enabled, read_plugin_configs
 from ara.settings import user_config_dir
 from ara.trust import is_workspace_trusted
@@ -207,18 +208,7 @@ def _ensure_overlay_pyproject() -> tuple[list[str], Path]:
     uv_tbl["constraint-dependencies"] = constraints
     uv_tbl["exclude-dependencies"] = excludes
 
-    # Atomic write via unique temp file in same directory.
-    fd, tmp_name = tempfile.mkstemp(prefix=".pyproject-", suffix=".tmp", dir=str(ov))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(tomlkit.dumps(doc))
-        os.replace(tmp_name, pyproject)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    atomic_write_text(pyproject, tomlkit.dumps(doc))
 
     return no_install, ov
 
@@ -682,7 +672,7 @@ for entry in payload["sys_path"]:
     if entry and entry not in sys.path:
         sys.path.append(entry)
 
-from ara.core.plugins import PluginRegistry, _load_extension_from_file, _extract_static_tool_names, LoadedExtension
+from ara.core.plugins import PluginRegistry, load_extension_from_file, extract_static_tool_names, LoadedExtension
 from ara.core.canvas_templates import discover_canvas_templates, load_canvas_template_file
 from ara.packages import BUILTIN_AGENTS_DIR, list_installed_packages
 from ara.themes import discover_themes, load_theme_file
@@ -723,7 +713,7 @@ if target is not None:
                 errors.append({"source": str(target), "error": f"{type(exc).__name__}: {exc}"})
         else:
             try:
-                ext, content_hash = _load_extension_from_file(target, name=target.stem)
+                ext, content_hash = load_extension_from_file(target, name=target.stem)
                 cap = ext.materialize_capability(target.stem)
                 hooks = ext.materialize_hooks(target.stem)
                 entry = LoadedExtension(
@@ -737,7 +727,7 @@ if target is not None:
                     capability=cap,
                     hooks=hooks,
                 )
-                clash = [t for t in _extract_static_tool_names(entry) if t in base_tools]
+                clash = [t for t in extract_static_tool_names(entry) if t in base_tools]
                 if clash:
                     raise ValueError(f"Duplicate tool name(s) {clash} collide with built-in agent tools")
                 loaded.append(target.stem)
