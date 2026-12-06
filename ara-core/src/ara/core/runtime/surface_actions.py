@@ -174,6 +174,7 @@ class SurfaceActions:
         rec_handler_code: str | None = None
         rec_data_model: dict[str, Any] = {}
         has_tool_binding = False
+        refresh_recipe_name: str | None = None
         async with rt._canvas.surface_lock(thread_id):
             state = rt.get_surface_state(thread_id)
             rec = state.get_active(surface_ref)
@@ -190,9 +191,16 @@ class SurfaceActions:
                 rec_handler_code = rec.payload.handler_code
                 rec_data_model = dict(rec.payload.data_model)
                 has_tool_binding = action_id in rec.payload.tool_bindings
+                rb = rec.payload.recipe_binding
+                if rb is not None and rb.refresh_action == action_id:
+                    refresh_recipe_name = rb.recipe
             rec_instance_id = rec.instance_id
 
         effective_label = label or action_id
+        if refresh_recipe_name is not None:
+            return await self._run_recipe_refresh(
+                thread_id, rec_instance_id, action_id, effective_label, refresh_recipe_name, payload,
+            )
         if has_tool_binding:
             return await rt._canvas_bindings.execute_human_binding(
                 thread_id=thread_id,
@@ -220,6 +228,39 @@ class SurfaceActions:
             thread_id, rec, action_id, effective_label, payload, source_component_id,
             timestamp, start_run, model, reasoning_effort, permission_mode, handler,
         )
+
+    async def _run_recipe_refresh(
+        self,
+        thread_id: str,
+        instance_id: str,
+        action_id: str,
+        label: str,
+        recipe_name: str,
+        payload: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        rt = self._rt
+        res = await rt._recipes.run_recipe(
+            thread_id,
+            recipe_name,
+            params=payload if payload else None,
+            actor="user",
+        )
+        await self._record_model_interaction(
+            thread_id, instance_id, action_id, label, "completed" if res.ok else "failed",
+        )
+        out: dict[str, Any] = {
+            "ok": res.ok,
+            "mode": "recipe",
+            "instanceId": instance_id,
+            "recipe": recipe_name,
+            "asOf": res.as_of,
+            "degraded": res.degraded,
+        }
+        if res.last_complete_as_of is not None:
+            out["lastCompleteAsOf"] = res.last_complete_as_of
+        if res.error:
+            out["error"] = res.error
+        return out
 
     async def _run_model_handler(
         self, thread_id: str, record: SurfaceRecord, action_id: str, label: str,

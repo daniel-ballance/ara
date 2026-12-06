@@ -53,6 +53,7 @@ def apply_template(
     target_page_title: str | None = None,
     extension_binding: ExtensionBinding | None = None,
     scope_prefix: str | None = None,
+    recipes: Mapping[str, Any] | None = None,
     reveal_hint: RevealHint = "auto",
     now: datetime | None = None,
 ) -> tuple[ThreadSurfaceState, CanvasCommit, list[SurfaceRecord]]:
@@ -77,6 +78,13 @@ def apply_template(
         _retire_replaced_tiles(
             nxt, changed_surfaces, owner_kind, extension_binding, target_page_id, multipage, ts,
         )
+        if owner_kind == "model" and (target_page_id is None or multipage):
+            nxt.recipes.clear()
+    if recipes:
+        from ara.core.recipes.spec import validate_recipes_map
+
+        for r_name, r_spec in validate_recipes_map(recipes).items():
+            nxt.recipes[r_name] = r_spec.model_copy(deep=True)
     groups = _allocate_template_pages(nxt, prepared, mode, target_page_id, target_page_title)
     planned = _plan_template_tiles(nxt, groups, changed_surfaces, owner_kind, extension_binding, on_conflict, ts)
 
@@ -186,6 +194,7 @@ def _prepare_tiles(
                 scope_prefix=scope_prefix,
                 handler_code=raw.get("handler_code"),
                 tool_bindings=raw.get("tool_bindings"),
+                recipe_binding=raw.get("recipe_binding"),
                 trusted_template=bool(raw.get("trusted_template", False)),
             )
             check_payload_size(payload)

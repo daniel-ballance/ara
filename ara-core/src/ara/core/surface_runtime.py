@@ -235,6 +235,37 @@ class SurfaceHandlerRunner:
 
         return _normalize_outcome(raw)
 
+    async def execute_pure_function(
+        self,
+        code: str,
+        *,
+        fn_name: str,
+        arg_values: dict[str, Any],
+    ) -> Any:
+        """Execute a pure synchronous Python function inside the bounded Monty sandbox (`max_suspensions=0`)."""
+        pool = await self._get_pool()
+        ordered_names = list(arg_values.keys())
+        call_args = ", ".join(ordered_names)
+        script = f"{code}\n\n{fn_name}({call_args})\n"
+        limits: dict[str, Any] = {
+            "max_feed_duration_secs": self._timeout_secs,
+            "max_turn_duration_secs": self._timeout_secs,
+            "max_memory": self._max_memory_bytes,
+            "max_recursion_depth": self._max_recursion_depth,
+            "max_suspensions": 0,
+        }
+        safe_inputs = {k: copy.deepcopy(to_jsonable_python(v)) for k, v in arg_values.items()}
+        try:
+            async with pool.checkout(limits=limits) as sess:
+                raw = await sess.feed_run(script, inputs=safe_inputs, skip_type_check=True)
+        except TimeoutError as exc:
+            raise SurfaceHandlerError(
+                f"Sandboxed `{fn_name}` timed out after {self._timeout_secs:g}s."
+            ) from exc
+        except Exception as exc:
+            raise SurfaceHandlerError(f"Sandboxed `{fn_name}` failed: {exc}") from exc
+        return to_jsonable_python(raw)
+
     async def aclose(self) -> None:
         async with self._lock:
             self._closed = True

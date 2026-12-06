@@ -16,6 +16,7 @@ from ara.core.a2ui import (
     CanvasPageToolResult,
     CanvasReadResult,
     CanvasToolResult,
+    QueryRecipeRunResult,
     SurfaceActionTestResult,
     SurfaceToolResult,
 )
@@ -131,6 +132,7 @@ class ThreadCanvasBackend:
         op_id: str | None,
         handler_code: str | None = None,
         tool_bindings: dict[str, dict[str, Any]] | None = None,
+        recipe_binding: dict[str, Any] | None = None,
     ) -> tuple[SurfaceToolResult, CanvasCommit | None]:
         try:
             next_state, commit, rec, _ = await self._model_txn(
@@ -144,6 +146,7 @@ class ThreadCanvasBackend:
                     data_model=data_model,
                     handler_code=handler_code,
                     tool_bindings=tool_bindings,
+                    recipe_binding=recipe_binding,
                     trusted_template=False,
                     size=size,
                     page_id=page_id,
@@ -185,6 +188,8 @@ class ThreadCanvasBackend:
         has_handler_code: bool = False,
         tool_bindings: dict[str, dict[str, Any]] | None = None,
         has_tool_bindings: bool = False,
+        recipe_binding: dict[str, Any] | None = None,
+        has_recipe_binding: bool = False,
     ) -> tuple[SurfaceToolResult, CanvasCommit | None]:
         try:
             next_state, commit, rec = await self._model_txn(
@@ -199,6 +204,7 @@ class ThreadCanvasBackend:
                     data_model_value=data_model_value if has_data_model_path else _CANVAS_UNSET,
                     handler_code=handler_code if has_handler_code else _CANVAS_UNSET,
                     tool_bindings=tool_bindings if has_tool_bindings else _CANVAS_UNSET,
+                    recipe_binding=recipe_binding if has_recipe_binding else _CANVAS_UNSET,
                     remove_component_ids=remove_component_ids,
                 )
             )
@@ -501,6 +507,37 @@ class ThreadCanvasBackend:
     describe_template = delegate("_template_tools", ThreadTemplateTools.describe_template)
     apply_template = delegate("_template_tools", ThreadTemplateTools.apply_template)
     save_template = delegate("_template_tools", ThreadTemplateTools.save_template)
+
+    async def run_recipe(
+        self,
+        *,
+        name: str,
+        recipe: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
+    ) -> QueryRecipeRunResult:
+        from ara.core.recipes.spec import RecipeError
+
+        try:
+            res = await self._rt.run_query_recipe(
+                self._thread_id,
+                name,
+                recipe=recipe,
+                params=params,
+                actor="model",
+            )
+        except (RecipeError, CanvasError) as exc:
+            return QueryRecipeRunResult(ok=False, code=exc.code, message=exc.message, recipe_name=name)
+        except LookupError as exc:
+            return QueryRecipeRunResult(ok=False, code="not_found", message=str(exc), recipe_name=name)
+        return QueryRecipeRunResult(
+            ok=res.ok,
+            recipe_name=res.recipe_name,
+            as_of=res.as_of,
+            last_complete_as_of=res.last_complete_as_of,
+            degraded=res.degraded,
+            output=res.output,
+            error=res.error,
+        )
 
     def manifest(self) -> str:
         rt, thread_id = self._rt, self._thread_id

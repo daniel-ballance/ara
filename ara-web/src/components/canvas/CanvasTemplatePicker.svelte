@@ -54,7 +54,12 @@
               : `Requires dynamic inputs — ask Ara to apply template "${tpl.name}"`}
           >
             <span class="template-item-row">
-              <span class="template-item-title">{tpl.title}</span>
+              <span class="template-item-title-wrap">
+                <span class="template-item-title">{tpl.title}</span>
+                {#if tpl.kind === 'live_module'}
+                  <span class="template-live-badge">Live</span>
+                {/if}
+              </span>
               <span class="template-item-meta">
                 {#if (tpl.pageCount ?? 1) > 1}{tpl.pageCount}p · {/if}{tpl.tileCount} {tpl.tileCount === 1 ? 'tile' : 'tiles'} · {tpl.source}
               </span>
@@ -223,9 +228,29 @@
     inline-size: 100%;
   }
 
+  .template-item-title-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-1h);
+    min-inline-size: 0;
+  }
+
   .template-item-title {
     font-size: var(--text-sm);
     font-weight: 500;
+  }
+
+  .template-live-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 0 0.35rem;
+    border-radius: var(--r-sm);
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    color: var(--accent);
+    font-size: 0.65rem;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
   }
 
   .template-item-meta {

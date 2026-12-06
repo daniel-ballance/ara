@@ -35,6 +35,17 @@ interface ToolBindingMeta {
   confirmMessage?: string | null;
 }
 
+interface RecipeTileBindingMeta {
+  recipe: string;
+  projections?: Record<string, string>;
+  resultPath?: string | null;
+  statusPath?: string | null;
+  loadingPath?: string | null;
+  errorPath?: string | null;
+  onLoad?: boolean;
+  refreshAction?: string | null;
+}
+
 export interface ToolConfirmationPayload {
   tool: string;
   server: string;
@@ -85,6 +96,7 @@ interface A2UISurfacePayload {
   initialDataModel?: Record<string, unknown>;
   hasHandlers?: boolean;
   toolBindings?: Record<string, ToolBindingMeta>;
+  recipeBinding?: RecipeTileBindingMeta | null;
   trustedTemplate?: boolean;
   sendDataModel?: boolean;
 }
@@ -166,6 +178,7 @@ export interface CanvasCommitValue {
 export interface CanvasTemplateSummary {
   name: string;
   title: string;
+  kind?: 'template' | 'live_module' | 'snapshot';
   description: string;
   tags: string[];
   source: 'workspace' | 'user' | 'package';
@@ -175,6 +188,7 @@ export interface CanvasTemplateSummary {
   pageIds?: string[];
   tileCount: number;
   tileIds: string[];
+  recipeCount?: number;
   hasInputs: boolean;
   hasHandlers: boolean;
   readyOutOfBox: boolean;
@@ -195,6 +209,7 @@ export interface SaveCanvasTemplateInput {
   tileIds?: string[] | null;
   pageId?: string | null;
   includeData?: boolean;
+  liveModule?: boolean;
   defaultMode?: 'replace' | 'append' | 'new_page';
   overwrite?: boolean;
 }

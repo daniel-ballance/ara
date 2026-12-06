@@ -129,9 +129,19 @@
 
 <LazyMount component={lazySaveCanvasTemplateDialog} when={store.saveCanvasTemplateDialogOpen}>
   {#snippet children(SaveCanvasTemplateDialog)}
+    {@const saveableTiles = store.canvasTiles.filter((t) => t.ownerKind === 'model' && t.payload.kind === 'a2ui')}
+    {@const isLiveTile = (t: (typeof saveableTiles)[number]) =>
+      t.payload.kind === 'a2ui' && (
+        Boolean(t.payload.recipeBinding) ||
+        Object.values(t.payload.toolBindings ?? {}).some((b) => Boolean(b.onLoad))
+      )}
     <SaveCanvasTemplateDialog
       open={store.saveCanvasTemplateDialogOpen}
-      tileCount={store.canvasTiles.filter((t) => t.ownerKind === 'model' && t.payload.kind === 'a2ui').length}
+      tileCount={saveableTiles.length}
+      liveTileCount={saveableTiles.filter(isLiveTile).length}
+      activePageLiveTileCount={saveableTiles.filter(
+        (t) => (t.pageId ?? 'main') === store.activeCanvasPageId && isLiveTile(t),
+      ).length}
       pages={store.canvasPages}
       activePageId={store.activeCanvasPageId}
       existingTemplates={store.canvasTemplates}

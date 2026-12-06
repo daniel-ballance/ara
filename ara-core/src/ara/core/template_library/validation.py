@@ -67,6 +67,7 @@ def validate_canvas_template_spec(spec: CanvasTemplateSpec) -> list[A2UIPayload]
             title=tile.title,
             handler_code=tile.handler_code,
             tool_bindings=tile.tool_bindings,
+            recipe_binding=tile.recipe_binding,
         )
         check_payload_size(payload)
         payloads.append(payload)

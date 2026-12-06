@@ -16,6 +16,7 @@ from ara.core.canvas.models import (
     CanvasError, TileSize, default_page_title, normalize_page_id,
 )
 from ara.core.canvas.payloads import validate_data_model_keys
+from ara.core.recipes.spec import QueryRecipe, RecipeTileBinding, validate_recipes_map
 
 TEMPLATE_SCHEMA_VERSION: Literal[1] = 1
 TEMPLATE_FILE_SUFFIXES: tuple[str, ...] = (".yaml", ".yml", ".json")
@@ -56,6 +57,7 @@ class CanvasTemplateTile(BaseModel):
     data_model: dict[str, Any] = Field(default_factory=dict, alias="dataModel")
     handler_code: str | None = Field(default=None, alias="handlerCode")
     tool_bindings: dict[str, ToolBinding] = Field(default_factory=dict, alias="toolBindings")
+    recipe_binding: RecipeTileBinding | None = Field(default=None, alias="recipeBinding")
     send_data_model: bool = Field(default=False, alias="sendDataModel")
     inputs_schema: dict[str, Any] | None = Field(default=None, alias="inputsSchema")
 
@@ -127,6 +129,7 @@ class CanvasTemplateSpec(BaseModel):
 
     version: Literal[1] = TEMPLATE_SCHEMA_VERSION
     name: str
+    kind: Literal["template", "live_module", "snapshot"] = "template"
     authored_by: Literal["user", "model"] = Field(
         default="user", alias="authoredBy",
         description="Template provenance. Exports preserve unreviewed model-authored bindings and handlers.",
@@ -137,8 +140,14 @@ class CanvasTemplateSpec(BaseModel):
     default_mode: TemplateApplyMode = Field(default="replace", alias="defaultMode")
     prompt_hint: str | None = Field(default=None, alias="promptHint")
     inputs_schema: dict[str, Any] | None = Field(default=None, alias="inputsSchema")
+    recipes: dict[str, QueryRecipe] = Field(default_factory=dict)
     tiles: list[CanvasTemplateTile] = Field(default_factory=list)
     pages: list[CanvasTemplatePage] = Field(default_factory=list)
+
+    @field_validator("recipes", mode="before")
+    @classmethod
+    def _validate_recipes_field(cls, value: Any) -> dict[str, QueryRecipe]:
+        return validate_recipes_map(value)
 
     @field_validator("name")
     @classmethod
@@ -205,6 +214,10 @@ class CanvasTemplateSpec(BaseModel):
             if tile.id in seen_tiles:
                 raise ValueError(f"Duplicate tile id {tile.id!r} in canvas template {self.name!r}.")
             seen_tiles.add(tile.id)
+            if tile.recipe_binding is not None and tile.recipe_binding.recipe not in self.recipes:
+                raise ValueError(
+                    f"Tile {tile.id!r} references unknown recipe {tile.recipe_binding.recipe!r}."
+                )
         return self
 
 
@@ -215,6 +228,7 @@ class CanvasTemplateSummary(BaseModel):
 
     name: str
     title: str
+    kind: Literal["template", "live_module", "snapshot"] = "template"
     description: str = ""
     tags: list[str] = Field(default_factory=list)
     source: TemplateSource
@@ -224,6 +238,7 @@ class CanvasTemplateSummary(BaseModel):
     page_ids: list[str] = Field(default_factory=list, alias="pageIds")
     tile_count: int = Field(alias="tileCount")
     tile_ids: list[str] = Field(default_factory=list, alias="tileIds")
+    recipe_count: int = Field(default=0, alias="recipeCount")
     has_inputs: bool = Field(default=False, alias="hasInputs")
     has_handlers: bool = Field(default=False, alias="hasHandlers")
     ready_out_of_box: bool = Field(default=True, alias="readyOutOfBox")
@@ -275,6 +290,7 @@ class LoadedCanvasTemplate:
         return CanvasTemplateSummary(
             name=self.spec.name,
             title=self.spec.title or self.spec.name.replace("-", " ").replace("_", " ").title(),
+            kind=self.spec.kind,
             description=self.spec.description,
             tags=list(self.spec.tags),
             source=self.source,
@@ -284,6 +300,7 @@ class LoadedCanvasTemplate:
             page_ids=page_ids,
             tile_count=len(all_tiles),
             tile_ids=[t.id for t in all_tiles],
+            recipe_count=len(self.spec.recipes),
             has_inputs=self.has_inputs,
             has_handlers=self.has_handlers,
             ready_out_of_box=self.ready_out_of_box,
@@ -323,17 +340,35 @@ class LoadedCanvasTemplate:
                 "componentCount": len(t.components),
                 "hasHandler": bool(t.handler_code and t.handler_code.strip()),
                 "toolBindings": {k: v.tool for k, v in t.tool_bindings.items()},
+                "recipeBinding": (
+                    t.recipe_binding.model_dump(mode="json", by_alias=True, exclude_none=True)
+                    if t.recipe_binding is not None
+                    else None
+                ),
                 "dataModelKeys": sorted(t.data_model.keys()),
                 "defaultDataModel": copy.deepcopy(t.data_model),
                 "inputsSchema": copy.deepcopy(t.inputs_schema),
             }
             for t in self.spec.all_tiles()
         ]
+        recipes_info = {
+            r_name: {
+                "version": r_spec.version,
+                "title": r_spec.title,
+                "description": r_spec.description,
+                "authoredBy": r_spec.authored_by,
+                "sources": {sn: src.tool for sn, src in r_spec.sources.items()},
+                "defaults": copy.deepcopy(r_spec.defaults),
+                "inputsSchema": copy.deepcopy(r_spec.inputs_schema),
+            }
+            for r_name, r_spec in self.spec.recipes.items()
+        }
         return {
             **summary,
             "authoredBy": self.spec.authored_by,
             "promptHint": self.spec.prompt_hint,
             "inputsSchema": copy.deepcopy(self.spec.inputs_schema),
+            "recipes": recipes_info,
             "pages": pages_info,
             "tiles": tiles_info,
         }

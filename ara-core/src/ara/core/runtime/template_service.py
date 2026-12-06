@@ -75,6 +75,7 @@ class CanvasTemplateService:
         name: str,
         actor: Literal["model", "user"] = "user",
         data: Mapping[str, Any] | None = None,
+        recipe_params: Mapping[str, Any] | None = None,
         mode: Literal["replace", "append", "new_page"] | None = None,
         tile_ids: Sequence[str] | None = None,
         page_id: str | None = None,
@@ -84,6 +85,7 @@ class CanvasTemplateService:
         via_active_stream: bool = True,
         publish_live: bool = True,
         only_if_pristine: bool = False,
+        wait_for_hydration: bool = False,
     ) -> tuple[CanvasCommit | None, list[SurfaceRecord], Any]:
         from ara.core.canvas_templates import resolve_template_pages_and_data
 
@@ -116,6 +118,7 @@ class CanvasTemplateService:
                     "data_model": merged_data,
                     "handler_code": tile.handler_code,
                     "tool_bindings": tile.tool_bindings,
+                    "recipe_binding": tile.recipe_binding,
                     "trusted_template": template_trusted and (
                         actor == "user" or not binding_inputs_changed(
                             tile.tool_bindings, tile.data_model, merged_data, components=tile.components,
@@ -137,6 +140,7 @@ class CanvasTemplateService:
             next_state, commit, created = state.apply_template(
                 tiles=tile_inputs,
                 pages_spec=pages_spec,
+                recipes=loaded.spec.recipes,
                 owner_kind="model",
                 actor=actor,
                 mode=effective_mode,
@@ -152,17 +156,49 @@ class CanvasTemplateService:
                 via_active_stream=via_active_stream,
                 publish_live=publish_live,
             )
-        # Hydrate read-only `on_load` MCP bindings outside the per-thread surface lock.
+        await self._hydrate_created_tiles(
+            thread_id,
+            created,
+            recipe_params=recipe_params,
+            wait_for_hydration=wait_for_hydration,
+        )
+        return commit, created, loaded
+
+    async def _hydrate_created_tiles(
+        self,
+        thread_id: str,
+        created: Sequence[SurfaceRecord],
+        *,
+        recipe_params: Mapping[str, Any] | None = None,
+        wait_for_hydration: bool = False,
+    ) -> None:
+        rt = self._rt
         created_ids = [rec.instance_id for rec in created]
-        if any(
+        has_tool_onload = any(
             isinstance(rec.payload, A2UIPayload)
             and any(b.on_load for b in rec.payload.tool_bindings.values())
             for rec in created
-        ):
-            rt._spawn_bg_task(
-                rt._canvas_bindings.hydrate_on_load(thread_id, created_ids)
-            )
-        return commit, created, loaded
+        )
+        has_recipe_onload = any(
+            isinstance(rec.payload, A2UIPayload)
+            and rec.payload.recipe_binding is not None
+            and rec.payload.recipe_binding.on_load
+            for rec in created
+        )
+        if not has_tool_onload and not has_recipe_onload:
+            return
+        if wait_for_hydration:
+            coros: list[Any] = []
+            if has_tool_onload:
+                coros.append(rt._canvas_bindings.hydrate_on_load(thread_id, created_ids))
+            if has_recipe_onload:
+                coros.append(rt._recipes.hydrate_on_load(thread_id, created_ids, params=recipe_params))
+            await asyncio.gather(*coros)
+            return
+        if has_tool_onload:
+            rt._spawn_bg_task(rt._canvas_bindings.hydrate_on_load(thread_id, created_ids))
+        if has_recipe_onload:
+            rt._spawn_bg_task(rt._recipes.hydrate_on_load(thread_id, created_ids, params=recipe_params))
 
     async def commit_extension_apply_template(
         self,
@@ -246,6 +282,7 @@ class CanvasTemplateService:
         tile_ids: Sequence[str] | None = None,
         page_id: str | None = None,
         include_data: bool = True,
+        live_module: bool = False,
         default_mode: Literal["replace", "append", "new_page"] = "replace",
         prompt_hint: str | None = None,
         inputs_schema: dict[str, Any] | None = None,
@@ -275,6 +312,7 @@ class CanvasTemplateService:
             tile_ids=tile_ids,
             page_id=page_id,
             include_data=include_data,
+            live_module=live_module,
             inputs_schema=inputs_schema,
         )
         saved_path = await asyncio.to_thread(
@@ -287,12 +325,51 @@ class CanvasTemplateService:
         return {
             "ok": True,
             "name": exported.spec.name,
+            "kind": exported.spec.kind,
             "scope": scope,
             "path": str(saved_path),
             "pageCount": len(exported.spec.pages) if exported.spec.pages else 1,
             "tileCount": len(exported.spec.all_tiles()),
+            "recipeCount": len(exported.spec.recipes),
             "skippedExtensionTiles": exported.skipped_extension_tiles,
         }
+
+    async def run_query_recipe(
+        self,
+        thread_id: str,
+        name: str,
+        *,
+        recipe: Any = None,
+        params: Mapping[str, Any] | None = None,
+        actor: Literal["user", "model"] = "user",
+    ) -> Any:
+        from ara.core.recipes.spec import QueryRecipe, RecipeError, normalize_recipe_name
+
+        try:
+            norm_name = normalize_recipe_name(name)
+        except ValueError as exc:
+            raise RecipeError("invalid_recipe_name", str(exc)) from exc
+        rt = self._rt
+        if recipe is not None:
+            if isinstance(recipe, QueryRecipe):
+                validated = recipe
+            elif isinstance(recipe, Mapping):
+                raw_dict = dict(recipe)
+                if actor == "model":
+                    raw_dict["authored_by"] = "model"
+                try:
+                    validated = QueryRecipe.model_validate(raw_dict)
+                except Exception as exc:
+                    raise RecipeError("invalid_recipe", str(exc)) from exc
+            else:
+                raise RecipeError("invalid_recipe", "`recipe` must be a QueryRecipe object.")
+            async with rt._canvas.surface_lock(thread_id):
+                if rt._closed:
+                    raise CanvasError("closed", "The runtime has closed.")
+                state = rt.get_surface_state(thread_id)
+                next_state = state.register_recipe(norm_name, validated)
+                await rt._commit_surface_state(thread_id, next_state)
+        return await rt._recipes.run_recipe(thread_id, norm_name, params=params, actor=actor)
 
     def delete_canvas_template(
         self,
@@ -441,6 +518,7 @@ class ThreadTemplateTools:
         tile_ids: list[str] | None = None,
         page_id: str | None = None,
         include_data: bool = True,
+        live_module: bool = False,
         default_mode: Literal["replace", "append", "new_page"] = "replace",
         prompt_hint: str | None = None,
         inputs_schema: dict[str, Any] | None = None,
@@ -460,6 +538,7 @@ class ThreadTemplateTools:
                 tile_ids=tile_ids,
                 page_id=page_id,
                 include_data=include_data,
+                live_module=live_module,
                 default_mode=default_mode,
                 prompt_hint=prompt_hint,
                 inputs_schema=inputs_schema,
@@ -477,8 +556,10 @@ class ThreadTemplateTools:
         return CanvasTemplateSaveResult(
             ok=True,
             name=saved["name"],
+            kind=saved.get("kind"),
             scope=saved["scope"],
             path=saved["path"],
             tile_count=saved["tileCount"],
+            recipe_count=int(saved.get("recipeCount", 0)),
             skipped_extension_tiles=list(saved["skippedExtensionTiles"]),
         )

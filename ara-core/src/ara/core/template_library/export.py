@@ -13,6 +13,7 @@ from ara.core.a2ui import BASIC_CATALOG_ID
 from ara.core.canvas import (
     DEFAULT_PAGE_ID, DEFAULT_PAGE_TITLE, A2UIPayload, SurfaceRecord, ThreadSurfaceState, normalize_page_id,
 )
+from ara.core.recipes.spec import QueryRecipe, strip_live_recipe_tile_data
 from ara.core.template_library.spec import (
     TEMPLATE_SCHEMA_VERSION, CanvasTemplateError, CanvasTemplatePage, CanvasTemplateSpec,
     CanvasTemplateTile, TemplateApplyMode, normalize_template_name,
@@ -84,30 +85,68 @@ def _select_export_records(
     return active, filter_page_id
 
 
-def export_canvas_state_to_template(
-    state: ThreadSurfaceState,
+def _export_tile_from_record(
+    rec: SurfaceRecord,
+    tid: str,
     *,
-    name: str,
-    authored_by: Literal["user", "model"] = "user",
-    operator_reviewed: bool = False,
-    title: str | None = None,
-    description: str = "",
-    tags: Sequence[str] = (),
-    default_mode: TemplateApplyMode = "replace",
-    prompt_hint: str | None = None,
-    tile_ids: Sequence[str] | None = None,
-    page_id: str | None = None,
-    include_data: bool = True,
-    inputs_schema: dict[str, Any] | None = None,
-) -> ExportedCanvasTemplate:
-    """Export active model-owned A2UI Canvas tiles (single- or multi-page) into a `CanvasTemplateSpec`."""
-    norm_name = normalize_template_name(name)
-    selected, filter_page_id = _select_export_records(state, page_id, tile_ids)
+    include_data: bool,
+    live_module: bool,
+) -> tuple[CanvasTemplateTile, bool]:
+    assert isinstance(rec.payload, A2UIPayload)
+    rb = rec.payload.recipe_binding.model_copy(deep=True) if rec.payload.recipe_binding is not None else None
+    if live_module:
+        if rb is not None:
+            tile_dm = strip_live_recipe_tile_data(rec.payload.data_model, rb)
+        elif any(b.on_load for b in rec.payload.tool_bindings.values()):
+            tile_dm = copy.deepcopy(rec.payload.initial_data_model or {})
+        else:
+            tile_dm = copy.deepcopy(rec.payload.data_model) if include_data else {}
+    else:
+        tile_dm = copy.deepcopy(rec.payload.data_model) if include_data else {}
+    tpl_tile = CanvasTemplateTile(
+        id=tid,
+        title=rec.payload.title,
+        size=rec.size,
+        catalog_id=(
+            rec.payload.catalog_id
+            if rec.payload.catalog_id and rec.payload.catalog_id != BASIC_CATALOG_ID
+            else None
+        ),
+        components=copy.deepcopy(rec.payload.components),
+        data_model=tile_dm,
+        handler_code=rec.payload.handler_code,
+        tool_bindings=copy.deepcopy(rec.payload.tool_bindings),
+        recipe_binding=rb,
+        send_data_model=rec.payload.send_data_model,
+    )
+    has_live_source = rb is not None or any(b.on_load for b in tpl_tile.tool_bindings.values())
+    return tpl_tile, has_live_source
+
+
+def _collect_export_tiles(
+    state: ThreadSurfaceState,
+    selected: Sequence[SurfaceRecord],
+    *,
+    authored_by: Literal["user", "model"],
+    operator_reviewed: bool,
+    include_data: bool,
+    live_module: bool,
+) -> tuple[
+    list[CanvasTemplateTile],
+    dict[str, list[CanvasTemplateTile]],
+    dict[str, QueryRecipe],
+    list[str],
+    list[str],
+    int,
+    Literal["user", "model"],
+]:
     skipped_ext: list[str] = []
     skipped_non_a2ui: list[str] = []
     used_ids: set[str] = set()
     tiles_by_page: dict[str, list[CanvasTemplateTile]] = {}
     flat_tiles: list[CanvasTemplateTile] = []
+    exported_recipes: dict[str, QueryRecipe] = {}
+    live_tile_count = 0
 
     for rec in selected:
         if rec.owner_kind == "extension":
@@ -123,27 +162,77 @@ def export_canvas_state_to_template(
                 idx += 1
             tid = f"{tid}-{idx}"
         used_ids.add(tid)
-        tpl_tile = CanvasTemplateTile(
-            id=tid,
-            title=rec.payload.title,
-            size=rec.size,
-            catalog_id=(
-                rec.payload.catalog_id
-                if rec.payload.catalog_id and rec.payload.catalog_id != BASIC_CATALOG_ID
-                else None
-            ),
-            components=copy.deepcopy(rec.payload.components),
-            data_model=copy.deepcopy(rec.payload.data_model) if include_data else {},
-            handler_code=rec.payload.handler_code,
-            tool_bindings=copy.deepcopy(rec.payload.tool_bindings),
-            send_data_model=rec.payload.send_data_model,
+        tpl_tile, is_live_tile = _export_tile_from_record(
+            rec, tid, include_data=include_data, live_module=live_module,
         )
+        if is_live_tile:
+            live_tile_count += 1
+        if tpl_tile.recipe_binding is not None:
+            r_name = tpl_tile.recipe_binding.recipe
+            r_spec = state.recipes.get(r_name)
+            if r_spec is None:
+                raise CanvasTemplateError(
+                    "missing_recipe",
+                    f"Tile {tid!r} references recipe {r_name!r}, which is not registered on this thread.",
+                )
+            recipe_copy = r_spec.model_copy(deep=True)
+            if not operator_reviewed and recipe_copy.authored_by == "model":
+                authored_by = "model"
+            exported_recipes[r_name] = recipe_copy
         if not operator_reviewed and not rec.payload.trusted_template and (
-            tpl_tile.tool_bindings or tpl_tile.handler_code
+            tpl_tile.tool_bindings or tpl_tile.handler_code or tpl_tile.recipe_binding
         ):
             authored_by = "model"
         flat_tiles.append(tpl_tile)
         tiles_by_page.setdefault(rec.page_id, []).append(tpl_tile)
+
+    return (
+        flat_tiles,
+        tiles_by_page,
+        exported_recipes,
+        skipped_ext,
+        skipped_non_a2ui,
+        live_tile_count,
+        authored_by,
+    )
+
+
+def export_canvas_state_to_template(
+    state: ThreadSurfaceState,
+    *,
+    name: str,
+    authored_by: Literal["user", "model"] = "user",
+    operator_reviewed: bool = False,
+    title: str | None = None,
+    description: str = "",
+    tags: Sequence[str] = (),
+    default_mode: TemplateApplyMode = "replace",
+    prompt_hint: str | None = None,
+    tile_ids: Sequence[str] | None = None,
+    page_id: str | None = None,
+    include_data: bool = True,
+    live_module: bool = False,
+    inputs_schema: dict[str, Any] | None = None,
+) -> ExportedCanvasTemplate:
+    """Export active model-owned A2UI Canvas tiles (single- or multi-page) into a `CanvasTemplateSpec`."""
+    norm_name = normalize_template_name(name)
+    selected, filter_page_id = _select_export_records(state, page_id, tile_ids)
+    (
+        flat_tiles,
+        tiles_by_page,
+        exported_recipes,
+        skipped_ext,
+        skipped_non_a2ui,
+        live_tile_count,
+        authored_by,
+    ) = _collect_export_tiles(
+        state,
+        selected,
+        authored_by=authored_by,
+        operator_reviewed=operator_reviewed,
+        include_data=include_data,
+        live_module=live_module,
+    )
 
     if not flat_tiles:
         detail = ""
@@ -153,6 +242,12 @@ def export_canvas_state_to_template(
             "empty_canvas",
             f"No exportable model-owned A2UI tiles on the Canvas{detail}.",
             hint="Render at least one A2UI tile on the Canvas before saving a template.",
+        )
+    if live_module and live_tile_count == 0:
+        raise CanvasTemplateError(
+            "not_live_replayable",
+            "Cannot save as a Live Module: no selected tiles are backed by a Query Recipe or `on_load` MCP binding.",
+            hint="Save as a static snapshot (`live_module=false`) or back tiles with a Query Recipe first.",
         )
 
     # Preserve multi-page structure unless exporting a single default `main` page or explicit `page_id`.
@@ -171,19 +266,14 @@ def export_canvas_state_to_template(
     tiles_field: list[CanvasTemplateTile] = []
     if use_pages:
         for p in populated_pages:
-            pages_field.append(
-                CanvasTemplatePage(
-                    id=p.id,
-                    title=p.title,
-                    tiles=tiles_by_page[p.id],
-                )
-            )
+            pages_field.append(CanvasTemplatePage(id=p.id, title=p.title, tiles=tiles_by_page[p.id]))
     else:
         tiles_field = flat_tiles
 
     spec = CanvasTemplateSpec(
         version=TEMPLATE_SCHEMA_VERSION,
         name=norm_name,
+        kind="live_module" if live_module else "template",
         authored_by=authored_by,
         title=title.strip() if isinstance(title, str) and title.strip() else None,
         description=description.strip(),
@@ -191,6 +281,7 @@ def export_canvas_state_to_template(
         default_mode=default_mode,
         prompt_hint=prompt_hint.strip() if isinstance(prompt_hint, str) and prompt_hint.strip() else None,
         inputs_schema=copy.deepcopy(inputs_schema) if inputs_schema is not None else None,
+        recipes=exported_recipes,
         tiles=tiles_field,
         pages=pages_field,
     )
@@ -222,6 +313,8 @@ def _tile_to_yaml_dict(tile: CanvasTemplateTile) -> dict[str, Any]:
             k: v.model_dump(mode="json", exclude_defaults=True)
             for k, v in tile.tool_bindings.items()
         }
+    if tile.recipe_binding is not None:
+        td["recipe_binding"] = tile.recipe_binding.model_dump(mode="json", exclude_defaults=True)
     if tile.send_data_model:
         td["send_data_model"] = True
     if tile.inputs_schema is not None:
@@ -235,6 +328,8 @@ def dump_canvas_template_yaml(spec: CanvasTemplateSpec) -> str:
         "version": spec.version,
         "name": spec.name,
     }
+    if spec.kind != "template":
+        doc["kind"] = spec.kind
     if spec.authored_by == "model":
         doc["authored_by"] = spec.authored_by
     if spec.title:
@@ -249,6 +344,11 @@ def dump_canvas_template_yaml(spec: CanvasTemplateSpec) -> str:
         doc["prompt_hint"] = spec.prompt_hint
     if spec.inputs_schema is not None:
         doc["inputs_schema"] = spec.inputs_schema
+    if spec.recipes:
+        doc["recipes"] = {
+            r_name: r_spec.model_dump(mode="json", exclude_defaults=True)
+            for r_name, r_spec in spec.recipes.items()
+        }
     if spec.pages:
         pages_out: list[dict[str, Any]] = []
         for page in spec.pages:

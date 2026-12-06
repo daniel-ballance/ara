@@ -6,7 +6,6 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from pydantic import BaseModel, Field
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import InstructionPart
@@ -14,6 +13,18 @@ from pydantic_ai.toolsets import FunctionToolset
 
 from ara.core.a2ui.events import CanvasCommitEvent
 from ara.core.a2ui.instructions import _A2UI_DESIGN_AND_CATALOG_RULES
+from ara.core.a2ui.tool_results import (
+    CanvasPageToolResult,
+    CanvasReadResult,
+    CanvasTemplateApplyResult,
+    CanvasTemplateDescribeResult,
+    CanvasTemplateSaveResult,
+    CanvasTemplateSearchResult,
+    CanvasToolResult,
+    QueryRecipeRunResult,
+    SurfaceActionTestResult,
+    SurfaceToolResult,
+)
 from ara.core.a2ui_catalog import (
     UIComponentDescribeResult,
     UIComponentSearchResult,
@@ -61,10 +72,11 @@ def _build_canvas_instructions() -> str:
         "`apply_canvas_template(name, data=..., mode=...)` (`replace`, `append`, or `new_page`) instead "
         "of rebuilding layout from scratch; soup-to-nuts templates (`readyOutOfBox=true`) can be shown "
         "with zero `data`. When the user asks to save a Canvas for reuse, call `save_canvas_template`.\n"
-        "- **MCP tool bindings (`tool_bindings`):** Bind button action names directly to active MCP tools "
-        "(`{action_name: {tool, input_map?, result_path?, loading_path?, error_path?, on_load?, refresh_on?, mirror?}}`). "
-        "Human clicks invoke the MCP tool directly (0 LLM tokens), and when you call that MCP tool, "
-        "the bound Canvas tile mirrors inputs, running state, and results live.\n"
+        "- **MCP tool bindings (`tool_bindings`) & Query Recipes (`run_query_recipe` + `recipe_binding`):** "
+        "Bind single-tool actions via `tool_bindings`, or register a read-only multi-source `QueryRecipe` via "
+        "`run_query_recipe` and project fields onto multiple tiles via `recipe_binding`. "
+        "Human refreshes invoke read-only recipes/MCP tools directly (0 LLM tokens). "
+        "Pass `live_module=True` to `save_canvas_template` to export a replayable Live Module stripped of live tenant data.\n"
         "- In `update_surface`, pass `components` to upsert components by `id`, `remove_component_ids` "
         "to delete non-root components, `data_model` to replace the dataModel, or `data_model_path` "
         "+ `data_model_value` (`null` deletes the path).\n"
@@ -73,127 +85,6 @@ def _build_canvas_instructions() -> str:
 
 
 _CANVAS_INSTRUCTIONS = _build_canvas_instructions()
-
-
-class SurfaceToolResult(BaseModel):
-    """Typed return schema for `render_surface`, `update_surface`, `promote_surface`, `remove_surface`."""
-
-    ok: bool
-    code: str | None = None
-    message: str | None = None
-    hint: str | None = None
-    instance_id: str | None = None
-    surface_id: str | None = None
-    placement: str | None = None
-    page_id: str | None = None
-    content_rev: int | None = None
-    layout_rev: int | None = None
-    current_content_rev: int | None = None
-    current_layout_rev: int | None = None
-    valid_component_ids: list[str] = Field(default_factory=list)
-    active_tile_count: int | None = None
-    max_tiles: int | None = None
-    component_ids: list[str] = Field(default_factory=list)
-    already_on_canvas: bool | None = None
-
-
-class CanvasToolResult(BaseModel):
-    """Typed return schema for `arrange_canvas`."""
-
-    ok: bool
-    code: str | None = None
-    message: str | None = None
-    hint: str | None = None
-    layout_rev: int | None = None
-    current_layout_rev: int | None = None
-    order: list[str] = Field(default_factory=list)
-
-
-class CanvasReadResult(BaseModel):
-    """Typed return schema for `read_canvas`."""
-
-    ok: bool
-    code: str | None = None
-    message: str | None = None
-    canvas_rev: int = 0
-    layout_rev: int = 0
-    user_arranged: bool = False
-    total_canvas_tiles: int = 0
-    pages: list[dict[str, Any]] = Field(default_factory=list)
-    tiles: list[dict[str, Any]] = Field(default_factory=list)
-    recent_inline: list[dict[str, Any]] = Field(default_factory=list)
-    surface: dict[str, Any] | None = None
-
-
-class CanvasPageToolResult(BaseModel):
-    """Typed return schema for `manage_canvas_pages`."""
-
-    ok: bool
-    code: str | None = None
-    message: str | None = None
-    hint: str | None = None
-    action: str | None = None
-    page_id: str | None = None
-    layout_rev: int | None = None
-    pages: list[dict[str, Any]] = Field(default_factory=list)
-
-
-class SurfaceActionTestResult(BaseModel):
-    """Typed dry-run return schema for `test_surface_action`."""
-
-    ok: bool
-    mode: Literal["code", "code+prompt", "prompt"] | None = None
-    handled: bool = False
-    data_model: dict[str, Any] | None = None
-    title: str | None = None
-    message: str | None = None
-    prompt: str | None = None
-    valid_update: bool = True
-    error: str | None = None
-
-
-class CanvasTemplateSearchResult(BaseModel):
-    """Typed return schema for `search_canvas_templates`."""
-
-    ok: bool = True
-    templates: list[dict[str, Any]] = Field(default_factory=list)
-    errors: list[dict[str, Any]] = Field(default_factory=list)
-
-
-class CanvasTemplateDescribeResult(BaseModel):
-    """Typed return schema for `describe_canvas_template`."""
-
-    ok: bool
-    code: str | None = None
-    message: str | None = None
-    template: dict[str, Any] | None = None
-
-
-class CanvasTemplateApplyResult(BaseModel):
-    """Typed return schema for `apply_canvas_template`."""
-
-    ok: bool
-    code: str | None = None
-    message: str | None = None
-    hint: str | None = None
-    template_name: str | None = None
-    mode: str | None = None
-    layout_rev: int | None = None
-    tiles: list[dict[str, Any]] = Field(default_factory=list)
-
-
-class CanvasTemplateSaveResult(BaseModel):
-    """Typed return schema for `save_canvas_template`."""
-
-    ok: bool
-    code: str | None = None
-    message: str | None = None
-    hint: str | None = None
-    name: str | None = None
-    scope: str | None = None
-    path: str | None = None
-    tile_count: int | None = None
-    skipped_extension_tiles: list[str] = Field(default_factory=list)
 
 
 class CanvasToolBackend(Protocol):
@@ -233,6 +124,8 @@ class CanvasToolBackend(Protocol):
 
     async def save_template(self, **kwargs: Any) -> CanvasTemplateSaveResult: ...
 
+    async def run_recipe(self, **kwargs: Any) -> QueryRecipeRunResult: ...
+
 
 def _backend_view(method: str) -> Any:
     """Expose `backend.<method>` as a read-only attribute (e.g. `cap.on_render(...)`)."""
@@ -267,6 +160,7 @@ class CanvasCapability(AbstractCapability[Any]):
     on_describe_template = _backend_view("describe_template")
     on_apply_template = _backend_view("apply_template")
     on_save_template = _backend_view("save_template")
+    on_run_recipe = _backend_view("run_recipe")
     get_manifest = _backend_view("manifest")
     get_turn_index = _backend_view("turn_index")
 
@@ -333,8 +227,9 @@ class CanvasCapability(AbstractCapability[Any]):
             op_id: str | None = None,
             handler_code: str | None = None,
             tool_bindings: dict[str, dict[str, Any]] | None = None,
+            recipe_binding: dict[str, Any] | None = None,
         ) -> SurfaceToolResult:
-            """Create a new A2UI v1.0 surface inline (`inline`: quick single-glance, frozen) or on Canvas (`canvas`: dense/multi-view/live). Pass `page_id` (and optional `page_title`) to place a Canvas tile on a named page (auto-creates new pages). Start `root` with a `Column` (not `Card`). Optional `handler_code` attaches sandboxed Python button logic; optional `tool_bindings` maps button actions 1:1 to MCP tools."""
+            """Create a new A2UI v1.0 surface inline (`inline`: quick single-glance, frozen) or on Canvas (`canvas`: dense/multi-view/live). Pass `page_id` (and optional `page_title`) to place a Canvas tile on a named page (auto-creates new pages). Start `root` with a `Column` (not `Card`). Optional `handler_code` attaches sandboxed Python button logic; optional `tool_bindings` maps button actions 1:1 to MCP tools; optional `recipe_binding` projects fields from a shared read-only `QueryRecipe`."""
             anchor = self._current_anchor(ctx) if target == "inline" else None
             res, commit = await self.backend.render(
                 surface_id=surface_id,
@@ -350,6 +245,7 @@ class CanvasCapability(AbstractCapability[Any]):
                 op_id=op_id,
                 handler_code=handler_code,
                 tool_bindings=tool_bindings,
+                recipe_binding=recipe_binding,
             )
             if commit is not None:
                 await ctx.emit(CanvasCommitEvent(commit=commit, already_journaled=True))
@@ -368,8 +264,9 @@ class CanvasCapability(AbstractCapability[Any]):
             title: str | None = None,
             handler_code: str | None = None,
             tool_bindings: dict[str, dict[str, Any]] | None = None,
+            recipe_binding: dict[str, Any] | None = None,
         ) -> SurfaceToolResult:
-            """Update an existing live Canvas tile's A2UI v1.0 components, dataModel, sandboxed `handler_code`, or `tool_bindings` (rejected for frozen inline cards)."""
+            """Update an existing live Canvas tile's A2UI v1.0 components, dataModel, sandboxed `handler_code`, `tool_bindings`, or `recipe_binding` (rejected for frozen inline cards)."""
             res, commit = await self.backend.update(
                 surface_id=surface_id,
                 expected_content_rev=expected_content_rev,
@@ -384,6 +281,8 @@ class CanvasCapability(AbstractCapability[Any]):
                 has_handler_code=handler_code is not None,
                 tool_bindings=tool_bindings,
                 has_tool_bindings=tool_bindings is not None,
+                recipe_binding=recipe_binding,
+                has_recipe_binding=recipe_binding is not None,
             )
             if commit is not None:
                 await ctx.emit(CanvasCommitEvent(commit=commit, already_journaled=True))
@@ -576,12 +475,13 @@ class CanvasCapability(AbstractCapability[Any]):
                 tile_ids: list[str] | None = None,
                 page_id: str | None = None,
                 include_data: bool = True,
+                live_module: bool = False,
                 default_mode: Literal["replace", "append", "new_page"] = "replace",
                 prompt_hint: str | None = None,
                 inputs_schema: dict[str, Any] | None = None,
                 overwrite: bool = False,
             ) -> CanvasTemplateSaveResult:
-                """Save the current live Canvas (all pages, one `page_id`, or selected tiles) as a reusable YAML template in `.ara/canvases/` (workspace) or `~/.ara/canvases/` (user)."""
+                """Save the current live Canvas (all pages, one `page_id`, or selected tiles) as a reusable YAML template or Live Module (`live_module=True`, stripping live tenant data while keeping recipes) in `.ara/canvases/` (workspace) or `~/.ara/canvases/` (user)."""
                 del ctx
                 return await self.backend.save_template(
                     name=name,
@@ -592,11 +492,27 @@ class CanvasCapability(AbstractCapability[Any]):
                     tile_ids=tile_ids,
                     page_id=page_id,
                     include_data=include_data,
+                    live_module=live_module,
                     default_mode=default_mode,
                     prompt_hint=prompt_hint,
                     inputs_schema=inputs_schema,
                     overwrite=overwrite,
                 )
+
+        @toolset.tool
+        async def run_query_recipe(
+            ctx: RunContext[Any],
+            name: str,
+            recipe: dict[str, Any] | None = None,
+            params: dict[str, Any] | None = None,
+        ) -> QueryRecipeRunResult:
+            """Register (when `recipe` is provided) and execute a read-only cross-service `QueryRecipe` once, projecting outputs onto all bound Canvas tiles and returning the transformed result."""
+            del ctx
+            return await self.backend.run_recipe(
+                name=name,
+                recipe=recipe,
+                params=params,
+            )
 
     def _dynamic_manifest(self) -> InstructionPart | None:
         manifest = self.backend.manifest()

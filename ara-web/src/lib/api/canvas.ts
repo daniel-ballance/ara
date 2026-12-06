@@ -114,11 +114,13 @@ export async function applyThreadCanvasTemplate(
   body: {
     name: string;
     data?: Record<string, unknown> | null;
+    recipeParams?: Record<string, unknown> | null;
     mode?: 'replace' | 'append' | 'new_page' | null;
     tileIds?: string[] | null;
     pageId?: string | null;
     pageTitle?: string | null;
     onlyIfPristine?: boolean;
+    waitForHydration?: boolean;
   },
 ): Promise<ApplyCanvasTemplateResult> {
   const resp = await request(opts, `/threads/${encodeURIComponent(threadId)}/surfaces/apply-template`, {
@@ -141,9 +143,11 @@ export async function saveThreadCanvasTemplate(
 ): Promise<{
   ok: boolean;
   name: string;
+  kind?: 'template' | 'live_module' | 'snapshot';
   scope: 'workspace' | 'user';
   path: string;
   tileCount: number;
+  recipeCount?: number;
   skippedExtensionTiles: string[];
 }> {
   const resp = await request(opts, `/threads/${encodeURIComponent(threadId)}/surfaces/save-template`, {
@@ -159,9 +163,11 @@ export async function saveThreadCanvasTemplate(
   return (await resp.json()) as {
     ok: boolean;
     name: string;
+    kind?: 'template' | 'live_module' | 'snapshot';
     scope: 'workspace' | 'user';
     path: string;
     tileCount: number;
+    recipeCount?: number;
     skippedExtensionTiles: string[];
   };
 }
@@ -329,13 +335,17 @@ export async function triggerThreadSurfaceAction(
 ): Promise<{
   ok: boolean;
   code?: string;
-  mode: 'extension' | 'code' | 'code+prompt' | 'steer' | 'turn' | 'mcp_tool';
+  mode: 'extension' | 'code' | 'code+prompt' | 'steer' | 'turn' | 'mcp_tool' | 'recipe';
   instanceId: string;
   tool?: string;
+  recipe?: string;
+  asOf?: string;
+  degraded?: boolean;
   runId?: string | null;
   entryId?: string | null;
   message?: string | null;
   detail?: string | null;
+  error?: string | null;
   dataModel?: Record<string, unknown> | null;
   confirmation?: import('../types').ToolConfirmationPayload;
 }> {
@@ -352,13 +362,17 @@ export async function triggerThreadSurfaceAction(
   return (await resp.json()) as {
     ok: boolean;
     code?: string;
-    mode: 'extension' | 'code' | 'code+prompt' | 'steer' | 'turn' | 'mcp_tool';
+    mode: 'extension' | 'code' | 'code+prompt' | 'steer' | 'turn' | 'mcp_tool' | 'recipe';
     instanceId: string;
     tool?: string;
+    recipe?: string;
+    asOf?: string;
+    degraded?: boolean;
     runId?: string | null;
     entryId?: string | null;
     message?: string | null;
     detail?: string | null;
+    error?: string | null;
     dataModel?: Record<string, unknown> | null;
     confirmation?: import('../types').ToolConfirmationPayload;
   };

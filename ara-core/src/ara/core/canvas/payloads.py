@@ -30,6 +30,7 @@ from ara.core.canvas.models import (
 )
 from ara.core.canvas.binding_spec import validate_tool_bindings
 from ara.core.canvas.pointers import FORBIDDEN_DATA_MODEL_KEYS
+from ara.core.recipes.spec import RecipeTileBinding
 
 
 def validate_data_model_keys(value: Any) -> None:
@@ -55,6 +56,7 @@ def build_validated_a2ui_payload(
     scope_prefix: str | None = None,
     handler_code: str | None = None,
     tool_bindings: Mapping[str, Any] | None = None,
+    recipe_binding: Mapping[str, Any] | RecipeTileBinding | None = None,
     trusted_template: bool = False,
 ) -> tuple[A2UIPayload, dict[str, str]]:
     """Build and strictly validate a canonical A2UI v1.0 Basic Catalog payload."""
@@ -80,6 +82,20 @@ def build_validated_a2ui_payload(
             f"Invalid `tool_bindings` ({type(exc).__name__}): {exc}",
             hint="Map action names to `{tool, input_map?, result_path?, loading_path?, error_path?, refresh_on?, on_load?}`.",
         ) from exc
+
+    validated_recipe_binding: RecipeTileBinding | None = None
+    if recipe_binding is not None:
+        try:
+            validated_recipe_binding = (
+                recipe_binding
+                if isinstance(recipe_binding, RecipeTileBinding)
+                else RecipeTileBinding.model_validate(dict(recipe_binding))
+            )
+        except (ValidationError, ValueError, TypeError) as exc:
+            raise CanvasError(
+                "invalid_recipe_binding",
+                f"Invalid `recipe_binding` ({type(exc).__name__}): {exc}",
+            ) from exc
 
     try:
         validate_data_model_keys(data_model)
@@ -127,6 +143,7 @@ def build_validated_a2ui_payload(
         initial_data_model=copy.deepcopy(final_dm) if final_dm else None,
         handler_code=validated_handler_code,
         tool_bindings=validated_bindings,
+        recipe_binding=validated_recipe_binding,
         trusted_template=bool(trusted_template),
         send_data_model=bool(cs.get("sendDataModel", False)),
     )

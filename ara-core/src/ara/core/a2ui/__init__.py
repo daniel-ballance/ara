@@ -42,6 +42,7 @@ from ara.core.a2ui.canvas_capability import (
     CanvasTemplateSearchResult,
     CanvasToolBackend,
     CanvasToolResult,
+    QueryRecipeRunResult,
     SurfaceActionTestResult,
     SurfaceToolResult,
 )
@@ -115,6 +116,7 @@ __all__ = [
     "CanvasToolBackend",
     "CanvasToolResult",
     "JournaledCustomEvent",
+    "QueryRecipeRunResult",
     "StatusChip",
     "StatusChipsEvent",
     "StatusTone",

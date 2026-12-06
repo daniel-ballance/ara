@@ -297,7 +297,12 @@ class AraRuntime:
         self._thread_surfaces: dict[str, ThreadSurfaceState] = {}
         from ara.core.runtime.canvas_codrive import create_canvas_codrive
 
-        self._surface_handler_runner, self._canvas_presence, self._canvas_bindings = create_canvas_codrive(self)
+        (
+            self._surface_handler_runner,
+            self._canvas_presence,
+            self._canvas_bindings,
+            self._recipes,
+        ) = create_canvas_codrive(self)
         self._mcp_tool_observer = _CanvasMCPToolObserver(self._canvas_bindings)
         self._deprecated_inline_replace_warned: set[str] = set()
         self._surface_issue_seq: int = 0
@@ -469,6 +474,7 @@ class AraRuntime:
         self.cancel()
         current_task = asyncio.current_task()
         await self._canvas_bindings.drain()
+        await self._recipes.drain()
         await self._runs.shutdown(current_task)
         await self._extensions.cancel_inflight_lifecycles(current_task)
         if self._bg_tasks:
@@ -544,6 +550,7 @@ class AraRuntime:
     apply_canvas_template = delegate("_templates", CanvasTemplateService.apply_canvas_template)
     save_canvas_template = delegate("_templates", CanvasTemplateService.save_canvas_template)
     delete_canvas_template = delegate("_templates", CanvasTemplateService.delete_canvas_template)
+    run_query_recipe = delegate("_templates", CanvasTemplateService.run_query_recipe)
 
     # CanvasTools (`canvas_tools.py`)
     _build_canvas_capability = delegate("_canvas_tools", CanvasTools.build_canvas_capability)

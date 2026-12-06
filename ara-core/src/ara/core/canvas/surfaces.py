@@ -72,6 +72,7 @@ def render_surface(
     data_model: dict[str, Any] | None = None,
     handler_code: str | None = None,
     tool_bindings: Mapping[str, Any] | None = None,
+    recipe_binding: Mapping[str, Any] | Any = None,
     trusted_template: bool = False,
     send_data_model: bool = False,
     catalog_id: str = BASIC_CATALOG_ID,
@@ -134,6 +135,7 @@ def render_surface(
             scope_prefix=scope_prefix,
             handler_code=handler_code,
             tool_bindings=tool_bindings,
+            recipe_binding=recipe_binding,
             trusted_template=trusted_template,
         )
     check_payload_size(payload)
@@ -338,6 +340,7 @@ def update_surface(
     data_model_value: Any = UNSET,
     handler_code: Any = UNSET,
     tool_bindings: Any = UNSET,
+    recipe_binding: Any = UNSET,
     extension_binding: ExtensionBinding | None = None,
     scope_prefix: str | None = None,
     reveal_hint: RevealHint = "none",
@@ -351,7 +354,7 @@ def update_surface(
     rec = nxt.surfaces[instance_id]
     new_payload, prefix = _updated_payload(
         rec, actor, title, root, components, remove_component_ids, data_model, data_model_path,
-        data_model_value, handler_code, tool_bindings, scope_prefix,
+        data_model_value, handler_code, tool_bindings, recipe_binding, scope_prefix,
     )
     check_payload_size(new_payload)
     ts = now or datetime.now(UTC)
@@ -441,11 +444,29 @@ def _require_updatable_surface(
     return iid
 
 
+def _resolve_updated_recipe_binding(existing: Any, incoming: Any) -> Any:
+    if incoming is UNSET:
+        return existing.model_copy(deep=True) if existing is not None else None
+    if incoming is None:
+        return None
+    from ara.core.recipes.spec import RecipeTileBinding
+
+    if isinstance(incoming, RecipeTileBinding):
+        return incoming.model_copy(deep=True)
+    try:
+        return RecipeTileBinding.model_validate(dict(incoming))
+    except (ValidationError, ValueError, TypeError) as exc:
+        raise CanvasError(
+            "invalid_recipe_binding",
+            f"Invalid `recipe_binding` ({type(exc).__name__}): {exc}",
+        ) from exc
+
+
 def _updated_payload(
     rec: SurfaceRecord, actor: CommitActor, title: str | None, root: Any | None,
     components: Sequence[Any] | None, remove_component_ids: Sequence[str] | None,
     data_model: dict[str, Any] | None, data_model_path: str | None, data_model_value: Any,
-    handler_code: Any, tool_bindings: Any, scope_prefix: str | None,
+    handler_code: Any, tool_bindings: Any, recipe_binding: Any, scope_prefix: str | None,
 ) -> tuple[A2UIPayload, str]:
     from a2ui.core.exceptions import A2uiError
 
@@ -531,6 +552,8 @@ def _updated_payload(
             # Security: model edits to tool_bindings revoke template trust so
             # mutating bindings always confirm with exact tool + args.
             new_trusted_template = False
+    if actor == "model" and recipe_binding is not UNSET:
+        new_trusted_template = False
     if actor == "model" and new_trusted_template:
         changed_structure = any(item is not None for item in (root, components, remove_component_ids))
         new_trusted_template = not (
@@ -549,6 +572,7 @@ def _updated_payload(
         else None,
         handler_code=new_handler_code,
         tool_bindings=new_tool_bindings,
+        recipe_binding=_resolve_updated_recipe_binding(rec.payload.recipe_binding, recipe_binding),
         trusted_template=new_trusted_template,
         send_data_model=rec.payload.send_data_model,
     )

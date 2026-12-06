@@ -245,8 +245,9 @@ export class CanvasCommands {
         res.skippedExtensionTiles.length > 0
           ? ` (skipped ${res.skippedExtensionTiles.length} plugin tile${res.skippedExtensionTiles.length === 1 ? '' : 's'})`
           : '';
+      const label = res.kind === 'live_module' ? 'live module' : 'template';
       this.port.showToast(
-        `Saved template “${res.name}” (${res.tileCount} tile${res.tileCount === 1 ? '' : 's'}) to ${res.scope}${skipped}.`,
+        `Saved ${label} “${res.name}” (${res.tileCount} tile${res.tileCount === 1 ? '' : 's'}) to ${res.scope}${skipped}.`,
         'info',
       );
       return true;

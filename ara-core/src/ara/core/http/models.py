@@ -199,11 +199,13 @@ class MoveTileToPageRequest(BaseModel):
 class ApplyCanvasTemplateRequest(BaseModel):
     name: str
     data: dict[str, Any] | None = None
+    recipe_params: dict[str, Any] | None = Field(default=None, alias="recipeParams")
     mode: Literal["replace", "append", "new_page"] | None = None
     tile_ids: list[str] | None = Field(default=None, alias="tileIds")
     page_id: str | None = Field(default=None, alias="pageId")
     page_title: str | None = Field(default=None, alias="pageTitle")
     only_if_pristine: bool = Field(default=False, alias="onlyIfPristine")
+    wait_for_hydration: bool = Field(default=False, alias="waitForHydration")
 
     model_config = {"populate_by_name": True}
 
@@ -217,11 +219,18 @@ class SaveCanvasTemplateRequest(BaseModel):
     tile_ids: list[str] | None = Field(default=None, alias="tileIds")
     page_id: str | None = Field(default=None, alias="pageId")
     include_data: bool = Field(default=True, alias="includeData")
+    live_module: bool = Field(default=False, alias="liveModule")
     default_mode: Literal["replace", "append", "new_page"] = Field(default="replace", alias="defaultMode")
     prompt_hint: str | None = Field(default=None, alias="promptHint")
     inputs_schema: dict[str, Any] | None = Field(default=None, alias="inputsSchema")
     overwrite: bool = False
     operator_reviewed: bool = Field(default=False, alias="operatorReviewed", strict=True)
+
+    model_config = {"populate_by_name": True}
+
+
+class RunRecipeRequest(BaseModel):
+    params: dict[str, Any] | None = None
 
     model_config = {"populate_by_name": True}
 

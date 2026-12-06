@@ -13,6 +13,8 @@
   interface Props {
     open: boolean;
     tileCount: number;
+    liveTileCount?: number;
+    activePageLiveTileCount?: number;
     pages?: CanvasPage[];
     activePageId?: string;
     existingTemplates: CanvasTemplateSummary[];
@@ -23,6 +25,8 @@
   let {
     open,
     tileCount,
+    liveTileCount = 0,
+    activePageLiveTileCount,
     pages = [],
     activePageId = 'main',
     existingTemplates,
@@ -37,7 +41,7 @@
   let titleInput = $state('');
   let descriptionInput = $state('');
   let scope = $state<'workspace' | 'user'>('workspace');
-  let includeData = $state(true);
+  let saveMode = $state<'live_module' | 'snapshot' | 'starter'>('snapshot');
   let saveScopePages = $state<'all' | 'current'>('all');
   let overwrite = $state(false);
   let submitting = $state(false);
@@ -49,20 +53,32 @@
     coarsePointer = matches;
   }));
 
+  const activePage = $derived(pages.find((p) => p.id === activePageId) ?? pages[0]);
+  const hasMultiplePages = $derived(pages.length > 1);
+  const effectiveLiveCount = $derived(
+    hasMultiplePages && saveScopePages === 'current'
+      ? (activePageLiveTileCount ?? liveTileCount)
+      : liveTileCount,
+  );
+  const canSaveLiveModule = $derived(effectiveLiveCount > 0);
+
+  $effect(() => {
+    if (saveMode === 'live_module' && !canSaveLiveModule) {
+      saveMode = 'snapshot';
+    }
+  });
+
   function resetForm() {
     nameInput = '';
     titleInput = '';
     descriptionInput = '';
     scope = 'workspace';
-    includeData = true;
     saveScopePages = 'all';
+    saveMode = liveTileCount > 0 ? 'live_module' : 'snapshot';
     overwrite = false;
     submitting = false;
     errorText = null;
   }
-
-  const activePage = $derived(pages.find((p) => p.id === activePageId) ?? pages[0]);
-  const hasMultiplePages = $derived(pages.length > 1);
 
   const normalizedSlug = $derived(
     nameInput
@@ -119,13 +135,15 @@
     submitting = true;
     errorText = null;
     try {
+      const isLiveModule = saveMode === 'live_module' && canSaveLiveModule;
       const ok = await onSave({
         name: normalizedSlug,
         title: titleInput.trim() || undefined,
         description: descriptionInput.trim(),
         scope,
         pageId: hasMultiplePages && saveScopePages === 'current' ? activePage?.id : undefined,
-        includeData,
+        includeData: saveMode === 'snapshot',
+        liveModule: isLiveModule,
         overwrite,
       });
       if (ok) {
@@ -273,12 +291,27 @@
 
       <fieldset class="choice-fieldset">
         <legend class="field-label">Data mode</legend>
-        <div class="segmented-row">
+        <div class="segmented-row segmented-row-3">
           <button
             type="button"
             class="seg-btn"
-            aria-pressed={includeData}
-            onclick={() => (includeData = true)}
+            aria-pressed={saveMode === 'live_module'}
+            disabled={!canSaveLiveModule}
+            title={canSaveLiveModule
+              ? 'Save recipes without live tenant data so reopening re-queries upstream sources with 0 LLM calls'
+              : 'Requires at least one tile backed by a Query Recipe or on-load MCP binding'}
+            onclick={() => (saveMode = 'live_module')}
+          >
+            <span>Live module</span>
+            <span class="seg-sub">
+              {canSaveLiveModule ? 'Re-runs live · strips data' : 'No live recipe tiles'}
+            </span>
+          </button>
+          <button
+            type="button"
+            class="seg-btn"
+            aria-pressed={saveMode === 'snapshot'}
+            onclick={() => (saveMode = 'snapshot')}
           >
             <span>Snapshot</span>
             <span class="seg-sub">Keep current data</span>
@@ -286,8 +319,8 @@
           <button
             type="button"
             class="seg-btn"
-            aria-pressed={!includeData}
-            onclick={() => (includeData = false)}
+            aria-pressed={saveMode === 'starter'}
+            onclick={() => (saveMode = 'starter')}
           >
             <span>Reusable starter</span>
             <span class="seg-sub">Layout &amp; logic only</span>
@@ -310,7 +343,7 @@
     <footer class="dlg-foot">
       <button type="button" class="ghost-btn" onclick={() => dialogEl?.close()}>Cancel</button>
       <button type="submit" class="primary-btn" disabled={!canSubmit}>
-        {submitting ? 'Saving…' : 'Save template'}
+        {submitting ? 'Saving…' : saveMode === 'live_module' ? 'Save live module' : 'Save template'}
       </button>
     </footer>
   </form>
@@ -428,6 +461,16 @@
     gap: var(--sp-2);
   }
 
+  .segmented-row-3 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  @media (width <= 30rem) {
+    .segmented-row-3 {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
   .seg-btn {
     display: flex;
     flex-direction: column;
@@ -443,6 +486,11 @@
     font-weight: 500;
     cursor: pointer;
     text-align: left;
+  }
+
+  .seg-btn:disabled {
+    opacity: 0.48;
+    cursor: not-allowed;
   }
 
   .seg-btn[aria-pressed='true'] {

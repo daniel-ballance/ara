@@ -6,7 +6,7 @@ Pure standalone module using `httpx2` + `pydantic` (zero `ara-core` imports).
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx2
@@ -504,11 +504,13 @@ class KestraClient:
         }
         if state:
             params["state"] = state.upper()
-        if since:
+        since_dt = _parse_iso_timestamp(since)
+        if since_dt is not None:
+            params["startDate"] = since_dt.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        elif since:
             params["startDate"] = since
         data = await self._get("executions/search", params)
         raw_items = data.get("results") or []
-        since_dt = _parse_iso_timestamp(since)
 
         matched: list[ExecutionSummary] = []
         for ex in raw_items:

@@ -416,6 +416,7 @@ def fork_for_thread(
         turn_checkpoints=[c.model_copy(deep=True) for c in matching],
         checkpoint_floor_turn=state.checkpoint_floor_turn,
         revision_archive=new_archive,
+        recipes={k: v.model_copy(deep=True) for k, v in state.recipes.items()},
     )
 
 
@@ -427,7 +428,7 @@ def format_agent_manifest(state: ThreadSurfaceState) -> str:
         len(state.layout.pages) == 1
         and (state.layout.pages[0].id != DEFAULT_PAGE_ID or state.layout.pages[0].title != DEFAULT_PAGE_TITLE)
     )
-    if not canvas_tiles and not inline_cards and not has_custom_pages:
+    if not canvas_tiles and not inline_cards and not has_custom_pages and not state.recipes:
         return ""
 
     lines: list[str] = []
@@ -462,6 +463,8 @@ def format_agent_manifest(state: ThreadSurfaceState) -> str:
                     for b in list(rec.payload.tool_bindings.values())[:4]
                 )
                 flags.append(f"tools=[{bound}]")
+            if isinstance(rec.payload, A2UIPayload) and rec.payload.recipe_binding is not None:
+                flags.append(f"recipe={manifest_token(rec.payload.recipe_binding.recipe, 32)}")
             comp_summary = ""
             if isinstance(rec.payload, A2UIPayload) and rec.payload.components:
                 preview = [
@@ -486,6 +489,10 @@ def format_agent_manifest(state: ThreadSurfaceState) -> str:
             title = manifest_token(rec.payload.title or rec.surface_id, 80)
             owner = "extension:readonly" if rec.owner_kind == "extension" else "model"
             lines.append(f"- inline id={manifest_token(rec.surface_id, 161)} ({owner}) {title!r}")
+
+    if state.recipes:
+        recipe_names = ", ".join(manifest_token(name, 40) for name in sorted(state.recipes)[:12])
+        lines.append(f"[Canvas query recipes: {recipe_names}]")
 
     lines.append("Call read_canvas(surface_id) for full component details.")
     return "\n".join(lines)

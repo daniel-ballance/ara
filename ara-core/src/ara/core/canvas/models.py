@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ara.core.a2ui import BASIC_CATALOG_ID
 from ara.core.canvas.binding_spec import ToolBinding
+from ara.core.recipes.spec import RecipeTileBinding
 
 
 UNSET: Any = object()
@@ -134,6 +135,7 @@ class A2UIPayload(BaseModel):
     initial_data_model: dict[str, Any] | None = Field(default=None, alias="initialDataModel")
     handler_code: str | None = Field(default=None, alias="handlerCode")
     tool_bindings: dict[str, ToolBinding] = Field(default_factory=dict, alias="toolBindings")
+    recipe_binding: RecipeTileBinding | None = Field(default=None, alias="recipeBinding")
     trusted_template: bool = Field(default=False, alias="trustedTemplate")
     send_data_model: bool = Field(default=False, alias="sendDataModel")
 
@@ -336,7 +338,7 @@ def surface_to_wire(rec: SurfaceRecord) -> dict[str, Any]:
     if isinstance(rec.payload, A2UIPayload):
         exclude_fields = {"handler_code"}
         if removed_a2ui:
-            exclude_fields |= {"components", "data_model", "initial_data_model", "tool_bindings", "trusted_template"}
+            exclude_fields |= {"components", "data_model", "initial_data_model", "tool_bindings", "recipe_binding", "trusted_template"}
     payload = rec.payload.model_dump(
         mode="json", by_alias=True, exclude_none=True,
         exclude=exclude_fields,

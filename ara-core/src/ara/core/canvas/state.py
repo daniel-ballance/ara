@@ -54,6 +54,7 @@ from ara.core.canvas.models import (
 )
 from ara.core.canvas.surfaces import patch_surface_data, render_surface, update_surface
 from ara.core.canvas.templates_apply import apply_template
+from ara.core.recipes.spec import QueryRecipe, normalize_recipe_name
 
 
 class ThreadSurfaceState(BaseModel):
@@ -73,6 +74,15 @@ class ThreadSurfaceState(BaseModel):
     op_ids: dict[str, str] = Field(default_factory=dict)
     # Short-lived undo tokens for user-dismissed Canvas tiles
     undo_entries: dict[str, UndoEntry] = Field(default_factory=dict)
+    # Thread-registered versioned read-only Query Recipes (`name -> QueryRecipe`)
+    recipes: dict[str, QueryRecipe] = Field(default_factory=dict)
+
+    def register_recipe(self, name: str, recipe: QueryRecipe) -> ThreadSurfaceState:
+        """Return a cloned state with `recipe` registered under its normalized name."""
+        norm = normalize_recipe_name(name)
+        nxt = self.model_copy(deep=True)
+        nxt.recipes[norm] = recipe.model_copy(deep=True)
+        return nxt
 
     # ── Lookups ──────────────────────────────────────────────────────────────
 

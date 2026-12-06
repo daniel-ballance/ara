@@ -11,6 +11,7 @@ from ara.core.canvas_presence import CanvasPresenceStore, ViewportPresence
 from ara.core.codrive.activity import CanvasActivityEvent
 from ara.core.codrive.execution import CanvasToolBindingExecutor
 from ara.core.protocol import CANVAS_ACTIVITY_EVENT_NAME, CANVAS_PRESENCE_EVENT_NAME
+from ara.core.recipes.executor import RecipeExecutor
 from ara.core.surface_runtime import SurfaceHandlerRunner
 from ara.trust import is_workspace_trusted
 
@@ -20,7 +21,7 @@ if TYPE_CHECKING:
 
 def create_canvas_codrive(
     runtime: AraRuntime,
-) -> tuple[SurfaceHandlerRunner, CanvasPresenceStore, CanvasToolBindingExecutor]:
+) -> tuple[SurfaceHandlerRunner, CanvasPresenceStore, CanvasToolBindingExecutor, RecipeExecutor]:
     presence_loop: asyncio.AbstractEventLoop | None = None
 
     def publish_presence(thread_id: str, peers: list[ViewportPresence]) -> None:
@@ -60,4 +61,13 @@ def create_canvas_codrive(
         record_user_event=presence.record_event,
         spawn_bg_task=runtime._spawn_bg_task,
     )
-    return handler, presence, executor
+    recipes = RecipeExecutor(
+        get_surface_lock=runtime._canvas.surface_lock,
+        get_surface_state=lambda tid: runtime.get_surface_state(tid, create_cache=False),
+        commit_surface_state=runtime._commit_surface_state,
+        publish_activity=publish_activity,
+        resolve_mcp_tool=runtime._extensions.resolve_mcp_tool_for_canvas,
+        run_pure_function=handler.execute_pure_function,
+        is_open=lambda: not runtime._closed,
+    )
+    return handler, presence, executor, recipes

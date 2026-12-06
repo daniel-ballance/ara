@@ -60,7 +60,7 @@ class CanvasService:
             loaded = loaded.mark_foreign_extensions_stale(rt._runtime_id)
         else:
             loaded = ThreadSurfaceState(thread_id=thread_id)
-        if create_cache or loaded.surfaces or loaded.canvas_rev > 0:
+        if create_cache or loaded.surfaces or loaded.canvas_rev > 0 or loaded.recipes:
             rt._thread_surfaces[thread_id] = loaded
         return loaded
 
@@ -615,6 +615,7 @@ class CanvasService:
         rt._thread_surfaces.clear()
         rt._canvas_presence.clear()
         rt._canvas_bindings.clear()
+        rt._recipes.clear()
         await rt._surface_handler_runner.aclose()
 
 

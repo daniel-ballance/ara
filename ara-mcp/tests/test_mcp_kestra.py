@@ -212,3 +212,30 @@ def test_kestra_mcp_tools_annotations_redaction_and_correlation() -> None:
             await k_client.close()
 
     asyncio.run(_run())
+
+
+def test_kestra_normalizes_microsecond_since_timestamp() -> None:
+    """Kestra v1.1 rejects 6-digit microsecond startDate strings; client trims to milliseconds."""
+    seen_start_dates: list[str] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/api/v1/main/flows/search":
+            return httpx2.Response(200, json={"total": 0, "results": []})
+        if request.url.path == "/api/v1/main/executions/search":
+            from urllib.parse import parse_qs
+
+            qs = parse_qs(request.url.query.decode("utf-8"))
+            seen_start_dates.extend(qs.get("startDate", []))
+            return httpx2.Response(200, json={"total": 0, "results": []})
+        return httpx2.Response(404, json={"message": "not found"})
+
+    async def _run() -> None:
+        cfg = KestraSettings(url="https://kestra.local", username="u", password="p")
+        client = KestraClient(cfg, transport=httpx2.MockTransport(handler))
+        try:
+            await client.list_executions(since="2026-12-04T18:11:39.275054+00:00")
+        finally:
+            await client.close()
+
+    asyncio.run(_run())
+    assert seen_start_dates == ["2026-12-04T18:11:39.275Z"]

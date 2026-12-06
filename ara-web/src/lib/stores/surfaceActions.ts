@@ -85,8 +85,8 @@ async function sendSurfaceAction(
       });
       return;
     }
-    if (!res.ok && res.detail) {
-      store.showToast(res.detail, 'error');
+    if (!res.ok && (res.detail || res.error)) {
+      store.showToast(res.detail ?? res.error ?? 'Surface action failed.', 'error');
       return;
     }
     if (res.dataModel && typeof res.dataModel === 'object') {
