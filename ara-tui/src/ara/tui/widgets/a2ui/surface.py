@@ -329,6 +329,14 @@ class A2UISurfaceBlock(Vertical):
         for widget, node in self._field_errors:
             self._update_validation(widget, node)
 
+    def _canvas_hint(self) -> str:
+        """Active `canvas.toggle` key from the app keymap (falls back when hosted elsewhere)."""
+        try:
+            hint = getattr(self.app, "key_hint", None)
+        except Exception:
+            hint = None
+        return hint("canvas.toggle", "/canvas") if callable(hint) else "Ctrl+G"
+
     def _build_children(self) -> list[Widget]:
         self._clear_bindings()
         safe_key = _SAFE_ID_RE.sub("-", self._item.instance_id or self._item.id).strip("-") or "sf"
@@ -338,7 +346,7 @@ class A2UISurfaceBlock(Vertical):
             if self._item.placement == "canvas":
                 return [
                     Button(
-                        _plain_text(f"↗ {title} — Live on Canvas (Ctrl+G)"),
+                        _plain_text(f"↗ {title} — Live on Canvas ({self._canvas_hint()})"),
                         id=f"a2ui-jump-{safe_key}",
                         classes="a2ui-button chip-btn",
                         compact=True,

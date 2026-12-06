@@ -1,4 +1,4 @@
-"""Tests for Pi TUI power features: paste folding, Shift+Tab, Alt+Up, !cmd/!!cmd, /export."""
+"""Tests for Pi TUI power features: paste folding, Shift+Tab, Up-recall, !cmd/!!cmd, /export."""
 
 from __future__ import annotations
 
@@ -80,7 +80,7 @@ async def test_paste_folding_and_expand(tmp_path: Path) -> None:
 
 
 @pytest.mark.anyio
-async def test_shift_tab_cycles_effort_and_alt_up_recalls_queue(tmp_path: Path) -> None:
+async def test_shift_tab_cycles_effort_and_up_recalls_queue(tmp_path: Path) -> None:
     gate = asyncio.Event()
     started = asyncio.Event()
     app, _ = _make_app(tmp_path, gate=gate, started=started)
@@ -93,13 +93,13 @@ async def test_shift_tab_cycles_effort_and_alt_up_recalls_queue(tmp_path: Path) 
         await pilot.pause()
         assert app.transport.reasoning_effort == "low"
 
-        # Submit a real turn, queue a real follow-up while busy, then recall via Alt+Up.
+        # Submit a real turn, queue a real follow-up while busy, then recall via Up on the empty composer.
         await app.on_prompt_submitted(PromptSubmitted("first turn"))
         await asyncio.wait_for(started.wait(), 2.0)
         await app.on_prompt_submitted(PromptSubmitted("queued follow-up prompt", mode="followUp"))
         assert len(app._queued_prompts) == 1
 
-        await pilot.press("alt+up")
+        await pilot.press("up")
         await pilot.pause()
         assert len(app._queued_prompts) == 0
         assert "queued follow-up prompt" in app.query_one(Composer).editor.text

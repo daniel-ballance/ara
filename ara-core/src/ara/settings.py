@@ -238,8 +238,10 @@ class TuiSettings(_AraBaseSettings):
 
     Environment variables: `ARA_TUI_THEME`, `ARA_TUI_EXPAND_TOOLS`,
     `ARA_TUI_SHOW_THINKING`, `ARA_TUI_PERMISSION_MODE`, `ARA_TUI_URL`,
-    `ARA_TUI_TOKEN` (falls back to `ARA_SERVER_TOKEN`).
-    TOML section: `[tui]`.
+    `ARA_TUI_TOKEN` (falls back to `ARA_SERVER_TOKEN`), `ARA_TUI_KEYMAP` (JSON object).
+    TOML section: `[tui]`; keybinding overrides in `[tui.keymap]`, mapping stable action IDs
+    to keys (`"canvas.toggle" = "f5"`), lists (`["ctrl+g", "ctrl+x c"]`), or `[]` to unbind.
+    Validated by the TUI keymap builder (`ara.tui.keymap`), which keeps the last valid keymap.
     """
 
     _toml_section: ClassVar[str | None] = "tui"
@@ -261,6 +263,7 @@ class TuiSettings(_AraBaseSettings):
         default=None,
         validation_alias=AliasChoices("ARA_TUI_TOKEN", "ARA_SERVER_TOKEN"),
     )
+    keymap: dict[str, str | list[str]] = Field(default_factory=dict)
 
 
 class TelemetrySettings(_AraBaseSettings):

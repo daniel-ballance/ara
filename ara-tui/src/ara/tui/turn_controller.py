@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from textual.app import SuspendNotSupported
 from textual.containers import VerticalScroll
 
 from ara.core.attachments import UserMessageContent, extract_text_from_content
@@ -142,8 +143,11 @@ class TurnController:
             tmp_path = Path(tmp.name)
             tmp.write(initial)
         try:
-            with self._app.suspend():
-                subprocess.run([*argv, str(tmp_path)], check=False)
+            try:
+                with self._app.suspend():
+                    subprocess.run([*argv, str(tmp_path)], check=False)
+            except SuspendNotSupported:  # Headless / web drivers: run the editor without suspending.
+                subprocess.run([*argv, str(tmp_path)], check=False, stdin=subprocess.DEVNULL)
             edited = tmp_path.read_text(encoding="utf-8")
             composer.editor.clear_pasted_blocks()
             composer.editor.load_text(edited.rstrip("\n"))

@@ -73,10 +73,14 @@ class WelcomeBlock(Vertical):
 
     DEFAULT_CLASSES = "welcome-block"
 
+    DEFAULT_HINTS = "enter send  ·  ctrl+j newline  ·  ctrl+o tools  ·  ctrl+t thinking  ·  ctrl+p palette  ·  /keys  ·  /help"
+
     def __init__(
-        self, *, model_label: str, branch: str | None, cwd_label: str, agent_name: str | None = None
+        self, *, model_label: str, branch: str | None, cwd_label: str, agent_name: str | None = None,
+        hints: str | None = None,
     ) -> None:
         super().__init__()
+        self._hints = hints or self.DEFAULT_HINTS
         self._model = self._model_name(model_label)
         self._agent = agent_name or "ara"
         self._branch = branch
@@ -100,10 +104,13 @@ class WelcomeBlock(Vertical):
 
     def compose(self) -> ComposeResult:
         yield Static(self._title(), classes="welcome-title")
-        yield Static(
-            "[dim]enter send  ·  ctrl+j newline  ·  ctrl+o tools  ·  ctrl+t thinking  ·  ctrl+p palette  ·  /effort  ·  /help[/dim]",
-            classes="welcome-hints",
-        )
+        yield Static(f"[dim]{escape(self._hints)}[/dim]", classes="welcome-hints")
+
+    def set_hints(self, hints: str) -> None:
+        """Replace the keymap-derived shortcut hint row (refreshed on `/reload`)."""
+        self._hints = hints
+        if self.is_mounted:
+            self.query_one(".welcome-hints", Static).update(f"[dim]{escape(hints)}[/dim]")
 
 
 class UserPromptBlock(Vertical):

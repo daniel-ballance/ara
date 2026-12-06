@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -12,6 +13,8 @@ from rich.markup import escape
 from textual.command import DiscoveryHit, Hit, Hits, Provider
 
 from ara.telemetry import read_recent_logs, telemetry_status
+from ara.tui.keymap import Keymap
+from ara.tui.keymap_commands import KEYMAP_COMMAND_HANDLERS, render_keys_help
 from ara.tui.launch import VALID_PERMISSION_MODES
 from ara.tui.widgets import Composer, StatusFooter, SuggestionItem
 
@@ -56,8 +59,13 @@ BUILTIN_COMMANDS: tuple[BuiltinCommand, ...] = (
     BuiltinCommand("/mode full", "Permission mode: run all tools without asking", in_help=False),
     BuiltinCommand("/mode read-only", "Permission mode: ask before every write or shell command", in_help=False),
     BuiltinCommand("/theme", "List or switch TUI themes", "[name]", "List available themes or switch active TUI theme"),
-    BuiltinCommand("/tools", "Toggle expanded/collapsed tool output (Ctrl+O)", help_desc="Toggle expanded/collapsed tool blocks (Ctrl+O)"),
-    BuiltinCommand("/thinking", "Toggle expanded/collapsed thinking blocks (Ctrl+T)", help_desc="Toggle expanded/collapsed thinking blocks (Ctrl+T)"),
+    BuiltinCommand("/tools", "Toggle expanded/collapsed tool output", help_desc="Toggle expanded/collapsed tool blocks"),
+    BuiltinCommand("/thinking", "Toggle expanded/collapsed thinking blocks", help_desc="Toggle expanded/collapsed thinking blocks"),
+    BuiltinCommand("/keys", "Show effective keymap, sources, and tmux conflicts", help_desc="Show effective keymap ([tui.keymap]) and tmux root-table conflicts"),
+    BuiltinCommand("/edit", "Edit draft in external $VISUAL / $EDITOR", help_desc="Edit the composer draft in external $VISUAL / $EDITOR"),
+    BuiltinCommand("/queue", "Queue a follow-up (/queue <text>) or show queue", "[text]", "Queue a follow-up after the current turn (or show queue)"),
+    BuiltinCommand("/clear-view", "Clear visual transcript (keeps history)", help_desc="Clear visual transcript (keeps history & active cards)"),
+    BuiltinCommand("/actions", "Open command palette (draft, Canvas, layout, editor, queue)", help_desc="Open the command palette with keymap actions"),
     BuiltinCommand("/plugins", "List core plugins, prompts, and TUI customizations", help_desc="List core plugins, prompt templates & TUI customizations"),
     BuiltinCommand("/reload", "Hot-reload core plugins and TUI customizations", help_desc="Hot-reload core plugins (.ara/plugins/) & TUI customizations (.ara/tui/)"),
     BuiltinCommand("/trace", "Show last turn trace ID and OTel viewer URL"),
@@ -66,35 +74,12 @@ BUILTIN_COMMANDS: tuple[BuiltinCommand, ...] = (
     BuiltinCommand("/quit", "Exit Ara TUI"),
 )
 
-_KEYS_AND_SHELL_HELP = """\
-
-Shell Escape:
-  !cmd                         Run shell command and attach output to next turn context
-  !!cmd                        Run shell command display-only (not injected into context)
-
-Keys:
-  / or @ in composer           Live autocomplete for slash commands & workspace files
-  Enter                        Submit prompt (or steer mid-run while running)
-  Ctrl+V / Cmd+V / Right-click Paste screenshots, files, or text from clipboard
-  Ctrl+Q / Alt+Enter           Queue follow-up prompt after current turn finishes
-  Alt+Up                       Recall last queued prompt back into composer
-  Shift+Tab                    Cycle reasoning effort level
-  Ctrl+G                       Open current prompt in external $EDITOR
-  Ctrl+J (or Shift+Enter)      Insert newline
-  Escape                       Dismiss picker/popup, cancel run, or dismiss approval card
-  Ctrl+O                       Expand / collapse tool output blocks
-  Ctrl+T                       Expand / collapse thinking blocks
-  Ctrl+L                       Clear visual transcript (keeps history & active cards)
-  Ctrl+P                       Command palette (slash commands + @file picker)
-  Ctrl+C                       Copy selection, cancel run, clear composer, or quit (2x)"""
-
-
-def render_slash_help(extra_cmds: list[object] = ()) -> str:  # type: ignore[assignment]
+def render_slash_help(extra_cmds: list[object] = (), keymap: Keymap | None = None) -> str:  # type: ignore[assignment]
     lines = ["Commands:"]
     for spec in BUILTIN_COMMANDS:
         if spec.in_help:
             lines.append(f"  {spec.help_label:<28} {spec.resolved_help_desc}")
-    help_text = "\n".join(lines) + _KEYS_AND_SHELL_HELP
+    help_text = "\n".join(lines) + render_keys_help(keymap or Keymap.defaults())
     builtin_names = {c.name.split()[0] for c in BUILTIN_COMMANDS}
     extras = [c for c in extra_cmds if getattr(c, "name", "") not in builtin_names]
     if extras:
@@ -189,133 +174,19 @@ async def execute_slash_command(app: AraTuiApp, raw: str) -> None:
         await app._apply_actions(app.state.add_notice(str(exc), level="error"))
 
 
+_Handler = Callable[["AraTuiApp", str], Awaitable[None]]
+
+
 async def _dispatch_slash_command(app: AraTuiApp, raw: str) -> None:
     parts = raw.strip().split(maxsplit=1)
     cmd = parts[0].lower()
     arg = parts[1].strip() if len(parts) > 1 else ""
 
-    if cmd in ("/quit", "/exit", "/q"):
-        app.exit()
+    handler = _HANDLERS.get(cmd)
+    if handler is not None:
+        await handler(app, arg)
         return
-
-    if cmd == "/help":
-        await app._dismiss_welcome()
-        await app._apply_actions(app.state.add_notice(render_slash_help(app.core_commands())))
-        return
-
-    if cmd == "/clear":
-        await app._turns.cancel_inline_shell()
-        app._turns.queued_prompts.clear()
-        app.query_one(Composer).set_queue_count(0)
-        await app._cancel_active_run()
-        app.transport.reset()
-        app.state.active_thread_id = app.transport.thread_id
-        app._reset_usage()
-        await app._apply_actions(app.state.clear(keep_pending=False, reset_canvas=True))
-        await app._resubscribe_events()
-        await app._apply_actions(app.state.add_notice("Conversation cleared"))
-        return
-
-    if cmd == "/tools":
-        app.action_toggle_tools()
-        label = "expanded" if app._tools_expanded else "collapsed"
-        await app._apply_actions(app.state.add_notice(f"Tool output: {label}"))
-        return
-
-    if cmd == "/thinking":
-        app.action_toggle_thinking()
-        label = "expanded" if app._thinking_expanded else "collapsed"
-        await app._apply_actions(app.state.add_notice(f"Thinking blocks: {label}"))
-        return
-
-    if cmd == "/canvas" and not arg:
-        await app.action_toggle_canvas()
-        return
-
-    if cmd == "/canvas" and arg:
-        arg_parts = arg.strip().split()
-        if (
-            len(arg_parts) == 2
-            and arg_parts[0].lower() == "page"
-            and arg_parts[1].lower()
-            not in ("new", "add", "create", "rename", "rm", "remove", "delete")
-        ) and app.state.select_canvas_page(arg_parts[1]):
-            app._canvas.set_canvas_open(True)
-            await app._canvas.refresh_canvas_pane()
-            return
-
-    if cmd == "/theme":
-        await _cmd_theme(app, arg)
-        return
-
-    if cmd == "/reload":
-        await _cmd_reload(app)
-        return
-
-    if cmd == "/trace":
-        await _cmd_trace(app)
-        return
-
-    if cmd == "/logs":
-        await _cmd_logs(app, arg)
-        return
-
-    if cmd == "/copy":
-        last = app.state.last_assistant_text
-        if not last:
-            await app._apply_actions(
-                app.state.add_notice("No assistant response to copy yet", level="warning")
-            )
-        else:
-            app.copy_to_clipboard(last)
-            await app._apply_actions(
-                app.state.add_notice(f"Copied last response ({len(last):,} chars)")
-            )
-        return
-
-    if cmd == "/model":
-        if not arg:
-            await app._pickers.open_model_picker()
-        else:
-            await app._pickers.switch_model(arg)
-        return
-
-    if cmd == "/effort":
-        if not arg:
-            await app._pickers.open_effort_picker()
-        else:
-            await app._pickers.set_reasoning_effort(arg)
-        return
-
-    if cmd == "/resume":
-        if not arg:
-            await app._pickers.open_resume_picker(all_workspaces=False)
-        else:
-            await app._pickers.perform_resume(arg)
-        return
-
-    if cmd == "/fork":
-        await _cmd_fork(app, arg)
-        return
-
-    if cmd == "/tree":
-        await app._pickers.open_tree_picker()
-        return
-
-    if cmd == "/compact":
-        await _cmd_compact(app, arg)
-        return
-
-    if cmd == "/export":
-        await _cmd_export(app, arg)
-        return
-
-    if cmd == "/sessions":
-        await _cmd_sessions(app, arg)
-        return
-
-    if cmd == "/mode":
-        await _cmd_mode(app, arg)
+    if cmd == "/canvas" and await _cmd_canvas(app, arg):
         return
 
     # Delegate unknown slash commands (including core `/plugins`, `/perf`, `/trust`) to `ara-core`.
@@ -329,6 +200,83 @@ async def _dispatch_slash_command(app: AraTuiApp, raw: str) -> None:
     await app._apply_actions(
         app.state.add_notice(f"Unknown command: {cmd} (try /help)", level="warning")
     )
+
+
+async def _cmd_quit(app: AraTuiApp, _arg: str) -> None:
+    app.exit()
+
+
+async def _cmd_help(app: AraTuiApp, _arg: str) -> None:
+    await app._dismiss_welcome()
+    await app._apply_actions(app.state.add_notice(render_slash_help(app.core_commands(), app.keymap)))
+
+
+async def _cmd_clear(app: AraTuiApp, _arg: str) -> None:
+    await app._turns.cancel_inline_shell()
+    app._turns.queued_prompts.clear()
+    app.query_one(Composer).set_queue_count(0)
+    await app._cancel_active_run()
+    app.transport.reset()
+    app.state.active_thread_id = app.transport.thread_id
+    app._reset_usage()
+    await app._apply_actions(app.state.clear(keep_pending=False, reset_canvas=True))
+    await app._resubscribe_events()
+    await app._apply_actions(app.state.add_notice("Conversation cleared"))
+
+
+async def _cmd_tools(app: AraTuiApp, _arg: str) -> None:
+    app.action_toggle_tools()
+    label = "expanded" if app._tools_expanded else "collapsed"
+    await app._apply_actions(app.state.add_notice(f"Tool output: {label}"))
+
+
+async def _cmd_thinking(app: AraTuiApp, _arg: str) -> None:
+    app.action_toggle_thinking()
+    label = "expanded" if app._thinking_expanded else "collapsed"
+    await app._apply_actions(app.state.add_notice(f"Thinking blocks: {label}"))
+
+
+async def _cmd_canvas(app: AraTuiApp, arg: str) -> bool:
+    """Toggle Canvas or select `/canvas page <id>`; `False` defers other args to `ara-core`."""
+    if not arg:
+        await app.action_toggle_canvas()
+        return True
+    arg_parts = arg.strip().split()
+    if (
+        len(arg_parts) == 2
+        and arg_parts[0].lower() == "page"
+        and arg_parts[1].lower() not in ("new", "add", "create", "rename", "rm", "remove", "delete")
+        and app.state.select_canvas_page(arg_parts[1])
+    ):
+        app._canvas.set_canvas_open(True)
+        await app._canvas.refresh_canvas_pane()
+        return True
+    return False
+
+
+async def _cmd_copy(app: AraTuiApp, _arg: str) -> None:
+    last = app.state.last_assistant_text
+    if not last:
+        await app._apply_actions(app.state.add_notice("No assistant response to copy yet", level="warning"))
+        return
+    app.copy_to_clipboard(last)
+    await app._apply_actions(app.state.add_notice(f"Copied last response ({len(last):,} chars)"))
+
+
+async def _cmd_model(app: AraTuiApp, arg: str) -> None:
+    await (app._pickers.switch_model(arg) if arg else app._pickers.open_model_picker())
+
+
+async def _cmd_effort(app: AraTuiApp, arg: str) -> None:
+    await (app._pickers.set_reasoning_effort(arg) if arg else app._pickers.open_effort_picker())
+
+
+async def _cmd_resume(app: AraTuiApp, arg: str) -> None:
+    await (app._pickers.perform_resume(arg) if arg else app._pickers.open_resume_picker(all_workspaces=False))
+
+
+async def _cmd_tree(app: AraTuiApp, _arg: str) -> None:
+    await app._pickers.open_tree_picker()
 
 
 async def _cmd_theme(app: AraTuiApp, arg: str) -> None:
@@ -347,7 +295,7 @@ async def _cmd_theme(app: AraTuiApp, arg: str) -> None:
     await app._apply_actions(app.state.add_notice(f"Switched theme to {resolved}"))
 
 
-async def _cmd_reload(app: AraTuiApp) -> None:
+async def _cmd_reload(app: AraTuiApp, _arg: str = "") -> None:
     await app._dismiss_welcome()
     app._pickers.invalidate_caches()
     parts_msg: list[str] = []
@@ -388,7 +336,7 @@ async def _cmd_reload(app: AraTuiApp) -> None:
     await app._apply_actions(app.state.add_notice(summary))
 
 
-async def _cmd_trace(app: AraTuiApp) -> None:
+async def _cmd_trace(app: AraTuiApp, _arg: str = "") -> None:
     await app._dismiss_welcome()
     st = telemetry_status()
     lines = [
@@ -582,3 +530,14 @@ async def _maybe_show_tui_customization_summary(app: AraTuiApp) -> None:
     if cust.keybindings:
         bits.append(f"keys:{len(cust.keybindings)}")
     await app._apply_actions(app.state.add_notice(f"[tui customizations] {', '.join(bits)}"))
+
+
+_HANDLERS: dict[str, _Handler] = {
+    "/quit": _cmd_quit, "/exit": _cmd_quit, "/q": _cmd_quit,
+    "/help": _cmd_help, "/clear": _cmd_clear, "/tools": _cmd_tools, "/thinking": _cmd_thinking,
+    "/theme": _cmd_theme, "/reload": _cmd_reload, "/trace": _cmd_trace,
+    "/logs": _cmd_logs, "/copy": _cmd_copy, "/model": _cmd_model, "/effort": _cmd_effort,
+    "/resume": _cmd_resume, "/fork": _cmd_fork, "/tree": _cmd_tree, "/compact": _cmd_compact,
+    "/export": _cmd_export, "/sessions": _cmd_sessions, "/mode": _cmd_mode,
+    **KEYMAP_COMMAND_HANDLERS,
+}

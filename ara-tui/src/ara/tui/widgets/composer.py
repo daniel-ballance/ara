@@ -29,7 +29,7 @@ ContextMenuAction = Literal["paste", "copy", "cut", "clear_attachments"]
 
 
 class PromptSubmitted(Message):
-    """Posted when the user presses Enter (`steer`) or Alt+Enter (`followUp`) in the composer."""
+    """Posted when the user submits the composer (`steer`) or queues it via `composer.queue` (`followUp`)."""
 
     def __init__(
         self,
@@ -77,18 +77,6 @@ class ContextMenuActionSelected(Message):
         self.action = action
 
 
-class WithdrawQueuedRequested(Message):
-    """Posted when the user presses Alt+Up to recall the latest queued prompt into the composer."""
-
-
-class CycleEffortRequested(Message):
-    """Posted when the user presses Shift+Tab to cycle reasoning effort."""
-
-
-class OpenExternalEditorRequested(Message):
-    """Posted when the user presses Ctrl+G to edit the current prompt in `$EDITOR`."""
-
-
 class ComposerKeyNavigation(Message):
     """Posted when the autocomplete popup is open and the user presses navigation/accept keys."""
 
@@ -104,12 +92,14 @@ class ActivityBar(Horizontal):
 
     running: reactive[bool] = reactive(False)
     scrolled_up: reactive[bool] = reactive(False)
+    hint: reactive[str] = reactive("")
 
     def __init__(self) -> None:
         super().__init__()
         self._frame: int = 0
         self._started_at: float = 0.0
         self._timer = None
+        self.running_hint = "enter steers · tab queues · esc stops"
         self._left = Static("", id="activity-status", classes="activity-left")
         self._jump = Static("↓ latest", id="jump-latest", classes="activity-jump")
 
@@ -129,13 +119,23 @@ class ActivityBar(Horizontal):
             if self._timer is not None:
                 self._timer.stop()
                 self._timer = None
-            self._left.update("")
+            self._left.update(self._hint_markup())
         self._sync_visibility()
+
+    def watch_hint(self, _hint: str) -> None:
+        if self.hint or not self.running:
+            self._left.update(self._hint_markup())
+        self._sync_visibility()
+
+    def _hint_markup(self) -> str:
+        return f"[$accent]⌨[/] [dim]{escape(self.hint)}[/dim]" if self.hint else ""
 
     def watch_scrolled_up(self, _scrolled_up: bool) -> None:
         self._sync_visibility()
 
     def _tick(self) -> None:
+        if self.hint:
+            return
         self._frame = (self._frame + 1) % len(_SPINNER_FRAMES)
         elapsed = int(time.monotonic() - self._started_at)
         dur = f" {elapsed}s" if elapsed >= 1 else ""
@@ -143,16 +143,20 @@ class ActivityBar(Horizontal):
             self._left.update(f"[$accent]{_SPINNER_FRAMES[self._frame]}[/] [dim]working{dur}[/dim]")
             return
         self._left.update(
-            f"[$accent]{_SPINNER_FRAMES[self._frame]}[/] [dim]working{dur} · enter steers · ctrl+q queues · esc stops[/dim]"
+            f"[$accent]{_SPINNER_FRAMES[self._frame]}[/] [dim]working{dur} · {escape(self.running_hint)}[/dim]"
         )
 
     def _sync_visibility(self) -> None:
         self._jump.set_class(self.scrolled_up, "visible")
-        self.display = self.running or self.scrolled_up
+        self.display = self.running or self.scrolled_up or bool(self.hint)
 
 
 class PromptTextArea(TextArea):
-    """Multi-line editor supporting Enter/Alt+Enter, paste folding, OS clipboard paste, Shift+Tab, Alt+Up, Ctrl+G."""
+    """Multi-line editor: Enter submits, paste folding, OS clipboard paste, prompt history.
+
+    All other shortcuts (newline, queue, recall, effort, editor, Canvas) are routed by the app
+    keymap *before* keys reach this widget (`ara.tui.keymap` / `KeymapController`).
+    """
 
     def __init__(self, **kwargs: object) -> None:
         super().__init__(
@@ -200,6 +204,20 @@ class PromptTextArea(TextArea):
             self._history.append(stripped)
         self._history_index = None
         self._draft = ""
+
+    def submit_draft(self, mode: Literal["steer", "followUp"] = "steer") -> bool:
+        """Post the expanded draft + staged attachments as `PromptSubmitted`; `False` when empty."""
+        expanded = self.expand_text().strip()
+        owner = self._composer_owner()
+        if not expanded and not (owner is not None and owner.attachments):
+            return False
+        staged = owner.take_attachments() if owner is not None else []
+        if expanded:
+            self.record_history(expanded)
+        self.clear()
+        self.clear_pasted_blocks()
+        self.post_message(PromptSubmitted(expanded, mode=mode, attachments=staged))
+        return True
 
     def insert_pasted_text(self, pasted: str) -> None:
         """Insert pasted text into the editor, folding large blocks cleanly."""
@@ -280,24 +298,6 @@ class PromptTextArea(TextArea):
             self.post_message(ClipboardPasteRequested(allow_text_fallback=True))
             return
 
-        if event.key == "shift+tab":
-            event.prevent_default()
-            event.stop()
-            self.post_message(CycleEffortRequested())
-            return
-
-        if event.key == "ctrl+g":
-            event.prevent_default()
-            event.stop()
-            self.post_message(OpenExternalEditorRequested())
-            return
-
-        if event.key == "alt+up":
-            event.prevent_default()
-            event.stop()
-            self.post_message(WithdrawQueuedRequested())
-            return
-
         if event.key == "backspace" and not self.text:
             owner = self._composer_owner()
             if owner is not None and owner.attachments:
@@ -306,27 +306,10 @@ class PromptTextArea(TextArea):
                 owner.pop_last_attachment()
                 return
 
-        if event.key in ("enter", "alt+enter", "ctrl+q"):
+        if event.key == "enter":
             event.prevent_default()
             event.stop()
-            expanded = self.expand_text().strip()
-            owner = self._composer_owner()
-            staged = owner.take_attachments() if owner is not None else []
-            if expanded or staged:
-                if expanded:
-                    self.record_history(expanded)
-                self.clear()
-                self.clear_pasted_blocks()
-                mode: Literal["steer", "followUp"] = (
-                    "followUp" if event.key in ("alt+enter", "ctrl+q") else "steer"
-                )
-                self.post_message(PromptSubmitted(expanded, mode=mode, attachments=staged))
-            return
-
-        if event.key in ("shift+enter", "ctrl+j"):
-            event.prevent_default()
-            event.stop()
-            self.insert("\n")
+            self.submit_draft("steer")
             return
 
         if event.key == "up" and self.cursor_location[0] == 0 and self._history:
@@ -471,6 +454,10 @@ class Composer(Vertical):
         self._attachment_strip.display = False
         self._glyph = Static("›", classes="composer-glyph")
         self.editor = PromptTextArea(id="composer-input")
+        self._queue_count = 0
+        self._mode: ComposerMode = "idle"
+        self._permission_mode = "auto"
+        self._hints = {"queue": "Tab", "recall": "↑", "effort": "Shift+Tab"}
 
     @property
     def attachments(self) -> list[ClipboardAttachment]:
@@ -546,10 +533,18 @@ class Composer(Vertical):
             self.editor.focus()
             self.post_message(ComposerContextMenuRequested(event.screen_x, event.screen_y))
 
+    def set_key_hints(self, *, queue: str, recall: str, effort: str) -> None:
+        """Update keymap-derived hint labels used by the placeholder and queue badge."""
+        self._hints = {"queue": queue, "recall": recall, "effort": effort}
+        self.set_queue_count(self._queue_count)
+        self.set_mode(self._mode, permission_mode=self._permission_mode)
+
     def set_queue_count(self, count: int) -> None:
-        self.border_title = f" {count} queued (Alt+↑ recalls) " if count > 0 else ""
+        self._queue_count = count
+        self.border_title = f" {count} queued ({escape(self._hints['recall'])} recalls) " if count > 0 else ""
 
     def set_mode(self, mode: ComposerMode, *, permission_mode: str = "auto") -> None:
+        self._mode, self._permission_mode = mode, permission_mode
         self.set_class(mode == "running", "-running")
         self.set_class(mode in ("approval", "question") or permission_mode == "read-only", "-warning")
         self._glyph.set_class(mode in ("approval", "question"), "-dimmed")
@@ -558,10 +553,13 @@ class Composer(Vertical):
         elif mode == "approval":
             self.editor.placeholder = "waiting for approval — y / n / r / esc"
         elif mode == "running":
-            self.editor.placeholder = "Enter steers mid-run · Ctrl+Q queues follow-up · Alt+↑ recalls"
+            hints = self._hints
+            self.editor.placeholder = (
+                f"Enter steers mid-run · {hints['queue']} queues follow-up · {hints['recall']} recalls"
+            )
         else:
             self.editor.placeholder = (
-                "Ask anything (Ctrl+V / right-click pastes files · !cmd shell · Shift+Tab effort)"
+                f"Ask anything (Ctrl+V / right-click pastes files · !cmd shell · {self._hints['effort']} effort)"
             )
 
     def insert_text(self, text: str) -> None:

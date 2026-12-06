@@ -23,12 +23,9 @@ from ara.tui.widgets.composer import (
     ComposerContextMenuRequested,
     ComposerKeyNavigation,
     ContextMenuActionSelected,
-    CycleEffortRequested,
     FilesPasted,
-    OpenExternalEditorRequested,
     PromptSubmitted,
     PromptTextArea,
-    WithdrawQueuedRequested,
 )
 from ara.tui.widgets.footer import StatusFooter
 from ara.tui.widgets.interrupts import (
@@ -64,12 +61,10 @@ __all__ = [
     "ComposerContextMenuRequested",
     "ComposerKeyNavigation",
     "ContextMenuActionSelected",
-    "CycleEffortRequested",
     "FilesPasted",
     "InlinePickerPanel",
     "McpAppBlock",
     "NoticeBlock",
-    "OpenExternalEditorRequested",
     "PickerCancelled",
     "PickerOption",
     "PickerSelected",
@@ -83,5 +78,4 @@ __all__ = [
     "ToolCallBlock",
     "UserPromptBlock",
     "WelcomeBlock",
-    "WithdrawQueuedRequested",
 ]

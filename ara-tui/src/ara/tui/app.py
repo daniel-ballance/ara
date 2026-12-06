@@ -12,19 +12,19 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from textual import on
+from textual import events, on
+from textual.actions import SkipAction
 from textual.app import App, ComposeResult
-from textual.binding import Binding
 from textual.containers import VerticalScroll
 from textual.events import Click, MouseDown
 from textual.theme import Theme
 from textual.widget import Widget
-from textual.widgets import Input, Static, TextArea
+from textual.widgets import Static, TextArea
 
 from ara.core.protocol import PLUGINS_RELOADED_EVENT_NAME, RUNTIME_SETTINGS_EVENT_NAME
 from ara.git_utils import detect_git_branch
@@ -40,6 +40,9 @@ from ara.tui.commands import (
     execute_slash_command as _dispatch_slash_command,
 )
 from ara.tui.customizations import TuiCustomizations
+from ara.tui.keymap import Keymap
+from ara.tui.keymap_commands import KeymapActionsProvider
+from ara.tui.keymap_controller import KeymapController, KeymapLoader
 from ara.tui.launch import launch_tui
 from ara.tui.perf_probe import TurnRenderPerf
 from ara.tui.picker_controller import PickerController
@@ -55,20 +58,17 @@ __all__ = ["ARA_THEME", "AraTuiApp", "launch_tui"]
 ARA_THEME = Theme(**ThemePalette().to_textual_kwargs(name="ara", dark=True))
 
 
-class AraTuiApp(App[None]):
-    """Pi-inspired minimalist Textual client consuming AG-UI 1.0 streams from `ara-core`."""
+class AraTuiApp(App[None], inherit_bindings=False):
+    """Pi-inspired minimalist Textual client consuming AG-UI 1.0 streams from `ara-core`.
+
+    `inherit_bindings=False` drops Textual's priority `ctrl+q` quit (and `ctrl+c` help) bindings;
+    every shortcut is owned by the declarative keymap (`ara.tui.keymap`, `KeymapController`).
+    """
 
     CSS_PATH = "theme.tcss"
     TITLE = "Ara"
-    COMMANDS = App.COMMANDS | {AraSlashCommandsProvider, WorkspaceFileProvider}
-    BINDINGS = [
-        Binding("ctrl+o", "toggle_tools", "Tools", show=False),
-        Binding("ctrl+t", "toggle_thinking", "Thinking", show=False),
-        Binding("ctrl+g", "toggle_canvas", "Canvas", show=False),
-        Binding("ctrl+l", "clear_view", "Clear View", show=False),
-        Binding("ctrl+c", "smart_interrupt", "Interrupt", show=False),
-        Binding("escape", "cancel_run", "Cancel", show=False),
-    ]
+    COMMANDS = App.COMMANDS | {AraSlashCommandsProvider, KeymapActionsProvider, WorkspaceFileProvider}
+    BINDINGS = []
 
     def __init__(
         self, transport: AGUITransport, *, workspace_dir: Path | None = None,
@@ -76,6 +76,7 @@ class AraTuiApp(App[None]):
         show_thinking: bool = False, permission_mode: PermissionMode = "auto",
         theme_name: str = "ara", initial_prompt: str | None = None,
         continue_session: bool = False, resume_session: str | None = None,
+        keymap_loader: KeymapLoader | None = None,
     ) -> None:
         super().__init__()
         self.register_theme(ARA_THEME)
@@ -100,12 +101,12 @@ class AraTuiApp(App[None]):
         self._unsubscribe_events: UnsubscribeFn | None = None
         self._active_interrupt_card: Widget | None = None
         self._welcome: w.WelcomeBlock | None = None
-        self._last_ctrl_c_at: float = 0.0
 
         self._turns = TurnController(self)
         self._pickers = PickerController(self)
         self._canvas = CanvasController(self)
         self._clipboard = ClipboardController(self)
+        self._keys = KeymapController(self, loader=keymap_loader)
 
     # --- Controller forwarding properties ---
 
@@ -141,6 +142,7 @@ class AraTuiApp(App[None]):
                 model_label=self.transport.model_label,
                 branch=branch,
                 cwd_label=short_project_name(self.workspace_dir),
+                hints=self._keys.welcome_hints(),
             )
             yield self._welcome
         yield VerticalScroll(Static(classes="canvas-header"), id="canvas-pane", classes="hidden")
@@ -354,15 +356,6 @@ class AraTuiApp(App[None]):
     @on(w.FilesPasted)
     async def _on_files_pasted(self, message: w.FilesPasted) -> None:
         await self._clipboard.handle_files_pasted(message)
-    @on(w.WithdrawQueuedRequested)
-    async def _on_withdraw_queued(self, _message: w.WithdrawQueuedRequested) -> None:
-        await self._turns.withdraw_queued()
-    @on(w.CycleEffortRequested)
-    async def _on_cycle_effort(self, _message: w.CycleEffortRequested) -> None:
-        await self._pickers.cycle_effort()
-    @on(w.OpenExternalEditorRequested)
-    async def _on_external_editor(self, _message: w.OpenExternalEditorRequested) -> None:
-        await self._turns.open_external_editor()
     @on(w.A2UIPinRequested)
     async def _handle_a2ui_pin(self, message: w.A2UIPinRequested) -> None:
         await self._canvas.handle_pin(message)
@@ -537,58 +530,26 @@ class AraTuiApp(App[None]):
     async def action_clear_view(self) -> None:
         await self._apply_actions(self.state.clear(keep_pending=True, keep_active_text=True))
 
-    async def action_cancel_run(self) -> None:
-        if self._clipboard.close_context_menu():
-            self.query_one(w.Composer).editor.focus()
-            return
-        if self._canvas.canvas_open:
-            self._canvas.set_canvas_open(False)
-            self.query_one(w.Composer).editor.focus()
-            return
-        if (picker := self.query_one(w.InlinePickerPanel)).is_open:
-            picker.close_picker()
-            self.query_one(w.Composer).editor.focus()
-            return
-        if self.query_one(w.SuggestionPopup).is_open:
-            self._pickers.hide_suggestions()
-            return
-        if isinstance(self._active_interrupt_card, w.ApprovalCard) and self.state.pending_interrupts:
-            decisions = [
-                m.InterruptDecision(interrupt_id=intr.id, approved=False, cancelled=True)
-                for intr in self.state.pending_interrupts
-            ]
-            await self._remove_active_card()
-            self.state.clear_pending_interrupts()
-            await self._apply_actions(self.state.add_notice("approval cancelled", level="warning"))
-            self.query_one(w.Composer).editor.focus()
-            await self._turns.start_run(prompt=None, resume=decisions)
-            return
-        if self._turns.inline_shell_task is not None:
-            await self._turns.cancel_inline_shell()
-            await self._apply_actions(self.state.add_notice("Shell command cancelled", level="warning"))
-            await self._drain_queue_if_ready()
-            return
-        if self._is_busy:
-            await self._cancel_active_run()
-            self.query_one(w.Composer).editor.focus()
-            await self._drain_queue_if_ready()
+    def action_canvas_follow_toggle(self) -> None: self._canvas.toggle_follow()
+    def action_canvas_layout_cycle(self) -> None: self._canvas.cycle_layout()
 
-    async def action_smart_interrupt(self) -> None:
-        focused = self.focused
-        if isinstance(focused, (TextArea, Input)) and focused.selected_text:
-            self.copy_to_clipboard(focused.selected_text)
+    def action_command_palette(self) -> None:
+        # Textual's auto-added priority palette binding defers to the keymap (`app.palette`).
+        raise SkipAction()
+
+    def open_command_palette(self) -> None: super().action_command_palette()
+
+    # --- Keymap ---
+
+    async def on_event(self, event: events.Event) -> None:
+        if isinstance(event, events.Key) and not event.is_forwarded and await self._keys.dispatch(event):
             return
-        if self._is_busy:
-            await self.action_cancel_run()
-            return
-        composer = self.query_one(w.Composer)
-        if composer.editor.text or composer.attachments:
-            composer.editor.clear()
-            composer.clear_attachments()
-            return
-        now = time.monotonic()
-        if now - self._last_ctrl_c_at < 1.5:
-            self.exit()
-            return
-        self._last_ctrl_c_at = now
-        self.notify("Press Ctrl+C again to quit", timeout=1.5)
+        await super().on_event(event)
+
+    @property
+    def keymap(self) -> Keymap: return self._keys.keymap
+    def key_hint(self, action_id: str, fallback: str = "") -> str: return self._keys.keymap.hint(action_id, fallback=fallback)
+    async def run_keymap_action(self, action_id: str) -> bool: return await self._keys.run(action_id, "palette")
+    def apply_keybindings(self, entries: Sequence[tuple[str, str, str]]) -> list[str]:
+        """Rebuild the keymap from customization `KEYBINDINGS` + `[tui.keymap]` (called by `TuiCustomizations`)."""
+        return [] if self._unmounting else self._keys.rebuild(entries)

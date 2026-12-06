@@ -8,7 +8,9 @@ Supports:
   - Unified TOML themes (`.ara/themes/`, `~/.ara/themes/`, package `themes/`, plus legacy `tui/themes/`)
     and Textual `THEMES`/`THEME` objects (built-in names non-shadowable)
   - Custom Textual CSS (`CSS` global in `.py` or `.tcss` files)
-  - Custom keybindings (`KEYBINDINGS` sequence of `(keys, action, description)` or `Binding`)
+  - Custom keybindings (`KEYBINDINGS` sequence of `(keys, action, description)` or `Binding`):
+    a keymap action ID (`canvas.toggle`) remaps that action; any other Textual action becomes a
+    `custom.<action>` keymap entry. Applied via the app's `apply_keybindings()` keymap hook.
   - Lifecycle hook (`setup(app) -> dispose | None`)
 """
 
@@ -47,38 +49,6 @@ def _remove_stylesheet_sources(stylesheet: Any, keys: list[tuple[str, str]]) -> 
     keys.clear()
     stylesheet._require_parse = True
     stylesheet._rules_map = None
-
-
-def _unbind_app_keys(app: Any, bindings: list[tuple[str, str, str]]) -> None:
-    """Remove only the exact `(key, action, description)` entries registered on `app`."""
-    # SHIM(textual): Textual's `App.bind()` has no public `unbind()` API; remove only
-    # the exact `(key, action, description)` entries we registered per split key.
-    # Remove when: Textual exposes public `App.unbind()` / dynamic binding removal.
-    bindings_map = getattr(app, "_bindings", None)
-    if bindings_map is None or not bindings:
-        return
-    k2b = getattr(bindings_map, "key_to_bindings", None)
-    if isinstance(k2b, dict):
-        for key, action, desc in bindings:
-            existing = k2b.get(key)
-            if not existing:
-                continue
-            filtered = [
-                b
-                for b in existing
-                if not (b.key == key and b.action == action and b.description == desc)
-            ]
-            if filtered:
-                k2b[key] = filtered
-            else:
-                k2b.pop(key, None)
-    bindings.clear()
-    refresh_b = getattr(app, "refresh_bindings", None)
-    if callable(refresh_b):
-        try:
-            refresh_b()
-        except Exception:
-            pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,7 +105,7 @@ class TuiCustomizations:
         # Tracked live handles applied to an `AraTuiApp` so `/reload` replaces them cleanly.
         self._applied_css_keys: list[tuple[str, str]] = []
         self._applied_themes: set[str] = set()
-        self._applied_bindings: list[tuple[str, str, str]] = []
+        self._applied_keybindings = False
         self._disposers: list[Callable[[], Any]] = []
 
     @classmethod
@@ -336,7 +306,11 @@ class TuiCustomizations:
         self._disposers.clear()
 
         _remove_stylesheet_sources(getattr(app, "stylesheet", None), self._applied_css_keys)
-        _unbind_app_keys(app, self._applied_bindings)
+        if self._applied_keybindings:
+            self._applied_keybindings = False
+            hook = getattr(app, "apply_keybindings", None)
+            if callable(hook):
+                hook(())
 
         # Unregister removed custom themes using Textual 8's public `unregister_theme()`.
         if self._applied_themes:
@@ -357,6 +331,7 @@ class TuiCustomizations:
 
     def apply_to_app(self, app: Any) -> None:
         """Replace previously applied TUI customizations on `app` cleanly."""
+        self._applied_keybindings = False  # Step 3 replaces the keymap wholesale; skip the reset.
         self.unapply_from_app(app)
 
         # 1. Register themes.
@@ -399,25 +374,12 @@ class TuiCustomizations:
                 except Exception:
                     pass
 
-        # 3. Bind custom keybindings (tracking each comma-separated key individually!).
-        for keys_spec, action, desc in self._keybindings:
-            try:
-                app.bind(keys_spec, action, description=desc)
-                for single_key in (k.strip() for k in keys_spec.split(",") if k.strip()):
-                    self._applied_bindings.append((single_key, action, desc))
-            except Exception as exc:
-                self._errors.append(
-                    CustomizationError(
-                        source=f"keybinding:{keys_spec}", error=f"{type(exc).__name__}: {exc}"
-                    )
-                )
-        if self._applied_bindings:
-            refresh_b = getattr(app, "refresh_bindings", None)
-            if callable(refresh_b):
-                try:
-                    refresh_b()
-                except Exception:
-                    pass
+        # 3. Rebuild the declarative keymap: defaults -> `KEYBINDINGS` -> `[tui.keymap]`.
+        hook = getattr(app, "apply_keybindings", None)
+        if callable(hook):
+            for message in hook(self._keybindings) or ():
+                self._errors.append(CustomizationError(source="keymap", error=str(message)))
+            self._applied_keybindings = True
 
         # 4. Run `setup(app)` hooks and record returned disposers.
         for source_label, hook in self._setup_hooks:

@@ -6,6 +6,7 @@ import asyncio
 from typing import TYPE_CHECKING, Any
 
 from ag_ui.core import CustomEvent
+from rich.markup import escape
 from textual.containers import VerticalScroll
 from textual.widgets import Static
 
@@ -34,6 +35,14 @@ class CanvasController:
         self.tile_widgets: dict[str, A2UISurfaceBlock] = {}
         self.tile_items: dict[str, A2UISurfaceItem] = {}
         self.base_status_chips: tuple[StatusChip, ...] = ()
+        # Wave 3B hooks: follow-agent reveal and layout mode (state + notices only for now).
+        self.follow_agent: bool = True
+        self.layout_mode: str = self.LAYOUTS[0]
+
+    LAYOUTS: tuple[str, ...] = ("stack", "focus", "grid")
+
+    def _hint(self, action_id: str, fallback: str) -> str:
+        return self._app.key_hint(action_id, fallback)
 
     def sync_footer_chips(self, footer: StatusFooter | None = None) -> None:
         target = footer
@@ -48,7 +57,8 @@ class CanvasController:
             chips.append(
                 StatusChip(
                     id="ara-canvas",
-                    label=f"canvas:{tile_count}" + (" [open]" if self.canvas_open else " (Ctrl+G)"),
+                    label=f"canvas:{tile_count}"
+                    + (" [open]" if self.canvas_open else f" ({self._hint('canvas.toggle', '/canvas')})"),
                     tone="accent",
                 )
             )
@@ -74,16 +84,19 @@ class CanvasController:
             active_pid = self._app.state.resolved_active_page_id()
             tiles = self._app.state.active_page_canvas_tiles()
             noun = "tile" if len(tiles) == 1 else "tiles"
+            toggle = escape(self._hint("canvas.toggle", "/canvas"))
             if len(pages) > 1:
                 tabs = " · ".join(
-                    f"[{p['title']} ({len(p.get('order') or [])})]"
+                    f"[b]▸ {escape(str(p['title']))} ({len(p.get('order') or [])})[/b]"
                     if p["id"] == active_pid
-                    else f"{p['title']} ({len(p.get('order') or [])})"
+                    else f"{escape(str(p['title']))} ({len(p.get('order') or [])})"
                     for p in pages
                 )
-                header.update(f"Canvas: {tabs} — /canvas page <id> · Ctrl+G to close")
+                prev, nxt = self._hint("canvas.page_prev", ""), self._hint("canvas.page_next", "")
+                nav = escape(f"{prev}/{nxt} pages" if prev and nxt else "/canvas page <id>")
+                header.update(f"Canvas: {tabs} — {nav} · {toggle} to close")
             else:
-                header.update(f"Canvas ({len(tiles)} {noun}) — Esc or Ctrl+G to return to chat")
+                header.update(f"Canvas ({len(tiles)} {noun}) — Esc or {toggle} to return to chat")
             live = {tile.id for tile in tiles}
             for iid in self.tile_widgets.keys() - live:
                 await self.tile_widgets.pop(iid).remove()
@@ -107,6 +120,35 @@ class CanvasController:
                 if canvas_pane.children[canvas_pane.children.index(previous) + 1] is not widget:
                     canvas_pane.move_child(widget, after=previous)
                 previous = widget
+
+    async def goto_page(self, number: int) -> bool:
+        """Open Canvas on the 1-based page `number` (leader `1..9`)."""
+        pages = self._app.state.canvas_pages
+        if not 1 <= number <= len(pages):
+            self._app.notify(f"No Canvas page {number} ({len(pages)} page(s))", timeout=1.5)
+            return False
+        self._app.state.active_canvas_page_id = str(pages[number - 1]["id"])
+        self.set_canvas_open(True)
+        await self.refresh_canvas_pane()
+        return True
+
+    async def step_page(self, delta: int) -> bool:
+        """Cycle to the previous/next Canvas page (`[` / `]`)."""
+        pages = self._app.state.canvas_pages
+        ids = [str(p["id"]) for p in pages]
+        if not ids:
+            return False
+        current = self._app.state.resolved_active_page_id()
+        idx = ids.index(current) if current in ids else 0
+        return await self.goto_page((idx + delta) % len(ids) + 1)
+
+    def toggle_follow(self) -> None:
+        self.follow_agent = not self.follow_agent
+        self._app.notify(f"Canvas follow: {'on' if self.follow_agent else 'off'}", timeout=1.5)
+
+    def cycle_layout(self) -> None:
+        self.layout_mode = self.LAYOUTS[(self.LAYOUTS.index(self.layout_mode) + 1) % len(self.LAYOUTS)]
+        self._app.notify(f"Canvas layout: {self.layout_mode}", timeout=1.5)
 
     async def toggle_canvas(self) -> None:
         next_open = not self.canvas_open

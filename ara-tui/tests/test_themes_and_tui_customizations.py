@@ -145,9 +145,8 @@ def setup(app):
         app = AraTuiApp(transport, workspace_dir=proj, customizations=cust)
         async with app.run_test(size=(104, 30)) as pilot:
             await pilot.pause(0.1)
-            # Both split keys `ctrl+k` and `ctrl+j` were bound!
-            k2b = app._bindings.key_to_bindings
-            assert "ctrl+k" in k2b and "ctrl+j" in k2b
+            # Both split keys `ctrl+k` and `ctrl+j` became `custom.toggle_tools` keymap entries!
+            assert {b.id for k in ("ctrl+k", "ctrl+j") for b in app.keymap.direct(k)} == {"custom.toggle_tools"}
             assert "sunset" in app.available_themes
             assert "atom-one-dark" in app.available_themes
             assert "atom-one-light" in app.available_themes
@@ -193,8 +192,8 @@ def setup(app):
 
             # Setup disposer ran, split keybindings unbound, deleted CSS removed, theme fell back to `ara`!
             assert "disposed" in marker_file.read_text()
-            assert "ctrl+k" not in app._bindings.key_to_bindings
-            assert "ctrl+j" not in app._bindings.key_to_bindings
+            assert not app.keymap.direct("ctrl+k")
+            assert [b.id for b in app.keymap.direct("ctrl+j")] == ["composer.newline"]
             assert not any("custom.tcss" in str(k) for k in app.stylesheet.source)
             assert "sunset" not in app.available_themes
             assert "atom-one-dark" not in app.available_themes
