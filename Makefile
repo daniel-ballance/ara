@@ -27,7 +27,7 @@ ARA_SERVE_FLAGS := \
 	--port "$(PORT)" \
 	$(if $(TOKEN),--token "$(TOKEN)")
 
-.PHONY: help setup sync web-install web-build web-check web-test web serve dev tui providers list test check hygiene shims clean
+.PHONY: help setup sync web-install web-build web-check web-test web serve dev tui providers list test check hygiene shims clean laminar-up laminar-down laminar-status
 
 ##@ General
 help: ## Show this help message
@@ -105,6 +105,16 @@ check: hygiene web-check web-test web-build test ## Run hygiene, web checks, pyt
 
 shims: ## Audit quarantined and co-located upstream shims
 	rg "SHIM\(" ara-core/src/ ara-tui/src/ ara-mcp/src/
+
+##@ Observability (Laminar in Docker)
+laminar-up: ## Start self-hosted Laminar in Docker/Podman (UI :5667, OTLP/API :8001)
+	./scripts/laminar-docker.sh up
+
+laminar-down: ## Stop self-hosted Laminar containers (preserves volumes)
+	./scripts/laminar-docker.sh down
+
+laminar-status: ## Show self-hosted Laminar container and endpoint status
+	./scripts/laminar-docker.sh status
 
 clean: ## Remove generated web build and cache artifacts
 	rm -rf ara-web/dist .pytest_cache

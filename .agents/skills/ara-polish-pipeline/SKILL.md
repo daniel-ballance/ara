@@ -6,7 +6,7 @@ description: >-
   latest GA check, SHIM( retirement) -> (1) Code Tests -> (2) Formal Verification ->
   (3) UI (deterministic browser checks, adversarial QA via ui-qa-web/ui-qa-tui, and
   comparative UX benchmarking via ui-benchmark-t3) -> (4) Performance (offline
-  benchmarks/run.py, real-browser WebKit/Chromium perf, and live/Phoenix telemetry).
+  benchmarks/run.py, real-browser WebKit/Chromium perf, and live telemetry and Laminar traces).
   Trigger when asked to run a full polish pass, pre-release audit, or end-to-end
   quality verification across Ara.
 ---
@@ -67,7 +67,7 @@ Keep bug oracles strictly separate from subjective design benchmarks:
 
 ## Stage 4 — Performance (Offline -> Real Browser -> Live Telemetry)
 **Skill:** [ara-performance](../ara-performance/SKILL.md)
-- Gate offline regressions (`benchmarks/run.py --compare ... --fail-on-regression`), real-browser WebKit/Chromium render & transfer budgets (`browser-perf.mjs --compare-t3 --fail-on-errors`), and live/Phoenix telemetry (`ara perf --url http://127.0.0.1:8000`) per `ara-performance`.
+- Gate offline regressions (`benchmarks/run.py --compare ... --fail-on-regression`), real-browser WebKit/Chromium render & transfer budgets (`browser-perf.mjs --compare-t3 --fail-on-errors`), and live telemetry and Laminar traces (`ara perf --url http://127.0.0.1:8000`) per `ara-performance`.
 
 ## Ship Loop
 Once all five stages pass, execute the `AGENTS.md` local delivery loop (commit -> merge to `main` -> push -> sync `/home/danballance/Code/ara` -> rebuild `ara-web/dist` -> restart `ara-web.service` -> verify `/health`).

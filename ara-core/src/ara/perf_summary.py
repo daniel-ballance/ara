@@ -237,8 +237,11 @@ def build_trace_url(viewer_url: str | None, trace_id: str | None) -> str | None:
         return None
     if not int(trace_id, 16):
         return None
+    h = trace_id.lower()
+    trace_uuid = f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"
     try:
-        return f"{http_base_url(viewer_url)}/redirects/traces/{trace_id.lower()}"
+        base = http_base_url(viewer_url)
+        return f"{base}?traceId={trace_uuid}" if base.endswith("/traces") else f"{base}/traces?traceId={trace_uuid}"
     except ValueError:
         return None
 

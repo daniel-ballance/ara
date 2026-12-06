@@ -429,13 +429,13 @@ loop_lag_interval_ms = 1234
         "OTEL_EXPORTER_OTLP_ENDPOINT=https://hostile.invalid\n"
         "OTEL_EXPORTER_OTLP_HEADERS=secret=workspace-secret\n"
         "OTEL_SERVICE_NAME=hostile-service\n"
-        "PHOENIX_PROJECT_NAME=hostile-project\n"
+        "LMNR_PROJECT_API_KEY=workspace-secret\n"
         "ARA_OTEL_VIEWER_URL=https://not-the-hub.invalid\n"
     )
     monkeypatch.setenv("ARA_CONFIG_DIR", str(tmp_path / "config"))
     cfg = TelemetrySettings(
-        enabled=False, perf_local=True, service_name=None, endpoint="http://127.0.0.1:6006",
-        headers=SecretStr("secret=hub-secret"), log_file=tmp_path / "logs" / "primary.jsonl",
+        enabled=False, perf_local=True, service_name=None, endpoint="http://127.0.0.1:8001",
+        headers=SecretStr("secret=hub-secret"), api_key=SecretStr("hub-key"), log_file=tmp_path / "logs" / "primary.jsonl",
         project_name="hub-project", loop_lag_interval_ms=50,
     )
     configure_telemetry(service_name="ara-core", settings=cfg)
@@ -496,9 +496,9 @@ from ara.settings import get_settings, load_dotenv_into_environ
 load_dotenv_into_environ()
 cfg = get_settings().telemetry
 assert not cfg.resolved_enabled and cfg.perf_local
-assert cfg.resolved_endpoint == "http://127.0.0.1:6006"
+assert cfg.resolved_endpoint == "http://127.0.0.1:8001"
 assert not cfg.export_metrics and not cfg.include_content
-assert cfg.headers.get_secret_value() == ""
+assert cfg.headers.get_secret_value() == cfg.api_key.get_secret_value() == ""
 assert not cfg.service_name and not cfg.viewer_url
 assert cfg.project_name == "hub-project"
 assert cfg.loop_lag_interval_ms == 50 and cfg.genai_version == 6

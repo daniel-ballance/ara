@@ -136,7 +136,6 @@ class OTelASGIMiddleware:
             f"HTTP {method} {route_label}",
             tracer_name="ara.core.server",
             kind="server",
-            openinference_kind="CHAIN",
             parent_context=parent_ctx,
             attributes={
                 "http.request.method": method,

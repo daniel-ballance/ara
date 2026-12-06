@@ -1,6 +1,6 @@
 # Ara Performance Monitoring & Benchmarks
 
-Ara ships an end-to-end, OpenTelemetry-native performance monitoring stack designed to work **offline with zero external services**, **visually with Arize Phoenix**, or **with a full OTLP metrics/traces stack** (such as Grafana LGTM or Pydantic Logfire) — with effectively zero overhead when disabled.
+Ara collects performance data offline, visualizes GenAI traces and evaluations in Laminar, and exports standard OTLP signals to compatible collectors.
 
 ---
 
@@ -12,9 +12,11 @@ Configured in [settings.py](../ara-core/src/ara/settings.py) via env vars, `.env
 |---|---|---|
 | **Default (off)** | *(none)* | Existing lightweight operational logs only. No loop sampler, no RSS reads, no per-event timers, no browser beacons. |
 | **Offline local perf** | `ARA_OTEL_PERF_LOCAL=true` | Full runtime timing, active-turn asyncio loop-lag sampler, RSS snapshots, enriched `turn.finish` JSONL, `GET /debug/perf`, `/perf`, `ara perf`, and TUI render metrics. Zero OTel SDK required. |
-| **Arize Phoenix (traces)** | `ARA_OTEL_ENABLED=true` *(default endpoint `http://127.0.0.1:6006`)* | Everything in local perf **plus** full OTLP trace waterfalls (`Hub → Worker → Turn → Session/Agent/Provider/MCP/LLM/Tools`) and clickable Phoenix trace links in `/perf slow` and `ara perf`. |
-| **Phoenix + Browser root spans** | `ARA_OTEL_ENABLED=true` `ARA_OTEL_CLIENT_PERF=true` | Adds W3C `traceparent` from `ara-web` and exports sampled `ara.web.turn` root spans (`Browser → Hub → Worker → Turn`) plus `client.perf` JSONL records. |
-| **Full OTLP metrics stack** | `ARA_OTEL_ENABLED=true` `ARA_OTEL_EXPORT_METRICS=true` `ARA_OTEL_ENDPOINT=http://127.0.0.1:4318` | Same traces + standard OTel `MeterProvider` histograms/counters (`ara.turn.*`, `ara.runtime.loop.lag`) for Grafana LGTM / Prometheus / Logfire. *(Note: Arize Phoenix ingests traces, not OTLP metrics — leave `export_metrics=false` when targeting Phoenix.)* |
+| **Laminar GenAI traces** | `LMNR_PROJECT_API_KEY` | Enables OTLP HTTP to `https://api.lmnr.ai` with GenAI traces spanning the hub, worker, runtime, provider, and tools. Set `LMNR_BASE_URL` to your self-hosted API origin. |
+| **Browser root spans** | `ARA_OTEL_CLIENT_PERF=true` with OTLP enabled | Adds W3C `traceparent` from `ara-web` and exports sampled `ara.web.turn` root spans (`Browser → Hub → Worker → Turn`) plus `client.perf` JSONL records. |
+| **Generic OTLP HTTP** | `ARA_OTEL_ENDPOINT=http://127.0.0.1:4318` | Exports to `/v1/traces`. Enable `ARA_OTEL_EXPORT_LOGS` or `ARA_OTEL_EXPORT_METRICS` to also export to `/v1/logs` or `/v1/metrics` on compatible collectors. |
+
+Ara uses `http://127.0.0.1:8001` when OTLP is explicitly enabled without an endpoint or key. Set `ARA_OTEL_VIEWER_URL` if the frontend is served on a different origin from the API. `ARA_OTEL_ENABLED=false` disables export even when an endpoint or project key is configured. Span input and output require `ARA_OTEL_INCLUDE_CONTENT=true`.
 
 Additional knobs:
 - `ARA_OTEL_LOOP_LAG_INTERVAL_MS` (default `100`, range `10..10000`): sampling interval for the active-turn asyncio event-loop lag detector.
@@ -25,7 +27,7 @@ Additional knobs:
 
 ## 2. End-to-End Trace Waterfall & Key Metrics
 
-When `ARA_OTEL_ENABLED=true` and `ARA_OTEL_CLIENT_PERF=true`, a single web turn produces one connected trace in Phoenix:
+With OTLP and `ARA_OTEL_CLIENT_PERF=true`, a single web turn produces one connected trace.
 
 ```text
 ara.web.turn (CLIENT, browser root)
@@ -33,7 +35,7 @@ ara.web.turn (CLIENT, browser root)
    └─ ara.hub.proxy                                    (CLIENT, hub)
       ├─ [ara.hub.worker_spawn]                        (cold child launch + readiness)
       └─ HTTP POST /threads/{thread_id}/runs           (SERVER, worker)
-         └─ ara.core.turn                              (INTERNAL / CHAIN)
+         └─ ara.core.turn                              (INTERNAL)
             ├─ [ara.session.load]                      (cold disk load)
             ├─ Pydantic AI model / tool spans
             │  ├─ [ara.provider.cold_start]            (claude / google-ai connect or restart)
@@ -79,20 +81,31 @@ uv run ara perf --json
 ### Interactive Slash Command (`/perf`)
 Works identically in `ara tui`, `ara-web`, and `POST /commands`:
 - `/perf` — Summary of the last 50 measured turns in the current runtime (active turns, outcomes, Duration & TTFT P50/P95 with coverage `n`).
-- `/perf slow` — The 5 slowest turns with run/thread IDs and clickable Phoenix trace URLs when `viewer_url` is configured.
+- `/perf slow` — The five slowest turns with run and thread IDs.
 
 ### HTTP Diagnostics (`GET /debug/perf`)
 - Protected by the same Bearer token guard as all other routes when `ARA_SERVER_TOKEN` is set (open on loopback when unset).
 - Supports `limit`, `since` (offset-aware ISO timestamp), `model`, `agent`, `service`, and `slow` query parameters. Returns `Cache-Control: no-store`.
-- Skipped by `OTelASGIMiddleware` and Hub proxy spans so polling never pollutes Phoenix.
+- `OTelASGIMiddleware` and the Hub proxy exclude diagnostics requests from tracing.
 - On a Hub, `GET /debug/perf` probes only already-running workers (never waking stopped projects or Scratch), and `GET /p/{stopped_project}/debug/perf` returns a `"stopped"` stub without spawning.
 
 ### Eval Performance Comparison (`ara eval`)
 ```bash
-uv run ara eval -a py -m chatgpt:gpt-6.2-sol --phoenix
+uv run ara eval -a py -m chatgpt:gpt-6.2-sol --laminar --group coding
 uv run ara eval -a py -m chatgpt:gpt-6.2-sol --json
 ```
-Reports per-case `ttft_ms`, `first_event_ms`, `active_duration_ms`, `loop_lag_max_ms`, `input_tokens`, `output_tokens`, `total_tokens`, `tokens_per_sec`, `tool_calls_count`, and per-target `latency_p50_ms` / `latency_p95_ms` / `ttft_p50_ms` / `ttft_p95_ms` / `avg_tokens_per_sec` — and attaches `metadata.perf` to Phoenix experiments and `eval.overall` trace annotations.
+
+With `--laminar`, Ara publishes one evaluation per run. Each datapoint includes the benchmark input and output, overall and individual check scores, any available trace ID, and `metadata.perf` with per-case timing and token usage. Evaluation metadata includes per-target latency, TTFT, and throughput summaries. Use `--laminar-url` and `--laminar-api-key` to override the configured publishing destination and credential. Set `--group` to compare runs together.
+
+To publish an existing Pydantic Evals `EvaluationReport`, await `publish_pydantic_eval_report_to_laminar(report, name=..., base_url=..., api_key=...)` from `ara.core.evals`. The helper sends completed cases with their structured inputs, expected and actual outputs, scores, and assertions.
+
+### Query Laminar SQL
+
+```bash
+uv run ara perf --sql 'SELECT count(*) AS trace_count FROM traces' --json
+```
+
+SQL accepts a single read-only `SELECT`, including `WITH` expressions. `--url` and `--api-key` override the configured Laminar API base and project key. For available tables and columns, see the [Laminar SQL reference](https://laminar.sh/docs/platform/sql-editor).
 
 ---
 

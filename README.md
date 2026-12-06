@@ -118,7 +118,7 @@ uv run ara sessions fork <id> [--title "..."]        # branch a session into a n
 uv run ara sessions delete <id>                      # delete a saved session
 uv run ara logs [-n 30] [--level ERROR] [--trace id] # merged correlated JSONL logs
 uv run ara perf [--since 24h] [--url ...] [--json]   # summarize turn latency, TTFT, loop lag & spawns
-uv run ara eval -a py -m chatgpt:gpt-6.2-sol --phoenix  # run coding evals & publish to Phoenix
+uv run ara eval -a py -m chatgpt:gpt-6.2-sol --laminar  # run coding evals and publish to Laminar
 uv run ara list                                      # list built-in, user, package & trusted workspace agent specs
 uv run ara providers [--models]                      # show provider status & live catalogs
 uv run ara login <chatgpt|x|claude|google-ai>        # sign in to a subscription provider
@@ -126,25 +126,20 @@ uv run ara login <chatgpt|x|claude|google-ai>        # sign in to a subscription
 
 In-TUI and Web slash commands include `/model`, `/resume`, `/fork`, `/sessions`, `/canvas`, `/mcp`, `/trace`, `/logs`, `/perf`, `/mode`, `/theme`, `/tools`, `/thinking`, `/plugins`, `/trust`, `/reload`, `/copy`, `/clear`, and live `/` + `@file` autocomplete.
 
-## Unified Logging, OpenTelemetry GenAI, Performance & Arize Phoenix
+## Unified Logging, OpenTelemetry GenAI, Performance & Laminar
 
 Ara writes trace-correlated `0600` rotating JSONL logs across `ara-core`, `ara-tui`, and `ara-cli` under `~/.config/ara/logs/` (inspectable via `ara logs` or `/logs`) with pre-fan-out secret redaction. For deep runtime, browser, TUI, and offline benchmark performance workflows (`ara perf`, `/perf`, `GET /debug/perf`, `ARA_OTEL_PERF_LOCAL`, `ARA_OTEL_CLIENT_PERF`, and `benchmarks/run.py`), see [docs/performance.md](docs/performance.md).
 
-To enable OpenTelemetry + GenAI Semantic Conventions (`version=6`) with a local [Arize Phoenix](https://phoenix.arize.com/) instance:
+Set `LMNR_PROJECT_API_KEY` in Ara's environment to send OpenTelemetry GenAI traces to your [Laminar](https://laminar.sh) project.
 
 ```bash
 uv sync --extra telemetry
-docker run -d --name ara-phoenix -p 127.0.0.1:6006:6006 -p 127.0.0.1:4317:4317 \
-  -e PHOENIX_ENABLE_AUTH=false docker.io/arizephoenix/phoenix:latest
-
-export ARA_OTEL_ENABLED=true
-export ARA_OTEL_ENDPOINT=http://127.0.0.1:6006/v1/traces
-export ARA_OTEL_INCLUDE_CONTENT=true   # opt-in prompt/completion capture (defaults to false)
-
-# Run agent turns or evals — inspect traces, sessions, and experiments at http://127.0.0.1:6006
 uv run ara run -a py -m chatgpt:gpt-6.2-sol "Summarize pyproject.toml"
-uv run ara eval -a py -m chatgpt:gpt-6.2-sol --phoenix
+uv run ara eval -a py -m chatgpt:gpt-6.2-sol --laminar --group coding
+uv run ara perf --sql 'SELECT count(*) AS trace_count FROM traces' --json
 ```
+
+For self-hosted Laminar, set `LMNR_BASE_URL` to the API origin and `ARA_OTEL_VIEWER_URL` to the frontend origin. Ara uses `http://127.0.0.1:8001` when OTLP is explicitly enabled without a URL or key. Set `ARA_OTEL_ENDPOINT` to use any OTLP HTTP collector and `ARA_OTEL_INCLUDE_CONTENT=true` to opt in to span input and output capture.
 
 ## Extensions, Packages, Unified Themes & Customizations
 
@@ -183,15 +178,18 @@ Managed via `pydantic-settings` with precedence `env > .env > ./.ara.toml > ~/.c
 | `ARA_SERVER_TOKEN` | `None` | Optional Bearer token protecting all `ara serve` routes *(prefer env var over `--token` CLI flag)* |
 | `ARA_SERVER_CORS_ORIGINS` | `[]` | Comma-separated (or JSON array) allowed CORS origins for `ara serve` |
 | `ARA_SERVER_WEB_DIR` | `ara-web/dist` | Optional directory containing a built `ara-web` bundle (`index.html`) served at `/` |
-| `ARA_OTEL_ENABLED` | `None` | Tri-state OTel switch (`true`, `false`, or auto-enabled when `ARA_OTEL_ENDPOINT` is set) |
-| `ARA_OTEL_ENDPOINT` | `None` *(fallback: `http://127.0.0.1:6006`)* | OTLP HTTP base or `/v1/traces` endpoint (`OTEL_EXPORTER_OTLP_ENDPOINT`) |
-| `ARA_OTEL_PROJECT_NAME` | `ara` | Phoenix `openinference.project.name` (`PHOENIX_PROJECT_NAME`) |
+| `ARA_OTEL_ENABLED` | `None` | Auto-enable OTLP when an endpoint or key is configured. Set `false` to disable OTLP. |
+| `ARA_OTEL_ENDPOINT` | `https://api.lmnr.ai` with a key, otherwise `http://127.0.0.1:8001` | OTLP HTTP base or `/v1/traces` endpoint. Aliases are `OTEL_EXPORTER_OTLP_ENDPOINT` and `LMNR_BASE_URL`. |
+| `ARA_OTEL_API_KEY` | `None` | Bearer credential (`LMNR_PROJECT_API_KEY`). Explicit OTLP `Authorization` headers take precedence. |
+| `ARA_OTEL_HEADERS` | `None` | Comma-separated OTLP `name=value` headers (`OTEL_EXPORTER_OTLP_HEADERS`). |
+| `ARA_OTEL_VIEWER_URL` | `https://laminar.sh` for Laminar Cloud | Optional viewer URL. Self-hosted configurations default to the endpoint origin. |
+| `ARA_OTEL_PROJECT_NAME` | `ara` | `ara.project` resource attribute. |
 | `ARA_OTEL_INCLUDE_CONTENT` | `false` | Opt-in prompt/completion/I-O capture on OTel GenAI spans |
 | `ARA_OTEL_GENAI_VERSION` | `6` | Pydantic AI OTel GenAI semantic convention version (`5` or `6`) |
 | `ARA_OTEL_PERF_LOCAL` | `false` | Collect local runtime/TUI timing, loop-lag & RSS metrics into JSONL + `/debug/perf` without OTel |
 | `ARA_OTEL_LOOP_LAG_INTERVAL_MS` | `100` | Sampling interval (ms) for active-turn asyncio event-loop lag monitoring |
-| `ARA_OTEL_CLIENT_PERF` | `false` | Enable `POST /telemetry/client` browser beacons and `ara.web.turn` root spans in Phoenix |
-| `ARA_OTEL_EXPORT_METRICS` | `false` | Export OTLP `MeterProvider` histograms/counters (for Grafana LGTM / Prometheus / Logfire; leave `false` for Phoenix) |
+| `ARA_OTEL_CLIENT_PERF` | `false` | Enable `POST /telemetry/client` browser beacons and `ara.web.turn` root spans. |
+| `ARA_OTEL_EXPORT_LOGS` / `ARA_OTEL_EXPORT_METRICS` | `false` / `false` | Send structured logs or counters and histograms to a collector that supports those signals. |
 | `ARA_LOG_LEVEL` / `ARA_LOG_FILE` | `INFO` / `~/.config/ara/logs/<svc>.jsonl` | Unified JSONL logging level and optional path override |
 | `ARA_NO_OVERLAY` | `false` | Disable Ara's user-level `uv` package overlay (`~/.config/ara/overlay/`) |
 | `ARA_TRUST_PROJECT` | `false` | Process-env override approving workspace code without `ara trust` *(blocked in workspace `.env` / `.ara.toml`)* |

@@ -111,7 +111,6 @@ class TurnRunner:
                 "ara.core.turn",
                 tracer_name="ara.core.session",
                 kind="internal",
-                openinference_kind="CHAIN",
                 attributes={
                     "ara.thread_id": thread_id,
                     "ara.run_id": run_id,

@@ -421,7 +421,6 @@ class TurnController:
                     "ara.tui.turn",
                     tracer_name="ara.tui.app",
                     kind="client",
-                    openinference_kind="CHAIN",
                     attributes={
                         "ara.interface": "tui",
                         "ara.thread_id": self._app.transport.thread_id,

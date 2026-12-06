@@ -44,35 +44,31 @@ def run_evals(
     ] = None,
     dataset: Annotated[
         str,
-        typer.Option("--dataset", help="Dataset name used in reports and Phoenix uploads."),
+        typer.Option("--dataset", help="Dataset name used in reports and Laminar evaluations."),
     ] = "ara-evals",
-    phoenix: Annotated[
-        bool,
-        typer.Option(
-            "--phoenix",
-            help="Publish dataset, experiments, evaluations, and trace annotations to Arize Phoenix.",
-        ),
-    ] = False,
-    phoenix_url: Annotated[
+    laminar: Annotated[bool, typer.Option("--laminar", help="Publish scores and trace IDs to Laminar.")] = False,
+    laminar_url: Annotated[
         str | None,
-        typer.Option(
-            "--phoenix-url",
-            help="Explicit Arize Phoenix base URL (implies --phoenix; defaults to viewer URL / http://127.0.0.1:6006).",
-        ),
+        typer.Option("--laminar-url", help="Laminar API base URL (implies --laminar)."),
     ] = None,
+    laminar_api_key: Annotated[
+        str | None,
+        typer.Option("--laminar-api-key", help="Laminar project API key (implies --laminar)."),
+    ] = None,
+    group: Annotated[str, typer.Option("--group", help="Laminar evaluation group name.")] = "default",
     json_output: Annotated[
         bool,
         typer.Option("--json", help="Emit full EvalRunReport JSON to stdout."),
     ] = False,
 ) -> None:
-    """Run coding-agent benchmarks across specs/models and optionally publish to Arize Phoenix."""
+    """Run coding-agent benchmarks across specs/models and optionally publish to Laminar."""
     from ara.core.evals import run_eval_suite
     from ara.settings import get_settings
 
     settings = get_settings()
     resolved_agents = list(agent) if agent else [settings.agent]
     resolved_models: list[str | None] = list(model) if model else [settings.model]
-    should_publish = phoenix or bool(phoenix_url)
+    should_publish = laminar or laminar_url is not None or laminar_api_key is not None
 
     try:
         report = asyncio.run(
@@ -82,8 +78,10 @@ def run_evals(
                 cases_path=cases,
                 case_ids=case,
                 dataset_name=dataset,
-                publish_phoenix=should_publish,
-                phoenix_url=phoenix_url,
+                publish_laminar=should_publish,
+                laminar_url=laminar_url,
+                laminar_api_key=laminar_api_key,
+                group_name=group,
             )
         )
     except (FileNotFoundError, ValueError) as exc:
@@ -145,19 +143,10 @@ def run_evals(
                 )
             console.print(cases_table)
 
-        if report.phoenix_dataset_id and not report.phoenix_error:
-            console.print(
-                f"[green]Published to Phoenix[/green] ({escape(str(report.phoenix_url or ''))}): "
-                f"dataset={escape(report.phoenix_dataset_id)}, annotations={report.phoenix_annotations_sent}"
-            )
-        elif report.phoenix_dataset_id and report.phoenix_error:
-            console.print(
-                f"[yellow]Partially published to Phoenix[/yellow] "
-                f"(dataset={escape(report.phoenix_dataset_id)}, annotations={report.phoenix_annotations_sent}): "
-                f"{escape(report.phoenix_error)}"
-            )
-        elif report.phoenix_error:
-            console.print(f"[bold red]Phoenix publish failed:[/bold red] {escape(report.phoenix_error)}")
+        if report.laminar_error:
+            console.print(f"[bold red]{escape(report.laminar_error)}[/bold red]")
+        if report.laminar_eval_id:
+            console.print(f"Laminar evaluation {escape(report.laminar_eval_id)} · {escape(report.laminar_url or '')}")
 
-    if any(not r.passed for r in report.results) or (should_publish and bool(report.phoenix_error)):
+    if any(not r.passed for r in report.results) or report.laminar_error:
         raise typer.Exit(code=1)

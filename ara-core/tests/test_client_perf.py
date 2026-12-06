@@ -190,7 +190,7 @@ async def test_joined_browser_and_backend_spans_and_idempotent_start(tmp_path, p
         web, = [span for span in spans if span.name == "ara.web.turn"]
         assert web.parent is None and web.kind == SpanKind.CLIENT
         assert web.context.span_id == int(SPAN_ID, 16) and web.context.trace_flags & TraceFlags.SAMPLED
-        assert web.attributes["openinference.span.kind"] == "CHAIN"
+        assert web.attributes["gen_ai.conversation.id"] == THREAD
         assert web.attributes["ara.web.first_token_paint_ms"] == 60
         assert web.attributes["ara.web.markdown_total_us"] == 1300
         assert web.end_time - web.start_time == 42_000_000

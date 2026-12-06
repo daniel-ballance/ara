@@ -62,7 +62,6 @@ async def stream_headless_runtime(
         "ara.cli.run",
         tracer_name="ara.cli",
         kind="client",
-        openinference_kind="CHAIN",
         attributes={
             "ara.interface": "headless",
             "ara.thread_id": runtime.thread_id,

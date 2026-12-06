@@ -1,16 +1,12 @@
-"""UI-framework-free evaluation harness (`ara eval`) with Arize Phoenix integration.
+"""UI-framework-free evaluation harness (`ara eval`) with Laminar integration.
 
 Runs repeatable coding-agent benchmarks in isolated temporary workspaces across one or
 more `(agent, model)` configurations, records OTel GenAI traces, scores deterministic
-evaluators (running code checks in isolated subprocesses), and optionally publishes
-datasets, experiments, runs, evaluations, and trace/span annotations to Arize Phoenix.
-
-Uses only `pydantic`, `httpx2` (via `ara.providers._http`), and `ara.telemetry`.
+evaluators, and optionally publishes scored datapoints linked to traces in Laminar.
 """
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import subprocess
@@ -32,28 +28,21 @@ from ag_ui.core import (
     TextMessageContentEvent,
     ToolCallStartEvent,
 )
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr
 from pydantic_ai.models import Model
 from pydantic_ai_harness.permissions import PermissionMode
 
-from ara.core.evals_phoenix import (
-    _CASE_PERF_FIELDS,
-    _TARGET_PERF_FIELDS,
-    _extract_json_data,
-    _post_annotations_with_retry,
-    publish_eval_to_phoenix,
-)
+from ara.core.evals_laminar import publish_eval_to_laminar, publish_pydantic_eval_report_to_laminar
 from ara.core.plugins import PluginRegistry
 from ara.core.session import AraRuntime
 from ara.perf import TurnPerfSample
-from ara.perf_summary import distribution
+from ara.perf_summary import distribution, http_base_url
 from ara.settings import get_settings, load_dotenv_into_environ
 from ara.telemetry import (
     configure_telemetry,
     current_span_id,
     current_trace_id,
     flush_telemetry,
-    parse_otlp_headers,
     record_span_error,
     record_span_input,
     record_span_ok,
@@ -141,7 +130,7 @@ class EvalTargetSummary(BaseModel):
     ttft_cases: int = 0
     rate_cases: int = 0
     errors: int = 0
-    phoenix_experiment_id: str | None = None
+    laminar_eval_id: str | None = None
 
 
 class EvalRunReport(BaseModel):
@@ -151,11 +140,9 @@ class EvalRunReport(BaseModel):
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     summaries: list[EvalTargetSummary] = Field(default_factory=list)
     results: list[EvalCaseResult] = Field(default_factory=list)
-    phoenix_url: str | None = None
-    phoenix_dataset_id: str | None = None
-    phoenix_annotations_sent: int = 0
-    phoenix_error: str | None = None
-    phoenix_errors: list[str] = Field(default_factory=list)
+    laminar_url: str | None = None
+    laminar_eval_id: str | None = None
+    laminar_error: str | None = None
 
 
 BUILTIN_EVAL_CASES: tuple[EvalCase, ...] = (
@@ -536,7 +523,6 @@ async def run_single_eval_case(
             f"ara.eval.case:{case.id}",
             tracer_name="ara.eval",
             kind="client",
-            openinference_kind="CHAIN",
             attributes={
                 "ara.interface": "eval",
                 "ara.eval.case_id": case.id,
@@ -685,27 +671,34 @@ async def run_eval_suite(
     cases_path: Path | None = None,
     case_ids: Sequence[str] | None = None,
     dataset_name: str = "ara-evals",
-    publish_phoenix: bool = False,
-    phoenix_url: str | None = None,
+    publish_laminar: bool = False,
+    laminar_url: str | None = None,
+    laminar_api_key: str | None = None,
+    group_name: str = "default",
     agent_loader: Callable[[str, str | None], Any] | None = None,
-    phoenix_client: Any | None = None,
+    laminar_client: Any | None = None,
     configure_otel: bool = True,
 ) -> EvalRunReport:
-    """Run an evaluation matrix across `agents x models` and optionally publish to Phoenix."""
+    """Run an evaluation matrix across `agents x models` and optionally publish to Laminar."""
     from ara.main import load_agent
     from ara.packages import resolve_agent_spec
 
     load_dotenv_into_environ()
     os.environ["PYDANTIC_AI_NO_BANNER"] = "1"
     settings = get_settings()
-    resolved_phoenix = phoenix_url or settings.telemetry.resolved_viewer_url or "http://127.0.0.1:6006"
-
+    otel_cfg = settings.telemetry
+    if publish_laminar:
+        laminar_cfg = otel_cfg.model_copy(update={
+            "endpoint": laminar_url if laminar_url is not None else otel_cfg.endpoint,
+            "api_key": SecretStr(laminar_api_key) if laminar_api_key is not None else otel_cfg.api_key,
+        })
+        if not laminar_cfg.api_key:
+            raise ValueError("Set LMNR_PROJECT_API_KEY or pass --laminar-api-key to publish evaluations.")
+        base_url = http_base_url(laminar_cfg.resolved_api_base_url)
+        api_key = laminar_cfg.api_key.get_secret_value()
+        if not otel_cfg.endpoint or otel_cfg.resolved_api_base_url == base_url:
+            otel_cfg = laminar_cfg
     if configure_otel:
-        otel_cfg = settings.telemetry
-        if publish_phoenix and not otel_cfg.resolved_enabled:
-            otel_cfg = otel_cfg.model_copy(
-                update={"enabled": True, "endpoint": resolved_phoenix}
-            )
         configure_telemetry(service_name="ara-eval", settings=otel_cfg)
 
     try:
@@ -761,16 +754,15 @@ async def run_eval_suite(
             results=results,
         )
 
-        if publish_phoenix:
+        if publish_laminar:
             flush_telemetry(timeout_ms=2000)
-            await asyncio.sleep(0.5)
-            auth_headers = parse_otlp_headers(settings.telemetry.headers)
-            await publish_eval_to_phoenix(
+            await publish_eval_to_laminar(
                 report,
                 cases,
-                phoenix_url=resolved_phoenix,
-                headers=auth_headers,
-                client=phoenix_client,
+                base_url=base_url,
+                api_key=api_key,
+                group_name=group_name,
+                client=laminar_client,
             )
 
         return report
@@ -786,16 +778,13 @@ __all__ = [
     "EvalCheckResult",
     "EvalRunReport",
     "EvalTargetSummary",
-    "_CASE_PERF_FIELDS",
-    "_TARGET_PERF_FIELDS",
-    "_extract_json_data",
-    "_post_annotations_with_retry",
     "_run_python_check",
     "_snapshot_workspace",
     "_summarize_target",
     "evaluate_case_outcome",
     "load_eval_cases",
-    "publish_eval_to_phoenix",
+    "publish_eval_to_laminar",
+    "publish_pydantic_eval_report_to_laminar",
     "run_eval_suite",
     "run_single_eval_case",
 ]

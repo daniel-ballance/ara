@@ -100,14 +100,14 @@ def test_in_process_tui_unified_trace_queued_turn_isolation_and_redacted_logs(
 
         # Queued turn 2 MUST have a distinct trace_id (not nested under turn 1!)
         assert tui_spans[0].context.trace_id != tui_spans[1].context.trace_id
-        # Clean turns set openinference CHAIN kind, OK status, session.id, and omit content by default
+        # Clean turns correlate the session and omit content by default.
         for sp in tui_spans + core_spans:
             attrs = dict(sp.attributes or {})
-            assert attrs.get("openinference.span.kind") == "CHAIN"
             assert sp.status.status_code == StatusCode.OK
             assert attrs.get("session.id")
-            assert "input.value" not in attrs
-            assert "output.value" not in attrs
+            assert attrs["gen_ai.conversation.id"] == attrs["session.id"]
+            assert "lmnr.span.input" not in attrs
+            assert "lmnr.span.output" not in attrs
         # Each core turn nests directly under its matching TUI turn
         tui_by_trace = {s.context.trace_id: s.context.span_id for s in tui_spans}
         for core_sp in core_spans:

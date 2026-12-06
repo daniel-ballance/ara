@@ -271,9 +271,11 @@ class TuiSettings(_AraBaseSettings):
 class TelemetrySettings(_AraBaseSettings):
     """Unified logging and OpenTelemetry (+ GenAI semconv) settings.
 
-    Environment variables: `ARA_OTEL_ENABLED`, `ARA_OTEL_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`,
+    Environment variables: `ARA_OTEL_ENABLED`,
+    `ARA_OTEL_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT` / `LMNR_BASE_URL`,
+    `ARA_OTEL_API_KEY` / `LMNR_PROJECT_API_KEY`,
     `ARA_OTEL_VIEWER_URL`, `ARA_OTEL_HEADERS` / `OTEL_EXPORTER_OTLP_HEADERS`,
-    `ARA_OTEL_SERVICE_NAME` / `OTEL_SERVICE_NAME`, `ARA_OTEL_PROJECT_NAME` / `PHOENIX_PROJECT_NAME`,
+    `ARA_OTEL_SERVICE_NAME` / `OTEL_SERVICE_NAME`, `ARA_OTEL_PROJECT_NAME`,
     `ARA_OTEL_GENAI_VERSION`, `ARA_OTEL_INCLUDE_CONTENT`, `ARA_OTEL_INCLUDE_BINARY_CONTENT`,
     `ARA_OTEL_EXPORT_LOGS`, `ARA_OTEL_EXPORT_METRICS`, `ARA_OTEL_PERF_LOCAL`,
     `ARA_OTEL_LOOP_LAG_INTERVAL_MS`, `ARA_OTEL_CLIENT_PERF`, `ARA_LOG_LEVEL`, `ARA_LOG_FILE`.
@@ -281,6 +283,8 @@ class TelemetrySettings(_AraBaseSettings):
     """
 
     _toml_section: ClassVar[str | None] = "telemetry"
+    CLOUD_ENDPOINT: ClassVar[str] = "https://api.lmnr.ai"
+    LOCAL_ENDPOINT: ClassVar[str] = "http://127.0.0.1:8001"
 
     model_config = SettingsConfigDict(
         env_prefix="ARA_OTEL_",
@@ -293,7 +297,11 @@ class TelemetrySettings(_AraBaseSettings):
     enabled: bool | None = None
     endpoint: str | None = Field(
         default=None,
-        validation_alias=AliasChoices("ARA_OTEL_ENDPOINT", "OTEL_EXPORTER_OTLP_ENDPOINT", "endpoint"),
+        validation_alias=AliasChoices("ARA_OTEL_ENDPOINT", "OTEL_EXPORTER_OTLP_ENDPOINT", "LMNR_BASE_URL", "endpoint"),
+    )
+    api_key: SecretStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices("ARA_OTEL_API_KEY", "LMNR_PROJECT_API_KEY", "api_key"),
     )
     viewer_url: str | None = None
     headers: SecretStr | None = Field(
@@ -306,7 +314,7 @@ class TelemetrySettings(_AraBaseSettings):
     )
     project_name: str = Field(
         default="ara",
-        validation_alias=AliasChoices("ARA_OTEL_PROJECT_NAME", "PHOENIX_PROJECT_NAME", "project_name"),
+        validation_alias=AliasChoices("ARA_OTEL_PROJECT_NAME", "project_name"),
     )
     genai_version: Literal[5, 6] = 6
     include_content: bool = False
@@ -331,6 +339,7 @@ class TelemetrySettings(_AraBaseSettings):
         return {
             "ARA_OTEL_ENABLED": str(enabled).lower(),
             "ARA_OTEL_ENDPOINT": self.resolved_endpoint,
+            "ARA_OTEL_API_KEY": self.api_key.get_secret_value() if enabled and self.api_key else "",
             "ARA_OTEL_VIEWER_URL": self.viewer_url or "",
             "ARA_OTEL_HEADERS": self.headers.get_secret_value() if enabled and self.headers else "",
             "ARA_OTEL_SERVICE_NAME": self.service_name or "",
@@ -363,17 +372,44 @@ class TelemetrySettings(_AraBaseSettings):
 
     @property
     def resolved_enabled(self) -> bool:
-        """Tri-state enablement: explicit False always wins; None auto-enables if endpoint is set."""
-        if self.enabled is False:
-            return False
-        if self.enabled is True:
-            return True
-        return bool(self.endpoint and self.endpoint.strip())
+        """Auto-enable when an endpoint or API key is configured unless explicitly disabled."""
+        if self.enabled is not None:
+            return self.enabled
+        return bool((self.endpoint or "").strip() or self.api_key)
 
     @property
     def resolved_endpoint(self) -> str:
-        """Base OTLP HTTP endpoint (defaults to local Arize Phoenix `http://127.0.0.1:6006`)."""
-        return (self.endpoint or "").strip().rstrip("/") or "http://127.0.0.1:6006"
+        """Use Laminar Cloud for key-only configuration and the local API otherwise."""
+        return (self.endpoint or "").strip().rstrip("/") or (
+            self.CLOUD_ENDPOINT if self.api_key else self.LOCAL_ENDPOINT
+        )
+
+    @property
+    def resolved_api_base_url(self) -> str:
+        """Base URL for an API sharing the OTLP endpoint's origin and path prefix."""
+        return self.resolved_endpoint.removesuffix("/v1/traces")
+
+    @staticmethod
+    def parse_headers(raw: str | SecretStr | None) -> dict[str, str] | None:
+        """Parse comma-separated OTLP `key=value` header pairs."""
+        from urllib.parse import unquote
+
+        value = raw.get_secret_value() if isinstance(raw, SecretStr) else raw
+        headers: dict[str, str] = {}
+        for part in (value or "").split(","):
+            key, sep, text = part.partition("=")
+            name = unquote(key.strip())
+            if sep and name:
+                headers[name] = unquote(text.strip())
+        return headers or None
+
+    @property
+    def resolved_headers(self) -> dict[str, str] | None:
+        """Use bearer authentication when the explicit OTLP headers omit Authorization."""
+        headers = self.parse_headers(self.headers) or {}
+        if self.api_key and all(name.lower() != "authorization" for name in headers):
+            headers["Authorization"] = f"Bearer {self.api_key.get_secret_value()}"
+        return headers or None
 
     @property
     def resolved_traces_endpoint(self) -> str:
@@ -382,12 +418,12 @@ class TelemetrySettings(_AraBaseSettings):
 
     @property
     def resolved_logs_endpoint(self) -> str:
-        base = self.resolved_endpoint.removesuffix("/v1/traces")
+        base = self.resolved_api_base_url
         return base if base.endswith("/v1/logs") else f"{base}/v1/logs"
 
     @property
     def resolved_metrics_endpoint(self) -> str:
-        base = self.resolved_endpoint.removesuffix("/v1/traces")
+        base = self.resolved_api_base_url
         return base if base.endswith("/v1/metrics") else f"{base}/v1/metrics"
 
     @property
@@ -402,6 +438,8 @@ class TelemetrySettings(_AraBaseSettings):
         parts = urlsplit(self.resolved_endpoint)
         if not parts.scheme or not parts.hostname:
             return None
+        if parts.scheme == "https" and parts.hostname == "api.lmnr.ai" and parts.port in (None, 443):
+            return "https://laminar.sh"
         host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
         port = f":{parts.port}" if parts.port else ""
         return f"{parts.scheme}://{host}{port}"

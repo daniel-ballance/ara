@@ -11,9 +11,7 @@ import time
 from collections.abc import Iterator, Mapping, MutableMapping
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
-from urllib.parse import unquote
-
-from pydantic import SecretStr
+from pydantic_core import to_json
 
 from ara.settings import TelemetrySettings, get_settings
 from ara.telemetry.logging import (
@@ -42,21 +40,7 @@ _TURN_HISTOGRAMS = {
 }
 
 
-def parse_otlp_headers(raw: str | SecretStr | None) -> dict[str, str] | None:
-    """Parse comma-separated `key=value` OTLP header strings into a dict."""
-    text = raw.get_secret_value() if isinstance(raw, SecretStr) else raw
-    if not text or not text.strip():
-        return None
-    headers: dict[str, str] = {}
-    for part in text.split(","):
-        if "=" in part:
-            k, _, v = part.partition("=")
-            k_clean = unquote(k.strip())
-            if k_clean:
-                headers[k_clean] = unquote(v.strip())
-    return headers or None
-
-
+parse_otlp_headers = TelemetrySettings.parse_headers
 _parse_otlp_headers = parse_otlp_headers
 
 
@@ -127,7 +111,6 @@ def emit_client_turn_span(sample: ClientPerfSample) -> bool:
         end_time=start + sample.duration_ms * 1_000_000,
         status=Status(StatusCode.OK),
         attributes={
-            "openinference.span.kind": "CHAIN",
             "ara.thread_id": sample.thread_id,
             "ara.run_id": sample.run_id,
             "session.id": sample.thread_id,
@@ -279,32 +262,26 @@ def record_span_ok(span: Any | None) -> None:
         pass
 
 
-def record_span_input(span: Any | None, text: str | None) -> None:
-    """Attach sanitized `input.value` on a span strictly when `include_content=True`."""
+def _record_span_content(span: Any | None, attribute: str, text: str | None) -> None:
     if span is None or not _STATE.include_content or not text:
         return
     cleaned = sanitize_text(text.strip(), max_chars=4000)
     if not cleaned:
         return
     try:
-        span.set_attribute("input.value", cleaned)
-        span.set_attribute("input.mime_type", "text/plain")
+        span.set_attribute(attribute, to_json(cleaned).decode("utf-8"))
     except Exception:
         pass
+
+
+def record_span_input(span: Any | None, text: str | None) -> None:
+    """Attach sanitized input when content capture is enabled."""
+    _record_span_content(span, "lmnr.span.input", text)
 
 
 def record_span_output(span: Any | None, text: str | None) -> None:
-    """Attach sanitized `output.value` on a span strictly when `include_content=True`."""
-    if span is None or not _STATE.include_content or not text:
-        return
-    cleaned = sanitize_text(text.strip(), max_chars=4000)
-    if not cleaned:
-        return
-    try:
-        span.set_attribute("output.value", cleaned)
-        span.set_attribute("output.mime_type", "text/plain")
-    except Exception:
-        pass
+    """Attach sanitized output when content capture is enabled."""
+    _record_span_content(span, "lmnr.span.output", text)
 
 
 def record_span_error(span: Any | None, message: str, *, error_type: str | None = None) -> None:
@@ -447,9 +424,9 @@ def configure_telemetry(
 
     resource = Resource.create({
         "service.name": resolved_service,
-        "openinference.project.name": cfg.project_name,
+        "ara.project": cfg.project_name,
     })
-    headers = parse_otlp_headers(cfg.headers) if network else None
+    headers = cfg.resolved_headers if network else None
 
     if metrics:
         reader_owned = metric_reader is None
@@ -637,7 +614,6 @@ def start_active_span(
     *,
     tracer_name: str = "ara",
     kind: str = "internal",
-    openinference_kind: str | None = None,
     attributes: Mapping[str, Any] | None = None,
     parent_context: Any | None = None,
 ) -> Iterator[Any | None]:
@@ -656,8 +632,6 @@ def start_active_span(
     }
     span_kind = kind_map.get(kind, SpanKind.INTERNAL)
     clean_attrs = {k: v for k, v in (attributes or {}).items() if v is not None}
-    if openinference_kind and "openinference.span.kind" not in clean_attrs:
-        clean_attrs["openinference.span.kind"] = openinference_kind
     with tracer.start_as_current_span(
         name,
         context=parent_context,

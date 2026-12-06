@@ -168,7 +168,6 @@ async def stream_sse_post(
             f"HTTP POST {path_label}",
             tracer_name="ara.tui.transport",
             kind="client",
-            openinference_kind="CHAIN",
             attributes={
                 "http.request.method": "POST",
                 "url.path": path_label,

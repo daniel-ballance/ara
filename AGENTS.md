@@ -29,7 +29,7 @@ Optional provider, MCP, and telemetry extras live in `[project.optional-dependen
     - `canvas/` (`models.py`, `state.py`, `surfaces.py`, `layout.py`, `lifecycle.py`, `payloads.py`, `templates_apply.py`) + `canvas_{bindings,presence,templates}.py` — Multi-page Canvas state, templates, MCP co-driving, and co-presence.
     - `a2ui/` (`builders.py`, `validation.py`, `events.py`, `canvas_capability.py`, `instructions.py`, `legacy.py`) + `a2ui_{catalog,docs}.py`, `surface_runtime.py` — Official A2UI v1.0 catalog builders, validators, sandboxed handlers, and model tools.
     - `plugins/` (`contract.py`, `lifespan.py`, `generation.py`, `loader.py`, `registry.py`) — Core `Extension`/`Host` contract and refcounted generation lifecycle.
-    - `mcp_{config,connection,plugin,toolset}.py`, `context_{store,routes}.py`, `assets.py`, `attachments.py`, `headless.py`, `evals.py`, `evals_phoenix.py`.
+    - `mcp_{config,connection,plugin,toolset}.py`, `context_{store,routes}.py`, `assets.py`, `attachments.py`, `headless.py`, `evals.py`, `evals_laminar.py`.
   - `providers/` — Lazy registry (`__init__.py`), shared helpers (`_common.py`, `_http.py`, `_storage.py`, `_mcp_bridge.py`, `_bridged_model.py`), and subscription providers (`chatgpt/`, `x/`, `claude/`, `google_ai/`).
   - `_shims/` — Quarantined compatibility adapters (`main/` for Harness YAML specs, `mcp/` for MCP 2.0 client extensions).
 - **`ara-tui/src/ara/tui/`** — `app.py` (thin Textual shell), `*_controller.py`, `state.py`, `canvas_state.py`, `commands.py`, `customizations.py`, `transport/` (`local.py`, `http.py`, `sse.py`, `protocol.py`), and `widgets/` (including `widgets/a2ui/`).
@@ -104,6 +104,6 @@ curl -fsS http://127.0.0.1:8000/health
 | `./scripts/polish-gate.sh [--compare-t3] [--fail-on-vulns]` | Automated 5-stage polish gate (Deps/Shims -> Hygiene/Tests -> Formal -> Browser -> Perf) |
 | `uv run --offline --no-sync python benchmarks/run.py` | Offline startup, YAML, session, SSE, web render & gzip bundle benchmarks |
 | `.agents/skills/ara-polish-pipeline` | End-to-end 5-stage release/polish orchestration |
-| `.agents/skills/ara-dependency-audit` / `ara-performance` | Dependency & shim audits; runtime/browser/Phoenix perf diagnosis |
+| `.agents/skills/ara-dependency-audit` / `ara-performance` | Dependency and shim audits, runtime and browser performance diagnosis with Laminar |
 | `.agents/skills/formal-verify-{hub,bridge,extensions,invariants}` & `maintain-formal-verification-skill` | Lifecycle/property verification and reconciliation after covered edits |
 | `.agents/skills/ui-qa-web` / `ui-qa-tui` / `ui-benchmark-t3` / `modern-web-guidance` | Real iOS Simulator + Playwright QA, TUI QA, T3 comparative UX benchmark, modern web patterns |

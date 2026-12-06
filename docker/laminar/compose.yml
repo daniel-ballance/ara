@@ -1,0 +1,136 @@
+# Self-hosted lightweight Laminar stack for Ara (OTLP GenAI traces, evals, SQL).
+# Ports are loopback-bound and shifted off 8000 so they never collide with `ara-web.service`:
+#   UI:        http://127.0.0.1:5667
+#   HTTP/OTLP: http://127.0.0.1:8001  (POST /v1/traces, /v1/evals, /v1/sql/query)
+#   gRPC OTLP: 127.0.0.1:8002
+#   Realtime:  127.0.0.1:8003
+#
+# Start via `make laminar-up` (uses `scripts/laminar-docker.sh` to generate random 0600 secrets).
+
+name: ara-laminar
+
+services:
+  postgres:
+    image: docker.io/library/postgres:16
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "${POSTGRES_USER}", "-d", "${POSTGRES_DB}"]
+      interval: 2s
+      timeout: 5s
+      retries: 10
+
+  clickhouse:
+    image: docker.io/clickhouse/clickhouse-server:26.5
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - clickhouse-logs:/var/log/clickhouse-server
+      - ./clickhouse-profiles-config.xml:/etc/clickhouse-server/users.d/lmnr.xml:ro,z
+      - ./clickhouse-server-config.xml:/etc/clickhouse-server/config.d/lmnr.xml:ro,z
+    environment:
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--query", "SELECT 1"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+
+  quickwit:
+    image: docker.io/quickwit/quickwit:v0.9.1
+    environment:
+      QW_DATA_DIR: /quickwit/qwdata
+    command: ["run"]
+    volumes:
+      - quickwit-data:/quickwit/qwdata
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "bash",
+          "-c",
+          "exec 3<>/dev/tcp/127.0.0.1/7280 && printf 'GET /health/livez HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  frontend:
+    image: ghcr.io/lmnr-ai/frontend:latest
+    ports:
+      - "127.0.0.1:${FRONTEND_HOST_PORT:-5667}:5667"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      quickwit:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      PORT: 5667
+      BACKEND_URL: http://app-server:8000
+      BACKEND_RT_URL: http://app-server:8002
+      SHARED_SECRET_TOKEN: ${SHARED_SECRET_TOKEN}
+      NEXTAUTH_URL: http://127.0.0.1:${FRONTEND_HOST_PORT:-5667}
+      MCP_RESOURCE_URL: http://127.0.0.1:${APP_SERVER_HOST_PORT:-8001}/v1/mcp
+      NEXTAUTH_SECRET: ${NEXTAUTH_SECRET}
+      NEXT_PUBLIC_URL: http://127.0.0.1:${FRONTEND_HOST_PORT:-5667}
+      ENVIRONMENT: LITE
+      LAMINAR_TELEMETRY_DISABLED: "${LAMINAR_TELEMETRY_DISABLED:-true}"
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
+      CLICKHOUSE_RO_USER: ${CLICKHOUSE_RO_USER}
+      CLICKHOUSE_RO_PASSWORD: ${CLICKHOUSE_RO_PASSWORD}
+      CLICKHOUSE_POSTGRES_HOST: postgres
+      CLICKHOUSE_POSTGRES_PORT: "5432"
+      CLICKHOUSE_POSTGRES_DATABASE: ${POSTGRES_DB}
+      AEAD_SECRET_KEY: ${AEAD_SECRET_KEY}
+      QUICKWIT_SEARCH_URL: http://quickwit:7280
+
+  app-server:
+    image: ghcr.io/lmnr-ai/app-server:latest
+    ports:
+      - "127.0.0.1:${APP_SERVER_HOST_PORT:-8001}:8000"
+      - "127.0.0.1:${APP_SERVER_GRPC_HOST_PORT:-8002}:8001"
+      - "127.0.0.1:${APP_SERVER_RT_HOST_PORT:-8003}:8002"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      quickwit:
+        condition: service_healthy
+    environment:
+      PORT: 8000
+      GRPC_PORT: 8001
+      DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      SHARED_SECRET_TOKEN: ${SHARED_SECRET_TOKEN}
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
+      CLICKHOUSE_RO_USER: ${CLICKHOUSE_RO_USER}
+      CLICKHOUSE_RO_PASSWORD: ${CLICKHOUSE_RO_PASSWORD}
+      ENVIRONMENT: LITE
+      AEAD_SECRET_KEY: ${AEAD_SECRET_KEY}
+      QUICKWIT_SEARCH_URL: http://quickwit:7280
+      QUICKWIT_INGEST_URL: http://quickwit:7281
+      QUICKWIT_SPANS_INDEX_ID: spans_v2
+      MCP_RESOURCE_URL: http://127.0.0.1:${APP_SERVER_HOST_PORT:-8001}/v1/mcp
+      NEXT_PUBLIC_URL: http://127.0.0.1:${FRONTEND_HOST_PORT:-5667}
+      NEXT_INTERNAL_URL: http://frontend:5667
+
+volumes:
+  postgres-data:
+  clickhouse-data:
+  clickhouse-logs:
+  quickwit-data:

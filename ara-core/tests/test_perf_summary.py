@@ -135,7 +135,9 @@ def test_build_trace_url_rejects_unsafe_base(base) -> None:
 
 
 def test_build_trace_url_preserves_prefix() -> None:
-    assert build_trace_url("https://host/prefix/", TRACE_ID) == f"https://host/prefix/redirects/traces/{TRACE_ID}"
+    trace_uuid = f"{TRACE_ID[:8]}-{TRACE_ID[8:12]}-{TRACE_ID[12:16]}-{TRACE_ID[16:20]}-{TRACE_ID[20:]}"
+    assert build_trace_url("https://host/project/proj-1/", TRACE_ID) == f"https://host/project/proj-1/traces?traceId={trace_uuid}"
+    assert build_trace_url("https://host/project/proj-1/traces", TRACE_ID) == f"https://host/project/proj-1/traces?traceId={trace_uuid}"
     for trace_id in ["0" * 32, "x" * 32, TRACE_ID[:-1], TRACE_ID + "/"]:
         assert build_trace_url("https://host", trace_id) is None
 

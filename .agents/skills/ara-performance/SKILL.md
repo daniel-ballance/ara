@@ -2,7 +2,7 @@
 name: ara-performance
 description: |
   Run, inspect, and diagnose performance across Ara (Python runtime, Hub/workers, TUI, Svelte web client, and offline benchmarks).
-  Trigger when asked to measure performance, run benchmarks, compare before/after performance of a change, investigate slow turns/TTFT/startup/loop-lag/UI jank, inspect Arize Phoenix traces or `ara perf` output, or verify lazy-import/bundle budgets.
+  Trigger when asked to measure performance, run benchmarks, compare before/after performance of a change, investigate slow turns/TTFT/startup/loop-lag/UI jank, inspect Laminar traces or `ara perf` output, or verify lazy-import/bundle budgets.
 ---
 
 # Ara Performance Monitoring & Benchmarking
@@ -14,8 +14,8 @@ Use this skill to measure, compare, and diagnose performance across `ara-core`, 
 | Goal | Workflow |
 |---|---|
 | Check if a code change regressed startup, YAML load, sessions, SSE, web render, or bundle size | **Workflow 1: Offline Benchmarks** |
-| See recent turn latency, TTFT, loop lag, worker spawns, or slowest turns (no Phoenix needed) | **Workflow 2: Local & Live `ara perf` / `/debug/perf`** |
-| Trace a full interactive turn (`Browser → Hub → Worker → Turn → LLM/Tools`) or compare models | **Workflow 3: Arize Phoenix & `ara eval`** |
+| See recent turn latency, TTFT, loop lag, worker spawns, or slowest turns | **Workflow 2: Local & Live `ara perf` / `/debug/perf`** |
+| Trace a full interactive turn (`Browser → Hub → Worker → Turn → LLM/Tools`) or compare models | **Workflow 3: Laminar SQL & `ara eval`** |
 | Find the exact Python module/function or browser frame behind a slow span | **Workflow 4: Deep Profiling** |
 | Measure real WebKit/Chromium FCP, transfer KB, chrome budget, rAF typing jank, or compare vs. T3 Code Web | **Workflow 5: Real-Browser WebKit/Chromium Perf** |
 
@@ -55,7 +55,7 @@ uv run --offline --no-sync python benchmarks/run.py \
 
 ## Workflow 2: Local & Live Diagnostics (`ara perf`, `/perf`, `GET /debug/perf`)
 
-### Enable Offline Collection (Zero OTel / Zero Phoenix)
+### Enable Offline Collection
 ```bash
 ARA_OTEL_PERF_LOCAL=true uv run ara serve
 # or in ~/.config/ara/config.toml / .ara.toml:
@@ -77,7 +77,7 @@ uv run ara perf --url http://127.0.0.1:8000/p/scratch --token "$ARA_SERVER_TOKEN
 ### Interactive Slash Command
 In `ara tui` or `ara-web`:
 - `/perf` — Recent 50 turns summary (active turns, outcomes, Duration & TTFT P50/P95 with coverage `n`).
-- `/perf slow` — 5 slowest turns with run/thread IDs and Phoenix trace links (when configured).
+- `/perf slow` — Five slowest turns with run and thread IDs.
 
 ### How to Read the Output
 - **High `duration_ms` but low `active_duration_ms`:** Human spent time on `AskUser` (`approval_wait_ms`) — not system slowness.
@@ -87,31 +87,33 @@ In `ara tui` or `ara-web`:
 
 ---
 
-## Workflow 3: End-to-End Arize Phoenix Tracing & `ara eval`
+## Workflow 3: Laminar Tracing, SQL & `ara eval`
 
-### Start Local Phoenix & Run Ara With Full Tracing
+### Start Local Laminar in Docker & Send Traces
 ```bash
 uv sync --extra telemetry
-docker run -d --name ara-phoenix -p 127.0.0.1:6006:6006 -p 127.0.0.1:4317:4317 \
-  -e PHOENIX_ENABLE_AUTH=false docker.io/arizephoenix/phoenix:latest
+make laminar-up  # UI http://127.0.0.1:5667 | OTLP/API http://127.0.0.1:8001 (avoids Ara :8000)
 
-# Traces + browser root spans (`ara.web.turn` -> Hub -> Worker -> `ara.core.turn` -> LLM/Tools)
-ARA_OTEL_ENABLED=true ARA_OTEL_CLIENT_PERF=true uv run ara serve
+# Create a project API key in the Laminar UI, then start Ara:
+ARA_OTEL_ENABLED=true ARA_OTEL_ENDPOINT=http://127.0.0.1:8001 \
+  ARA_OTEL_VIEWER_URL=http://127.0.0.1:5667/project/<project-id> \
+  LMNR_PROJECT_API_KEY=<key> ARA_OTEL_CLIENT_PERF=true uv run ara serve
 ```
-*(Keep `ARA_OTEL_EXPORT_METRICS=false` with Phoenix since Phoenix ingests traces, not OTLP metrics. For Grafana LGTM/Prometheus/Logfire, point `ARA_OTEL_ENDPOINT=http://127.0.0.1:4318` and set `ARA_OTEL_EXPORT_METRICS=true`.)*
+Use `make laminar-status` / `make laminar-down` to manage the local stack (`docker/laminar/compose.yml`, secrets in `~/.config/ara/laminar.env`). For Laminar Cloud, omit `ARA_OTEL_ENDPOINT` (defaults to `https://api.lmnr.ai` when `LMNR_PROJECT_API_KEY` is set). For a generic collector supporting OTLP HTTP metrics, set `ARA_OTEL_ENDPOINT` and `ARA_OTEL_EXPORT_METRICS=true`.
 
 ### Compare Models / Agents With `ara eval`
 ```bash
-uv run ara eval -a py -m chatgpt:gpt-6.2-sol --phoenix
+uv run ara eval -a py -m chatgpt:gpt-6.2-sol --laminar --group coding
 uv run ara eval -a py -m chatgpt:gpt-6.2-sol --json
+uv run ara perf --sql 'SELECT count(*) AS trace_count FROM traces' --json
 ```
-Check `latency_p50_ms`, `latency_p95_ms`, `ttft_p50_ms`, `ttft_p95_ms`, `avg_tokens_per_sec`, `tool_calls_count`, and `metadata.perf` in Phoenix experiments and trace annotations.
+Check `latency_p50_ms`, `latency_p95_ms`, `ttft_p50_ms`, `ttft_p95_ms`, and `avg_tokens_per_sec` in evaluation target metadata. Per-case timing and tool counts appear under `metadata.perf` on each datapoint, alongside its scores and trace link.
 
 ---
 
 ## Workflow 4: Deep Profiling a Specific Hotspot
 
-Once `ara perf`, Phoenix, or `benchmarks/run.py` isolates the slow stage:
+Use the profiler that corresponds to the slow stage found in `ara perf`, Laminar, or `benchmarks/run.py`.
 
 1. **CLI startup / eager imports:**
    ```bash
