@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { CredentialVault } from '../src/main/credentials';
 import {
   AraMainTransport,
+  pinCoDriverView,
   validateApiPath,
   validateServerUrl,
   type FetchLike,
@@ -86,4 +87,28 @@ describe('AraMainTransport security & proxy boundaries', () => {
     expect(res.status).toBe(400);
     expect(called).toBe(false);
   });
+});
+
+it('pins CoDriver identity for both AG-UI wire field spellings', () => {
+  const coDriver = { moduleId: 'fleet', pageRev: 6, viewId: 'spoofed-window' };
+  const forwardedProps = { ara: { coDriver } };
+  const forwarded_props = { ara: { coDriver: { ...coDriver } } };
+  pinCoDriverView({ forwardedProps, forwarded_props }, 'win-owned');
+  expect(forwardedProps.ara.coDriver).toEqual({ moduleId: 'fleet', pageRev: 6, viewId: 'win-owned' });
+  expect(forwarded_props.ara.coDriver.viewId).toBe('win-owned');
+  expect(() => pinCoDriverView({ forwardedProps }, undefined)).toThrow('managed window');
+  expect(() => pinCoDriverView({ messages: [] }, undefined)).not.toThrow();
+});
+
+it('surfaces only the explicit stale CoDriver conflict code to the renderer', async () => {
+  const vault = new CredentialVault({ defaultServerUrl: 'http://127.0.0.1:18099' });
+  const proxy = new AraMainTransport(vault, async () =>
+    Response.json({ code: 'stale_page_rev', detail: 'private detail' }, { status: 409 }));
+  const error = await new Promise<unknown[]>((resolve) => {
+    proxy.openSseStream({
+      method: 'POST', path: '/ag-ui', body: {}, onEvent: () => {},
+      onError: (...args) => resolve(args),
+    });
+  });
+  expect(error).toEqual(['Stream failed with HTTP 409', 409, 'stale_page_rev']);
 });

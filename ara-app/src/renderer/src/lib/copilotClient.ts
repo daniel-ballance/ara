@@ -1,52 +1,18 @@
-import type { AraAppBridge, AraStreamEvent } from '../../../shared/ipc';
+import type { AraAppBridge } from '../../../shared/ipc';
 
-export async function ensureCopilotSession(
+export async function createChatSession(
   bridge: AraAppBridge,
-  currentThreadId: string | null,
-  moduleLabel: string,
+  identity?: { sessionId: string; title: string },
 ): Promise<string | null> {
-  if (currentThreadId) return currentThreadId;
-  const sess = await bridge.request<{ session_id?: string; id?: string }>({
-    method: 'POST',
-    path: '/sessions',
-    body: { title: `Copilot (${moduleLabel})` },
+  const response = await bridge.request<{ summary?: { session_id?: string }; session_id?: string; id?: string }>({
+    method: 'POST', path: '/sessions', body: identity ?? {},
   });
-  return sess.data?.session_id || sess.data?.id || null;
+  if (!response.ok) throw new Error(response.error || 'Could not create an Ara session.');
+  return response.data?.summary?.session_id ?? response.data?.session_id ?? response.data?.id ?? null;
 }
 
-export function streamCopilotTurn(options: {
-  bridge: AraAppBridge;
-  threadId: string;
-  userMsgId: string;
-  promptWithContext: string;
-  onDelta: (delta: string) => void;
-  onError: (message: string) => void;
-  onDone: () => void;
-}): () => void {
-  return options.bridge.streamChat(
-    {
-      threadId: options.threadId,
-      runId: `run-${Date.now()}`,
-      state: {},
-      messages: [{ id: options.userMsgId, role: 'user', content: options.promptWithContext }],
-      tools: [],
-      context: [],
-      forwardedProps: {},
-    },
-    (ev: AraStreamEvent) => {
-      if (ev.kind === 'event' && ev.data && typeof ev.data === 'object') {
-        const rec = ev.data as Record<string, unknown>;
-        if (rec.type === 'TEXT_MESSAGE_CONTENT' && typeof rec.delta === 'string') {
-          options.onDelta(rec.delta);
-        } else if (rec.type === 'RUN_ERROR' && typeof rec.message === 'string') {
-          options.onError(`Error: ${rec.message}`);
-        }
-      } else if (ev.kind === 'error') {
-        options.onError(ev.error || 'Stream error.');
-        options.onDone();
-      } else if (ev.kind === 'done') {
-        options.onDone();
-      }
-    },
-  );
+export function codriverThreadId(moduleId: string): string {
+  const id = /^[A-Za-z0-9_-]+$/.test(moduleId)
+    ? moduleId : Array.from(new TextEncoder().encode(moduleId), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  return `codriver-${id}`;
 }

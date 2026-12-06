@@ -1,54 +1,41 @@
 import type { A2UIActionMessage } from '@ara/ui/a2ui';
-import type { ThreadSurfacesProjection } from '@ara/ui/protocol/canvas';
+import { CANVAS_COMMIT_EVENT_NAME, CANVAS_ACTIVITY_EVENT_NAME, SESSION_UPDATED_EVENT_NAME } from '@ara/ui/protocol';
+import type { CanvasActivityEvent, CanvasCommitValue, ThreadSurfacesProjection } from '@ara/ui/protocol/canvas';
+import type { AGUIEvent } from '@ara/ui/protocol/events';
+import type { AraAppBridge, AraBridgeStatus, AraStreamEvent, DeepLinkTarget } from '../../../shared/ipc';
+import { ActivityStore } from './activityStore.svelte';
 import type {
-  AraAppBridge,
-  AraBridgeStatus,
-  AraStreamEvent,
-  DeepLinkTarget,
-} from '../../../shared/ipc';
-import type {
-  AuditEntryRecord,
-  AutonomyMode,
-  CopilotMessage,
-  LayoutMode,
-  LogBufferState,
-  ModuleTemplateSummary,
-  PendingModuleConfirmation,
-  StatusNotice,
-  SurfaceActionResponse,
+  AuditEntryRecord, AutonomyMode, LayoutMode, LogBufferState, ModuleTemplateSummary,
+  PendingModuleConfirmation, RecentChat, SaveModuleInput, StatusNotice, SurfaceActionResponse,
 } from './appTypes';
 import { getAraBridge, toIpcPlain } from './bridge';
-import { ensureCopilotSession, streamCopilotTurn } from './copilotClient';
+import { ChatSession } from './chatSession.svelte';
+import { buildCodriverContext } from './codriverContext';
+import { codriverThreadId } from './copilotClient';
+import { McpConnectionsStore } from './mcpConnections.svelte';
 import { fetchAuditEntries, fetchLogStreamBatch } from './opsApi';
+import { PageState } from './pageState.svelte';
+import { scopeRoutes, type Workspace } from './scopeRoutes';
 import { extractLogStreamIds, normalizeMountedTiles, type MountedTile } from './surfaces';
 
-export type {
-  AuditEntryRecord,
-  AutonomyMode,
-  CopilotMessage,
-  LayoutMode,
-  LogBufferState,
-  ModuleTemplateSummary,
-  PendingModuleConfirmation,
-  StatusNotice,
-} from './appTypes';
+export type { AuditEntryRecord, AutonomyMode, LayoutMode, LogBufferState, ModuleTemplateSummary } from './appTypes';
 
-interface SurfacesResponse {
-  ok: boolean;
-  surfaces?: ThreadSurfacesProjection;
-}
+interface SurfacesResponse { surfaces?: ThreadSurfacesProjection }
 
 export class AraAppStore {
   private readonly bridge: AraAppBridge;
-  private readonly fixedViewId: string | null;
+  private readonly page: PageState;
   private stopSse: (() => void) | null = null;
-  private stopChat: (() => void) | null = null;
+  private stopCodriverEvents: (() => void) | null = null;
   private stopDeepLinks: (() => void) | null = null;
   private stopEnvListener: (() => void) | null = null;
   private refreshTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
   private disposed = false;
+  private navigation = 0;
+  private connection = 0;
+  private changingConnection = false;
 
   viewId = $state('');
   status = $state<AraBridgeStatus | null>(null);
@@ -58,174 +45,184 @@ export class AraAppStore {
   reconnecting = $state(false);
   loading = $state(false);
   templates = $state<ModuleTemplateSummary[]>([]);
-  activeModuleId = $state<string | null>(null);
+  workspace = $state<Workspace | null>(null);
+  recentChats = $state<RecentChat[]>([]);
+  activeModuleId = $derived(this.workspace?.kind === 'module' ? this.workspace.moduleId : null);
   activeRecordId = $state<string | number | null>(null);
   tiles = $state<MountedTile[]>([]);
-  pageState = $state<Record<string, unknown>>({});
+  get pageState() { return this.page.data; }
+  get pageRev() { return this.page.rev; }
   autonomyMode = $state<AutonomyMode>('assist');
   layoutMode = $state<LayoutMode>('master-detail');
   omnibarOpen = $state(false);
   copilotOpen = $state(false);
   auditOpen = $state(false);
+  saveModuleOpen = $state(false);
+  connectionsOpen = $state(false);
   auditEntries = $state<AuditEntryRecord[]>([]);
   logBuffers = $state<Record<string, LogBufferState>>({});
   pendingConfirmation = $state<PendingModuleConfirmation | null>(null);
   notice = $state<StatusNotice | null>(null);
   actionBusy = $state(false);
-  copilotThreadId = $state<string | null>(null);
-  copilotMessages = $state<CopilotMessage[]>([]);
-  copilotStreaming = $state(false);
+
+  readonly codriverSession: ChatSession;
+  readonly chatWorkspaceSession: ChatSession;
+  readonly activity = new ActivityStore();
+  readonly mcp: McpConnectionsStore;
 
   activeRoute = $derived.by(() => {
-    const envPrefix =
-      this.status?.activeEnv && this.status.activeEnv !== 'local'
-        ? `env/${this.status.activeEnv}/`
-        : '';
-    if (!this.activeModuleId) return `${envPrefix}home`;
-    if (this.activeRecordId !== null && this.activeRecordId !== '') {
-      return `${envPrefix}module/${this.activeModuleId}/record/${String(this.activeRecordId)}`;
-    }
-    return `${envPrefix}module/${this.activeModuleId}`;
+    const env = this.status?.activeEnv;
+    const prefix = env && env !== 'local' ? `env/${env}/` : '';
+    if (this.workspace?.kind === 'chat') return `${prefix}chat/${this.workspace.threadId ?? 'new'}`;
+    if (!this.activeModuleId) return `${prefix}home`;
+    const route = `${prefix}module/${this.activeModuleId}`;
+    return this.activeRecordId !== null && this.activeRecordId !== '' ? `${route}/record/${this.activeRecordId}` : route;
   });
 
-  selectedCount = $derived.by(() => {
-    const sel = this.pageState.selection;
-    return Array.isArray(sel) ? sel.length : 0;
-  });
+  codriverContext = $derived(buildCodriverContext({
+    moduleId: this.activeModuleId ?? '',
+    moduleTitle: this.templates.find((template) => template.name === this.activeModuleId)?.title || this.activeModuleId || '',
+    viewId: this.viewId, pageState: this.pageState, pageRev: this.pageRev, autonomyMode: this.autonomyMode,
+  }));
 
-  constructor(bridge?: AraAppBridge, viewId?: string) {
+  constructor(bridge?: AraAppBridge, private fixedViewId?: string) {
     this.bridge = bridge ?? getAraBridge();
-    this.fixedViewId = viewId ?? null;
-    this.viewId = viewId ?? `win-${Math.random().toString(36).slice(2, 10)}`;
+    this.viewId = fixedViewId ?? `win-${Math.random().toString(36).slice(2, 10)}`;
+    this.page = new PageState(this.bridge, (text) => { this.notice = { tone: 'err', text }; });
+    this.mcp = new McpConnectionsStore(this.bridge.mcp);
+    const canvasCallbacks = {
+      onCanvasCommit: (commit: CanvasCommitValue) => this.handleCanvasCommit(commit),
+      onCanvasActivity: (event: CanvasActivityEvent) => this.activity.handle(event),
+    };
+    this.codriverSession = new ChatSession(this.bridge, {
+      ...canvasCallbacks,
+      identity: () => this.activeModuleId ? {
+        sessionId: codriverThreadId(this.activeModuleId), title: `CoDriver · ${this.activeModuleId}`,
+      } : undefined,
+      onAskUser: () => {
+        if (this.activeModuleId) {
+          this.auditOpen = false;
+          this.copilotOpen = true;
+        }
+      },
+      onStaleCoDriver: async () => {
+        const module = this.activeModuleId;
+        return module && await this.page.load(module, this.viewId) && module === this.activeModuleId
+          ? this.forwardedCoDriverProps() : null;
+      },
+    });
+    this.chatWorkspaceSession = new ChatSession(this.bridge, {
+      ...canvasCallbacks,
+      onThread: (threadId) => {
+        if (this.workspace?.kind !== 'chat') return;
+        this.workspace = { kind: 'chat', threadId };
+        this.subscribeWorkspace();
+        void this.refreshRecentChats();
+      },
+      onDone: () => void this.refreshRecentChats(),
+    });
   }
 
   destroy(): void {
     this.disposed = true;
-    this.stopSse?.();
-    this.stopChat?.();
+    this.navigation++;
+    this.connection++;
+    this.stopSubscriptions();
     this.stopDeepLinks?.();
     this.stopEnvListener?.();
-    this.stopSse = this.stopChat = this.stopDeepLinks = this.stopEnvListener = null;
-    if (this.refreshTimer) clearTimeout(this.refreshTimer);
+    this.codriverSession.reset();
+    this.chatWorkspaceSession.reset();
+    this.activity.destroy();
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-    this.refreshTimer = this.reconnectTimer = null;
   }
 
   async bootstrap(): Promise<void> {
     this.loading = true;
-    this.notice = null;
     try {
-      this.stopDeepLinks?.();
-      this.stopDeepLinks = this.bridge.onDeepLink((target) => {
-        void this.handleDeepLink(target);
+      this.stopDeepLinks = this.bridge.onDeepLink((target) => { void this.handleDeepLink(target); });
+      this.stopEnvListener = this.bridge.onEnvironmentChanged((status) => {
+        if (!this.changingConnection) {
+          this.resetConnection();
+          this.status = status;
+          void this.syncFromServer();
+        }
       });
-      this.stopEnvListener?.();
-      this.stopEnvListener = this.bridge.onEnvironmentChanged((nextStatus) => {
-        const changed =
-          this.status?.serverUrl !== nextStatus.serverUrl ||
-          this.status?.activeEnv !== nextStatus.activeEnv;
-        this.status = nextStatus;
-        if (changed) void this.syncFromServer();
-      });
-
       const status = await this.bridge.getStatus();
       this.status = status;
-      if (!this.fixedViewId && status.windowId) {
-        this.viewId = status.windowId;
-      }
+      if (!this.fixedViewId && status.windowId) this.viewId = status.windowId;
       await this.syncFromServer();
-      if (status.initialDeepLink) {
-        await this.handleDeepLink(status.initialDeepLink);
-      } else if (status.initialRecord && this.activeModuleId) {
-        this.activateRecord(this.parseRecordId(status.initialRecord));
-      }
-    } catch (err) {
-      this.connected = false;
-      this.notice = {
-        tone: 'err',
-        text: err instanceof Error ? err.message : 'Failed to initialize Ara Console.',
-      };
+      if (status.initialDeepLink) await this.handleDeepLink(status.initialDeepLink);
+      else if (status.initialRecord && this.activeModuleId) this.activateRecord(this.parseRecordId(status.initialRecord));
+    } catch (error) {
+      this.connectionError(error);
     } finally {
       this.loading = false;
     }
   }
 
-  async connect(
-    serverUrl: string,
-    token?: string,
-    clearToken = false,
-    envName?: string,
-    label?: string,
-  ): Promise<void> {
+  connect(serverUrl: string, token?: string, clearToken = false, envName?: string, label?: string): Promise<boolean> {
+    return this.changeConnection(() =>
+      this.bridge.setConnection({ envName, label, serverUrl, token: token?.trim() || undefined, clearToken }));
+  }
+
+  switchEnvironment(envName: string): Promise<boolean> {
+    return this.changeConnection(() => this.bridge.switchEnvironment(envName));
+  }
+
+  private async changeConnection(change: () => Promise<AraBridgeStatus>): Promise<boolean> {
+    if (this.changingConnection) return false;
+    this.changingConnection = true;
     this.loading = true;
     this.notice = null;
     try {
-      this.status = await this.bridge.setConnection({
-        envName,
-        label,
-        serverUrl,
-        token: token?.trim() ? token.trim() : undefined,
-        clearToken,
-      });
+      const status = await change();
+      if (this.status?.activeEnv !== status.activeEnv || this.status?.serverUrl !== status.serverUrl) {
+        this.resetConnection();
+      } else {
+        // Main closes streams even when only the daemon token changed.
+        this.codriverSession.reset();
+      }
+      this.status = status;
       await this.syncFromServer();
-    } catch (err) {
-      this.connected = false;
-      this.notice = {
-        tone: 'err',
-        text: err instanceof Error ? err.message : 'Connection update failed.',
-      };
+      return this.connected;
+    } catch (error) {
+      this.notice = { tone: 'err', text: error instanceof Error ? error.message : 'Connection update failed.' };
+      return false;
     } finally {
+      this.changingConnection = false;
       this.loading = false;
     }
   }
 
-  async switchEnvironment(envName: string): Promise<void> {
-    this.loading = true;
-    this.notice = null;
-    try {
-      this.status = await this.bridge.switchEnvironment(envName);
-      this.activeRecordId = null;
-      this.pageState = {};
-      await this.syncFromServer();
-      this.notice = { tone: 'info', text: `Switched to environment "${envName}".` };
-    } catch (err) {
-      this.notice = {
-        tone: 'err',
-        text: err instanceof Error ? err.message : `Failed to switch environment "${envName}".`,
-      };
-    } finally {
-      this.loading = false;
-    }
+  private resetConnection(): void {
+    this.connection++;
+    this.runtimeId = null;
+    this.connected = false;
+    this.templates = [];
+    this.recentChats = [];
+    this.auditEntries = [];
+    this.mcp.reset();
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    this.enterWorkspace(null);
   }
 
   async tearOutModule(moduleId?: string | null, recordId?: string | number | null): Promise<void> {
-    const targetMod = moduleId ?? this.activeModuleId;
-    const targetRec = recordId !== undefined ? recordId : this.activeRecordId;
-    const res = await this.bridge.openWindow({
-      moduleId: targetMod ?? undefined,
-      recordId: targetRec !== null && targetRec !== undefined ? String(targetRec) : undefined,
-    });
-    if (res.ok) {
-      this.notice = { tone: 'info', text: `Opened window ${res.windowId} for ${targetMod || 'console'}.` };
-    }
+    const target = moduleId ?? this.activeModuleId;
+    if (!target) return;
+    const record = recordId !== undefined ? recordId : this.activeRecordId;
+    const result = await this.bridge.openWindow({ moduleId: target, recordId: record == null ? undefined : String(record) });
+    if (result.ok) this.notice = { tone: 'info', text: `Opened ${target} in window ${result.windowId}.` };
   }
 
   async handleDeepLink(target: DeepLinkTarget): Promise<void> {
-    if (target.env && this.status && target.env !== this.status.activeEnv) {
-      if (this.status.environments.some((e) => e.name === target.env)) {
-        await this.switchEnvironment(target.env);
-      }
+    if (target.env && target.env !== this.status?.activeEnv && this.status?.environments.some((env) => env.name === target.env)) {
+      if (!await this.switchEnvironment(target.env)) return;
     }
-    if (target.moduleId && target.moduleId !== this.activeModuleId) {
-      await this.openModule(target.moduleId);
-    }
-    if (target.recordId !== null && target.recordId !== undefined && target.recordId !== '') {
-      this.activateRecord(this.parseRecordId(target.recordId));
-    }
-    this.notice = {
-      tone: 'info',
-      text: `Navigated via ara:// deep link to ${this.activeRoute} (review only; no actions executed).`,
-    };
+    if (target.moduleId !== this.activeModuleId) await this.openModule(target.moduleId);
+    if (target.moduleId !== this.activeModuleId) return;
+    if (target.recordId) this.activateRecord(this.parseRecordId(target.recordId));
+    this.notice = { tone: 'info', text: `Opened ${this.activeRoute} via ara://.` };
   }
 
   private parseRecordId(raw: string): string | number {
@@ -233,152 +230,204 @@ export class AraAppStore {
   }
 
   private async syncFromServer(): Promise<void> {
-    const health = await this.bridge.request<{ status?: string; runtimeId?: string }>({ path: '/health' });
+    const connection = ++this.connection;
+    const health = await this.bridge.request<{ runtimeId?: string }>({ path: '/health' });
+    if (connection !== this.connection) return;
     if (!health.ok) {
-      this.connected = false;
-      this.notice = {
-        tone: 'err',
-        text: `Cannot reach Ara server (${health.error || `HTTP ${health.status}`}).`,
-      };
+      this.connectionError(`Cannot reach Ara server (${health.error || `HTTP ${health.status}`}).`);
       this.scheduleReconnect();
       return;
     }
+    const runtimeId = health.data?.runtimeId ?? null;
+    if (runtimeId) {
+      try {
+        await this.bridge.mcp.syncCredentials(runtimeId);
+      } catch (error) {
+        if (connection !== this.connection) return;
+        this.connectionError(error);
+        this.scheduleReconnect();
+        return;
+      }
+    }
+    if (connection !== this.connection) return;
+    const restarted = Boolean(this.runtimeId && runtimeId !== this.runtimeId);
+    this.runtimeId = runtimeId;
     this.connected = true;
     this.reconnecting = false;
     this.reconnectAttempt = 0;
-    const nextRuntimeId = health.data?.runtimeId ?? null;
-    const runtimeChanged = Boolean(this.runtimeId && nextRuntimeId && this.runtimeId !== nextRuntimeId);
-    this.runtimeId = nextRuntimeId;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
 
-    const [autoRes, tplRes] = await Promise.all([
-      this.bridge.request<{ autonomyMode?: AutonomyMode; mode?: AutonomyMode }>({ path: '/runtime/autonomy' }),
-      this.bridge.request<{ templates?: ModuleTemplateSummary[] }>({ path: '/canvases/templates' }),
-    ]);
-    const loadedMode = autoRes.data?.autonomyMode ?? autoRes.data?.mode;
-    if (autoRes.ok && (loadedMode === 'observe' || loadedMode === 'assist')) {
-      this.autonomyMode = loadedMode;
-    }
-    if (tplRes.ok && Array.isArray(tplRes.data?.templates)) {
-      this.templates = tplRes.data.templates;
-    }
+    const auto = await this.bridge.request<{ autonomyMode?: AutonomyMode; mode?: AutonomyMode }>({ path: '/runtime/autonomy' });
+    if (connection !== this.connection) return;
+    const mode = auto.data?.autonomyMode ?? auto.data?.mode;
+    if (mode === 'observe' || mode === 'assist') this.autonomyMode = mode;
+    await Promise.all([this.refreshTemplates(), this.refreshRecentChats(), this.mcp.refresh()]);
+    if (connection !== this.connection) return;
 
-    const startMod = this.status?.startModule;
-    const initial =
-      this.activeModuleId ||
-      (startMod && this.templates.find((t) => t.name === startMod)?.name) ||
-      this.templates.find((t) => t.kind === 'live_module')?.name ||
-      this.templates[0]?.name ||
-      null;
-    if (initial) {
-      await this.openModule(initial, { preserveViewState: runtimeChanged || Boolean(this.activeModuleId) });
+    if (this.workspace?.kind === 'chat') {
+      if (this.workspace.threadId) await this.openChat(this.workspace.threadId);
+      return;
     }
+    const module = this.activeModuleId ?? this.templates.find((tpl) => tpl.name === this.status?.startModule)?.name
+      ?? this.templates.find((tpl) => tpl.kind === 'live_module')?.name ?? this.templates[0]?.name;
+    if (module && (!this.activeModuleId || restarted)) await this.openModule(module, { preserveViewState: restarted });
+    else if (module) {
+      await this.refreshSurfaces();
+      this.subscribeWorkspace();
+      if (!this.codriverSession.streaming) await this.restoreCoDriver(module);
+    } else this.openNewChat();
+  }
+
+  private connectionError(error: unknown): void {
+    this.connected = false;
+    this.notice = { tone: 'err', text: error instanceof Error ? error.message : String(error) };
+  }
+
+  private enterWorkspace(workspace: Workspace | null): number {
+    this.stopSubscriptions();
+    this.workspace = workspace;
+    this.canvasRev = 0;
+    this.tiles = [];
+    this.logBuffers = {};
+    this.page.reset();
+    this.activeRecordId = null;
+    this.pendingConfirmation = null;
+    this.saveModuleOpen = false;
+    this.actionBusy = false;
+    this.copilotOpen = false;
+    this.codriverSession.reset();
+    this.chatWorkspaceSession.reset();
+    this.activity.destroy();
+    return ++this.navigation;
   }
 
   async openModule(moduleId: string, options?: { preserveViewState?: boolean }): Promise<void> {
+    const previousSelection = options?.preserveViewState ? this.pageState.selection : undefined;
+    const previousRecord = options?.preserveViewState ? this.activeRecordId : null;
+    const wasOpen = options?.preserveViewState && this.copilotOpen;
+    const navigation = this.enterWorkspace({ kind: 'module', moduleId });
+    if (!options?.preserveViewState) this.notice = null;
     this.loading = true;
-    if (!options?.preserveViewState) {
-      this.notice = null;
-      this.pendingConfirmation = null;
-    }
-    const prevSelection = options?.preserveViewState ? this.pageState.selection : undefined;
-    const prevRecord = options?.preserveViewState ? this.activeRecordId : null;
     try {
-      const mountRes = await this.bridge.request<SurfacesResponse>({
-        method: 'POST',
-        path: `/modules/${encodeURIComponent(moduleId)}/mount`,
-        body: { templateName: moduleId, waitForHydration: true },
+      const path = `/modules/${encodeURIComponent(moduleId)}`;
+      const result = await this.bridge.request<SurfacesResponse>({
+        method: 'POST', path: `${path}/mount`, body: { templateName: moduleId, waitForHydration: true },
       });
-      if (!mountRes.ok || !mountRes.data) {
-        this.notice = {
-          tone: 'err',
-          text: `Failed to mount module "${moduleId}": ${mountRes.error || `HTTP ${mountRes.status}`}`,
-        };
-        return;
-      }
-      this.activeModuleId = moduleId;
-      this.activeRecordId = prevRecord;
-      this.applyProjection(mountRes.data.surfaces);
-      await this.loadPageState(moduleId);
-
-      if (options?.preserveViewState) {
-        const restorePatch: Record<string, unknown> = {};
-        if (Array.isArray(prevSelection) && prevSelection.length > 0 && !Array.isArray(this.pageState.selection)) {
-          restorePatch['/selection'] = prevSelection;
-        }
-        if (prevRecord !== null && this.pageState.activeRecord !== prevRecord) {
-          restorePatch['/activeRecord'] = prevRecord;
-        }
-        if (Object.keys(restorePatch).length > 0) {
-          await this.patchPageState(restorePatch);
-        }
-      }
-
-      this.subscribeModuleEvents(moduleId);
+      if (navigation !== this.navigation) return;
+      if (!result.ok) throw new Error(`Failed to mount ${moduleId}: ${result.error || `HTTP ${result.status}`}`);
+      await this.page.load(moduleId, this.viewId);
+      if (navigation !== this.navigation) return;
+      this.applyProjection(result.data?.surfaces);
+      const record = this.pageState.activeRecord;
+      this.activeRecordId = typeof record === 'string' || typeof record === 'number' ? record : previousRecord;
+      const restore: Record<string, unknown> = {};
+      if (Array.isArray(previousSelection) && previousSelection.length && !Array.isArray(this.pageState.selection)) restore['/selection'] = previousSelection;
+      if (previousRecord !== null && record !== previousRecord) restore['/activeRecord'] = previousRecord;
+      if (Object.keys(restore).length) await this.patchPageState(restore);
+      if (navigation !== this.navigation) return;
+      this.copilotOpen = Boolean(wasOpen);
+      this.subscribeWorkspace();
+      await this.restoreCoDriver(moduleId);
+      if (navigation !== this.navigation) return;
       void this.bridge.request({
-        method: 'POST',
-        path: `/modules/${encodeURIComponent(moduleId)}/presence`,
+        method: 'POST', path: `${path}/presence`,
         body: { clientId: this.viewId, clientKind: 'other', activePageId: 'main' },
       });
-      void this.refreshLogStreamsForTiles();
+    } catch (error) {
+      if (navigation === this.navigation) this.notice = { tone: 'err', text: String(error) };
     } finally {
-      this.loading = false;
+      if (navigation === this.navigation) this.loading = false;
     }
+  }
+
+  openNewChat(): void {
+    this.enterWorkspace({ kind: 'chat', threadId: null });
+    this.loading = false;
+    this.notice = null;
+  }
+
+  async openChat(threadId: string): Promise<void> {
+    const navigation = this.enterWorkspace({ kind: 'chat', threadId });
+    this.notice = null;
+    this.loading = true;
+    try {
+      const [snapshot] = await Promise.all([this.chatWorkspaceSession.hydrateFromSnapshot(threadId), this.refreshSurfaces()]);
+      if (navigation !== this.navigation) return;
+      if (!this.tiles.length && snapshot?.surfaces) this.applyProjection(snapshot.surfaces);
+      if (!snapshot) this.notice = { tone: 'warn', text: 'Could not restore this chat transcript.' };
+      this.subscribeWorkspace();
+    } finally {
+      if (navigation === this.navigation) this.loading = false;
+    }
+  }
+
+  private async restoreCoDriver(moduleId: string): Promise<void> {
+    const navigation = this.navigation;
+    const threadId = codriverThreadId(moduleId);
+    const snapshot = await this.codriverSession.hydrateFromSnapshot(threadId);
+    if (navigation !== this.navigation) return;
+    if (!snapshot?.summary && !snapshot?.activeRunId && !this.codriverSession.askUser) this.codriverSession.reset();
+  }
+
+  private async refreshRecentChats(): Promise<void> {
+    const connection = this.connection;
+    const result = await this.bridge.request<{ sessions?: RecentChat[] }>({ path: '/sessions?include_archived=false&limit=50' });
+    if (connection === this.connection && result.ok && result.data?.sessions) {
+      this.recentChats = result.data.sessions.filter((session) => !session.session_id.startsWith('codriver-')).slice(0, 8);
+    }
+  }
+
+  private async refreshTemplates(): Promise<void> {
+    const connection = this.connection;
+    const result = await this.bridge.request<{ templates?: ModuleTemplateSummary[] }>({ path: '/canvases/templates' });
+    if (connection === this.connection && result.ok && result.data?.templates) this.templates = result.data.templates;
+  }
+
+  async saveCanvasAsModule(input: SaveModuleInput): Promise<{ ok: boolean; conflict?: boolean; error?: string }> {
+    const path = scopeRoutes(this.workspace)?.saveTemplate;
+    if (!path) return { ok: false, error: 'Start a chat and add a tile before saving.' };
+    const navigation = this.navigation;
+    const result = await this.bridge.request<{ code?: string; detail?: string }>({ method: 'POST', path, body: input });
+    if (!result.ok) return {
+      ok: false, conflict: result.status === 409 && result.data?.code === 'already_exists',
+      error: result.data?.detail || result.error || `Could not save canvas (HTTP ${result.status}).`,
+    };
+    await this.refreshTemplates();
+    if (navigation === this.navigation) {
+      this.notice = {
+        tone: 'ok', text: `Saved ${input.title}.`,
+        action: { label: 'Open module', run: () => void this.openModule(input.name) },
+      };
+    }
+    return { ok: true };
   }
 
   async refreshSurfaces(): Promise<void> {
-    if (!this.activeModuleId) return;
-    const res = await this.bridge.request<SurfacesResponse>({
-      path: `/modules/${encodeURIComponent(this.activeModuleId)}/surfaces`,
-    });
-    if (res.ok && res.data?.surfaces) {
-      this.applyProjection(res.data.surfaces);
-      void this.refreshLogStreamsForTiles();
-    }
+    const routes = scopeRoutes(this.workspace);
+    if (!routes) return;
+    const navigation = this.navigation;
+    const result = await this.bridge.request<SurfacesResponse>({ path: routes.surfaces });
+    if (result.ok && navigation === this.navigation) this.applyProjection(result.data?.surfaces);
   }
 
-  private applyProjection(proj?: ThreadSurfacesProjection): void {
-    if (!proj) return;
-    if (typeof proj.canvasRev === 'number') this.canvasRev = proj.canvasRev;
-    this.tiles = normalizeMountedTiles(proj.surfaces ?? [], proj.layout?.order);
-  }
-
-  private async loadPageState(moduleId: string): Promise<void> {
-    const scopeId = encodeURIComponent(`mod:${moduleId}`);
-    const res = await this.bridge.request<{ pageState?: { data?: Record<string, unknown> } }>({
-      path: `/scopes/${scopeId}/views/${encodeURIComponent(this.viewId)}/page-state`,
-    });
-    this.pageState = res.ok && res.data?.pageState?.data ? res.data.pageState.data : {};
+  private applyProjection(projection?: ThreadSurfacesProjection): void {
+    if (!projection || (typeof projection.canvasRev === 'number' && projection.canvasRev < this.canvasRev)) return;
+    if (typeof projection.canvasRev === 'number') this.canvasRev = projection.canvasRev;
+    const records = projection.surfaces ?? [];
+    this.tiles = normalizeMountedTiles(
+      this.workspace?.kind === 'chat' ? records.filter((record) => record.placement === 'canvas') : records,
+      projection.layout?.order,
+    );
+    for (const id of extractLogStreamIds(this.tiles)) void this.loadLogStream(id);
   }
 
   async patchPageState(patch: Record<string, unknown>): Promise<void> {
-    if (!this.activeModuleId) return;
-    // Speed 0 optimistic update so rapid consecutive UI clicks never drop state before HTTP returns.
-    const optimistic = { ...this.pageState };
-    for (const [ptr, val] of Object.entries(patch)) {
-      const key = ptr.startsWith('/') ? ptr.slice(1) : ptr;
-      if (key && !key.includes('/')) {
-        optimistic[key] = val;
-      }
-    }
-    this.pageState = optimistic;
-
-    const scopeId = encodeURIComponent(`mod:${this.activeModuleId}`);
-    const res = await this.bridge.request<{ pageState?: { data?: Record<string, unknown> } }>({
-      method: 'PATCH',
-      path: `/scopes/${scopeId}/views/${encodeURIComponent(this.viewId)}/page-state`,
-      body: toIpcPlain({ patch, writer: 'user' }),
-    });
-    if (!res.ok) {
-      this.notice = { tone: 'err', text: `Failed to update page state: ${res.error || `HTTP ${res.status}`}` };
-      return;
-    }
-    if (res.data?.pageState?.data) {
-      this.pageState = res.data.pageState.data;
-      this.scheduleSurfaceRefresh(120);
-    }
+    if (this.activeModuleId && await this.page.patch(patch)) this.scheduleSurfaceRefresh(120);
   }
 
   activateRecord(rowId: string | number | null): void {
+    if (!this.activeModuleId) return;
     this.activeRecordId = rowId;
     void this.patchPageState({ '/activeRecord': rowId });
   }
@@ -387,68 +436,53 @@ export class AraAppStore {
     void this.patchPageState({ '/selection': ids });
   }
 
-  updateTileDataModel(instanceId: string, nextDataModel: Record<string, unknown>): void {
-    this.tiles = this.tiles.map((tile) =>
-      tile.instanceId === instanceId && tile.surface
-        ? { ...tile, surface: { ...tile.surface, dataModel: nextDataModel } }
-        : tile,
-    );
+  updateTileDataModel(instanceId: string, dataModel: Record<string, unknown>): void {
+    this.tiles = this.tiles.map((tile) => tile.instanceId === instanceId && tile.surface
+      ? { ...tile, surface: { ...tile.surface, dataModel } } : tile);
   }
 
-  async dispatchSurfaceAction(tile: MountedTile, msg: A2UIActionMessage): Promise<void> {
-    if (!this.activeModuleId || !tile.surface) return;
+  async dispatchSurfaceAction(tile: MountedTile, msg: A2UIActionMessage, confirmed?: PendingModuleConfirmation['confirmation']): Promise<void> {
+    const path = scopeRoutes(this.workspace)?.surfaceAction;
+    if (!path || !tile.surface || this.actionBusy) return;
+    const navigation = this.navigation;
     this.actionBusy = true;
     this.notice = null;
     try {
-      const res = await this.bridge.request<SurfaceActionResponse>({
-        method: 'POST',
-        path: `/modules/${encodeURIComponent(this.activeModuleId)}/surface-action`,
+      const result = await this.bridge.request<SurfaceActionResponse>({
+        method: 'POST', path,
         body: toIpcPlain({
-          instanceId: tile.instanceId,
-          surfaceId: tile.surfaceId,
-          actionId: msg.action.name,
-          sourceComponentId: msg.action.sourceComponentId,
-          payload: msg.action.context ?? {},
-          dataModel: tile.surface.dataModel,
-          viewId: this.viewId,
+          instanceId: tile.instanceId, surfaceId: tile.surfaceId, actionId: msg.action.name,
+          sourceComponentId: msg.action.sourceComponentId, payload: msg.action.context ?? {},
+          dataModel: tile.surface.dataModel, viewId: this.viewId,
+          ...(confirmed ? { confirmed: true, confirmationToken: confirmed.confirmationToken, planDigest: confirmed.planDigest ?? undefined } : {}),
         }),
       });
-      this.handleActionResult(tile, msg, res);
-    } catch (err) {
-      this.notice = { tone: 'err', text: err instanceof Error ? err.message : 'Surface action failed.' };
+      if (navigation !== this.navigation) return;
+      const data = result.data;
+      if (data?.code === 'confirmation_required' && data.confirmation) {
+        this.pendingConfirmation = { tile, msg, confirmation: data.confirmation };
+        return;
+      }
+      const ok = result.ok && data?.ok !== false;
+      const blocked = result.status === 403 || data?.code === 'observe_mode_blocked';
+      this.notice = {
+        tone: ok ? 'ok' : blocked ? 'warn' : 'err',
+        text: data?.detail || data?.message || result.error || `Action "${msg.action.name}" ${ok ? 'completed' : 'failed'}.`,
+      };
+      if (ok) void this.refreshSurfaces();
+      if (this.auditOpen) void this.refreshAudit();
+    } catch (error) {
+      if (navigation === this.navigation) this.notice = { tone: 'err', text: String(error) };
     } finally {
-      this.actionBusy = false;
+      if (navigation === this.navigation) this.actionBusy = false;
     }
   }
 
   async confirmPendingAction(): Promise<void> {
     const pending = this.pendingConfirmation;
-    if (!pending || !this.activeModuleId || !pending.tile.surface) return;
+    if (!pending) return;
     this.pendingConfirmation = null;
-    this.actionBusy = true;
-    try {
-      const res = await this.bridge.request<SurfaceActionResponse>({
-        method: 'POST',
-        path: `/modules/${encodeURIComponent(this.activeModuleId)}/surface-action`,
-        body: toIpcPlain({
-          instanceId: pending.tile.instanceId,
-          surfaceId: pending.tile.surfaceId,
-          actionId: pending.msg.action.name,
-          sourceComponentId: pending.msg.action.sourceComponentId,
-          payload: pending.msg.action.context ?? {},
-          dataModel: pending.tile.surface.dataModel,
-          viewId: this.viewId,
-          confirmed: true,
-          confirmationToken: pending.confirmation.confirmationToken,
-          planDigest: pending.confirmation.planDigest ?? undefined,
-        }),
-      });
-      this.handleActionResult(pending.tile, pending.msg, res);
-    } catch (err) {
-      this.notice = { tone: 'err', text: err instanceof Error ? err.message : 'Action confirmation failed.' };
-    } finally {
-      this.actionBusy = false;
-    }
+    await this.dispatchSurfaceAction(pending.tile, pending.msg, pending.confirmation);
   }
 
   cancelPendingAction(): void {
@@ -456,56 +490,15 @@ export class AraAppStore {
     this.notice = { tone: 'info', text: 'Action cancelled before execution.' };
   }
 
-  private handleActionResult(
-    tile: MountedTile,
-    msg: A2UIActionMessage,
-    res: { ok: boolean; status: number; data: SurfaceActionResponse | null; error?: string },
-  ): void {
-    const data = res.data;
-    if (data?.code === 'confirmation_required' && data.confirmation) {
-      this.pendingConfirmation = { tile, msg, confirmation: data.confirmation };
-      return;
-    }
-    if (res.status === 403 || data?.code === 'observe_mode_blocked') {
-      this.notice = {
-        tone: 'warn',
-        text: data?.detail || res.error || 'Action blocked in Observe mode — switch to Assist mode to execute mutations.',
-      };
-      if (this.auditOpen) void this.refreshAudit();
-      return;
-    }
-    if (!res.ok || data?.ok === false) {
-      this.notice = { tone: 'err', text: data?.detail || data?.message || res.error || `Action "${msg.action.name}" failed.` };
-      if (this.auditOpen) void this.refreshAudit();
-      return;
-    }
-    this.notice = { tone: 'ok', text: data?.message || `Action "${msg.action.name}" completed.` };
-    void this.refreshSurfaces();
-    if (this.auditOpen) void this.refreshAudit();
-  }
-
   async setAutonomyMode(mode: AutonomyMode): Promise<void> {
-    const res = await this.bridge.request<{ autonomyMode?: AutonomyMode; mode?: AutonomyMode }>({
-      method: 'PUT',
-      path: '/runtime/autonomy',
-      body: { mode },
+    const result = await this.bridge.request<{ autonomyMode?: AutonomyMode; mode?: AutonomyMode }>({
+      method: 'PUT', path: '/runtime/autonomy', body: { mode },
     });
-    const nextMode = res.data?.autonomyMode ?? res.data?.mode;
-    if (res.ok && (nextMode === 'observe' || nextMode === 'assist')) {
-      this.autonomyMode = nextMode;
-      this.notice = {
-        tone: nextMode === 'observe' ? 'warn' : 'info',
-        text:
-          nextMode === 'observe'
-            ? 'Observe mode enabled — mutating actions are blocked.'
-            : 'Assist mode enabled — guarded actions require preview and confirmation.',
-      };
-    }
+    const active = result.data?.autonomyMode ?? result.data?.mode;
+    if (result.ok && (active === 'observe' || active === 'assist')) this.autonomyMode = active;
   }
 
-  setLayoutMode(mode: LayoutMode): void {
-    this.layoutMode = mode;
-  }
+  setLayoutMode(mode: LayoutMode): void { this.layoutMode = mode; }
 
   toggleCopilot(): void {
     this.copilotOpen = !this.copilotOpen;
@@ -521,90 +514,80 @@ export class AraAppStore {
   }
 
   async refreshAudit(): Promise<void> {
-    const entries = await fetchAuditEntries(this.bridge, 80);
-    if (entries) this.auditEntries = entries;
+    const connection = this.connection;
+    const entries = await fetchAuditEntries(this.bridge);
+    if (entries && connection === this.connection) this.auditEntries = entries;
   }
 
   async loadLogStream(streamId: string, afterSeq = 0): Promise<void> {
+    const navigation = this.navigation;
     const next = await fetchLogStreamBatch(this.bridge, streamId, afterSeq, this.logBuffers[streamId]);
-    if (next) this.logBuffers = { ...this.logBuffers, [streamId]: next };
-  }
-
-  private async refreshLogStreamsForTiles(): Promise<void> {
-    await Promise.all(extractLogStreamIds(this.tiles).map((id) => this.loadLogStream(id, 0)));
+    if (next && navigation === this.navigation) this.logBuffers = { ...this.logBuffers, [streamId]: next };
   }
 
   async sendCopilotPrompt(prompt: string): Promise<void> {
-    const text = prompt.trim();
-    if (!text || this.copilotStreaming) return;
-    this.copilotThreadId = await ensureCopilotSession(
-      this.bridge,
-      this.copilotThreadId,
-      this.activeModuleId || 'console',
-    );
-    if (!this.copilotThreadId) {
-      this.notice = { tone: 'err', text: 'Failed to start Copilot session.' };
-      return;
-    }
-    const userMsgId = `u-${Date.now()}`;
-    const assistantMsgId = `a-${Date.now()}`;
-    this.copilotMessages = [
-      ...this.copilotMessages,
-      { id: userMsgId, role: 'user', text },
-      { id: assistantMsgId, role: 'assistant', text: '' },
-    ];
-    this.copilotStreaming = true;
-    const contextHeader = `[Context: route=${this.activeRoute}, autonomy=${this.autonomyMode}, selected=${this.selectedCount}]\n`;
-    this.stopChat?.();
-    this.stopChat = streamCopilotTurn({
-      bridge: this.bridge,
-      threadId: this.copilotThreadId,
-      userMsgId,
-      promptWithContext: `${contextHeader}${text}`,
-      onDelta: (delta) => {
-        this.copilotMessages = this.copilotMessages.map((m) =>
-          m.id === assistantMsgId ? { ...m, text: m.text + delta } : m,
-        );
-      },
-      onError: (message) => {
-        this.copilotMessages = this.copilotMessages.map((m) =>
-          m.id === assistantMsgId ? { ...m, text: message } : m,
-        );
-      },
-      onDone: () => {
-        this.copilotStreaming = false;
-      },
-    });
+    const navigation = this.navigation;
+    if (!this.activeModuleId || !await this.page.flush() || navigation !== this.navigation) return;
+    await this.codriverSession.send(prompt, { forwardedProps: this.forwardedCoDriverProps() });
   }
 
-  private subscribeModuleEvents(moduleId: string): void {
-    this.stopSse?.();
-    const tid = encodeURIComponent(`mod:${moduleId}`);
-    this.stopSse = this.bridge.subscribe(`/events?thread_id=${tid}`, (ev: AraStreamEvent) => {
-      if (ev.kind === 'open') {
+  private forwardedCoDriverProps() {
+    return { ara: { coDriver: { ...this.codriverContext.payload } } };
+  }
+
+  private handleCanvasCommit(commit: CanvasCommitValue): void {
+    const scope = scopeRoutes(this.workspace);
+    if (scope && commit && (!commit.threadId || commit.threadId === scope.id)) this.scheduleSurfaceRefresh(40);
+  }
+
+  private subscribeWorkspace(): void {
+    this.stopSubscriptions();
+    const routes = scopeRoutes(this.workspace);
+    if (!routes) return;
+    const navigation = this.navigation;
+    this.stopSse = this.bridge.subscribe(routes.events, (event) => {
+      if (navigation !== this.navigation) return;
+      if (event.kind === 'open') {
         this.connected = true;
         this.reconnecting = false;
-        this.reconnectAttempt = 0;
         return;
       }
-      if (ev.kind === 'error' || ev.kind === 'done') {
-        if (this.disposed) return;
+      if (event.kind === 'error' || event.kind === 'done') {
         this.connected = false;
         this.reconnecting = true;
         this.scheduleReconnect();
         return;
       }
-      if (ev.kind !== 'event' || !ev.data || typeof ev.data !== 'object') return;
-      if ((ev.data as Record<string, unknown>).name === 'ara.canvas.commit') {
-        this.scheduleSurfaceRefresh(40);
-      }
+      this.handleBackgroundEvent(event, this.workspace?.kind === 'chat' ? this.chatWorkspaceSession : null);
     });
+    if (this.activeModuleId) {
+      const id = codriverThreadId(this.activeModuleId);
+      this.stopCodriverEvents = this.bridge.subscribe(`/events?thread_id=${encodeURIComponent(id)}`, (event) => {
+        if (navigation === this.navigation) this.handleBackgroundEvent(event, this.codriverSession);
+      });
+    }
+  }
+
+  private handleBackgroundEvent(event: AraStreamEvent, session: ChatSession | null): void {
+    if (event.kind !== 'event' || !event.data || typeof event.data !== 'object') return;
+    const data = event.data as AGUIEvent;
+    if (data.name === CANVAS_COMMIT_EVENT_NAME) this.handleCanvasCommit(data.value as CanvasCommitValue);
+    else if (data.name === CANVAS_ACTIVITY_EVENT_NAME) this.activity.handle(data.value as CanvasActivityEvent);
+    else if (data.name === SESSION_UPDATED_EVENT_NAME) void this.refreshRecentChats();
+    else if (session?.threadId && data.type === 'CUSTOM') session.handleEvent(data);
+  }
+
+  private stopSubscriptions(): void {
+    this.stopSse?.();
+    this.stopCodriverEvents?.();
+    this.stopSse = this.stopCodriverEvents = null;
+    if (this.refreshTimer) clearTimeout(this.refreshTimer);
+    this.refreshTimer = null;
   }
 
   private scheduleReconnect(): void {
     if (this.disposed || this.reconnectTimer) return;
-    const delay = Math.min(2000, 300 * 2 ** Math.min(this.reconnectAttempt, 3));
-    this.reconnectAttempt += 1;
+    const delay = Math.min(2000, 300 * 2 ** Math.min(this.reconnectAttempt++, 3));
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (!this.disposed) void this.reconcileAfterReconnect();
@@ -612,34 +595,14 @@ export class AraAppStore {
   }
 
   async reconcileAfterReconnect(): Promise<void> {
-    const health = await this.bridge.request<{ status?: string; runtimeId?: string }>({ path: '/health' });
-    if (!health.ok) {
-      this.connected = false;
-      this.reconnecting = true;
-      this.scheduleReconnect();
-      return;
-    }
-    const nextRuntimeId = health.data?.runtimeId ?? null;
-    const restarted = Boolean(this.runtimeId && nextRuntimeId && this.runtimeId !== nextRuntimeId);
-    this.runtimeId = nextRuntimeId;
-    this.connected = true;
-    this.reconnecting = false;
-    this.reconnectAttempt = 0;
-    if (this.activeModuleId) {
-      if (restarted) {
-        await this.openModule(this.activeModuleId, { preserveViewState: true });
-      } else {
-        await this.refreshSurfaces();
-        this.subscribeModuleEvents(this.activeModuleId);
-      }
-    }
+    await this.syncFromServer();
   }
 
-  private scheduleSurfaceRefresh(delayMs: number): void {
+  private scheduleSurfaceRefresh(delay: number): void {
     if (this.refreshTimer) clearTimeout(this.refreshTimer);
     this.refreshTimer = setTimeout(() => {
       this.refreshTimer = null;
       void this.refreshSurfaces();
-    }, delayMs);
+    }, delay);
   }
 }

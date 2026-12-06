@@ -6,6 +6,7 @@
   }
 
   let { store }: Props = $props();
+  const envId = $props.id();
 
   function handleEnvChange(e: Event) {
     const val = (e.currentTarget as HTMLSelectElement).value;
@@ -25,9 +26,9 @@
 
   <div class="header-controls">
     {#if store.status && store.status.environments.length > 0}
-      <label class="env-picker">
-        <span class="sr-only">Active environment</span>
-        <select
+      <div class="env-picker">
+        <label class="sr-only" for={envId}>Active environment</label>
+        <select id={envId}
           class="env-select"
           data-testid="env-select"
           value={store.status.activeEnv}
@@ -37,7 +38,7 @@
             <option value={env.name}>{env.label}</option>
           {/each}
         </select>
-      </label>
+      </div>
     {/if}
 
     {#if store.status}
@@ -72,6 +73,7 @@
       </button>
     </div>
 
+    {#if store.workspace?.kind === 'module'}
     <div class="segmented" role="group" aria-label="Workspace layout">
       <button
         type="button"
@@ -101,6 +103,7 @@
     >
       Tear Out
     </button>
+    {/if}
 
     <button
       type="button"
@@ -121,6 +124,7 @@
       Audit
     </button>
 
+    {#if store.workspace?.kind === 'module'}
     <button
       type="button"
       class="toolbar-btn"
@@ -130,6 +134,7 @@
     >
       Copilot
     </button>
+    {/if}
   </div>
 </header>
 

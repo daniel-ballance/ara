@@ -32,3 +32,92 @@ textarea {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
+
+.console-button {
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-raised);
+  padding: var(--sp-1h) var(--sp-2h);
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+
+.console-button.primary {
+  color: var(--bg);
+  background: var(--accent);
+  border-color: var(--accent);
+  font-weight: 600;
+}
+
+.console-button:disabled { opacity: .55; cursor: default; }
+
+.console-dialog {
+  inline-size: min(40rem, calc(100vi - 2rem));
+  max-block-size: calc(100dvb - 2rem);
+  padding: var(--sp-4);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  color: var(--text);
+  overflow: auto;
+  container: console-dialog / inline-size;
+}
+
+dialog:modal { overscroll-behavior: contain; }
+
+dialog::backdrop {
+  background: rgb(0 0 0 / .65);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.console-dialog-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  margin-block-end: var(--sp-3);
+}
+
+.console-dialog-heading h1 { font-size: var(--text-lg); margin: 0; }
+
+.console-tabs {
+  display: flex;
+  gap: var(--sp-2);
+  border-block-end: 1px solid var(--border-faint);
+}
+
+.console-tabs button {
+  position: relative;
+  border: 0;
+  background: transparent;
+  padding: var(--sp-2) var(--sp-3);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.console-tabs button[aria-selected='true'] { color: var(--text); }
+
+.console-tabs button[aria-selected='true']::after {
+  position: absolute;
+  content: '';
+  inset-inline: 0;
+  inset-block-end: -1px;
+  border-block-end: 2px solid var(--accent);
+}
+
+.console-error { color: var(--err); font-size: var(--text-sm); }
+
+.console-fields { display: grid; gap: var(--sp-3); }
+
+.console-field { display: grid; gap: var(--sp-1); min-inline-size: 0; }
+
+.console-field label { font-size: var(--text-sm); }
+
+.console-field input, .console-field select, .console-field textarea, textarea {
+  min-inline-size: 0;
+  padding: var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--bg);
+}

@@ -5,6 +5,7 @@ import type {
   CredentialStorageMode,
   DeepLinkTarget,
   EnvironmentSummary,
+  McpPublicTarget,
 } from '../shared/ipc';
 
 export interface SafeStorageLike {
@@ -14,11 +15,29 @@ export interface SafeStorageLike {
   decryptString(encrypted: Buffer): string;
 }
 
+export interface McpSecretEntry {
+  araOrigin: string;
+  targetDigest: string;
+  envSecrets: Record<string, string>;
+  headerSecrets: Record<string, string>;
+}
+
+interface McpVaultRecord extends McpSecretEntry {
+  publicTarget?: McpPublicTarget;
+}
+
+interface ClearedMcpNames {
+  env: string[];
+  headers: string[];
+}
+
 interface StoredEnvEntry {
   name: string;
   label: string;
   serverUrl: string;
   encryptedTokenBase64?: string;
+  encryptedMcpSecrets?: Record<string, string>;
+  clearedMcpNames?: Record<string, ClearedMcpNames>;
 }
 
 interface StoredConfigFile {
@@ -33,6 +52,11 @@ interface RuntimeEnvEntry {
   label: string;
   serverUrl: string;
   token: string | null;
+  sessionToken?: { value: string | null };
+  encryptedTokenBase64?: string;
+  encryptedMcpSecrets?: Map<string, string>;
+  mcpSecrets?: Map<string, McpVaultRecord>;
+  clearedMcpNames?: Map<string, ClearedMcpNames>;
 }
 
 const SAFE_LINUX_BACKENDS = new Set(['gnome_libsecret', 'kwallet', 'kwallet5', 'kwallet6']);
@@ -68,10 +92,12 @@ export function assessStorageCapability(
     return { storageMode: 'session-memory', backend: 'unavailable' };
   }
   if (platform === 'linux') {
-    const rawBackend =
-      typeof storage.getSelectedStorageBackend === 'function'
-        ? storage.getSelectedStorageBackend()
-        : 'unknown';
+    let rawBackend: string | undefined;
+    try {
+      rawBackend = storage.getSelectedStorageBackend?.();
+    } catch {
+      return { storageMode: 'session-memory', backend: 'unavailable' };
+    }
     const backend = String(rawBackend || 'unknown');
     // Refuse plaintext fallback (`basic_text`) on Linux; stay strictly in session memory.
     if (!SAFE_LINUX_BACKENDS.has(backend)) {
@@ -143,7 +169,93 @@ export class CredentialVault {
 
   /** Strictly internal to Electron main process — never serialize to renderer. */
   getToken(): string | null {
-    return this.currentEntry().token;
+    return this.tokenFor(this.currentEntry());
+  }
+
+  private tokenFor(entry: RuntimeEnvEntry): string | null {
+    return entry.sessionToken ? entry.sessionToken.value : entry.token ?? this.decryptToken(entry.encryptedTokenBase64);
+  }
+
+  private readMcpRecord(name: string): McpVaultRecord | null {
+    const entry = this.currentEntry();
+    let secrets = entry.mcpSecrets?.get(name);
+    if (!secrets) {
+      const plain = this.decryptToken(entry.encryptedMcpSecrets?.get(name));
+      if (plain) {
+        try {
+          secrets = JSON.parse(plain) as McpVaultRecord;
+          const cleared = entry.clearedMcpNames?.get(name);
+          if (cleared) {
+            for (const key of cleared.env) delete secrets.envSecrets[key];
+            for (const key of Object.keys(secrets.headerSecrets)) {
+              if (cleared.headers.includes(key.toLowerCase())) delete secrets.headerSecrets[key];
+            }
+          }
+        } catch {
+          return null;
+        }
+      }
+    }
+    return secrets?.araOrigin === new URL(entry.serverUrl).origin ? structuredClone(secrets) : null;
+  }
+
+  getMcpSecrets(name: string): McpSecretEntry | null {
+    const record = this.readMcpRecord(name);
+    if (!record) return null;
+    const { araOrigin, targetDigest, envSecrets, headerSecrets } = record;
+    return { araOrigin, targetDigest, envSecrets, headerSecrets };
+  }
+
+  getMcpPublicTarget(name: string, digest: string | null): McpPublicTarget | undefined {
+    const record = this.readMcpRecord(name);
+    return record?.targetDigest === digest ? record.publicTarget : undefined;
+  }
+
+  setMcpSecrets(
+    name: string, secrets: McpSecretEntry, publicTarget?: McpPublicTarget, cleared?: ClearedMcpNames,
+  ): void {
+    const entry = this.currentEntry();
+    if (secrets.araOrigin !== new URL(entry.serverUrl).origin) throw new Error('MCP credential origin changed.');
+    (entry.mcpSecrets ??= new Map()).set(name, structuredClone({ ...secrets, publicTarget }));
+    // Keep explicit clears effective if the old ciphertext cannot currently be replaced.
+    if (cleared && (cleared.env.length || cleared.headers.length) && entry.encryptedMcpSecrets?.has(name)) {
+      const old = entry.clearedMcpNames?.get(name);
+      (entry.clearedMcpNames ??= new Map()).set(name, {
+        env: [...new Set([...(old?.env ?? []), ...cleared.env])],
+        headers: [...new Set([...(old?.headers ?? []), ...cleared.headers])],
+      });
+    }
+    this.saveToDisk();
+  }
+
+  deleteMcpSecrets(name: string): void {
+    const entry = this.currentEntry();
+    entry.mcpSecrets?.delete(name);
+    entry.encryptedMcpSecrets?.delete(name);
+    entry.clearedMcpNames?.delete(name);
+    this.saveToDisk();
+  }
+
+  listMcpSecretsForOrigin(araOrigin: string): Array<[string, McpSecretEntry]> {
+    const entry = this.currentEntry();
+    if (araOrigin !== new URL(entry.serverUrl).origin) return [];
+    const names = new Set([...entry.mcpSecrets?.keys() ?? [], ...entry.encryptedMcpSecrets?.keys() ?? []]);
+    return [...names].flatMap((name) => {
+      const secrets = this.getMcpSecrets(name);
+      return secrets ? [[name, secrets]] : [];
+    });
+  }
+
+  private repoint(entry: RuntimeEnvEntry, serverUrl: string): void {
+    if (new URL(entry.serverUrl).origin !== new URL(serverUrl).origin) {
+      entry.token = null;
+      entry.sessionToken = undefined;
+      entry.clearedMcpNames = undefined;
+      entry.encryptedTokenBase64 = undefined;
+      entry.mcpSecrets = undefined;
+      entry.encryptedMcpSecrets = undefined;
+    }
+    entry.serverUrl = serverUrl;
   }
 
   listEnvironments(): EnvironmentSummary[] {
@@ -151,7 +263,7 @@ export class CredentialVault {
       name: entry.name,
       label: entry.label,
       serverUrl: entry.serverUrl,
-      hasToken: Boolean(entry.token && entry.token.length > 0),
+      hasToken: Boolean(this.tokenFor(entry)),
     }));
   }
 
@@ -170,7 +282,7 @@ export class CredentialVault {
       activeEnv: cur.name,
       environments: this.listEnvironments(),
       serverUrl: cur.serverUrl,
-      hasToken: Boolean(cur.token && cur.token.length > 0),
+      hasToken: Boolean(this.getToken()),
       storageMode: cap.storageMode,
       backend: cap.backend,
       startModule,
@@ -202,10 +314,10 @@ export class CredentialVault {
       serverUrl: input.serverUrl || this.getServerUrl(),
       token: null,
     };
-    if (input.serverUrl) existing.serverUrl = input.serverUrl;
+    if (input.serverUrl) this.repoint(existing, input.serverUrl);
     if (input.label?.trim()) existing.label = input.label.trim();
     if (input.token !== undefined) {
-      existing.token = input.token && input.token.trim() ? input.token.trim() : null;
+      existing.sessionToken = { value: input.token?.trim() || null };
     }
     this.envs.set(targetName, existing);
     this.activeEnv = targetName;
@@ -225,13 +337,16 @@ export class CredentialVault {
       serverUrl: input.serverUrl,
       token: null,
     };
-    existing.serverUrl = input.serverUrl;
+    this.repoint(existing, input.serverUrl);
     if (input.label?.trim()) {
       existing.label = input.label.trim();
     }
     if (input.clearToken) {
+      existing.sessionToken = undefined;
+      existing.encryptedTokenBase64 = undefined;
       existing.token = null;
     } else if (typeof input.token === 'string' && input.token.trim().length > 0) {
+      existing.sessionToken = undefined;
       existing.token = input.token.trim();
     }
     this.envs.set(targetName, existing);
@@ -265,7 +380,10 @@ export class CredentialVault {
             name,
             label: typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim() : name,
             serverUrl: raw.serverUrl.trim(),
-            token: this.decryptToken(raw.encryptedTokenBase64),
+            token: null,
+            encryptedTokenBase64: raw.encryptedTokenBase64,
+            encryptedMcpSecrets: new Map(Object.entries(raw.encryptedMcpSecrets ?? {})),
+            clearedMcpNames: new Map(Object.entries(raw.clearedMcpNames ?? {})),
           });
         }
         if (typeof parsed.activeEnv === 'string' && this.envs.has(parsed.activeEnv)) {
@@ -277,7 +395,8 @@ export class CredentialVault {
           name: 'local',
           label: 'Local',
           serverUrl: parsed.serverUrl.trim(),
-          token: this.decryptToken(parsed.encryptedTokenBase64),
+          token: null,
+          encryptedTokenBase64: parsed.encryptedTokenBase64,
         });
         this.activeEnv = 'local';
       }
@@ -296,9 +415,26 @@ export class CredentialVault {
         label: entry.label,
         serverUrl: entry.serverUrl,
       };
-      if (cap.storageMode === 'keychain' && this.safeStorage && entry.token) {
-        item.encryptedTokenBase64 = this.safeStorage.encryptString(entry.token).toString('base64');
+      if (cap.storageMode === 'keychain' && this.safeStorage) {
+        const encrypt = (plain: string): string | undefined => {
+          try {
+            return this.safeStorage?.encryptString(plain).toString('base64');
+          } catch {
+            return undefined;
+          }
+        };
+        if (entry.token) entry.encryptedTokenBase64 = encrypt(entry.token) ?? entry.encryptedTokenBase64;
+        for (const [name, secrets] of entry.mcpSecrets ?? []) {
+          const encrypted = encrypt(JSON.stringify(secrets));
+          if (encrypted) {
+            (entry.encryptedMcpSecrets ??= new Map()).set(name, encrypted);
+            entry.clearedMcpNames?.delete(name);
+          }
+        }
       }
+      item.encryptedTokenBase64 = entry.encryptedTokenBase64;
+      if (entry.encryptedMcpSecrets?.size) item.encryptedMcpSecrets = Object.fromEntries(entry.encryptedMcpSecrets);
+      if (entry.clearedMcpNames?.size) item.clearedMcpNames = Object.fromEntries(entry.clearedMcpNames);
       environments.push(item);
     }
     const payload: StoredConfigFile = {

@@ -59,11 +59,14 @@ export interface AraRequestResult<T = unknown> {
 export interface AraStreamEvent {
   streamId: string;
   kind: 'event' | 'open' | 'error' | 'done';
+  status?: number;
+  code?: string;
   data?: unknown;
   error?: string;
 }
 
 export interface AraAppBridge {
+  mcp: McpBridge;
   getStatus: () => Promise<AraBridgeStatus>;
   setConnection: (input: AraConnectionInput) => Promise<AraBridgeStatus>;
   switchEnvironment: (envName: string) => Promise<AraBridgeStatus>;
@@ -73,4 +76,50 @@ export interface AraAppBridge {
   streamChat: (body: Record<string, unknown>, onEvent: (ev: AraStreamEvent) => void) => () => void;
   onDeepLink: (handler: (target: DeepLinkTarget) => void) => () => void;
   onEnvironmentChanged: (handler: (status: AraBridgeStatus) => void) => () => void;
+}
+
+export type McpServerScope = 'user' | 'workspace';
+export type McpSecretChanges = Record<string, string | null>;
+
+export type McpPublicTarget =
+  | { transport: 'http'; url: string; headerNames: string[] }
+  | { transport: 'stdio'; command: string; args: string[]; cwd?: string; publicEnv: Record<string, string>; envNames: string[] };
+
+export interface McpServerSummary {
+  name: string;
+  scope: McpServerScope | 'runtime';
+  transport: 'http' | 'stdio' | 'in_process' | 'unknown';
+  target: string;
+  enabled: boolean;
+  state: string;
+  toolCount: number | null;
+  lastError: string | null;
+  managedSecrets: boolean;
+  headerNames: string[];
+  envNames: string[];
+  targetDigest: string | null;
+  hasCredentials: boolean;
+  publicTarget?: McpPublicTarget;
+}
+
+export type McpServerUpsert = McpPublicTarget & {
+  name: string;
+  enabled: boolean;
+  managedSecrets: boolean;
+  envSecrets?: McpSecretChanges;
+  headerSecrets?: McpSecretChanges;
+};
+
+export interface McpConnectionList {
+  servers: McpServerSummary[];
+  allowStdio: boolean;
+}
+
+export interface McpBridge {
+  list: () => Promise<McpConnectionList>;
+  upsert: (input: McpServerUpsert) => Promise<McpConnectionList>;
+  remove: (name: string) => Promise<McpConnectionList>;
+  setEnabled: (name: string, enabled: boolean, scope?: McpServerScope) => Promise<McpConnectionList>;
+  reconnect: (name?: string) => Promise<McpConnectionList>;
+  syncCredentials: (runtimeId: string) => Promise<void>;
 }

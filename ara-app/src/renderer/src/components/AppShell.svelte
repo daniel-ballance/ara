@@ -1,215 +1,78 @@
 <script lang="ts">
   import OperationalConfirmDialog from '@ara/ui/operational/confirm-dialog';
-  import OperationalSurface from '@ara/ui/operational/surface';
   import type { AraAppStore } from '../lib/appStore.svelte';
-  import type { MountedTile } from '../lib/surfaces';
+  import { omnibarCommands } from '../lib/omnibarCommands';
   import AuditDrawer from './AuditDrawer.svelte';
+  import ChatCanvasStage from './ChatCanvasStage.svelte';
+  import ConnectionsDialog from './ConnectionsDialog.svelte';
   import CopilotDrawer from './CopilotDrawer.svelte';
-  import McpAppFrame from './McpAppFrame.svelte';
   import ModuleSidebar from './ModuleSidebar.svelte';
-  import OmnibarDialog, { type OmnibarCommand } from './OmnibarDialog.svelte';
+  import OmnibarDialog from './OmnibarDialog.svelte';
+  import SaveModuleDialog from './SaveModuleDialog.svelte';
   import ShellHeader from './ShellHeader.svelte';
+  import TileCard from './TileCard.svelte';
 
-  interface Props {
-    store: AraAppStore;
-  }
+  let { store }: { store: AraAppStore } = $props();
 
-  let { store }: Props = $props();
-
-  const masterTiles = $derived(store.tiles.filter((t) => t.role === 'master'));
-  const detailTiles = $derived(store.tiles.filter((t) => t.role === 'detail'));
-  const useSplitMasterDetail = $derived(
-    store.layoutMode === 'master-detail' && masterTiles.length > 0 && detailTiles.length > 0,
-  );
-  const sideDrawerOpen = $derived(store.copilotOpen || store.auditOpen);
-
-  const omnibarCommands = $derived.by<OmnibarCommand[]>(() => {
-    const cmds: OmnibarCommand[] = [];
-    for (const tpl of store.templates) {
-      cmds.push({
-        id: `mod:${tpl.name}`,
-        group: 'Module',
-        label: tpl.title || tpl.name,
-        hint: tpl.name,
-        run: () => void store.openModule(tpl.name),
-      });
-    }
-    for (const env of store.status?.environments ?? []) {
-      cmds.push({
-        id: `env:${env.name}`,
-        group: 'Env',
-        label: `Switch to ${env.label}`,
-        hint: env.name === store.status?.activeEnv ? 'active' : env.serverUrl,
-        run: () => void store.switchEnvironment(env.name),
-      });
-    }
-    cmds.push(
-      {
-        id: 'window:tearout',
-        group: 'Window',
-        label: 'Tear out active module into new window',
-        hint: store.viewId,
-        run: () => void store.tearOutModule(),
-      },
-      {
-        id: 'layout:dashboard',
-        group: 'Layout',
-        label: 'Switch to Dashboard layout',
-        hint: store.layoutMode === 'dashboard' ? 'active' : undefined,
-        run: () => store.setLayoutMode('dashboard'),
-      },
-      {
-        id: 'layout:master-detail',
-        group: 'Layout',
-        label: 'Switch to Master-Detail layout',
-        hint: store.layoutMode === 'master-detail' ? 'active' : undefined,
-        run: () => store.setLayoutMode('master-detail'),
-      },
-      {
-        id: 'autonomy:observe',
-        group: 'Autonomy',
-        label: 'Set Observe mode (read-only)',
-        hint: store.autonomyMode === 'observe' ? 'active' : undefined,
-        run: () => void store.setAutonomyMode('observe'),
-      },
-      {
-        id: 'autonomy:assist',
-        group: 'Autonomy',
-        label: 'Set Assist mode (guarded writes)',
-        hint: store.autonomyMode === 'assist' ? 'active' : undefined,
-        run: () => void store.setAutonomyMode('assist'),
-      },
-      {
-        id: 'action:refresh',
-        group: 'Module',
-        label: 'Refresh active module surfaces',
-        run: () => void store.refreshSurfaces(),
-      },
-      {
-        id: 'audit:toggle',
-        group: 'Audit',
-        label: store.auditOpen ? 'Hide Audit Ledger' : 'Open Audit Ledger',
-        run: () => store.toggleAudit(),
-      },
-      {
-        id: 'copilot:toggle',
-        group: 'Copilot',
-        label: store.copilotOpen ? 'Hide Copilot drawer' : 'Open Copilot drawer',
-        run: () => store.toggleCopilot(),
-      },
-    );
-    return cmds;
-  });
+  const masterTiles = $derived(store.tiles.filter((tile) => tile.role === 'master'));
+  const detailTiles = $derived(store.tiles.filter((tile) => tile.role === 'detail'));
+  const split = $derived(store.layoutMode === 'master-detail' && masterTiles.length && detailTiles.length);
+  const showCopilot = $derived(store.workspace?.kind === 'module' && store.copilotOpen);
 </script>
 
-{#snippet tileBody(tile: MountedTile)}
-  {#if tile.kind === 'mcp-app' && tile.mcpApp}
-    <McpAppFrame
-      title={tile.title}
-      serverName={tile.mcpApp.serverName}
-      resourceUri={tile.mcpApp.resourceUri}
-    />
-  {:else if tile.surface}
-    <OperationalSurface
-      surface={tile.surface}
-      disabled={store.actionBusy}
-      pageState={store.pageState}
-      logBuffers={store.logBuffers}
-      onAction={(msg) => void store.dispatchSurfaceAction(tile, msg)}
-      onDataChange={(dm) => store.updateTileDataModel(tile.instanceId, dm)}
-      onPageStatePatch={(patch) => void store.patchPageState(patch)}
-      onSelectionMirror={(ids) => store.mirrorSelection(ids)}
-      onRowActivate={(id) => store.activateRecord(id)}
-      onLogRefresh={(sid) => void store.loadLogStream(sid, 0)}
-      onLogBackfill={(sid) => void store.loadLogStream(sid, 0)}
-    />
-  {/if}
-{/snippet}
-
-<div class="shell-grid" data-copilot={sideDrawerOpen ? 'open' : 'closed'}>
+<div class="shell-grid" data-copilot={showCopilot || store.auditOpen ? 'open' : 'closed'}>
   <ShellHeader {store} />
   <ModuleSidebar {store} />
 
-  <main class="shell-main" data-layout={store.layoutMode}>
+  <main class="shell-main" data-layout={store.layoutMode} data-workspace={store.workspace?.kind}>
     {#if store.notice}
       <div class="notice-bar" data-tone={store.notice.tone} role="status" data-testid="notice-bar">
         <span>{store.notice.text}</span>
-        <button type="button" class="link-btn" onclick={() => (store.notice = null)}>Dismiss</button>
+        <div class="notice-actions">
+          {#if store.notice.action}
+            <button type="button" class="link-btn" onclick={store.notice.action.run}>{store.notice.action.label}</button>
+          {/if}
+          <button type="button" class="link-btn" onclick={() => { store.notice = null; }}>Dismiss</button>
+        </div>
       </div>
     {/if}
 
-    {#if store.loading && store.tiles.length === 0}
-      <div class="empty-stage">Loading live module...</div>
-    {:else if store.tiles.length === 0}
-      <div class="empty-stage">Select a saved live module from the sidebar or press Ctrl+K.</div>
-    {:else if useSplitMasterDetail}
+    {#if store.workspace?.kind === 'chat'}
+      <ChatCanvasStage {store} />
+    {:else if store.loading && !store.tiles.length}
+      <div class="empty-stage">Loading module…</div>
+    {:else if !store.tiles.length}
+      <div class="empty-stage">Select a module or start a chat.</div>
+    {:else if split}
       <div class="split-stage" data-testid="stage-master-detail">
         <section class="split-master" aria-label="Master list">
-          {#each masterTiles as tile (tile.instanceId)}
-            <article class="tile-card" data-surface-id={tile.surfaceId}>
-              <header class="tile-head">
-                <h3 class="tile-title">{tile.title}</h3>
-              </header>
-              {@render tileBody(tile)}
-            </article>
-          {/each}
+          {#each masterTiles as tile (tile.instanceId)}<TileCard {tile} {store} />{/each}
         </section>
-
         <section class="split-detail" aria-label="Record details and actions">
-          {#each detailTiles as tile (tile.instanceId)}
-            <article class="tile-card" data-surface-id={tile.surfaceId}>
-              <header class="tile-head">
-                <h3 class="tile-title">{tile.title}</h3>
-              </header>
-              {@render tileBody(tile)}
-            </article>
-          {/each}
+          {#each detailTiles as tile (tile.instanceId)}<TileCard {tile} {store} />{/each}
         </section>
       </div>
     {:else}
       <div class="dashboard-stage" data-testid="stage-dashboard">
-        {#each store.tiles as tile (tile.instanceId)}
-          <article class="tile-card" data-size={tile.size} data-surface-id={tile.surfaceId}>
-            <header class="tile-head">
-              <h3 class="tile-title">{tile.title}</h3>
-            </header>
-            {@render tileBody(tile)}
-          </article>
-        {/each}
+        {#each store.tiles as tile (tile.instanceId)}<TileCard {tile} {store} />{/each}
       </div>
     {/if}
   </main>
 
-  {#if store.copilotOpen}
-    <CopilotDrawer
-      route={store.activeRoute}
-      autonomyMode={store.autonomyMode}
-      selectedCount={store.selectedCount}
-      messages={store.copilotMessages}
-      streaming={store.copilotStreaming}
-      onSend={(text) => void store.sendCopilotPrompt(text)}
-      onClose={() => (store.copilotOpen = false)}
-    />
+  {#if showCopilot}
+    <CopilotDrawer {store} />
   {:else if store.auditOpen}
-    <AuditDrawer
-      entries={store.auditEntries}
-      onRefresh={() => void store.refreshAudit()}
-      onClose={() => (store.auditOpen = false)}
-    />
+    <AuditDrawer entries={store.auditEntries} onRefresh={() => void store.refreshAudit()}
+      onClose={() => { store.auditOpen = false; }} />
   {/if}
 </div>
 
-<OperationalConfirmDialog
-  confirmation={store.pendingConfirmation?.confirmation ?? null}
-  onConfirm={() => void store.confirmPendingAction()}
-  onCancel={() => store.cancelPendingAction()}
-/>
+<OperationalConfirmDialog confirmation={store.pendingConfirmation?.confirmation ?? null}
+  onConfirm={() => void store.confirmPendingAction()} onCancel={() => store.cancelPendingAction()} />
 
-<OmnibarDialog
-  open={store.omnibarOpen}
-  commands={omnibarCommands}
-  onClose={() => (store.omnibarOpen = false)}
-/>
+<OmnibarDialog open={store.omnibarOpen} commands={omnibarCommands(store)} onClose={() => { store.omnibarOpen = false; }} />
+{#if store.saveModuleOpen}<SaveModuleDialog {store} />{/if}
+{#if store.connectionsOpen}<ConnectionsDialog {store} />{/if}
 
 <style>
   .shell-grid {
@@ -217,7 +80,7 @@
     inline-size: 100%;
     block-size: 100%;
     grid-template-rows: auto 1fr;
-    grid-template-columns: 15rem minmax(0, 1fr);
+    grid-template-columns: clamp(9rem, 20vi, 15rem) minmax(0, 1fr);
     grid-template-areas:
       'header header'
       'sidebar main';
@@ -225,7 +88,7 @@
   }
 
   .shell-grid[data-copilot='open'] {
-    grid-template-columns: 15rem minmax(0, 1fr) auto;
+    grid-template-columns: clamp(9rem, 20vi, 15rem) minmax(0, 1fr) auto;
     grid-template-areas:
       'header header header'
       'sidebar main copilot';
@@ -243,6 +106,25 @@
     display: flex;
     flex-direction: column;
     gap: var(--sp-3);
+  }
+
+  .shell-main[data-workspace='chat'] { overflow: hidden; }
+
+  .notice-actions { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+
+  @media (width < 820px) {
+    .shell-grid[data-copilot='open'] {
+      grid-template-columns: clamp(9rem, 20vi, 15rem) minmax(0, 1fr);
+      grid-template-areas: 'header header' 'sidebar main';
+      position: relative;
+    }
+    .shell-grid[data-copilot='open'] > :global(aside[aria-label]) {
+      position: absolute;
+      inset-inline-end: 0;
+      inset-block: 0;
+      block-size: 100%;
+      z-index: 2;
+    }
   }
 
   .notice-bar {
@@ -312,35 +194,9 @@
 
   .dashboard-stage {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(22rem, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(22rem, 100%), 1fr));
     gap: var(--sp-3h);
     align-items: start;
   }
 
-  .tile-card {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-2h);
-    padding: var(--sp-3h);
-    border-radius: var(--r-lg);
-    border: 1px solid var(--border-faint);
-    background: var(--surface);
-    min-inline-size: 0;
-  }
-
-  .tile-card[data-size='wide'] {
-    grid-column: 1 / -1;
-  }
-
-  .tile-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-  }
-
-  .tile-title {
-    margin: 0;
-    font-size: var(--text-sm);
-    font-weight: 600;
-  }
 </style>

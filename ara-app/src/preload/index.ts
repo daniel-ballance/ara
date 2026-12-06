@@ -42,6 +42,14 @@ function nextStreamId(prefix: string): string {
 }
 
 const api: AraAppBridge = {
+  mcp: Object.freeze<AraAppBridge['mcp']>({
+    list: () => ipcRenderer.invoke('ara:mcp-list'),
+    upsert: (input) => ipcRenderer.invoke('ara:mcp-upsert', input),
+    remove: (name) => ipcRenderer.invoke('ara:mcp-remove', name),
+    setEnabled: (name, enabled, scope) => ipcRenderer.invoke('ara:mcp-set-enabled', name, enabled, scope),
+    reconnect: (name) => ipcRenderer.invoke('ara:mcp-reconnect', name),
+    syncCredentials: (runtimeId) => ipcRenderer.invoke('ara:sync-mcp-credentials', runtimeId),
+  }),
   getStatus: () => ipcRenderer.invoke('ara:status') as Promise<AraBridgeStatus>,
   setConnection: (input: AraConnectionInput) =>
     ipcRenderer.invoke('ara:connect', input) as Promise<AraBridgeStatus>,
@@ -54,7 +62,10 @@ const api: AraAppBridge = {
   subscribe: (path: string, onEvent: (ev: AraStreamEvent) => void) => {
     const id = nextStreamId('sse');
     streamListeners.set(id, onEvent);
-    void ipcRenderer.invoke('ara:subscribe', id, path);
+    void ipcRenderer.invoke('ara:subscribe', id, path).catch(() => {
+      streamListeners.get(id)?.({ streamId: id, kind: 'error', error: 'Could not subscribe to Ara events.' });
+      streamListeners.delete(id);
+    });
     return () => {
       streamListeners.delete(id);
       void ipcRenderer.invoke('ara:unsubscribe', id);
@@ -63,7 +74,10 @@ const api: AraAppBridge = {
   streamChat: (body: Record<string, unknown>, onEvent: (ev: AraStreamEvent) => void) => {
     const id = nextStreamId('chat');
     streamListeners.set(id, onEvent);
-    void ipcRenderer.invoke('ara:stream-chat', id, body);
+    void ipcRenderer.invoke('ara:stream-chat', id, body).catch(() => {
+      streamListeners.get(id)?.({ streamId: id, kind: 'error', error: 'Could not start the Ara turn.' });
+      streamListeners.delete(id);
+    });
     return () => {
       streamListeners.delete(id);
       void ipcRenderer.invoke('ara:unsubscribe', id);

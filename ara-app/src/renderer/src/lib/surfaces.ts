@@ -13,6 +13,10 @@ export interface MountedTile {
   size: 'compact' | 'normal' | 'wide';
   role: 'master' | 'detail';
   kind: 'a2ui' | 'mcp-app';
+  live: boolean;
+  exportable: boolean;
+  replayable: boolean;
+  toolSummary: string[];
   surface: A2UISurfaceState | null;
   mcpApp?: McpAppTileMeta;
 }
@@ -37,6 +41,10 @@ export function surfaceRecordToMountedTile(rec: SurfaceRecord): MountedTile | nu
       size: rec.size || 'normal',
       role: 'detail',
       kind: 'mcp-app',
+      live: false,
+      exportable: false,
+      replayable: false,
+      toolSummary: [],
       surface: null,
       mcpApp: {
         serverName: rec.payload.server_name,
@@ -61,6 +69,12 @@ export function surfaceRecordToMountedTile(rec: SurfaceRecord): MountedTile | nu
       ? structuredClone(rec.payload.initialDataModel)
       : structuredClone(dataModel);
 
+  const bindings = Object.values(rec.payload.toolBindings ?? {});
+  const recipe = rec.payload.recipeBinding;
+  const toolSummary = [...new Set([
+    ...bindings.flatMap((binding) => [binding.tool, binding.previewTool].filter((tool): tool is string => Boolean(tool))),
+    ...(recipe ? [`Recipe · ${recipe.recipe}`] : []),
+  ])];
   return {
     instanceId: rec.instanceId,
     surfaceId: rec.surfaceId,
@@ -68,6 +82,10 @@ export function surfaceRecordToMountedTile(rec: SurfaceRecord): MountedTile | nu
     size: rec.size || 'normal',
     role: classifyTileRole(rec.payload.components),
     kind: 'a2ui',
+    live: bindings.length > 0 || Boolean(recipe),
+    exportable: rec.placement === 'canvas' && rec.ownerKind !== 'extension',
+    replayable: Boolean(recipe) || bindings.some((binding) => binding.onLoad),
+    toolSummary,
     surface: {
       surfaceId: rec.surfaceId,
       catalogId: rec.payload.catalogId ?? 'https://ara.dev/specification/v1_0/ara_catalog.json',

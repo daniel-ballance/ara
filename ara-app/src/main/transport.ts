@@ -28,6 +28,10 @@ const ALLOWED_PATH_PREFIXES = [
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
+export function isLoopbackServer(raw: string): boolean {
+  return LOOPBACK_HOSTS.has(new URL(raw).hostname.toLowerCase());
+}
+
 export function validateServerUrl(raw: string): string {
   const trimmed = String(raw || '').trim();
   if (!trimmed) {
@@ -72,6 +76,19 @@ export function validateApiPath(raw: string): string {
   return raw;
 }
 
+export function pinCoDriverView(body: unknown, windowId: string | undefined): void {
+  if (!body || typeof body !== 'object') return;
+  type Forwarded = { ara?: { coDriver?: { viewId?: string } } };
+  const input = body as { forwardedProps?: Forwarded; forwarded_props?: Forwarded };
+  for (const props of [input.forwardedProps, input.forwarded_props]) {
+    const coDriver = props?.ara?.coDriver;
+    if (coDriver && typeof coDriver === 'object') {
+      if (!windowId) throw new Error('CoDriver requires a managed window.');
+      coDriver.viewId = windowId;
+    }
+  }
+}
+
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 export class AraMainTransport {
@@ -112,7 +129,7 @@ export class AraMainTransport {
     }
 
     const headers = this.authHeaders({ Accept: 'application/json' });
-    const init: RequestInit = { method, headers };
+    const init: RequestInit = { method, headers, redirect: 'error' };
     if (input.body !== undefined && method !== 'GET') {
       headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(input.body);
@@ -153,7 +170,7 @@ export class AraMainTransport {
     body?: Record<string, unknown>;
     onOpen?: () => void;
     onEvent: (payload: unknown) => void;
-    onError: (message: string) => void;
+    onError: (message: string, status?: number, code?: string) => void;
     onDone?: () => void;
   }): () => void {
     const controller = new AbortController();
@@ -172,6 +189,7 @@ export class AraMainTransport {
       method: options.method,
       headers,
       signal: controller.signal,
+      redirect: 'error',
     };
     if (options.method === 'POST' && options.body !== undefined) {
       headers['Content-Type'] = 'application/json';
@@ -182,7 +200,14 @@ export class AraMainTransport {
       try {
         const resp = await this.fetchFn(url, init);
         if (!resp.ok || !resp.body) {
-          options.onError(`Stream failed with HTTP ${resp.status}`);
+          let code: string | undefined;
+          if (options.method === 'POST' && resp.status === 409) {
+            const problem: unknown = await resp.json().catch(() => null);
+            if (problem && typeof problem === 'object' && 'code' in problem && problem.code === 'stale_page_rev') {
+              code = problem.code;
+            }
+          }
+          options.onError(`Stream failed with HTTP ${resp.status}`, resp.status, code);
           return;
         }
         options.onOpen?.();

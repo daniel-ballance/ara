@@ -5,12 +5,15 @@ import type {
   AraRequestInput,
   AraStreamEvent,
   DeepLinkTarget,
+  McpServerScope,
+  McpServerUpsert,
   OpenWindowInput,
 } from '../shared/ipc';
 import { CredentialVault } from './credentials';
 import { extractDeepLinkFromArgv, parseAraDeepLink } from './deeplink';
-import { AraMainTransport, validateServerUrl } from './transport';
+import { AraMainTransport, pinCoDriverView, validateServerUrl } from './transport';
 import { WindowManager } from './windows';
+import { McpConnections } from './mcpConnections';
 
 const DEFAULT_SERVER_URL = 'http://127.0.0.1:8000';
 
@@ -138,6 +141,23 @@ app.whenReady().then(() => {
   }
 
   const transport = new AraMainTransport(vault);
+  const mcp = new McpConnections(vault);
+  void mcp.connectionChanged();
+
+  function registerMcp<Args extends unknown[], Result>(channel: string, handler: (...args: Args) => Promise<Result>) {
+    ipcMain.handle(channel, (event, ...args: Args) => {
+      if (!windows.isTrustedSender(event.senderFrame)) throw new Error('Unauthorized IPC sender.');
+      return handler(...args);
+    });
+  }
+
+  registerMcp('ara:mcp-list', () => mcp.list());
+  registerMcp('ara:mcp-upsert', (input: McpServerUpsert) => mcp.upsert(input));
+  registerMcp('ara:mcp-remove', (name: string) => mcp.remove(name));
+  registerMcp('ara:mcp-set-enabled', (name: string, enabled: boolean, scope?: McpServerScope) =>
+    mcp.setEnabled(name, enabled, scope));
+  registerMcp('ara:mcp-reconnect', (name?: string) => mcp.reconnect(name));
+  registerMcp('ara:sync-mcp-credentials', (runtimeId: string) => mcp.syncCredentialsForRuntime(runtimeId));
 
   const statusForSender = (senderId: number) => {
     const managed = windows.getBySender(senderId);
@@ -155,17 +175,20 @@ app.whenReady().then(() => {
     return statusForSender(event.sender.id);
   });
 
-  ipcMain.handle('ara:connect', (event, input: AraConnectionInput) => {
+  ipcMain.handle('ara:connect', async (event, input: AraConnectionInput) => {
     if (!windows.isTrustedSender(event.senderFrame)) {
       throw new Error('Unauthorized IPC sender.');
     }
     const safeUrl = validateServerUrl(input.serverUrl);
-    vault.updateConnection({
-      envName: input.envName,
-      label: input.label,
-      serverUrl: safeUrl,
-      token: input.token,
-      clearToken: input.clearToken,
+    await mcp.connectionChanged(() => {
+      vault.updateConnection({
+        envName: input.envName,
+        label: input.label,
+        serverUrl: safeUrl,
+        token: input.token,
+        clearToken: input.clearToken,
+      });
+      closeAllStreams();
     });
     const status = statusForSender(event.sender.id);
     for (const w of windows.list()) {
@@ -174,11 +197,14 @@ app.whenReady().then(() => {
     return status;
   });
 
-  ipcMain.handle('ara:switch-env', (event, envName: string) => {
+  ipcMain.handle('ara:switch-env', async (event, envName: string) => {
     if (!windows.isTrustedSender(event.senderFrame)) {
       throw new Error('Unauthorized IPC sender.');
     }
-    vault.switchEnvironment(envName);
+    await mcp.connectionChanged(() => {
+      vault.switchEnvironment(envName);
+      closeAllStreams();
+    });
     const status = statusForSender(event.sender.id);
     for (const w of windows.list()) {
       windows.sendTo(w.win.webContents.id, 'ara:env-changed', statusForSender(w.win.webContents.id));
@@ -198,6 +224,9 @@ app.whenReady().then(() => {
     if (!windows.isTrustedSender(event.senderFrame)) {
       throw new Error('Unauthorized IPC sender.');
     }
+    if (typeof input.path === 'string' && input.path.split('?', 1)[0] === '/ag-ui') {
+      pinCoDriverView(input.body, windows.getBySender(event.sender.id)?.windowId);
+    }
     return transport.request(input);
   });
 
@@ -211,9 +240,9 @@ app.whenReady().then(() => {
       path,
       onOpen: () => sendStreamEvent(ownerId, { streamId, kind: 'open' }),
       onEvent: (data) => sendStreamEvent(ownerId, { streamId, kind: 'event', data }),
-      onError: (error) => {
+      onError: (error, status, code) => {
         streamsByOwner.get(ownerId)?.delete(streamId);
-        sendStreamEvent(ownerId, { streamId, kind: 'error', error });
+        sendStreamEvent(ownerId, { streamId, kind: 'error', error, status, code });
       },
       onDone: () => {
         streamsByOwner.get(ownerId)?.delete(streamId);
@@ -229,15 +258,16 @@ app.whenReady().then(() => {
       throw new Error('Unauthorized IPC sender.');
     }
     const ownerId = event.sender.id;
+    pinCoDriverView(body, windows.getBySender(ownerId)?.windowId);
     const stop = transport.openSseStream({
       method: 'POST',
       path: '/ag-ui',
       body,
       onOpen: () => sendStreamEvent(ownerId, { streamId, kind: 'open' }),
       onEvent: (data) => sendStreamEvent(ownerId, { streamId, kind: 'event', data }),
-      onError: (error) => {
+      onError: (error, status, code) => {
         streamsByOwner.get(ownerId)?.delete(streamId);
-        sendStreamEvent(ownerId, { streamId, kind: 'error', error });
+        sendStreamEvent(ownerId, { streamId, kind: 'error', error, status, code });
       },
       onDone: () => {
         streamsByOwner.get(ownerId)?.delete(streamId);

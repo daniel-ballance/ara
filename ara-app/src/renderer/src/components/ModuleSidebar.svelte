@@ -1,244 +1,60 @@
 <script lang="ts">
   import type { AraAppStore } from '../lib/appStore.svelte';
+  import SidebarChatList from './SidebarChatList.svelte';
 
-  interface Props {
-    store: AraAppStore;
-  }
-
-  let { store }: Props = $props();
-  let showConnectForm = $state(false);
-  let envNameDraft = $state('');
-  let urlDraft = $state('');
-  let tokenDraft = $state('');
-
-  $effect(() => {
-    if (store.status?.serverUrl && !urlDraft) {
-      urlDraft = store.status.serverUrl;
-    }
-    if (store.status?.activeEnv && !envNameDraft) {
-      envNameDraft = store.status.activeEnv;
-    }
-  });
-
-  function submitConnection(e: SubmitEvent) {
-    e.preventDefault();
-    void store.connect(urlDraft, tokenDraft, false, envNameDraft.trim() || undefined);
-    tokenDraft = '';
-    showConnectForm = false;
-  }
+  let { store }: { store: AraAppStore } = $props();
 </script>
 
-<nav class="shell-sidebar" aria-label="Live modules">
-  <div class="sidebar-section">
-    <div class="sidebar-heading-row">
-      <h2 class="sidebar-heading">Modules</h2>
-      <button type="button" class="link-btn" onclick={() => void store.refreshSurfaces()}>
-        Refresh
-      </button>
-    </div>
-    <ul class="module-list">
-      {#each store.templates as tpl (tpl.name)}
-        <li>
-          <button
-            type="button"
-            class="module-item"
-            data-active={store.activeModuleId === tpl.name ? 'true' : undefined}
-            data-testid={`module-nav-${tpl.name}`}
-            onclick={() => void store.openModule(tpl.name)}
-          >
-            <span class="module-title">{tpl.title || tpl.name}</span>
-            <span class="module-slug">{tpl.name}</span>
-          </button>
-        </li>
-      {:else}
-        <li class="sidebar-empty">No saved modules found.</li>
-      {/each}
-    </ul>
+<nav class="shell-sidebar" aria-label="Workspaces">
+  <button type="button" class="console-button primary" onclick={() => store.openNewChat()}>+ New chat</button>
+  <div class="workspace-list">
+    <section aria-label="Modules">
+      <h2>Modules</h2>
+      <ul>
+        {#each store.templates as template (template.name)}
+          <li>
+            <button type="button" class="module" aria-current={store.activeModuleId === template.name ? 'page' : undefined}
+              data-testid={`module-nav-${template.name}`} onclick={() => void store.openModule(template.name)}>
+              <span class="dot" aria-hidden="true"></span><span>{template.title || template.name}</span>
+            </button>
+          </li>
+        {:else}
+          <li class="empty">No saved modules</li>
+        {/each}
+      </ul>
+    </section>
+    <SidebarChatList chats={store.recentChats} active={store.workspace?.kind === 'chat' ? store.workspace.threadId : null}
+      onOpen={(id) => void store.openChat(id)} />
   </div>
-
-  <div class="sidebar-footer">
-    <div class="conn-row">
-      <span class="conn-dot" data-connected={store.connected ? 'true' : 'false'}></span>
-      <span class="conn-url">{store.status?.serverUrl || 'Disconnected'}</span>
+  <footer>
+    <div class="status" data-connected={store.connected}>
+      <span class="dot" aria-hidden="true"></span>
+      <span>{store.reconnecting ? 'Reconnecting' : store.connected ? store.status?.activeEnv ?? 'Connected' : 'Disconnected'}</span>
     </div>
-    <button type="button" class="link-btn" onclick={() => (showConnectForm = !showConnectForm)}>
-      {showConnectForm ? 'Hide Server' : 'Server & Environments'}
+    <button type="button" class="console-button connections" onclick={() => { store.connectionsOpen = true; }}>
+      Connections
+      {#if store.mcp.hasErrors}<span class="dot error" role="img" aria-label="MCP connection error"></span>{/if}
     </button>
-    {#if showConnectForm}
-      <form class="conn-form" onsubmit={submitConnection}>
-        <label class="conn-field">
-          <span>Environment Name</span>
-          <input type="text" bind:value={envNameDraft} placeholder="local" required />
-        </label>
-        <label class="conn-field">
-          <span>Server URL</span>
-          <input type="url" bind:value={urlDraft} required />
-        </label>
-        <label class="conn-field">
-          <span>Bearer Token (stored in main only)</span>
-          <input type="password" bind:value={tokenDraft} placeholder="Leave blank to keep" />
-        </label>
-        <button type="submit" class="save-btn">Save & Connect</button>
-      </form>
-    {/if}
-  </div>
+  </footer>
 </nav>
 
 <style>
-  .shell-sidebar {
-    grid-area: sidebar;
-    display: flex;
-    flex-direction: column;
-    justify-content: space-between;
-    min-block-size: 0;
-    border-inline-end: 1px solid var(--border-faint);
-    background: var(--surface);
-    padding: var(--sp-3);
-    gap: var(--sp-3);
-  }
-
-  .sidebar-section {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-2);
-    min-block-size: 0;
-    overflow-y: auto;
-    scrollbar-gutter: stable;
-    overscroll-behavior: contain;
-  }
-
-  .sidebar-heading-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-  }
-
-  .sidebar-heading {
-    margin: 0;
-    font-size: var(--text-2xs);
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    color: var(--text-muted);
-  }
-
-  .module-list {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-1);
-  }
-
-  .module-item {
-    inline-size: 100%;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    padding: var(--sp-2);
-    border-radius: var(--r-md);
-    border: 1px solid transparent;
-    background: transparent;
-    text-align: start;
-    cursor: pointer;
-  }
-
-  .module-item[data-active='true'] {
-    background: var(--accent-surface);
-    border-color: var(--accent-border);
-  }
-
-  .module-title {
-    font-size: var(--text-sm);
-    font-weight: 500;
-  }
-
-  .module-slug {
-    font-family: var(--font-mono);
-    font-size: var(--text-2xs);
-    color: var(--text-muted);
-  }
-
-  .sidebar-empty {
-    font-size: var(--text-xs);
-    color: var(--text-muted);
-  }
-
-  .sidebar-footer {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-1h);
-    padding-block-start: var(--sp-2h);
-    border-block-start: 1px solid var(--border-faint);
-  }
-
-  .conn-row {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-1h);
-    font-size: var(--text-2xs);
-    color: var(--text-muted);
-  }
-
-  .conn-dot {
-    inline-size: 8px;
-    block-size: 8px;
-    border-radius: var(--r-full);
-    background: var(--err);
-    flex-shrink: 0;
-  }
-
-  .conn-dot[data-connected='true'] {
-    background: var(--ok);
-  }
-
-  .conn-url {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .conn-form {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-2);
-    padding-block-start: var(--sp-1);
-  }
-
-  .conn-field {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    font-size: var(--text-2xs);
-    color: var(--text-muted);
-  }
-
-  .conn-field input {
-    padding: var(--sp-1) var(--sp-2);
-    border-radius: var(--r-sm);
-    border: 1px solid var(--border);
-    background: var(--bg);
-    color: var(--text);
-    font-size: var(--text-xs);
-  }
-
-  .save-btn {
-    padding: var(--sp-1) var(--sp-2h);
-    border-radius: var(--r-md);
-    border: 1px solid var(--border);
-    background: var(--surface-raised);
-    color: var(--text);
-    font-size: var(--text-xs);
-    cursor: pointer;
-  }
-
-  .link-btn {
-    border: 0;
-    background: transparent;
-    color: var(--accent);
-    font-size: var(--text-xs);
-    cursor: pointer;
-    padding: 0;
-    align-self: flex-start;
-  }
+  .shell-sidebar { grid-area: sidebar; display: flex; flex-direction: column; min-block-size: 0; padding: var(--sp-3); gap: var(--sp-3); border-inline-end: 1px solid var(--border-faint); background: var(--surface); }
+  .workspace-list { display: grid; align-content: start; gap: var(--sp-3); flex: 1; min-block-size: 0; overflow-y: auto; overscroll-behavior: contain; padding: 2px; }
+  h2 { margin: 0 0 var(--sp-1); color: var(--text-muted); font-size: var(--text-xs); }
+  ul { display: grid; list-style: none; margin: 0; padding: 0; }
+  .module { inline-size: 100%; display: flex; align-items: center; text-align: start; gap: var(--sp-2); background: transparent; border: 1px solid transparent; border-radius: var(--r-md); padding: var(--sp-2); font-size: var(--text-sm); cursor: pointer; }
+  .module span:last-child { overflow-wrap: anywhere; }
+  .dot { flex: none; inline-size: .5rem; block-size: .5rem; border-radius: 50%; background: var(--text-muted); }
+  .module .dot { visibility: hidden; background: var(--accent); }
+  .module[aria-current='page'] .dot { visibility: visible; }
+  .module:hover, .module[aria-current='page'] { background: var(--surface-raised); }
+  .module[aria-current='page'] { border-color: var(--accent); }
+  .empty, .status { color: var(--text-muted); font-size: var(--text-xs); }
+  .empty { padding: var(--sp-2); }
+  footer { display: grid; gap: var(--sp-2); border-block-start: 1px solid var(--border-faint); padding-block-start: var(--sp-2); }
+  .connections, .status { display: flex; align-items: center; gap: var(--sp-2); }
+  .status[data-connected='true'] .dot { background: var(--ok); }
+  .error { background: var(--err); }
+  .connections .dot { margin-inline-start: auto; }
 </style>

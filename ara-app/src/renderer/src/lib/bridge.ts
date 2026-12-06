@@ -23,6 +23,14 @@ export function getAraBridge(): AraAppBridge {
   }
   const raw = window.araApp;
   return {
+    mcp: {
+      list: () => raw.mcp.list(),
+      upsert: (input) => raw.mcp.upsert(toIpcPlain(input)),
+      remove: (name) => raw.mcp.remove(name),
+      setEnabled: (name, enabled, scope) => raw.mcp.setEnabled(name, enabled, scope),
+      reconnect: (name) => raw.mcp.reconnect(name),
+      syncCredentials: (runtimeId) => raw.mcp.syncCredentials(runtimeId),
+    },
     getStatus: () => raw.getStatus(),
     setConnection: (input) => raw.setConnection(toIpcPlain(input)),
     switchEnvironment: (envName) => raw.switchEnvironment(envName),

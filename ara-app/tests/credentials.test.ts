@@ -156,3 +156,129 @@ describe('CredentialVault & Linux safeStorage guard', () => {
     expect(reloaded.getToken()).toBe('staging-secret');
   });
 });
+
+const credential = (araOrigin: string, secret: string) => ({
+  araOrigin, targetDigest: 'a'.repeat(64), envSecrets: { API_KEY: secret }, headerSecrets: { session: `${secret}-session` },
+});
+
+describe('MCP credential storage', () => {
+  it('encrypts independent environment entries and preserves ciphertext across temporary keychain loss', () => {
+    const storagePath = makeTempFile('mcp.json');
+    const local = 'http://127.0.0.1:8000';
+    const remote = 'https://ara.example';
+    let backend = 'gnome_libsecret';
+    const safeStorage: SafeStorageLike = {
+      isEncryptionAvailable: () => true,
+      getSelectedStorageBackend: () => backend,
+      encryptString: (plain) => Buffer.from(`sealed:${plain}`),
+      decryptString: (cipher) => cipher.toString().slice(7),
+    };
+    const options = { defaultServerUrl: local, storagePath, safeStorage, platform: 'linux' as const };
+    const vault = new CredentialVault(options);
+    vault.updateConnection({ serverUrl: local, token: 'local-token' });
+    vault.setMcpSecrets('tools', credential(local, 'local-key'));
+    vault.updateConnection({ envName: 'staging', serverUrl: remote, token: 'stage-token' });
+    vault.setMcpSecrets('tools', credential(remote, 'stage-key'));
+
+    const onDisk = JSON.parse(readFileSync(storagePath, 'utf-8'));
+    expect(JSON.stringify(onDisk)).not.toMatch(/local-key|stage-key|local-token|stage-token/);
+    expect(JSON.stringify(vault.getPublicStatus())).not.toMatch(/API_KEY|stage-key|local-key|stage-token/);
+    expect(onDisk.environments.every((entry: { encryptedMcpSecrets?: { tools?: string } }) =>
+      Boolean(entry.encryptedMcpSecrets?.tools))).toBe(true);
+
+    backend = 'basic_text';
+    const fallback = new CredentialVault(options);
+    fallback.switchEnvironment('local');
+    expect(fallback.getToken()).toBeNull();
+    expect(fallback.getMcpSecrets('tools')).toBeNull();
+    expect(JSON.parse(readFileSync(storagePath, 'utf-8')).environments).toEqual(onDisk.environments);
+
+    backend = 'gnome_libsecret';
+    expect(fallback.getToken()).toBe('local-token');
+    expect(fallback.listMcpSecretsForOrigin(local)).toEqual([['tools', credential(local, 'local-key')]]);
+    expect(fallback.listMcpSecretsForOrigin(remote)).toEqual([]);
+    fallback.switchEnvironment('staging');
+    expect(fallback.getMcpSecrets('tools')).toEqual(credential(remote, 'stage-key'));
+    fallback.deleteMcpSecrets('tools');
+    expect(new CredentialVault(options).getMcpSecrets('tools')).toBeNull();
+  });
+
+  it('pins the daemon token and MCP secrets to each Ara origin', () => {
+    const local = 'http://127.0.0.1:8000';
+    const remote = 'https://ara.example';
+    const vault = new CredentialVault({ defaultServerUrl: local });
+    vault.updateConnection({ serverUrl: local, token: 'old-token' });
+    vault.setMcpSecrets('tools', credential(local, 'mcp-key'));
+    vault.updateConnection({ serverUrl: `${local}/ignored` });
+    expect(vault.getToken()).toBe('old-token');
+    expect(vault.getMcpSecrets('tools')).toEqual(credential(local, 'mcp-key'));
+    vault.updateConnection({ serverUrl: remote });
+    expect(vault.getToken()).toBeNull();
+    expect(vault.getMcpSecrets('tools')).toBeNull();
+    expect(vault.listMcpSecretsForOrigin(local)).toEqual([]);
+    vault.updateConnection({ serverUrl: local, token: 'new-token' });
+    expect(vault.getToken()).toBe('new-token');
+    expect(vault.getMcpSecrets('tools')).toBeNull();
+  });
+
+  it.each(['basic_text', 'unknown', 'unavailable'])('keeps new MCP credentials in memory with a %s backend', (backend) => {
+    const url = 'http://127.0.0.1:8000';
+    const storagePath = makeTempFile('connection.json');
+    const options = {
+      defaultServerUrl: url, storagePath, platform: 'linux' as const, safeStorage: {
+        isEncryptionAvailable: () => backend !== 'unavailable',
+        getSelectedStorageBackend: () => backend,
+        encryptString: () => { throw new Error('Plaintext backend must not encrypt'); },
+        decryptString: () => { throw new Error('Plaintext backend must not decrypt'); },
+      },
+    };
+    const vault = new CredentialVault(options);
+    vault.setMcpSecrets('tools', credential(url, 'memory-secret'));
+    expect(vault.getMcpSecrets('tools')).toEqual(credential(url, 'memory-secret'));
+    expect(readFileSync(storagePath, 'utf-8')).not.toContain('encryptedMcpSecrets');
+    expect(new CredentialVault(options).getMcpSecrets('tools')).toBeNull();
+  });
+});
+
+it('preserves inaccessible ciphertext while preventing a cleared header from returning on restart', () => {
+  const url = 'http://127.0.0.1:8000';
+  const storagePath = makeTempFile('mcp-clear.json');
+  let available = true;
+  const options = {
+    defaultServerUrl: url, storagePath, platform: 'linux' as const, safeStorage: {
+      isEncryptionAvailable: () => available,
+      getSelectedStorageBackend: () => 'gnome_libsecret',
+      encryptString: (plain: string) => Buffer.from(plain),
+      decryptString: (cipher: Buffer) => cipher.toString(),
+    },
+  };
+  const vault = new CredentialVault(options);
+  const input = credential(url, 'first');
+  vault.setMcpSecrets('tools', { ...input, headerSecrets: { Session: 'clear-me' } });
+  const before = JSON.parse(readFileSync(storagePath, 'utf-8')).environments[0].encryptedMcpSecrets;
+  available = false;
+  const unavailable = new CredentialVault(options);
+  unavailable.setMcpSecrets('tools', { ...input, envSecrets: {}, headerSecrets: {} }, undefined, { env: [], headers: ['session'] });
+  expect(JSON.parse(readFileSync(storagePath, 'utf-8')).environments[0].encryptedMcpSecrets).toEqual(before);
+  available = true;
+  expect(new CredentialVault(options).getMcpSecrets('tools')).toEqual({ ...input, headerSecrets: {} });
+});
+
+it('keeps an environment token override out of later MCP credential saves', () => {
+  const url = 'http://127.0.0.1:8000';
+  const storagePath = makeTempFile('ephemeral.json');
+  const options = {
+    defaultServerUrl: url, storagePath, platform: 'linux' as const, safeStorage: {
+      isEncryptionAvailable: () => true,
+      getSelectedStorageBackend: () => 'gnome_libsecret',
+      encryptString: (plain: string) => Buffer.from(plain),
+      decryptString: (cipher: Buffer) => cipher.toString(),
+    },
+  };
+  const vault = new CredentialVault(options);
+  vault.updateConnection({ serverUrl: url, token: 'stored-token' });
+  vault.applySessionOverride({ token: 'ephemeral-token' });
+  vault.setMcpSecrets('tools', credential(url, 'mcp-key'));
+  expect(vault.getToken()).toBe('ephemeral-token');
+  expect(new CredentialVault(options).getToken()).toBe('stored-token');
+});

@@ -46,12 +46,23 @@ export interface PendingModuleConfirmation {
 export interface StatusNotice {
   tone: 'info' | 'ok' | 'warn' | 'err';
   text: string;
+  action?: { label: string; run: () => void };
 }
 
-export interface CopilotMessage {
-  id: string;
-  role: 'user' | 'assistant';
-  text: string;
+export interface RecentChat {
+  session_id: string;
+  title?: string | null;
+}
+
+export interface SaveModuleInput {
+  name: string;
+  title: string;
+  description: string;
+  liveModule: boolean;
+  snapshot: boolean;
+  includeData: boolean;
+  operatorReviewed: boolean;
+  overwrite?: boolean;
 }
 
 export interface SurfaceActionResponse {
