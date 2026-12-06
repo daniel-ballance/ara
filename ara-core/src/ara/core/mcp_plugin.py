@@ -16,13 +16,15 @@ import logging
 import os
 import re
 import tempfile
+import time
 from collections import deque
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
+from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic_ai.capabilities import AbstractCapability
@@ -37,6 +39,20 @@ from ara.telemetry import _THREAD_ID_VAR, log_event, otel_active, set_current_sp
 from ara.trust import is_project_mcp_trusted, trust_project_mcp
 
 logger = logging.getLogger("ara.mcp.plugin")
+
+# Suppresses agent-call mirroring when a Canvas binding invokes an MCP tool directly for a human click.
+_DIRECT_CANVAS_MCP_CALL: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "ara_direct_canvas_mcp_call", default=False
+)
+
+
+def _make_direct_run_ctx() -> Any:
+    """Create a minimal lazy `RunContext` for zero-LLM direct MCP tool calls."""
+    from pydantic_ai import RunContext
+    from pydantic_ai.models.test import TestModel
+    from pydantic_ai.usage import RunUsage
+
+    return RunContext(deps=None, model=TestModel(), usage=RunUsage())
 
 
 class MCPServerConfig(BaseModel):
@@ -709,14 +725,57 @@ class _PersistentMCPToolset(AbstractToolset[Any]):
 
         if origin_thread_id:
             self._conn._active_call_threads.append(origin_thread_id)
+
+        raw_tool_name = (
+            name.removeprefix(f"{self._conn.config.name}_")
+            if self._conn._prefix_tools and name.startswith(f"{self._conn.config.name}_")
+            else name
+        )
+        observer = None if _DIRECT_CANVAS_MCP_CALL.get() else self._state.tool_call_observer
+        call_id = str(getattr(ctx, "tool_call_id", None) or f"m_{uuid4().hex[:10]}")
+        started = time.monotonic()
+        if observer is not None and origin_thread_id:
+            try:
+                await observer.on_start(
+                    thread_id=origin_thread_id,
+                    server_name=self._conn.config.name,
+                    raw_tool_name=raw_tool_name,
+                    exposed_name=name,
+                    args=dict(tool_args) if isinstance(tool_args, dict) else {},
+                    call_id=call_id,
+                )
+            except Exception:
+                logger.debug("MCP tool start observer failed for %s", name, exc_info=True)
+
+        call_err: str | None = None
+        result: Any = None
         try:
             result = await self._conn.toolset.call_tool(name, tool_args, ctx, tool)
+        except Exception as exc:
+            call_err = str(exc).strip() or type(exc).__name__
+            raise
         finally:
             if origin_thread_id:
                 try:
                     self._conn._active_call_threads.remove(origin_thread_id)
                 except ValueError:
                     pass
+            if observer is not None and origin_thread_id:
+                duration_ms = int((time.monotonic() - started) * 1000)
+                try:
+                    await observer.on_finish(
+                        thread_id=origin_thread_id,
+                        server_name=self._conn.config.name,
+                        raw_tool_name=raw_tool_name,
+                        exposed_name=name,
+                        args=dict(tool_args) if isinstance(tool_args, dict) else {},
+                        call_id=call_id,
+                        result=result,
+                        error=call_err,
+                        duration_ms=duration_ms,
+                    )
+                except Exception:
+                    logger.debug("MCP tool finish observer failed for %s", name, exc_info=True)
 
         if (
             self._conn.config.task_mode == "fire_and_wake"
@@ -822,9 +881,74 @@ class _MCPState:
         self.task_threads: dict[tuple[str, str], str] = {}
         self.completed_tasks: set[tuple[str, str]] = set()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self.tool_call_observer: Any = None
         self.capability: _MCPCapability | None = (
             _MCPCapability(state=self) if self.connections else None
         )
+
+    async def resolve_tool(
+        self, tool_spec: str
+    ) -> tuple[_ServerConnection, str, ToolsetTool[Any], Any] | None:
+        """Resolve a Canvas binding tool spec across connected MCP servers."""
+        from ara.core.canvas_bindings import ResolvedMCPToolInfo, tool_name_matches
+
+        ctx = _make_direct_run_ctx()
+        for srv_name, conn in self.connections.items():
+            if not await conn.ensure_connected() or conn.toolset is None:
+                continue
+            try:
+                tools = await conn.toolset.get_tools(ctx)
+            except Exception:
+                continue
+            for exposed_name, tool in tools.items():
+                raw_name = (
+                    exposed_name.removeprefix(f"{srv_name}_")
+                    if conn._prefix_tools and exposed_name.startswith(f"{srv_name}_")
+                    else exposed_name
+                )
+                if tool_name_matches(
+                    tool_spec,
+                    server_name=srv_name,
+                    raw_tool_name=raw_name,
+                    exposed_name=exposed_name,
+                ):
+                    meta = tool.tool_def.metadata or {}
+                    annotations = meta.get("annotations") if isinstance(meta, dict) else None
+                    ann_dict = dict(annotations) if isinstance(annotations, dict) else {}
+                    info = ResolvedMCPToolInfo(
+                        server_name=srv_name,
+                        raw_tool_name=raw_name,
+                        exposed_name=exposed_name,
+                        title=str(ann_dict["title"]) if ann_dict.get("title") else None,
+                        read_only=bool(ann_dict.get("readOnlyHint") is True),
+                        destructive=bool(ann_dict.get("destructiveHint") is True),
+                        annotations=ann_dict,
+                    )
+                    return conn, exposed_name, tool, info
+        return None
+
+    async def invoke_tool_direct(
+        self,
+        tool_spec: str,
+        args: dict[str, Any],
+        *,
+        thread_id: str,
+    ) -> Any:
+        """Invoke a connected MCP tool directly (0 LLM tokens) through `_PersistentMCPToolset`."""
+        resolved = await self.resolve_tool(tool_spec)
+        if resolved is None:
+            raise LookupError(f"MCP tool {tool_spec!r} is not connected.")
+        conn, exposed_name, tool, _info = resolved
+        ctx = _make_direct_run_ctx()
+        tok_tid = _THREAD_ID_VAR.set(thread_id)
+        tok_direct = _DIRECT_CANVAS_MCP_CALL.set(True)
+        try:
+            return await _PersistentMCPToolset(conn, self).call_tool(
+                exposed_name, dict(args), ctx, tool
+            )
+        finally:
+            _DIRECT_CANVAS_MCP_CALL.reset(tok_direct)
+            _THREAD_ID_VAR.reset(tok_tid)
 
     def has_pending_work(self) -> bool:
         """Return True while background MCP `fire_and_wake` jobs or state tasks are active."""

@@ -29,6 +29,8 @@ from ara.core.a2ui import (
     validate_a2ui_messages,
     validate_surface_topology,
 )
+from ara.core.canvas_bindings import ToolBinding, validate_tool_bindings
+from ara.core.canvas_presence import apply_data_model_patch
 
 CANVAS_COMMIT_EVENT_NAME = "ara.canvas.commit"
 _UNSET: Any = object()
@@ -140,6 +142,8 @@ class A2UIPayload(BaseModel):
     data_model: dict[str, Any] = Field(default_factory=dict, alias="dataModel")
     initial_data_model: dict[str, Any] | None = Field(default=None, alias="initialDataModel")
     handler_code: str | None = Field(default=None, alias="handlerCode")
+    tool_bindings: dict[str, ToolBinding] = Field(default_factory=dict, alias="toolBindings")
+    trusted_template: bool = Field(default=False, alias="trustedTemplate")
     send_data_model: bool = Field(default=False, alias="sendDataModel")
 
 
@@ -348,6 +352,8 @@ def _build_validated_a2ui_payload(
     title: str | None = None,
     scope_prefix: str | None = None,
     handler_code: str | None = None,
+    tool_bindings: Mapping[str, Any] | None = None,
+    trusted_template: bool = False,
 ) -> tuple[A2UIPayload, dict[str, str]]:
     """Build and strictly validate a canonical A2UI v1.0 Basic Catalog payload."""
     from a2ui.core.exceptions import A2uiError
@@ -363,6 +369,15 @@ def _build_validated_a2ui_payload(
                 str(exc),
                 hint="Define a top-level sync function `def handle_action(action, state, context):` returning a dict or None.",
             ) from exc
+
+    try:
+        validated_bindings = validate_tool_bindings(tool_bindings)
+    except (ValidationError, ValueError, TypeError) as exc:
+        raise CanvasError(
+            "invalid_tool_bindings",
+            f"Invalid `tool_bindings` ({type(exc).__name__}): {exc}",
+            hint="Map action names to `{tool, input_map?, result_path?, loading_path?, error_path?, refresh_on?, on_load?}`.",
+        ) from exc
 
     try:
         _validate_data_model_keys(data_model)
@@ -409,6 +424,8 @@ def _build_validated_a2ui_payload(
         data_model=final_dm,
         initial_data_model=copy.deepcopy(final_dm) if final_dm else None,
         handler_code=validated_handler_code,
+        tool_bindings=validated_bindings,
+        trusted_template=bool(trusted_template),
         send_data_model=bool(cs.get("sendDataModel", False)),
     )
     return payload, button_actions
@@ -580,7 +597,7 @@ def _surface_to_wire(rec: SurfaceRecord) -> dict[str, Any]:
     if isinstance(rec.payload, A2UIPayload):
         exclude_fields = {"handler_code"}
         if removed_a2ui:
-            exclude_fields |= {"components", "data_model", "initial_data_model"}
+            exclude_fields |= {"components", "data_model", "initial_data_model", "tool_bindings", "trusted_template"}
     payload = rec.payload.model_dump(
         mode="json", by_alias=True, exclude_none=True,
         exclude=exclude_fields,
@@ -818,6 +835,8 @@ class ThreadSurfaceState(BaseModel):
         components: Sequence[Any] | None = None,
         data_model: dict[str, Any] | None = None,
         handler_code: str | None = None,
+        tool_bindings: Mapping[str, Any] | None = None,
+        trusted_template: bool = False,
         send_data_model: bool = False,
         catalog_id: str = BASIC_CATALOG_ID,
         scope_prefix: str | None = None,
@@ -878,6 +897,8 @@ class ThreadSurfaceState(BaseModel):
                 title=title,
                 scope_prefix=scope_prefix,
                 handler_code=handler_code,
+                tool_bindings=tool_bindings,
+                trusted_template=trusted_template,
             )
         _check_payload_size(payload)
         resolved_binding = (
@@ -1126,6 +1147,8 @@ class ThreadSurfaceState(BaseModel):
                     title=raw.get("title"),
                     scope_prefix=scope_prefix,
                     handler_code=raw.get("handler_code"),
+                    tool_bindings=raw.get("tool_bindings"),
+                    trusted_template=bool(raw.get("trusted_template", False)),
                 )
                 _check_payload_size(payload)
                 resolved_binding = (
@@ -1354,6 +1377,7 @@ class ThreadSurfaceState(BaseModel):
         data_model_path: str | None = None,
         data_model_value: Any = _UNSET,
         handler_code: Any = _UNSET,
+        tool_bindings: Any = _UNSET,
         extension_binding: ExtensionBinding | None = None,
         scope_prefix: str | None = None,
         reveal_hint: RevealHint = "none",
@@ -1483,6 +1507,30 @@ class ThreadSurfaceState(BaseModel):
                         hint="Define a top-level sync function `def handle_action(action, state, context):` returning a dict or None.",
                     ) from exc
 
+        new_tool_bindings = copy.deepcopy(rec.payload.tool_bindings)
+        new_trusted_template = rec.payload.trusted_template
+        if tool_bindings is not _UNSET:
+            try:
+                new_tool_bindings = validate_tool_bindings(tool_bindings)
+            except (ValidationError, ValueError, TypeError) as exc:
+                raise CanvasError(
+                    "invalid_tool_bindings",
+                    f"Invalid `tool_bindings` ({type(exc).__name__}): {exc}",
+                ) from exc
+            if actor == "model":
+                # Security: model edits to tool_bindings revoke template trust so
+                # mutating bindings always confirm with exact tool + args.
+                new_trusted_template = False
+        if (
+            actor == "model"
+            and new_trusted_template
+            and new_tool_bindings
+            and (root is not None or components is not None or remove_component_ids is not None)
+        ):
+            # Security: model component mutations on bound tiles also revoke template trust
+            # so button labels cannot be altered without explicit tool confirmation.
+            new_trusted_template = False
+
         new_payload = A2UIPayload(
             catalog_id=rec.payload.catalog_id,
             title=new_title,
@@ -1492,6 +1540,8 @@ class ThreadSurfaceState(BaseModel):
             if rec.payload.initial_data_model is not None
             else None,
             handler_code=new_handler_code,
+            tool_bindings=new_tool_bindings,
+            trusted_template=new_trusted_template,
             send_data_model=rec.payload.send_data_model,
         )
 
@@ -1524,6 +1574,42 @@ class ThreadSurfaceState(BaseModel):
             layout=nxt.layout.model_copy(deep=True),
         )
         return nxt, commit, rec
+
+    def patch_surface_data(
+        self,
+        *,
+        surface_ref: str,
+        patch: Mapping[str, Any],
+        actor: CommitActor = "user",
+        now: datetime | None = None,
+    ) -> tuple[ThreadSurfaceState, CanvasCommit, SurfaceRecord, list[str]]:
+        """Apply a path-level JSON-pointer leaf patch onto a live Canvas tile's `dataModel`.
+
+        Preserves sibling paths modified concurrently by another actor (e.g. agent updating
+        `/metrics` while the user edits `/form/notes`).
+        """
+        iid = self.resolve_instance_id(surface_ref)
+        if iid is None or iid not in self.surfaces:
+            raise CanvasError("not_found", f"Surface {surface_ref!r} not found.")
+        cur = self.surfaces[iid]
+        if cur.placement != "canvas" or not isinstance(cur.payload, A2UIPayload):
+            raise CanvasError(
+                "invalid_surface",
+                f"Surface {cur.surface_id!r} does not accept live Canvas data patches.",
+            )
+        try:
+            next_dm, changed_paths = apply_data_model_patch(cur.payload.data_model, patch)
+        except ValueError as exc:
+            raise CanvasError("invalid_patch", str(exc)) from exc
+
+        nxt, commit, rec = self.update_surface(
+            surface_ref=iid,
+            actor=actor,
+            data_model=next_dm,
+            reveal_hint="none",
+            now=now,
+        )
+        return nxt, commit, rec, changed_paths
 
     def promote_surface(
         self,
@@ -2474,6 +2560,12 @@ class ThreadSurfaceState(BaseModel):
                     flags.append("stale")
                 if isinstance(rec.payload, A2UIPayload) and rec.payload.handler_code:
                     flags.append("handlers")
+                if isinstance(rec.payload, A2UIPayload) and rec.payload.tool_bindings:
+                    bound = ",".join(
+                        _manifest_token(b.tool, 32)
+                        for b in list(rec.payload.tool_bindings.values())[:4]
+                    )
+                    flags.append(f"tools=[{bound}]")
                 comp_summary = ""
                 if isinstance(rec.payload, A2UIPayload) and rec.payload.components:
                     preview = [

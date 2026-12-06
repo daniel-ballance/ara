@@ -38,6 +38,7 @@ from ara.core.session import (
     AraRuntime,
     JournalRecord,
 )
+from ara.core.canvas_routes import build_canvas_co_drive_routes
 from ara.core.sessions import _validate_session_id
 from ara.perf import read_process_memory
 from ara.perf_summary import PerfQuery, PerfReport, ProcessMemory, from_sample, summarize
@@ -283,6 +284,7 @@ class SurfaceActionRequest(BaseModel):
     payload: dict[str, Any] = Field(default_factory=dict)
     data_model: dict[str, Any] | None = Field(default=None, alias="dataModel")
     action: dict[str, Any] | None = None
+    confirmed: bool = False
     start_run: bool = Field(default=True, alias="startRun")
     model: str | None = None
     reasoning_effort: str | None = Field(default=None, alias="reasoningEffort")
@@ -787,6 +789,9 @@ def create_agui_app(
             else ("Chats" if runtime.is_chats_worker else runtime.workspace_dir.name, None)
         )
         untrusted_ws, untrusted_items = runtime.untrusted_workspace_items()
+        from ara.settings import get_settings
+
+        web_cfg = get_settings().web
         payload: dict[str, Any] = {
             "status": "ok",
             "runtimeId": runtime._runtime_id,
@@ -815,6 +820,10 @@ def create_agui_app(
             "statusChips": [c.model_dump(mode="json") for c in runtime.status_chips()],
             "hubEnabled": hub is not None,
             "multimodalInput": True,
+            "webLayout": web_cfg.layout,
+            "defaultCanvas": web_cfg.default_canvas,
+            "followAgent": web_cfg.follow_agent,
+            "copilotDock": web_cfg.copilot_dock,
         }
         if client_perf_enabled():
             payload["clientPerfVersion"] = 1
@@ -2444,6 +2453,7 @@ def create_agui_app(
                 start_run=req.start_run,
                 source_component_id=source_component_id,
                 timestamp=timestamp,
+                confirmed=req.confirmed,
                 model=req.model,
                 reasoning_effort=req.reasoning_effort,
                 permission_mode=req.permission_mode,
@@ -2507,6 +2517,11 @@ def create_agui_app(
         Route("/threads/{thread_id}/surfaces/{instance_id}/restore", restore_thread_surface_endpoint, methods=["POST"]),
         Route("/threads/{thread_id}/surfaces/{instance_id}", dismiss_thread_surface_endpoint, methods=["DELETE"]),
         Route("/threads/{thread_id}/surface-action", thread_surface_action_endpoint, methods=["POST"]),
+        *build_canvas_co_drive_routes(
+            runtime,
+            require_json_content_type=_require_json_content_type,
+            validate_thread_id_param=_validate_thread_id_param,
+        ),
         Route("/threads/{thread_id}/runs", start_thread_run_endpoint, methods=["POST"]),
         Route("/threads/{thread_id}/cancel", cancel_thread_run_endpoint, methods=["POST"]),
         Route("/threads/{thread_id}/queue", list_thread_queue_endpoint, methods=["GET"]),

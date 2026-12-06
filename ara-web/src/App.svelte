@@ -2,7 +2,9 @@
   import { onMount, tick } from 'svelte';
   import A2UISurface from './components/A2UISurface.svelte';
   import AddProjectDialog from './components/AddProjectDialog.svelte';
+  import CanvasAppShell from './components/CanvasAppShell.svelte';
   import CanvasStage from './components/CanvasStage.svelte';
+  import CanvasToolConfirmDialog from './components/CanvasToolConfirmDialog.svelte';
   import ChatHeader from './components/ChatHeader.svelte';
   import CommandPalette from './components/CommandPalette.svelte';
   import ComposerHost from './components/ComposerHost.svelte';
@@ -1168,59 +1170,60 @@
     />
   </aside>
 
-  <div
-    bind:this={workspaceBodyEl}
-    class="workspace-body"
-    data-stage-open={splitStageActive}
-    data-stage-mode={stageMode}
-    style:--stage-width={`${Math.round(store.stageSplitRatio * 1000) / 10}%`}
-  >
-  {#if splitStageActive}
-    <div class="stage-split-slot">
-      <CanvasStage
-        tiles={store.activePageCanvasTiles}
-        layout={store.canvasLayout}
-        pages={store.canvasPages}
-        activePageId={store.activeCanvasPageId}
-        unreadByPage={store.canvasUnreadByPage}
-        focusedId={store.stageFocusedId}
-        highlightedId={store.stageHighlightedId}
-        mode="split"
-        templates={store.canvasTemplates}
-        hasSaveableTiles={store.hasSaveableCanvasTiles}
-        getCustomRenderer={(kind) => store.customizations.getRenderer(kind)}
-        customVersion={store.customizations.componentVersion}
-        onClose={() => withScrollAnchorPreserved(() => store.closeStage())}
-        onFocusTile={(id) => store.focusCanvasTile(id)}
-        onReorder={(order) => void store.arrangeCanvas(order, undefined, store.activeCanvasPageId)}
-        onResizeTile={(id, size) => void store.arrangeCanvas(undefined, { [id]: size })}
-        onResetLayout={() => void store.resetCanvasLayout()}
-        onDismissTile={(id) => void store.dismissSurface(id)}
-        onAction={(iid, msg) => void store.triggerSurfaceAction(iid, msg)}
-        onDataChange={(iid, nextModel) => store.updateManagedSurfaceDataModel(iid, nextModel)}
-        onSelectPage={(pid) => store.selectCanvasPage(pid)}
-        onCreatePage={(title, afterId) => void store.createCanvasPage(title, afterId)}
-        onRenamePage={(pid, title) => void store.renameCanvasPage(pid, title)}
-        onReorderPages={(pageOrder) => void store.reorderCanvasPages(pageOrder)}
-        onRemovePage={(pid) => void store.removeCanvasPage(pid)}
-        onMoveTileToPage={(iid, targetPid) => void store.moveCanvasTileToPage(iid, targetPid)}
-        onApplyTemplate={(name, applyMode) =>
-          void store.applyCanvasTemplate(name, applyMode ? { mode: applyMode } : undefined)}
-        onOpenSaveTemplate={() => {
-          void store.refreshCanvasTemplates();
-          store.saveCanvasTemplateDialogOpen = true;
-        }}
-        onRefreshTemplates={() => void store.refreshCanvasTemplates()}
-        onCopied={(msg) => store.announce(msg)}
-      />
-    </div>
-    <SplitDivider
-      ratio={store.stageSplitRatio}
-      containerEl={workspaceBodyEl}
-      onChangeRatio={(next, persist = true) => store.setStageSplitRatio(next, persist)}
+  {#snippet renderCanvasStage(stageRenderMode: 'split' | 'tabs' | 'app')}
+    <CanvasStage
+      tiles={store.activePageCanvasTiles}
+      layout={store.canvasLayout}
+      pages={store.canvasPages}
+      activePageId={store.activeCanvasPageId}
+      unreadByPage={store.canvasUnreadByPage}
+      activityByInstance={store.canvasActivityByInstance}
+      followAgent={store.followAgent}
+      isAppLayout={store.webLayout === 'canvas-first'}
+      copilotOpen={store.copilotOpen}
+      focusedId={store.stageFocusedId}
+      highlightedId={store.stageHighlightedId}
+      mode={stageRenderMode}
+      templates={store.canvasTemplates}
+      hasSaveableTiles={store.hasSaveableCanvasTiles}
+      getCustomRenderer={(kind) => store.customizations.getRenderer(kind)}
+      customVersion={store.customizations.componentVersion}
+      onClose={() =>
+        stageRenderMode === 'tabs'
+          ? store.setStageMobileTab('chat')
+          : withScrollAnchorPreserved(() => store.closeStage())}
+      onFocusTile={(id) => store.focusCanvasTile(id)}
+      onReorder={(order) => void store.arrangeCanvas(order, undefined, store.activeCanvasPageId)}
+      onResizeTile={(id, size) => void store.arrangeCanvas(undefined, { [id]: size })}
+      onResetLayout={() => void store.resetCanvasLayout()}
+      onDismissTile={(id) => void store.dismissSurface(id)}
+      onAction={(iid, msg) => void store.triggerSurfaceAction(iid, msg)}
+      onDataChange={(iid, nextModel) => store.updateManagedSurfaceDataModel(iid, nextModel)}
+      onSelectPage={(pid) => store.selectCanvasPage(pid)}
+      onCreatePage={(title, afterId) => void store.createCanvasPage(title, afterId)}
+      onRenamePage={(pid, title) => void store.renameCanvasPage(pid, title)}
+      onReorderPages={(pageOrder) => void store.reorderCanvasPages(pageOrder)}
+      onRemovePage={(pid) => void store.removeCanvasPage(pid)}
+      onMoveTileToPage={(iid, targetPid) => void store.moveCanvasTileToPage(iid, targetPid)}
+      onApplyTemplate={(name, applyMode) =>
+        void store.applyCanvasTemplate(name, applyMode ? { mode: applyMode } : undefined)}
+      onOpenSaveTemplate={() => {
+        void store.refreshCanvasTemplates();
+        store.saveCanvasTemplateDialogOpen = true;
+      }}
+      onRefreshTemplates={() => void store.refreshCanvasTemplates()}
+      onToggleFollowAgent={() => store.toggleFollowAgent()}
+      onToggleAppLayout={() => store.toggleWebLayout()}
+      onToggleCopilot={() => store.toggleCopilot()}
+      onCopied={(msg) => store.announce(msg)}
     />
-  {/if}
+  {/snippet}
 
+  {#snippet appCanvasSlot()}
+    {@render renderCanvasStage('app')}
+  {/snippet}
+
+  {#snippet conversationColumn()}
   <div
     class="workspace-column"
     role="region"
@@ -1573,44 +1576,9 @@
       {/if}
     </div>
 
-    {#if stageMode === 'tabs' && (stageHasTiles || store.stageOpen)}
+    {#if store.webLayout !== 'canvas-first' && stageMode === 'tabs' && (stageHasTiles || store.stageOpen)}
       <div class="stage-tab-slot" hidden={!tabStageActive}>
-        <CanvasStage
-          tiles={store.activePageCanvasTiles}
-          layout={store.canvasLayout}
-          pages={store.canvasPages}
-          activePageId={store.activeCanvasPageId}
-          unreadByPage={store.canvasUnreadByPage}
-          focusedId={store.stageFocusedId}
-          highlightedId={store.stageHighlightedId}
-          mode="tabs"
-          templates={store.canvasTemplates}
-          hasSaveableTiles={store.hasSaveableCanvasTiles}
-          getCustomRenderer={(kind) => store.customizations.getRenderer(kind)}
-          customVersion={store.customizations.componentVersion}
-          onClose={() => store.setStageMobileTab('chat')}
-          onFocusTile={(id) => store.focusCanvasTile(id)}
-          onReorder={(order) => void store.arrangeCanvas(order, undefined, store.activeCanvasPageId)}
-          onResizeTile={(id, size) => void store.arrangeCanvas(undefined, { [id]: size })}
-          onResetLayout={() => void store.resetCanvasLayout()}
-          onDismissTile={(id) => void store.dismissSurface(id)}
-          onAction={(iid, msg) => void store.triggerSurfaceAction(iid, msg)}
-          onDataChange={(iid, nextModel) => store.updateManagedSurfaceDataModel(iid, nextModel)}
-          onSelectPage={(pid) => store.selectCanvasPage(pid)}
-          onCreatePage={(title, afterId) => void store.createCanvasPage(title, afterId)}
-          onRenamePage={(pid, title) => void store.renameCanvasPage(pid, title)}
-          onReorderPages={(pageOrder) => void store.reorderCanvasPages(pageOrder)}
-          onRemovePage={(pid) => void store.removeCanvasPage(pid)}
-          onMoveTileToPage={(iid, targetPid) => void store.moveCanvasTileToPage(iid, targetPid)}
-          onApplyTemplate={(name, applyMode) =>
-            void store.applyCanvasTemplate(name, applyMode ? { mode: applyMode } : undefined)}
-          onOpenSaveTemplate={() => {
-            void store.refreshCanvasTemplates();
-            store.saveCanvasTemplateDialogOpen = true;
-          }}
-          onRefreshTemplates={() => void store.refreshCanvasTemplates()}
-          onCopied={(msg) => store.announce(msg)}
-        />
+        {@render renderCanvasStage('tabs')}
       </div>
     {/if}
 
@@ -1680,6 +1648,39 @@
       />
     </footer>
   </div>
+  {/snippet}
+
+  <div
+    bind:this={workspaceBodyEl}
+    class="workspace-body"
+    data-stage-open={splitStageActive}
+    data-stage-mode={stageMode}
+    data-web-layout={store.webLayout}
+    style:--stage-width={`${Math.round(store.stageSplitRatio * 1000) / 10}%`}
+  >
+    {#if store.webLayout === 'canvas-first'}
+      <CanvasAppShell
+        copilotOpen={store.copilotOpen}
+        compactViewport={stageMode === 'tabs'}
+        onCloseCopilot={() => {
+          store.copilotOpen = false;
+        }}
+        canvas={appCanvasSlot}
+        copilot={conversationColumn}
+      />
+    {:else}
+      {#if splitStageActive}
+        <div class="stage-split-slot">
+          {@render renderCanvasStage('split')}
+        </div>
+        <SplitDivider
+          ratio={store.stageSplitRatio}
+          containerEl={workspaceBodyEl}
+          onChangeRatio={(next, persist = true) => store.setStageSplitRatio(next, persist)}
+        />
+      {/if}
+      {@render conversationColumn()}
+    {/if}
 
   {#if store.contextDrawerOpen && store.projectMode === 'chat'}
     {#key store.contextKey}
@@ -1848,6 +1849,12 @@
     store.saveCanvasTemplateDialogOpen = false;
   }}
   onSave={(input) => store.saveCanvasTemplate(input)}
+/>
+
+<CanvasToolConfirmDialog
+  pending={store.pendingToolConfirmation}
+  onConfirm={() => void store.confirmPendingToolAction()}
+  onCancel={() => store.cancelPendingToolAction()}
 />
 
 <AddProjectDialog

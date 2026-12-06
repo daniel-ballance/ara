@@ -881,6 +881,19 @@ class AgentProfile:
     default_reasoning_effort: str | None
 
 
+class _CanvasMCPToolObserver:
+    """Thin bridge from `_PersistentMCPToolset` calls to `CanvasToolBindingExecutor`."""
+
+    def __init__(self, executor: Any) -> None:
+        self._executor = executor
+
+    async def on_start(self, **kwargs: Any) -> None:
+        await self._executor.on_agent_tool_start(**kwargs)
+
+    async def on_finish(self, **kwargs: Any) -> None:
+        await self._executor.on_agent_tool_finish(**kwargs)
+
+
 class AraRuntime:
     """UI-framework-free `ara-core` runtime speaking AG-UI 1.0."""
 
@@ -963,9 +976,33 @@ class AraRuntime:
         self._inflight_lifecycle_tasks: set[asyncio.Task[Any]] = set()
         self._thread_surfaces: dict[str, ThreadSurfaceState] = {}
         self._surface_locks: dict[str, asyncio.Lock] = {}
+        from ara.core.canvas_bindings import (
+            CANVAS_ACTIVITY_EVENT_NAME,
+            CanvasActivityEvent,
+            CanvasToolBindingExecutor,
+        )
+        from ara.core.canvas_presence import CanvasPresenceStore
         from ara.core.surface_runtime import SurfaceHandlerRunner
 
         self._surface_handler_runner = SurfaceHandlerRunner()
+        self._canvas_presence = CanvasPresenceStore()
+        def _publish_canvas_activity(tid: str, act_ev: CanvasActivityEvent) -> None:
+            ev = CustomEvent(name=CANVAS_ACTIVITY_EVENT_NAME, value=act_ev.to_wire_value())
+            self._record_journal_event(tid, ev)
+            self.publish_event(ev, thread_id=tid)
+
+        self._canvas_bindings = CanvasToolBindingExecutor(
+            get_surface_lock=self._surface_lock,
+            get_surface_state=self.get_surface_state,
+            commit_surface_state=self._commit_surface_state,
+            publish_activity=_publish_canvas_activity,
+            resolve_mcp_tool=self._resolve_mcp_tool_for_canvas,
+            invoke_mcp_tool=self._invoke_mcp_tool_for_canvas,
+            run_monty_handler=self._surface_handler_runner.execute,
+            record_user_event=self._canvas_presence.record_event,
+            spawn_bg_task=self._spawn_bg_task,
+        )
+        self._mcp_tool_observer = _CanvasMCPToolObserver(self._canvas_bindings)
         self._deprecated_inline_replace_warned: set[str] = set()
         self._surface_issue_seq: int = 0
         self._a2ui_stores: dict[str, ThreadSurfaceStore] = {}
@@ -2054,6 +2091,77 @@ class AraRuntime:
                 loaded.host = _RuntimeHost(self, loaded, generation.generation_id)
             elif update_existing:
                 loaded.host._generation_id = generation.generation_id
+            if loaded.name == "mcp" and loaded.host.state is not None:
+                loaded.host.state.tool_call_observer = self._mcp_tool_observer
+
+    def _active_mcp_state(self) -> Any | None:
+        for loaded in self.plugins.current.extensions:
+            if loaded.name == "mcp" and loaded.host is not None and loaded.host.state is not None:
+                return loaded.host.state
+        return None
+
+    async def _resolve_mcp_tool_for_canvas(self, tool_spec: str) -> Any | None:
+        await self.start()
+        mcp_state = self._active_mcp_state()
+        if mcp_state is None:
+            return None
+        resolved = await mcp_state.resolve_tool(tool_spec)
+        return resolved[3] if resolved is not None else None
+
+    async def _invoke_mcp_tool_for_canvas(
+        self, tool_spec: str, args: dict[str, Any], thread_id: str
+    ) -> Any:
+        await self.start()
+        mcp_state = self._active_mcp_state()
+        if mcp_state is None:
+            raise LookupError("MCP extension is not active.")
+        return await mcp_state.invoke_tool_direct(tool_spec, args, thread_id=thread_id)
+
+    def update_canvas_presence(
+        self,
+        thread_id: str,
+        *,
+        active_page_id: str | None = None,
+        focused_instance_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Record ephemeral client Canvas viewport state (active page & focused tile)."""
+        focused_sid: str | None = None
+        if focused_instance_id:
+            rec = self.get_surface_state(thread_id, create_cache=False).get_active(focused_instance_id)
+            if rec is not None:
+                focused_sid = rec.surface_id
+        presence = self._canvas_presence.update_presence(
+            thread_id,
+            active_page_id=active_page_id,
+            focused_instance_id=focused_instance_id,
+            focused_surface_id=focused_sid,
+        )
+        return presence.model_dump(mode="json", by_alias=True, exclude_none=True)
+
+    async def user_patch_surface_data(
+        self,
+        thread_id: str,
+        instance_id: str,
+        *,
+        patch: Mapping[str, Any],
+    ) -> tuple[CanvasCommit, SurfaceRecord]:
+        """Commit a path-level user draft `dataModel` patch onto a live Canvas tile."""
+        from ara.core.canvas_presence import format_patch_summary
+
+        async with self._surface_lock(thread_id):
+            state = self.get_surface_state(thread_id)
+            next_state, commit, rec, _changed = state.patch_surface_data(
+                surface_ref=instance_id,
+                patch=patch,
+                actor="user",
+            )
+            await self._commit_surface_state(
+                thread_id, next_state, commit, via_active_stream=False
+            )
+            self._canvas_presence.record_event(
+                thread_id, "draft", format_patch_summary(rec.surface_id, patch)
+            )
+            return commit, rec
 
     def _referenced_extension_ids(self, *, exclude_gen_id: int | None = None) -> set[int]:
         """Return object ids of extensions still referenced by any live, retired, or in-flight generation.
@@ -2696,8 +2804,13 @@ class AraRuntime:
         publish_live: bool = True,
     ) -> tuple[CanvasCommit, list[SurfaceRecord], Any]:
         from ara.core.canvas_templates import resolve_template_pages_and_data
+        from ara.trust import is_project_mcp_trusted, is_workspace_trusted
 
         loaded = self.get_canvas_template(name)
+        template_trusted = loaded.source in ("user", "package") or (
+            is_workspace_trusted(self.workspace_dir)
+            or is_project_mcp_trusted(self.workspace_dir)
+        )
         resolved_groups = resolve_template_pages_and_data(
             loaded.spec,
             data=data,
@@ -2720,6 +2833,8 @@ class AraRuntime:
                             "components": tile.components,
                             "data_model": merged_data,
                             "handler_code": tile.handler_code,
+                            "tool_bindings": tile.tool_bindings,
+                            "trusted_template": template_trusted,
                             "send_data_model": tile.send_data_model,
                         }
                         for tile, merged_data in pairs
@@ -2737,6 +2852,8 @@ class AraRuntime:
                     "components": tile.components,
                     "data_model": merged_data,
                     "handler_code": tile.handler_code,
+                    "tool_bindings": tile.tool_bindings,
+                    "trusted_template": template_trusted,
                     "send_data_model": tile.send_data_model,
                 }
                 for _pid, _ptitle, pairs in resolved_groups
@@ -2772,7 +2889,17 @@ class AraRuntime:
                 via_active_stream=via_active_stream,
                 publish_live=publish_live,
             )
-            return commit, created, loaded
+        # Hydrate read-only `on_load` MCP bindings outside the per-thread surface lock.
+        created_ids = [rec.instance_id for rec in created]
+        if any(
+            isinstance(rec.payload, A2UIPayload)
+            and any(b.on_load for b in rec.payload.tool_bindings.values())
+            for rec in created
+        ):
+            self._spawn_bg_task(
+                self._canvas_bindings.hydrate_on_load(thread_id, created_ids)
+            )
+        return commit, created, loaded
 
     async def _commit_extension_apply_template(
         self,
@@ -2947,6 +3074,7 @@ class AraRuntime:
             anchor: TranscriptAnchor | None,
             op_id: str | None,
             handler_code: str | None = None,
+            tool_bindings: dict[str, dict[str, Any]] | None = None,
         ) -> tuple[SurfaceToolResult, CanvasCommit | None]:
             async with self._surface_lock(thread_id):
                 state = self.get_surface_state(thread_id)
@@ -2960,6 +3088,8 @@ class AraRuntime:
                         components=components,
                         data_model=data_model,
                         handler_code=handler_code,
+                        tool_bindings=tool_bindings,
+                        trusted_template=False,
                         size=size,
                         page_id=page_id,
                         page_title=page_title,
@@ -3003,6 +3133,8 @@ class AraRuntime:
             remove_component_ids: list[str] | None = None,
             handler_code: str | None = None,
             has_handler_code: bool = False,
+            tool_bindings: dict[str, dict[str, Any]] | None = None,
+            has_tool_bindings: bool = False,
         ) -> tuple[SurfaceToolResult, CanvasCommit | None]:
             async with self._surface_lock(thread_id):
                 state = self.get_surface_state(thread_id)
@@ -3017,6 +3149,7 @@ class AraRuntime:
                         data_model_path=data_model_path,
                         data_model_value=data_model_value if has_data_model_path else _CANVAS_UNSET,
                         handler_code=handler_code if has_handler_code else _CANVAS_UNSET,
+                        tool_bindings=tool_bindings if has_tool_bindings else _CANVAS_UNSET,
                         remove_component_ids=remove_component_ids,
                     )
                 except CanvasError as exc:
@@ -3547,6 +3680,9 @@ class AraRuntime:
             surface_manifest = self.get_surface_state(thread_id).format_agent_manifest()
             if surface_manifest:
                 parts.append(surface_manifest)
+            presence_manifest = self._canvas_presence.format_presence_manifest(thread_id)
+            if presence_manifest:
+                parts.append(presence_manifest)
             try:
                 tpls, _errs = self.list_canvas_templates()
             except Exception:
@@ -5332,6 +5468,7 @@ class AraRuntime:
         source_component_id: str = "root",
         timestamp: str | None = None,
         surface_id: str | None = None,
+        confirmed: bool = False,
         model: str | None = None,
         reasoning_effort: str | None = None,
         permission_mode: PermissionMode | None = None,
@@ -5355,6 +5492,7 @@ class AraRuntime:
             raise ValueError("Surface action dataModel exceeds 64 KiB.")
         rec_handler_code: str | None = None
         rec_data_model: dict[str, Any] = {}
+        has_tool_binding = False
         async with self._surface_lock(thread_id):
             state = self.get_surface_state(thread_id)
             rec = state.get_active(surface_ref)
@@ -5370,12 +5508,24 @@ class AraRuntime:
                     raise ValueError("Surface action does not match a rendered button.")
                 rec_handler_code = rec.payload.handler_code
                 rec_data_model = dict(rec.payload.data_model)
+                has_tool_binding = action_id in rec.payload.tool_bindings
             rec_instance_id = rec.instance_id
             rec_surface_id = rec.surface_id
             rec_title = rec.payload.title or rec.surface_id
             rec_placement = rec.placement
 
         effective_label = label or action_id
+        if has_tool_binding:
+            return await self._canvas_bindings.execute_human_binding(
+                thread_id=thread_id,
+                instance_id=rec_instance_id,
+                action_id=action_id,
+                source_component_id=source_component_id,
+                label=effective_label,
+                event_context=payload,
+                client_data_model=data_model,
+                confirmed=confirmed,
+            )
         handler_prompt: str | None = None
         handler_message: str | None = None
         inline_data_model: dict[str, Any] | None = None

@@ -171,6 +171,10 @@ export interface HealthResponse {
   plugins: PluginSummary[];
   pluginErrors?: PluginLoadError[];
   untrustedWorkspace?: boolean;
+  webLayout?: 'chat-first' | 'canvas-first';
+  defaultCanvas?: string | null;
+  followAgent?: boolean;
+  copilotDock?: 'right' | 'collapsed';
   untrustedItems?: string[];
   commands: CommandSpec[];
   statusChips: StatusChip[];
@@ -357,6 +361,45 @@ export interface SurfaceInteraction {
   at: string;
 }
 
+export interface ToolBindingMeta {
+  tool: string;
+  inputMap?: Record<string, string>;
+  resultPath?: string | null;
+  errorPath?: string | null;
+  loadingPath?: string | null;
+  onLoad?: boolean;
+  refreshOn?: string[];
+  mirror?: 'auto' | 'always' | 'off';
+  confirm?: boolean | null;
+  confirmMessage?: string | null;
+}
+
+export interface ToolConfirmationPayload {
+  tool: string;
+  server: string;
+  title?: string | null;
+  args: Record<string, unknown>;
+  destructive: boolean;
+  trustedTemplate: boolean;
+  reason?: string | null;
+}
+
+export interface CanvasActivityEvent {
+  callId: string;
+  threadId: string;
+  instanceId: string;
+  surfaceId: string;
+  pageId: string;
+  actionId: string;
+  componentId?: string | null;
+  actor: 'model' | 'user';
+  tool: string;
+  phase: 'running' | 'completed' | 'failed';
+  argsPreview?: Record<string, unknown>;
+  summary?: string | null;
+  durationMs?: number | null;
+}
+
 export interface A2UISurfacePayload {
   kind: 'a2ui';
   catalogId?: string;
@@ -365,6 +408,8 @@ export interface A2UISurfacePayload {
   dataModel?: Record<string, unknown>;
   initialDataModel?: Record<string, unknown>;
   hasHandlers?: boolean;
+  toolBindings?: Record<string, ToolBindingMeta>;
+  trustedTemplate?: boolean;
   sendDataModel?: boolean;
 }
 

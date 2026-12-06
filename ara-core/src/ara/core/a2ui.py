@@ -1208,6 +1208,10 @@ def _build_canvas_instructions() -> str:
         "`apply_canvas_template(name, data=..., mode=...)` (`replace`, `append`, or `new_page`) instead "
         "of rebuilding layout from scratch; soup-to-nuts templates (`readyOutOfBox=true`) can be shown "
         "with zero `data`. When the user asks to save a Canvas for reuse, call `save_canvas_template`.\n"
+        "- **MCP tool bindings (`tool_bindings`):** Bind button action names directly to active MCP tools "
+        "(`{action_name: {tool, input_map?, result_path?, loading_path?, error_path?, on_load?, refresh_on?, mirror?}}`). "
+        "Human clicks invoke the MCP tool directly (0 LLM tokens), and when you call that MCP tool, "
+        "the bound Canvas tile mirrors inputs, running state, and results live.\n"
         "- In `update_surface`, pass `components` to upsert components by `id`, `remove_component_ids` "
         "to delete non-root components, `data_model` to replace the dataModel, or `data_model_path` "
         "+ `data_model_value` (`null` deletes the path).\n"
@@ -1444,8 +1448,9 @@ class CanvasCapability(AbstractCapability[Any]):
             after_id: str | None = None,
             op_id: str | None = None,
             handler_code: str | None = None,
+            tool_bindings: dict[str, dict[str, Any]] | None = None,
         ) -> SurfaceToolResult:
-            """Create a new A2UI v1.0 surface inline (`inline`: quick single-glance, frozen) or on Canvas (`canvas`: dense/multi-view/live). Pass `page_id` (and optional `page_title`) to place a Canvas tile on a named page (auto-creates new pages). Start `root` with a `Column` (not `Card`). Optional `handler_code` attaches a sandboxed Python `def handle_action(action, state, context):` module for zero-token code-only or code+prompt button logic."""
+            """Create a new A2UI v1.0 surface inline (`inline`: quick single-glance, frozen) or on Canvas (`canvas`: dense/multi-view/live). Pass `page_id` (and optional `page_title`) to place a Canvas tile on a named page (auto-creates new pages). Start `root` with a `Column` (not `Card`). Optional `handler_code` attaches sandboxed Python button logic; optional `tool_bindings` maps button actions 1:1 to MCP tools."""
             anchor = self._current_anchor(ctx) if target == "inline" else None
             res, commit = await self.on_render(
                 surface_id=surface_id,
@@ -1460,6 +1465,7 @@ class CanvasCapability(AbstractCapability[Any]):
                 anchor=anchor,
                 op_id=op_id,
                 handler_code=handler_code,
+                tool_bindings=tool_bindings,
             )
             if commit is not None:
                 await ctx.emit(CanvasCommitEvent(commit=commit, already_journaled=True))
@@ -1477,8 +1483,9 @@ class CanvasCapability(AbstractCapability[Any]):
             remove_component_ids: list[str] | None = None,
             title: str | None = None,
             handler_code: str | None = None,
+            tool_bindings: dict[str, dict[str, Any]] | None = None,
         ) -> SurfaceToolResult:
-            """Update an existing live Canvas tile's A2UI v1.0 components, dataModel, or sandboxed `handler_code` (pass `""` to clear; rejected for frozen inline cards)."""
+            """Update an existing live Canvas tile's A2UI v1.0 components, dataModel, sandboxed `handler_code`, or `tool_bindings` (rejected for frozen inline cards)."""
             res, commit = await self.on_update(
                 surface_id=surface_id,
                 expected_content_rev=expected_content_rev,
@@ -1491,6 +1498,8 @@ class CanvasCapability(AbstractCapability[Any]):
                 remove_component_ids=remove_component_ids,
                 handler_code=handler_code,
                 has_handler_code=handler_code is not None,
+                tool_bindings=tool_bindings,
+                has_tool_bindings=tool_bindings is not None,
             )
             if commit is not None:
                 await ctx.emit(CanvasCommitEvent(commit=commit, already_journaled=True))

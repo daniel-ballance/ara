@@ -35,6 +35,8 @@ import {
   moveThreadSurfaceToPage,
   patchSession,
   patchThreadQueueItem,
+  patchThreadSurfaceData,
+  postCanvasPresence,
   promoteThreadSurface,
   reconnectAllMcpServers,
   reloadPlugins,
@@ -61,6 +63,13 @@ import {
 } from '../agui';
 import * as clientPerf from '../client-perf';
 import { CustomizationManager } from '../customizations.svelte';
+import {
+  DraftSyncQueue,
+  diffDataModelPaths,
+  parseWebLayoutOverrides,
+  type CanvasActivityEntry,
+  type PendingToolConfirmation,
+} from './canvasCoDrive';
 import { formatEffortLabel, formatPermissionMode, formatPrettyModel } from '../format';
 import {
   DEFAULT_AUTO_SETTLE_DAYS,
@@ -543,6 +552,21 @@ export class WorkbenchStore {
   } | null>(null);
   private undoTimer: number | null = null;
   private highlightTimer: number | null = null;
+  // Canvas co-driving & Canvas-first App Shell state
+  webLayout = $state<'chat-first' | 'canvas-first'>('chat-first');
+  defaultCanvasTemplate = $state<string | null>(null);
+  followAgent = $state(true);
+  copilotOpen = $state(true);
+  canvasActivityByInstance = $state<Record<string, CanvasActivityEntry>>({});
+  pendingToolConfirmation = $state<PendingToolConfirmation | null>(null);
+  private webLayoutUserSet = false;
+  private canvasActivityTimers = new Map<string, number>();
+  private draftSyncQueue = new DraftSyncQueue(
+    async (projectId, threadId, instanceId, patch) => {
+      await patchThreadSurfaceData(this.reqOptsFor(projectId), threadId, instanceId, patch);
+    },
+    400,
+  );
 
   private pendingSessionCreates = new Map<string, SessionSummary>();
   private pendingCreatePromises = new Map<string, Promise<void>>();
@@ -1537,6 +1561,10 @@ export class WorkbenchStore {
         this.startMultiplexedStream(this.activeProjectId);
       }
 
+      if (this.webLayout === 'canvas-first') {
+        void this.ensureDefaultCanvasApplied();
+      }
+
       // If Scratch is expanded, pre-load its metadata quietly (without opening a second SSE stream).
       if (this.hubEnabled && this.scratchExpanded && targetProject !== SCRATCH_PROJECT_ID) {
         void this.connectProject(SCRATCH_PROJECT_ID);
@@ -1858,6 +1886,25 @@ export class WorkbenchStore {
       );
       for (const [tid, at] of Object.entries(health.threadRunStartedAt)) next[prefix + tid] = at;
       this.threadRunStartedMap = next;
+    }
+    if (projectId === this.activeProjectId && !this.webLayoutUserSet) {
+      const overrides = parseWebLayoutOverrides();
+      if (overrides.layout) {
+        this.webLayout = overrides.layout;
+      } else if (health.webLayout === 'canvas-first' || health.webLayout === 'chat-first') {
+        this.webLayout = health.webLayout;
+      }
+      if (overrides.canvas) {
+        this.defaultCanvasTemplate = overrides.canvas;
+      } else if (health.defaultCanvas !== undefined) {
+        this.defaultCanvasTemplate = health.defaultCanvas;
+      }
+      if (typeof health.followAgent === 'boolean') {
+        this.followAgent = health.followAgent;
+      }
+      if (health.copilotDock === 'collapsed') {
+        this.copilotOpen = false;
+      }
     }
   }
 
@@ -2198,6 +2245,15 @@ export class WorkbenchStore {
     }
 
     const isActive = projectId === this.activeProjectId && tid === this.activeThreadId;
+    if (
+      type === 'CUSTOM' &&
+      String(ev.name || '') === 'ara.canvas.activity' &&
+      ev.value &&
+      typeof ev.value === 'object'
+    ) {
+      this.handleCanvasActivity(projectId, tid, ev.value as import('../types').CanvasActivityEvent);
+      return;
+    }
     const thread = this.ensureThread(projectId, tid);
     thread.applyEvent(ev, {
       isActive,
@@ -2228,6 +2284,10 @@ export class WorkbenchStore {
 
   disconnect() {
     this.flushDrafts();
+    this.draftSyncQueue.clear();
+    for (const timer of this.canvasActivityTimers.values()) window.clearTimeout(timer);
+    this.canvasActivityTimers.clear();
+    this.canvasActivityByInstance = {};
     this.clearBackgroundStatusPoll();
     this.clearReconnectTimer();
     this.clearHydrationRetryTimer();
@@ -3540,6 +3600,7 @@ export class WorkbenchStore {
 
     const projectId = this.activeProjectId;
     const thread = this.activeThread;
+    await this.draftSyncQueue.flush();
     const opts = this.reqOptsFor(projectId);
     const health = this.projectHealth[projectId];
 
@@ -4061,6 +4122,85 @@ export class WorkbenchStore {
 
   focusCanvasTile(instanceId: string | null) {
     this.stageFocusedId = instanceId;
+    this.reportCanvasPresence();
+  }
+
+  private reportCanvasPresence() {
+    if (!this.connected) return;
+    const thread = this.activeThread;
+    if (!thread?.id) return;
+    void postCanvasPresence(this.reqOptsFor(thread.projectId), thread.id, {
+      activePageId: thread.activeCanvasPageId || 'main',
+      focusedInstanceId: this.stageFocusedId,
+    }).catch(() => {});
+  }
+
+  toggleFollowAgent() {
+    this.followAgent = !this.followAgent;
+  }
+
+  toggleCopilot() {
+    this.copilotOpen = !this.copilotOpen;
+  }
+
+  toggleWebLayout() {
+    this.webLayoutUserSet = true;
+    this.webLayout = this.webLayout === 'canvas-first' ? 'chat-first' : 'canvas-first';
+    if (this.webLayout === 'canvas-first') {
+      this.stageOpen = true;
+      this.stageUserCollapsed = false;
+      void this.ensureDefaultCanvasApplied();
+    }
+  }
+
+  async ensureDefaultCanvasApplied() {
+    const tpl = this.defaultCanvasTemplate;
+    if (!tpl || !this.connected) return;
+    const thread = this.activeThread;
+    if (thread.canvasTiles.length > 0) return;
+    try {
+      await this.applyCanvasTemplate(tpl);
+    } catch {
+      // Template may not exist in this workspace; leave Canvas empty cleanly.
+    }
+  }
+
+  private handleCanvasActivity(
+    projectId: string,
+    threadId: string,
+    act: import('../types').CanvasActivityEvent,
+  ) {
+    const isActive = projectId === this.activeProjectId && threadId === this.activeThreadId;
+    const entry: CanvasActivityEntry = { ...act, updatedAtMs: Date.now() };
+    this.canvasActivityByInstance = {
+      ...this.canvasActivityByInstance,
+      [act.instanceId]: entry,
+    };
+    const prevTimer = this.canvasActivityTimers.get(act.instanceId);
+    if (prevTimer !== undefined) {
+      window.clearTimeout(prevTimer);
+      this.canvasActivityTimers.delete(act.instanceId);
+    }
+    if (act.phase !== 'running') {
+      const timer = window.setTimeout(() => {
+        const next = { ...this.canvasActivityByInstance };
+        if (next[act.instanceId]?.callId === act.callId) {
+          delete next[act.instanceId];
+          this.canvasActivityByInstance = next;
+        }
+        this.canvasActivityTimers.delete(act.instanceId);
+      }, 2600);
+      this.canvasActivityTimers.set(act.instanceId, timer);
+    }
+    if (isActive && act.actor === 'model' && act.phase === 'running') {
+      if (this.followAgent && act.pageId) {
+        const thread = this.activeThread;
+        if (thread.canvasPages.some((p) => p.id === act.pageId)) {
+          thread.activeCanvasPageId = act.pageId;
+        }
+      }
+      this.highlightCanvasTile(act.instanceId);
+    }
   }
 
   highlightCanvasTile(instanceId: string) {
@@ -4095,6 +4235,7 @@ export class WorkbenchStore {
         this.stageFocusedId = null;
       }
     }
+    this.reportCanvasPresence();
   }
 
   async createCanvasPage(title: string, afterPageId?: string) {
@@ -4460,7 +4601,28 @@ export class WorkbenchStore {
   }
 
   updateManagedSurfaceDataModel(instanceId: string, nextDataModel: Record<string, unknown>) {
-    updateCanvasDraft(this.activeThread, instanceId, nextDataModel);
+    const thread = this.activeThread;
+    const prevRec = thread.surfacesById[instanceId];
+    const prevModel =
+      prevRec && prevRec.payload.kind === 'a2ui' ? prevRec.payload.dataModel : undefined;
+    updateCanvasDraft(thread, instanceId, nextDataModel);
+    if (prevRec && prevRec.placement === 'canvas' && this.connected) {
+      const patch = diffDataModelPaths(prevModel, nextDataModel);
+      if (Object.keys(patch).length > 0) {
+        this.draftSyncQueue.enqueue(thread.projectId, thread.id, instanceId, patch);
+      }
+    }
+  }
+
+  async confirmPendingToolAction() {
+    const pending = this.pendingToolConfirmation;
+    this.pendingToolConfirmation = null;
+    if (!pending) return;
+    await this.triggerSurfaceAction(pending.instanceId, pending.actionMsg, { confirmed: true });
+  }
+
+  cancelPendingToolAction() {
+    this.pendingToolConfirmation = null;
   }
 
   async triggerSurfaceAction(
@@ -4476,11 +4638,13 @@ export class WorkbenchStore {
         userMessage?: string;
       };
     },
+    opts?: { confirmed?: boolean },
   ) {
     if (!instanceId) {
       await this.triggerA2UIAction(actionMsg);
       return;
     }
+    await this.draftSyncQueue.flush(instanceId);
     const thread = this.activeThread;
     const { action } = actionMsg;
     const projectId = thread.projectId;
@@ -4494,10 +4658,25 @@ export class WorkbenchStore {
         surfaceId: action.surfaceId,
         action,
         ...(currentDataModel ? { dataModel: currentDataModel } : {}),
+        ...(opts?.confirmed ? { confirmed: true } : {}),
         model: thread.modelLabel ?? undefined,
         reasoningEffort: thread.reasoningEffort ?? undefined,
         permissionMode: thread.permissionMode ?? undefined,
       });
+      if (!res.ok && res.code === 'confirmation_required' && res.confirmation) {
+        this.pendingToolConfirmation = {
+          projectId,
+          threadId: thread.id,
+          instanceId,
+          actionMsg,
+          confirmation: res.confirmation,
+        };
+        return;
+      }
+      if (!res.ok && res.detail) {
+        this.showToast(res.detail, 'error');
+        return;
+      }
       if (res.dataModel && typeof res.dataModel === 'object') {
         updateCanvasDraft(thread, instanceId, res.dataModel);
       }

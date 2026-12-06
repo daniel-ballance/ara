@@ -402,6 +402,30 @@ class TelemetrySettings(_AraBaseSettings):
         return f"{parts.scheme}://{host}{port}"
 
 
+class WebSettings(_AraBaseSettings):
+    """Settings for Ara Web (`ara-web`), including Canvas-first app mode.
+
+    Environment variables: `ARA_WEB_LAYOUT`, `ARA_WEB_DEFAULT_CANVAS`,
+    `ARA_WEB_FOLLOW_AGENT`, `ARA_WEB_COPILOT_DOCK`.
+    TOML section: `[web]`.
+    """
+
+    _toml_section: ClassVar[str | None] = "web"
+
+    model_config = SettingsConfigDict(
+        env_prefix="ARA_WEB_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        populate_by_name=True,
+    )
+
+    layout: Literal["chat-first", "canvas-first"] = "chat-first"
+    default_canvas: str | None = None
+    follow_agent: bool = True
+    copilot_dock: Literal["right", "collapsed"] = "right"
+
+
 class AraSettings(_AraBaseSettings):
     """Top-level Ara settings (`ARA_AGENT`, `ARA_MODEL`, `ARA_CONFIG_DIR`)."""
 
@@ -412,6 +436,7 @@ class AraSettings(_AraBaseSettings):
         "google_ai",
         "server",
         "tui",
+        "web",
         "telemetry",
         "plugins",
     )
@@ -436,6 +461,7 @@ class AraSettings(_AraBaseSettings):
     google_ai: GoogleAIProviderSettings = Field(default_factory=GoogleAIProviderSettings)
     server: ServerSettings = Field(default_factory=ServerSettings)
     tui: TuiSettings = Field(default_factory=TuiSettings)
+    web: WebSettings = Field(default_factory=WebSettings)
     telemetry: TelemetrySettings = Field(default_factory=TelemetrySettings)
 
     @property

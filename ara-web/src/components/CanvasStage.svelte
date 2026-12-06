@@ -1,6 +1,7 @@
 <script lang="ts">
   import { surfaceRecordToA2UIState, type A2UIActionMessage } from '../lib/a2ui';
   import type { CustomA2UIRenderer } from '../lib/customizations.svelte';
+  import type { CanvasActivityEntry } from '../lib/stores/canvasCoDrive';
   import type {
     CanvasLayout,
     CanvasPage,
@@ -17,9 +18,13 @@
     pages?: CanvasPage[];
     activePageId?: string;
     unreadByPage?: Record<string, number>;
+    activityByInstance?: Record<string, CanvasActivityEntry>;
+    followAgent?: boolean;
+    isAppLayout?: boolean;
+    copilotOpen?: boolean;
     focusedId: string | null;
     highlightedId: string | null;
-    mode: 'split' | 'tabs';
+    mode: 'split' | 'tabs' | 'app';
     templates?: CanvasTemplateSummary[];
     hasSaveableTiles?: boolean;
     getCustomRenderer?: (kind: string) => CustomA2UIRenderer | undefined;
@@ -41,6 +46,9 @@
     onApplyTemplate?: (name: string, mode?: 'replace' | 'append' | 'new_page') => void;
     onOpenSaveTemplate?: () => void;
     onRefreshTemplates?: () => void;
+    onToggleFollowAgent?: () => void;
+    onToggleAppLayout?: () => void;
+    onToggleCopilot?: () => void;
     onCopied?: (msg: string) => void;
   }
 
@@ -50,6 +58,10 @@
     pages = [],
     activePageId = 'main',
     unreadByPage = {},
+    activityByInstance = {},
+    followAgent = true,
+    isAppLayout = false,
+    copilotOpen = true,
     focusedId,
     highlightedId,
     mode,
@@ -74,6 +86,9 @@
     onApplyTemplate,
     onOpenSaveTemplate,
     onRefreshTemplates,
+    onToggleFollowAgent,
+    onToggleAppLayout,
+    onToggleCopilot,
     onCopied,
   }: Props = $props();
 
@@ -115,6 +130,7 @@
   const readyTemplates = $derived(templates.filter((t) => t.readyOutOfBox));
   const showStageHeader = $derived(
     mode === 'split' ||
+      mode === 'app' ||
       focusedTile !== null ||
       layout.userArranged ||
       hasSaveableTiles ||
@@ -122,6 +138,13 @@
       Boolean(onCreatePage) ||
       showPageBar,
   );
+
+  function activityLabel(act: CanvasActivityEntry): string {
+    const who = act.actor === 'model' ? 'Agent' : 'You';
+    if (act.phase === 'running') return `${who} running ${act.tool}…`;
+    if (act.phase === 'failed') return `${act.tool} failed`;
+    return act.durationMs != null ? `${who} ran ${act.tool} (${act.durationMs}ms)` : `${who} ran ${act.tool}`;
+  }
 
   $effect(() => {
     const curId = activePage?.id;
@@ -417,6 +440,47 @@
           <span>All tiles</span>
         </button>
       {/if}
+      {#if onToggleFollowAgent}
+        <button
+          type="button"
+          class="stage-chip-btn"
+          data-active={followAgent ? 'true' : undefined}
+          aria-pressed={followAgent}
+          onclick={onToggleFollowAgent}
+          title={followAgent
+            ? 'Following agent across Canvas pages (click to pause)'
+            : 'Click to follow the agent across Canvas pages'}
+        >
+          <span class="follow-dot" data-active={followAgent ? 'true' : undefined} aria-hidden="true"></span>
+          <span>Follow</span>
+        </button>
+      {/if}
+      {#if onToggleAppLayout}
+        <button
+          type="button"
+          class="stage-chip-btn"
+          data-active={isAppLayout ? 'true' : undefined}
+          aria-pressed={isAppLayout}
+          onclick={onToggleAppLayout}
+          title={isAppLayout ? 'Switch back to chat-first layout' : 'Switch to Canvas-first App mode'}
+        >
+          <Icon name={isAppLayout ? 'panel-right' : 'maximize-2'} size={12} />
+          <span>{isAppLayout ? 'Chat mode' : 'App mode'}</span>
+        </button>
+      {/if}
+      {#if mode === 'app' && onToggleCopilot}
+        <button
+          type="button"
+          class="stage-chip-btn"
+          data-active={copilotOpen ? 'true' : undefined}
+          aria-expanded={copilotOpen}
+          onclick={onToggleCopilot}
+          title={copilotOpen ? 'Hide Ara copilot rail' : 'Open Ara copilot rail'}
+        >
+          <Icon name="sparkles" size={12} />
+          <span>Copilot</span>
+        </button>
+      {/if}
       {#if mode === 'split'}
         <button
           type="button"
@@ -608,16 +672,30 @@
         {/if}
       </div>
     {:else if focusedTile}
+      {@const focusedAct = activityByInstance[focusedTile.instanceId]}
       <article
         class="stage-tile stage-tile-focused"
         data-size="wide"
         data-highlighted={highlightedId === focusedTile.instanceId || undefined}
         data-stale={focusedTile.stale || undefined}
+        data-activity-phase={focusedAct?.phase}
+        data-activity-actor={focusedAct?.actor}
       >
         <div class="stage-tile-header">
           <h3 class="stage-tile-title">
             {focusedTile.payload.title || focusedTile.surfaceId}
           </h3>
+          {#if focusedAct}
+            <span
+              class="stage-activity-pill"
+              data-phase={focusedAct.phase}
+              data-actor={focusedAct.actor}
+              role="status"
+              aria-live="polite"
+            >
+              {activityLabel(focusedAct)}
+            </span>
+          {/if}
           {#if focusedTile.ownerKind === 'extension'}
             <span class="stage-badge ext">Ext</span>
           {/if}
@@ -672,11 +750,14 @@
     {:else}
       <div class="stage-grid">
         {#each tiles as tile, idx (tile.instanceId)}
+          {@const tileAct = activityByInstance[tile.instanceId]}
           <article
             class="stage-tile"
             data-size={tile.size}
             data-highlighted={highlightedId === tile.instanceId || undefined}
             data-stale={tile.stale || undefined}
+            data-activity-phase={tileAct?.phase}
+            data-activity-actor={tileAct?.actor}
             data-dragging={draggingId === tile.instanceId || undefined}
             data-drag-over={dragOverId === tile.instanceId || undefined}
             ondragover={(e) => handleDragOver(tile.instanceId, e)}
@@ -695,6 +776,17 @@
               <h3 class="stage-tile-title">
                 {tile.payload.title || tile.surfaceId}
               </h3>
+              {#if tileAct}
+                <span
+                  class="stage-activity-pill"
+                  data-phase={tileAct.phase}
+                  data-actor={tileAct.actor}
+                  role="status"
+                  aria-live="polite"
+                >
+                  {activityLabel(tileAct)}
+                </span>
+              {/if}
               {#if tile.ownerKind === 'extension'}
                 <span class="stage-badge ext">Ext</span>
               {/if}
@@ -1392,6 +1484,79 @@
 
     .stage-tile-controls {
       gap: 0.25rem;
+    }
+  }
+
+  .stage-chip-btn[data-active='true'] {
+    border-color: color-mix(in srgb, var(--accent) 60%, var(--border));
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    color: var(--text);
+  }
+
+  .follow-dot {
+    inline-size: 6px;
+    block-size: 6px;
+    border-radius: 999px;
+    background: var(--text-muted);
+    opacity: 0.45;
+  }
+
+  .follow-dot[data-active='true'] {
+    background: var(--accent);
+    opacity: 1;
+  }
+
+  .stage-tile[data-activity-phase='running'] {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
+  }
+
+  .stage-tile[data-activity-phase='completed'][data-activity-actor='model'] {
+    border-color: color-mix(in srgb, var(--success, #22c55e) 55%, var(--border));
+  }
+
+  .stage-tile[data-activity-phase='failed'] {
+    border-color: color-mix(in srgb, var(--error, #ef4444) 60%, var(--border));
+  }
+
+  .stage-activity-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 500;
+    white-space: nowrap;
+    max-width: 240px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    color: var(--accent);
+  }
+
+  .stage-activity-pill[data-phase='completed'] {
+    background: color-mix(in srgb, var(--success, #22c55e) 14%, transparent);
+    color: var(--success, #22c55e);
+  }
+
+  .stage-activity-pill[data-phase='failed'] {
+    background: color-mix(in srgb, var(--error, #ef4444) 14%, transparent);
+    color: var(--error, #ef4444);
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .stage-activity-pill[data-phase='running'] {
+      animation: stage-activity-pulse 1.6s ease-in-out infinite;
+    }
+
+    @keyframes stage-activity-pulse {
+      0%, 100% {
+        opacity: 1;
+      }
+      50% {
+        opacity: 0.62;
+      }
     }
   }
 </style>

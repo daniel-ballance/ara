@@ -1496,6 +1496,7 @@ export async function triggerThreadSurfaceAction(
     label?: string;
     payload?: Record<string, unknown>;
     dataModel?: Record<string, unknown>;
+    confirmed?: boolean;
     action?: {
       name: string;
       surfaceId: string;
@@ -1507,12 +1508,16 @@ export async function triggerThreadSurfaceAction(
   },
 ): Promise<{
   ok: boolean;
-  mode: 'extension' | 'code' | 'code+prompt' | 'steer' | 'turn';
+  code?: string;
+  mode: 'extension' | 'code' | 'code+prompt' | 'steer' | 'turn' | 'mcp_tool';
   instanceId: string;
+  tool?: string;
   runId?: string | null;
   entryId?: string | null;
   message?: string | null;
+  detail?: string | null;
   dataModel?: Record<string, unknown> | null;
+  confirmation?: import('./types').ToolConfirmationPayload;
 }> {
   const resp = await fetch(
     buildUrl(opts.baseUrl ?? '', `/threads/${encodeURIComponent(threadId)}/surface-action`),
@@ -1529,12 +1534,65 @@ export async function triggerThreadSurfaceAction(
   if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
   return (await resp.json()) as {
     ok: boolean;
-    mode: 'extension' | 'code' | 'code+prompt' | 'steer' | 'turn';
+    code?: string;
+    mode: 'extension' | 'code' | 'code+prompt' | 'steer' | 'turn' | 'mcp_tool';
     instanceId: string;
+    tool?: string;
     runId?: string | null;
     entryId?: string | null;
     message?: string | null;
+    detail?: string | null;
     dataModel?: Record<string, unknown> | null;
+    confirmation?: import('./types').ToolConfirmationPayload;
+  };
+}
+
+export async function postCanvasPresence(
+  opts: AGUIRequestOptions,
+  threadId: string,
+  body: { activePageId?: string | null; focusedInstanceId?: string | null },
+): Promise<void> {
+  const resp = await fetch(
+    buildUrl(opts.baseUrl ?? '', `/threads/${encodeURIComponent(threadId)}/canvas/presence`),
+    {
+      method: 'POST',
+      headers: buildHeaders(opts.token, {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      }),
+      body: JSON.stringify(body),
+    },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+}
+
+export async function patchThreadSurfaceData(
+  opts: AGUIRequestOptions,
+  threadId: string,
+  instanceId: string,
+  patch: Record<string, unknown>,
+): Promise<{ ok: boolean; instanceId: string; contentRev: number; commit?: CanvasCommitValue }> {
+  const resp = await fetch(
+    buildUrl(
+      opts.baseUrl ?? '',
+      `/threads/${encodeURIComponent(threadId)}/surfaces/${encodeURIComponent(instanceId)}/data`,
+    ),
+    {
+      method: 'PATCH',
+      headers: buildHeaders(opts.token, {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      }),
+      body: JSON.stringify({ patch }),
+    },
+  );
+  if (resp.status === 401 || resp.status === 403) throw new UnauthorizedError();
+  if (!resp.ok) throw new HttpStatusError(resp.status, await readErrorDetail(resp));
+  return (await resp.json()) as {
+    ok: boolean;
+    instanceId: string;
+    contentRev: number;
+    commit?: CanvasCommitValue;
   };
 }
 

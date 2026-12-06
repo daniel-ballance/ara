@@ -29,6 +29,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from ara.core.a2ui import BASIC_CATALOG_ID
+from ara.core.canvas_bindings import ToolBinding
 from ara.core.canvas import (
     A2UIPayload,
     CanvasError,
@@ -141,6 +142,7 @@ class CanvasTemplateTile(BaseModel):
     components: list[dict[str, Any]]
     data_model: dict[str, Any] = Field(default_factory=dict, alias="dataModel")
     handler_code: str | None = Field(default=None, alias="handlerCode")
+    tool_bindings: dict[str, ToolBinding] = Field(default_factory=dict, alias="toolBindings")
     send_data_model: bool = Field(default=False, alias="sendDataModel")
     inputs_schema: dict[str, Any] | None = Field(default=None, alias="inputsSchema")
 
@@ -397,6 +399,7 @@ class LoadedCanvasTemplate:
                 "size": t.size,
                 "componentCount": len(t.components),
                 "hasHandler": bool(t.handler_code and t.handler_code.strip()),
+                "toolBindings": {k: v.tool for k, v in t.tool_bindings.items()},
                 "dataModelKeys": sorted(t.data_model.keys()),
                 "defaultDataModel": copy.deepcopy(t.data_model),
                 "inputsSchema": copy.deepcopy(t.inputs_schema),
@@ -424,6 +427,7 @@ def validate_canvas_template_spec(spec: CanvasTemplateSpec) -> list[A2UIPayload]
             catalog_id=tile.catalog_id or BASIC_CATALOG_ID,
             title=tile.title,
             handler_code=tile.handler_code,
+            tool_bindings=tile.tool_bindings,
         )
         _check_payload_size(payload)
         payloads.append(payload)
@@ -803,6 +807,7 @@ def export_canvas_state_to_template(
             components=copy.deepcopy(rec.payload.components),
             data_model=copy.deepcopy(rec.payload.data_model) if include_data else {},
             handler_code=rec.payload.handler_code,
+            tool_bindings=copy.deepcopy(rec.payload.tool_bindings),
             send_data_model=rec.payload.send_data_model,
         )
         flat_tiles.append(tpl_tile)
@@ -879,6 +884,11 @@ def _tile_to_yaml_dict(tile: CanvasTemplateTile) -> dict[str, Any]:
         td["data_model"] = tile.data_model
     if tile.handler_code:
         td["handler_code"] = tile.handler_code
+    if tile.tool_bindings:
+        td["tool_bindings"] = {
+            k: v.model_dump(mode="json", exclude_defaults=True)
+            for k, v in tile.tool_bindings.items()
+        }
     if tile.send_data_model:
         td["send_data_model"] = True
     if tile.inputs_schema is not None:

@@ -1,0 +1,282 @@
+version: 1
+name: workbench-console
+title: Workbench Console
+description: Multi-page Notes & Jobs co-driving app backed 1:1 by ara-mcp-workbench MCP tools.
+tags:
+  - mcp
+  - co-drive
+  - workbench
+default_mode: replace
+prompt_hint: >
+  Connected to ara-mcp-workbench (`list_notes`, `upsert_note`, `delete_note`, `list_jobs`, `run_job`).
+  Call these MCP tools directly — bound tiles mirror inputs, progress, and results automatically.
+pages:
+  - id: notes
+    title: Notes
+    tiles:
+      - id: notes_table
+        title: Workspace Notes
+        size: wide
+        catalog_id: https://ara.dev/specification/v1_0/catalogs/ara/catalog.json
+        components:
+          - id: root
+            component: Column
+            children: [hdr_row, tbl]
+          - id: hdr_row
+            component: Row
+            children: [count_metric, refresh_btn]
+          - id: count_metric
+            component: Metric
+            label: Saved Notes
+            value: "${/notes/total}"
+            tone: accent
+          - id: refresh_btn
+            component: Button
+            child: refresh_lbl
+            action:
+              event:
+                name: load_notes
+          - id: refresh_lbl
+            component: Text
+            text: Refresh Notes
+          - id: tbl
+            component: Table
+            title: Notes
+            searchable: true
+            sortable: true
+            columns:
+              - key: id
+                label: ID
+              - key: title
+                label: Title
+              - key: updated_at
+                label: Updated
+            rows:
+              "@path": /notes/items
+        data_model:
+          notes:
+            items: []
+            total: 0
+          error: ""
+        tool_bindings:
+          load_notes:
+            tool: workbench:list_notes
+            result_path: /notes
+            error_path: /error
+            on_load: true
+            refresh_on:
+              - workbench:upsert_note
+              - workbench:delete_note
+
+      - id: note_editor
+        title: Note Editor
+        size: normal
+        components:
+          - id: root
+            component: Column
+            children: [note_id, note_title, note_body, btn_row, status_txt]
+          - id: note_id
+            component: TextField
+            label: Note ID
+            placeholder: e.g. release-checklist
+            value:
+              "@path": /form/note_id
+          - id: note_title
+            component: TextField
+            label: Title
+            placeholder: Short note title
+            value:
+              "@path": /form/title
+          - id: note_body
+            component: TextField
+            label: Body
+            variant: longText
+            placeholder: Markdown or plain-text contents
+            value:
+              "@path": /form/body
+          - id: btn_row
+            component: Row
+            children: [save_btn, delete_btn]
+          - id: save_btn
+            component: Button
+            variant: primary
+            child: save_lbl
+            action:
+              event:
+                name: save_note
+          - id: save_lbl
+            component: Text
+            text: Save Note
+          - id: delete_btn
+            component: Button
+            child: delete_lbl
+            action:
+              event:
+                name: delete_note
+          - id: delete_lbl
+            component: Text
+            text: Delete Note
+          - id: status_txt
+            component: Text
+            variant: caption
+            text: "${/status}"
+        data_model:
+          form:
+            note_id: ""
+            title: ""
+            body: ""
+          saving: false
+          lastSaved: null
+          lastDeleted: null
+          status: "Edit fields or ask Ara to draft & save a note."
+          error: ""
+        handler_code: |
+          def handle_action(action, state, context):
+              nxt = dict(state)
+              res = context.get("result") if isinstance(context, dict) else None
+              if action == "on_saved" and isinstance(res, dict):
+                  nxt["status"] = f"Saved note {res.get('id', '')} ({res.get('title', '')})."
+                  return {"data_model": nxt}
+              if action == "on_deleted" and isinstance(res, dict):
+                  nxt["status"] = str(res.get("reason") or "Delete completed.")
+                  return {"data_model": nxt}
+              return None
+        tool_bindings:
+          save_note:
+            tool: workbench:upsert_note
+            input_map:
+              note_id: /form/note_id
+              title: /form/title
+              body: /form/body
+            result_path: /lastSaved
+            loading_path: /saving
+            error_path: /error
+            on_result_action: on_saved
+          delete_note:
+            tool: workbench:delete_note
+            input_map:
+              note_id: /form/note_id
+            static_args:
+              confirm: true
+            result_path: /lastDeleted
+            error_path: /error
+            on_result_action: on_deleted
+
+  - id: jobs
+    title: Jobs
+    tiles:
+      - id: job_runner
+        title: Run Background Job
+        size: normal
+        components:
+          - id: root
+            component: Column
+            children: [job_name, job_steps, run_btn, job_status]
+          - id: job_name
+            component: TextField
+            label: Job Name
+            placeholder: e.g. nightly-index
+            value:
+              "@path": /form/name
+          - id: job_steps
+            component: TextField
+            label: Steps
+            variant: number
+            value:
+              "@path": /form/steps
+          - id: run_btn
+            component: Button
+            variant: primary
+            child: run_lbl
+            action:
+              event:
+                name: start_job
+          - id: run_lbl
+            component: Text
+            text: Run Job
+          - id: job_status
+            component: Text
+            variant: caption
+            text: "${/status}"
+        data_model:
+          form:
+            name: sample-job
+            steps: 3
+          running: false
+          lastJob: null
+          status: "Start a durable MCP 2.0 job or ask Ara to run one."
+          error: ""
+        handler_code: |
+          def handle_action(action, state, context):
+              nxt = dict(state)
+              res = context.get("result") if isinstance(context, dict) else None
+              if action == "on_job" and isinstance(res, dict):
+                  nxt["status"] = f"Job {res.get('job_id', res.get('correlation_id', ''))}: {res.get('status', 'submitted')}"
+                  return {"data_model": nxt}
+              return None
+        tool_bindings:
+          start_job:
+            tool: workbench:run_job
+            input_map:
+              name: /form/name
+            static_args:
+              steps: 3
+            result_path: /lastJob
+            loading_path: /running
+            error_path: /error
+            on_result_action: on_job
+
+      - id: jobs_table
+        title: Recorded Jobs
+        size: wide
+        catalog_id: https://ara.dev/specification/v1_0/catalogs/ara/catalog.json
+        components:
+          - id: root
+            component: Column
+            children: [hdr_row, tbl]
+          - id: hdr_row
+            component: Row
+            children: [jobs_metric, refresh_btn]
+          - id: jobs_metric
+            component: Metric
+            label: Total Jobs
+            value: "${/jobs/total}"
+            tone: neutral
+          - id: refresh_btn
+            component: Button
+            child: refresh_lbl
+            action:
+              event:
+                name: load_jobs
+          - id: refresh_lbl
+            component: Text
+            text: Refresh Jobs
+          - id: tbl
+            component: Table
+            title: Jobs
+            searchable: true
+            sortable: true
+            columns:
+              - key: job_id
+                label: Job ID
+              - key: name
+                label: Name
+              - key: status
+                label: Status
+              - key: summary
+                label: Summary
+            rows:
+              "@path": /jobs/items
+        data_model:
+          jobs:
+            items: []
+            total: 0
+          error: ""
+        tool_bindings:
+          load_jobs:
+            tool: workbench:list_jobs
+            result_path: /jobs
+            error_path: /error
+            on_load: true
+            refresh_on:
+              - workbench:run_job
