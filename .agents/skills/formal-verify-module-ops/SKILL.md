@@ -30,7 +30,7 @@ TLC checked **11,033,459 generated states**, **1,285,236 distinct states**, and 
 
 ## Coverage and synchronization
 
-Synced to commit `5814526`.
+Synced to commit `f8c957c`.
 
 - **Module state, PageState, policy & reactive graph:** [modules/state.py](../../../ara-core/src/ara/core/modules/state.py), [modules/page_state.py](../../../ara-core/src/ara/core/modules/page_state.py), [modules/policy.py](../../../ara-core/src/ara/core/modules/policy.py), [modules/reactive.py](../../../ara-core/src/ara/core/modules/reactive.py).
 - **Phase 4 audit ledger, transient log streams & durable triage:** [modules/audit.py](../../../ara-core/src/ara/core/modules/audit.py), [modules/log_stream.py](../../../ara-core/src/ara/core/modules/log_stream.py), [modules/triage.py](../../../ara-core/src/ara/core/modules/triage.py), [http/routes_ops.py](../../../ara-core/src/ara/core/http/routes_ops.py).
