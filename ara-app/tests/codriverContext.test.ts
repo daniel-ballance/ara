@@ -23,7 +23,8 @@ describe('CoDriver context', () => {
       moduleId: '', moduleTitle: '', pageRev: 0, autonomyMode: 'assist',
       pageState: { selection: [], activeRecord: null, filters: { state: [] } },
     }).chips).toEqual([]);
-    expect(codriverThreadId('fleet-ops')).toBe('codriver-fleet-ops');
-    expect(codriverThreadId('fleet.ops')).toMatch(/^codriver-[A-Za-z0-9_-]+$/);
+    expect(codriverThreadId('fleet-ops', 'win-2')).toBe('codriver-fleet-ops-win-2');
+    expect(codriverThreadId('fleet.ops', 'win/2')).toMatch(/^codriver-[A-Za-z0-9_-]+$/);
+    expect(codriverThreadId('fleet-win', '9')).not.toBe(codriverThreadId('fleet', 'win-9'));
   });
 });

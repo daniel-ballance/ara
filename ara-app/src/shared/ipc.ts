@@ -1,3 +1,5 @@
+import type { McpErrorCode } from '@ara/ui/protocol/extensions';
+
 export type CredentialStorageMode = 'keychain' | 'session-memory';
 
 export type ApiMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
@@ -94,11 +96,13 @@ export interface McpServerSummary {
   state: string;
   toolCount: number | null;
   lastError: string | null;
+  errorCode: McpErrorCode | null;
   managedSecrets: boolean;
   headerNames: string[];
   envNames: string[];
   targetDigest: string | null;
   hasCredentials: boolean;
+  hasLiteralCredentials: boolean;
   publicTarget?: McpPublicTarget;
 }
 
@@ -115,11 +119,16 @@ export interface McpConnectionList {
   allowStdio: boolean;
 }
 
+export type McpConnectionMutation = McpConnectionList & (
+  | { ok: true; syncPending?: false }
+  | { ok: true; syncPending: true; warning: string }
+);
+
 export interface McpBridge {
   list: () => Promise<McpConnectionList>;
-  upsert: (input: McpServerUpsert) => Promise<McpConnectionList>;
-  remove: (name: string) => Promise<McpConnectionList>;
-  setEnabled: (name: string, enabled: boolean, scope?: McpServerScope) => Promise<McpConnectionList>;
+  upsert: (input: McpServerUpsert) => Promise<McpConnectionMutation>;
+  remove: (name: string) => Promise<McpConnectionMutation>;
+  setEnabled: (name: string, enabled: boolean, scope?: McpServerScope) => Promise<McpConnectionMutation>;
   reconnect: (name?: string) => Promise<McpConnectionList>;
   syncCredentials: (runtimeId: string) => Promise<void>;
 }

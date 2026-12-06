@@ -100,15 +100,15 @@ it('pins CoDriver identity for both AG-UI wire field spellings', () => {
   expect(() => pinCoDriverView({ messages: [] }, undefined)).not.toThrow();
 });
 
-it('surfaces only the explicit stale CoDriver conflict code to the renderer', async () => {
+it('surfaces the server detail and stale CoDriver conflict code to the renderer', async () => {
   const vault = new CredentialVault({ defaultServerUrl: 'http://127.0.0.1:18099' });
   const proxy = new AraMainTransport(vault, async () =>
-    Response.json({ code: 'stale_page_rev', detail: 'private detail' }, { status: 409 }));
+    Response.json({ code: 'stale_page_rev', detail: 'The selected record changed.' }, { status: 409 }));
   const error = await new Promise<unknown[]>((resolve) => {
     proxy.openSseStream({
       method: 'POST', path: '/ag-ui', body: {}, onEvent: () => {},
       onError: (...args) => resolve(args),
     });
   });
-  expect(error).toEqual(['Stream failed with HTTP 409', 409, 'stale_page_rev']);
+  expect(error).toEqual(['The selected record changed.', 409, 'stale_page_rev']);
 });

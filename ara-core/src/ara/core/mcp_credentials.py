@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Mapping
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit, urlunsplit
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from pydantic.alias_generators import to_camel
 from pydantic_core import to_json
 
@@ -91,21 +91,34 @@ class McpCredentialOverlayStore:
         entry = self._entries.get(cfg.name)
         return entry if entry is not None and entry.satisfies(cfg) else None
 
-    def replace(
-        self, entries: Mapping[str, McpCredentialOverride], configs: Mapping[str, MCPServerConfig],
-    ) -> int:
+    def update(
+        self, entries: Mapping[str, Any], configs: Mapping[str, MCPServerConfig],
+        *, remove: list[str], replace: bool,
+    ) -> dict[str, str]:
+        """Apply valid overrides together and report each rejected entry without its contents."""
         if self._closed:
             raise McpCredentialError("MCP credential store is closed.")
-        for name, entry in entries.items():
+        updated = {} if replace else self._entries.copy()
+        rejected: dict[str, str] = {}
+        for name, raw in entries.items():
+            try:
+                entry = McpCredentialOverride.model_validate(raw)
+            except ValidationError:
+                rejected[name] = "invalid_credentials"
+                continue
             cfg = configs.get(name)
             if cfg is None or not entry.matches(cfg):
-                raise McpCredentialError("MCP credential target digest does not match a managed server.")
-            if not entry.satisfies(cfg):
-                raise McpCredentialError("MCP credentials do not match the target's declared credential names.")
-        if self._entries != entries:
-            self._entries = {name: entry.model_copy(deep=True) for name, entry in entries.items()}
+                rejected[name] = "target_mismatch"
+            elif not entry.satisfies(cfg):
+                rejected[name] = "invalid_credentials"
+            else:
+                updated[name] = entry.model_copy(deep=True)
+        for name in remove:
+            updated.pop(name, None)
+        if self._entries != updated:
+            self._entries = updated
             self._revision += 1
-        return self.revision
+        return rejected
 
     def discard(self, name: str) -> None:
         if self._entries.pop(name, None) is not None:

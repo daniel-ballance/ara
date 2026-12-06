@@ -35,8 +35,26 @@ class StaleCoDriverPage(ValueError):
 
 @dataclass
 class CoDriverContext(AbstractCapability[Any]):
-    scope_id: str
-    context_json: str
+    descriptor: ModuleDescriptor
+    view_id: str
+    page_states: PageStateStore
+
+    @property
+    def scope_id(self) -> str:
+        return self.descriptor.scope_id
+
+    @property
+    def context_json(self) -> str:
+        snapshot = self.page_states.get(self.scope_id, self.view_id)
+        # PageState already bounds JSON size, depth, scalar lengths, and selection IDs.
+        context = {
+            "moduleId": self.descriptor.module_id,
+            "templateName": self.descriptor.template_name,
+            "viewId": snapshot.view_id,
+            "pageRev": snapshot.page_rev,
+            **{key: snapshot.data.get(key) for key in ("selection", "activeRecord", "filters")},
+        }
+        return to_json(context, inf_nan_mode="null").decode("utf-8")
 
     async def before_model_request(
         self, ctx: RunContext[Any], request_context: ModelRequestContext,
@@ -76,15 +94,7 @@ class CoDriver:
         snapshot = self._page_states.get(descriptor.scope_id, target.view_id)
         if target.page_rev is not None and target.page_rev < snapshot.page_rev:
             raise StaleCoDriverPage(snapshot.page_rev)
-        # PageState already bounds JSON size, depth, scalar lengths, and selection IDs.
-        context = {
-            "moduleId": descriptor.module_id,
-            "templateName": descriptor.template_name,
-            "viewId": snapshot.view_id,
-            "pageRev": snapshot.page_rev,
-            **{key: snapshot.data.get(key) for key in ("selection", "activeRecord", "filters")},
-        }
-        return CoDriverContext(descriptor.scope_id, to_json(context, inf_nan_mode="null").decode("utf-8"))
+        return CoDriverContext(descriptor, target.view_id, self._page_states)
 
 
 @dataclass

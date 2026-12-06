@@ -228,6 +228,8 @@ def _describe_mcp(
                 **entry,
                 "state": "disabled" if not entry["enabled"] else "lazy",
                 "lastError": None,
+                "errorCode": None,
+                "toolCount": None,
                 "pendingTasks": 0,
             }
 
@@ -278,6 +280,7 @@ async def _mcp_connection_action(runtime: AraRuntime, name: str | None, *, recon
                 {
                     "ok": ok,
                     "error": conn.last_error,
+                    "errorCode": conn.error_code,
                     "statusChips": [c.model_dump(mode="json") for c in runtime.status_chips()],
                     "extensions": _describe_extensions_snapshot(runtime),
                 },
@@ -409,7 +412,9 @@ def build_extension_routes(ctx: ServerContext) -> list[Route]:
         Route("/plugins/{name}", patch_plugin_endpoint, methods=["PATCH"]),
         Route("/mcp/reconnect", reconnect_all_mcp_endpoint, methods=["POST"]),
         Route("/mcp/{name}", patch_mcp_server_endpoint, methods=["PATCH"]),
-        *build_mcp_admin_routes(runtime, _describe_extensions_snapshot, _extension_name_param),
+        *build_mcp_admin_routes(
+            runtime, _describe_extensions_snapshot, _extension_name_param, has_server_token=ctx.has_server_token,
+        ),
         Route("/mcp/{name}/connect", connect_mcp_server_endpoint, methods=["POST"]),
         Route("/mcp/{name}/reconnect", reconnect_mcp_server_endpoint, methods=["POST"]),
         Route("/trust", get_trust_endpoint, methods=["GET"]),

@@ -54,6 +54,7 @@ def apply_template(
     extension_binding: ExtensionBinding | None = None,
     scope_prefix: str | None = None,
     recipes: Mapping[str, Any] | None = None,
+    frozen: bool = False,
     reveal_hint: RevealHint = "auto",
     now: datetime | None = None,
 ) -> tuple[ThreadSurfaceState, CanvasCommit, list[SurfaceRecord]]:
@@ -101,6 +102,7 @@ def apply_template(
             page_id=page_obj.id,
             payload=payload,
             extension_binding=resolved_binding.model_copy(deep=True) if resolved_binding is not None else None,
+            frozen=frozen,
             stale=False,
             created_at=ts,
             updated_at=ts,

@@ -133,7 +133,6 @@ class _MCPState:
                 transport, target = _sanitize_mcp_target(
                     url=conn.config.url,
                     command=conn.config.command,
-                    args=conn.config.args,
                     in_process=conn.config.server is not None,
                 )
                 entries[name] = {
@@ -146,8 +145,12 @@ class _MCPState:
                     "taskMode": conn.config.task_mode,
                     "canToggle": False,
                 }
+            code = conn.error_code
+            state = "connected" if conn.connected else "error" if code else "lazy"
             entries[name].update(
-                state="connected" if conn.connected else ("error" if conn.last_error else "lazy"),
+                state="credentials_required" if code == "credentials_required" else state,
+                errorCode=code,
+                toolCount=conn.tool_count,
                 lastError=conn.last_error,
                 pendingTasks=conn.pending_count,
             )

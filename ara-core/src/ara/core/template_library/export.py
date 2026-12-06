@@ -16,7 +16,7 @@ from ara.core.canvas import (
 from ara.core.recipes.spec import QueryRecipe, strip_live_recipe_tile_data
 from ara.core.template_library.spec import (
     TEMPLATE_SCHEMA_VERSION, CanvasTemplateError, CanvasTemplatePage, CanvasTemplateSpec,
-    CanvasTemplateTile, TemplateApplyMode, normalize_template_name,
+    CanvasTemplateTile, TemplateApplyMode, frozen_components, normalize_template_name,
 )
 from ara.core.template_library.validation import validate_canvas_template_spec
 
@@ -114,7 +114,7 @@ def _export_tile_from_record(
             if rec.payload.catalog_id and rec.payload.catalog_id != BASIC_CATALOG_ID
             else None
         ),
-        components=copy.deepcopy(rec.payload.components),
+        components=copy.deepcopy(frozen_components(rec.payload.components) if snapshot else rec.payload.components),
         data_model=tile_dm,
         handler_code=None if snapshot else rec.payload.handler_code,
         tool_bindings={} if snapshot else copy.deepcopy(rec.payload.tool_bindings),

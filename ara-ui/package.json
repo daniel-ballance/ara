@@ -86,7 +86,8 @@
       "types": "./src/visualizers/highlight.ts",
       "default": "./src/visualizers/highlight.ts"
     },
-    "./controls.css": "./src/controls.css"
+    "./controls.css": "./src/controls.css",
+    "./clipboard": "./src/clipboard.ts"
   },
   "peerDependencies": {
     "svelte": "^5.28.6"

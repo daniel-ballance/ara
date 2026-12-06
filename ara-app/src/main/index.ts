@@ -142,7 +142,6 @@ app.whenReady().then(() => {
 
   const transport = new AraMainTransport(vault);
   const mcp = new McpConnections(vault);
-  void mcp.connectionChanged();
 
   function registerMcp<Args extends unknown[], Result>(channel: string, handler: (...args: Args) => Promise<Result>) {
     ipcMain.handle(channel, (event, ...args: Args) => {
@@ -175,12 +174,12 @@ app.whenReady().then(() => {
     return statusForSender(event.sender.id);
   });
 
-  ipcMain.handle('ara:connect', async (event, input: AraConnectionInput) => {
+  ipcMain.handle('ara:connect', (event, input: AraConnectionInput) => {
     if (!windows.isTrustedSender(event.senderFrame)) {
       throw new Error('Unauthorized IPC sender.');
     }
     const safeUrl = validateServerUrl(input.serverUrl);
-    await mcp.connectionChanged(() => {
+    mcp.connectionChanged(() => {
       vault.updateConnection({
         envName: input.envName,
         label: input.label,
@@ -197,11 +196,11 @@ app.whenReady().then(() => {
     return status;
   });
 
-  ipcMain.handle('ara:switch-env', async (event, envName: string) => {
+  ipcMain.handle('ara:switch-env', (event, envName: string) => {
     if (!windows.isTrustedSender(event.senderFrame)) {
       throw new Error('Unauthorized IPC sender.');
     }
-    await mcp.connectionChanged(() => {
+    mcp.connectionChanged(() => {
       vault.switchEnvironment(envName);
       closeAllStreams();
     });

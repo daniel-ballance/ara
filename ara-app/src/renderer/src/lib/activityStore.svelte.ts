@@ -18,11 +18,11 @@ export class ActivityStore {
       return;
     }
     this.activities.set(key, event);
-    if (event.phase === 'completed') {
+    if (event.phase === 'completed' || event.phase === 'failed') {
       this.timers.set(key, setTimeout(() => {
         this.activities.delete(key);
         this.timers.delete(key);
-      }, 4_000));
+      }, event.phase === 'failed' ? 12_000 : 4_000));
     }
   }
 

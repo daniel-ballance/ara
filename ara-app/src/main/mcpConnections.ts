@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
+import type { McpErrorCode } from '@ara/ui/protocol/extensions';
 import type {
-  ApiMethod, McpConnectionList, McpPublicTarget, McpServerScope, McpServerSummary, McpServerUpsert,
+  ApiMethod, McpConnectionList, McpConnectionMutation, McpPublicTarget, McpServerScope, McpServerSummary, McpServerUpsert,
 } from '../shared/ipc';
 import type { CredentialVault, McpSecretEntry } from './credentials';
 import { isLoopbackServer, validateServerUrl, type FetchLike } from './transport';
@@ -11,6 +12,27 @@ const DIGEST = /^[0-9a-f]{64}$/;
 
 type JsonObject = Record<string, unknown>;
 type SecretMap = Record<string, string | null>;
+
+const errorDetails = {
+  credentials_required: 'Add the required credentials in Connections.',
+  connection_failed: 'Could not connect. Check the MCP server address or launch command.',
+  timeout: 'The MCP server timed out. Check its availability.',
+  http_error: 'The MCP endpoint returned an HTTP error. Check its URL and credentials.',
+  tool_discovery_failed: 'Connected to the MCP server but could not list its tools.',
+  error: 'MCP setup failed. Check the server configuration.',
+} satisfies Record<McpErrorCode, string>;
+
+interface McpConnection {
+  origin: string;
+  token: string | null;
+  signal: AbortSignal;
+}
+
+class McpRequestError extends Error {
+  constructor(status: number, readonly runtimeMismatch: boolean) {
+    super(`Ara MCP request failed (HTTP ${status}).`);
+  }
+}
 
 function object(value: unknown): JsonObject {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as JsonObject : {};
@@ -126,6 +148,30 @@ function previousTargetDigest(target: McpPublicTarget, previous: McpServerSummar
   return createHash('sha256').update(JSON.stringify(fields)).digest('hex');
 }
 
+function isPublicString(value: unknown): value is string {
+  return typeof value === 'string' && [...value].every((char) => {
+    const code = char.charCodeAt(0);
+    return code >= 32 && code !== 127;
+  });
+}
+
+function stdioTarget(row: JsonObject, envNames: string[]): McpPublicTarget | undefined {
+  const { command, args, cwd, publicEnv } = row;
+  const env = object(publicEnv);
+  if (!isPublicString(command) || !command.trim() ||
+      !Array.isArray(args) || !args.every(isPublicString) ||
+      (cwd != null && !isPublicString(cwd)) ||
+      env !== publicEnv || Object.entries(env).some(([key, value]) =>
+        !ENV_NAME.test(key) || !isPublicString(value))) return undefined;
+  return { transport: 'stdio', command, args, cwd: cwd ?? undefined, publicEnv: env as Record<string, string>, envNames };
+}
+
+function targetStrings(target: McpPublicTarget): string[] {
+  return target.transport === 'http' ? [target.url, ...target.headerNames] : [
+    target.command, ...target.args, target.cwd ?? '', ...target.envNames, ...Object.entries(target.publicEnv).flat(),
+  ];
+}
+
 function summaries(payload: unknown): McpServerSummary[] {
   const root = object(payload);
   const raw = object(object(root.extensions ?? root).mcp).servers;
@@ -135,6 +181,9 @@ function summaries(payload: unknown): McpServerSummary[] {
       ? row.transport : 'unknown';
     const scope = row.scope === 'user' || row.scope === 'workspace' ? row.scope : 'runtime';
     const target = typeof row.target === 'string' ? row.target : '';
+    const errorCode = typeof row.errorCode === 'string' && Object.hasOwn(errorDetails, row.errorCode)
+      ? row.errorCode as McpErrorCode : null;
+    const envNames = names(row.envNames).filter((name) => ENV_NAME.test(name));
     return {
       name: String(row.name), scope, transport,
       target: transport === 'http' ? safeHttpTarget(target) : transport === 'stdio' ? target.split(/\s/, 1)[0] : '',
@@ -142,68 +191,86 @@ function summaries(payload: unknown): McpServerSummary[] {
       state: typeof row.state === 'string' && /^(lazy|connected|ready|disabled|connecting|disconnected|error|failed|credentials_required)$/.test(row.state)
         ? row.state : 'unknown',
       toolCount: typeof row.toolCount === 'number' && row.toolCount >= 0 ? row.toolCount : null,
-      lastError: row.lastError ? 'MCP connection failed. Check the server configuration and credentials.' : null,
+      errorCode,
+      lastError: errorCode ? errorDetails[errorCode] : row.lastError ? errorDetails.error : null,
       managedSecrets: row.managedSecrets === true,
       headerNames: names(row.headerNames).filter((name) => HEADER_NAME.test(name)),
-      envNames: names(row.envNames).filter((name) => ENV_NAME.test(name)),
+      envNames,
       targetDigest: typeof row.targetDigest === 'string' && DIGEST.test(row.targetDigest) ? row.targetDigest : null,
       hasCredentials: row.hasCredentials === true,
+      hasLiteralCredentials: row.hasLiteralCredentials === true,
+      publicTarget: transport === 'stdio' && scope === 'user' ? stdioTarget(row, envNames) : undefined,
     };
   });
 }
 
 export class McpConnections {
   private tail: Promise<unknown> = Promise.resolve();
+  private controller = new AbortController();
+  private removals = new Map<string, Set<string>>();
 
   constructor(private vault: CredentialVault, private fetchFn: FetchLike = fetch) {}
 
-  private serialize<T>(run: () => Promise<T>): Promise<T> {
-    const result = this.tail.then(run);
+  private serialize<T>(run: (connection: McpConnection) => Promise<T>): Promise<T> {
+    const { signal } = this.controller;
+    const result = this.tail.then(() => {
+      signal.throwIfAborted();
+      return run({
+        origin: validateServerUrl(this.vault.getServerUrl()),
+        token: this.vault.getToken(),
+        signal,
+      });
+    });
     this.tail = result.catch(() => undefined);
     return result;
   }
 
-  private get origin(): string {
-    return validateServerUrl(this.vault.getServerUrl());
+  connectionChanged(change: () => void): void {
+    change();
+    this.controller.abort();
+    this.controller = new AbortController();
+    this.tail = Promise.resolve();
   }
 
-  private get allowStdio(): boolean {
-    return isLoopbackServer(this.origin);
-  }
-
-  private async request(path: string, method: ApiMethod = 'GET', body?: unknown): Promise<JsonObject> {
+  private async request(
+    connection: McpConnection, path: string, method: ApiMethod = 'GET', body?: unknown,
+  ): Promise<JsonObject> {
+    const { origin, token, signal } = connection;
+    signal.throwIfAborted();
     const headers: Record<string, string> = { Accept: 'application/json' };
-    const token = this.vault.getToken();
     if (token) headers.Authorization = `Bearer ${token}`;
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     let response: Response;
     try {
-      response = await this.fetchFn(`${this.origin}${path}`, {
+      response = await this.fetchFn(`${origin}${path}`, {
         method, headers, body: body === undefined ? undefined : JSON.stringify(body),
-        redirect: 'error', signal: AbortSignal.timeout(20_000),
+        redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
       });
     } catch {
+      signal.throwIfAborted();
       throw new Error('Could not reach Ara for MCP administration.');
     }
-    if (!response.ok) throw new Error(`Ara MCP request failed (HTTP ${response.status}).`);
-    try {
-      return object(await response.json());
-    } catch {
-      throw new Error('Ara returned an invalid MCP response.');
+    signal.throwIfAborted();
+    const payload: unknown = await response.json().catch(() => null);
+    signal.throwIfAborted();
+    if (!response.ok) {
+      throw new McpRequestError(response.status, response.status === 409 && object(payload).code === 'runtime_mismatch');
     }
+    if (!payload || object(payload) !== payload) throw new Error('Ara returned an invalid MCP response.');
+    return object(payload);
   }
 
-  private expose(servers: McpServerSummary[], extraSecrets: string[] = []): McpConnectionList {
-    const secrets = this.vault.listMcpSecretsForOrigin(this.origin)
+  private expose(connection: McpConnection, servers: McpServerSummary[], extraSecrets: string[] = []): McpConnectionList {
+    connection.signal.throwIfAborted();
+    const secrets = this.vault.listMcpSecretsForOrigin(connection.origin)
       .flatMap(([, entry]) => [...Object.values(entry.headerSecrets), ...Object.values(entry.envSecrets)]);
-    const token = this.vault.getToken();
-    if (token) secrets.push(token);
+    if (connection.token) secrets.push(connection.token);
     secrets.push(...extraSecrets);
     const containsSecret = (value: string) => secrets.some((secret) => secret && value.includes(secret));
     return {
-      allowStdio: this.allowStdio,
+      allowStdio: isLoopbackServer(connection.origin),
       servers: servers.filter((server) => !containsSecret(server.name)).map((server) => {
-        const target = this.vault.getMcpPublicTarget(server.name, server.targetDigest);
+        const target = server.publicTarget ?? this.vault.getMcpPublicTarget(server.name, server.targetDigest);
         const saved = this.vault.getMcpSecrets(server.name);
         return {
           ...server,
@@ -211,71 +278,120 @@ export class McpConnections {
           headerNames: server.headerNames.filter((name) => !containsSecret(name)),
           envNames: server.envNames.filter((name) => !containsSecret(name)),
           hasCredentials: server.hasCredentials || Boolean(saved && complete(saved, server)),
-          publicTarget: target && !containsSecret(JSON.stringify(target)) ? target : undefined,
+          publicTarget: target && !targetStrings(target).some(containsSecret) ? target : undefined,
         };
       }),
     };
   }
 
-  private async getServers(): Promise<McpServerSummary[]> {
-    return summaries(await this.request('/extensions'));
+  private async getServers(connection: McpConnection): Promise<McpServerSummary[]> {
+    return summaries(await this.request(connection, '/extensions'));
   }
 
   list(): Promise<McpConnectionList> {
-    return this.serialize(async () => this.expose(await this.getServers()));
+    return this.serialize(async (connection) => this.expose(connection, await this.getServers(connection)));
   }
 
-  private async getRuntimeId(): Promise<string> {
-    const { runtimeId } = await this.request('/health');
+  private async getRuntimeId(connection: McpConnection): Promise<string> {
+    const { runtimeId } = await this.request(connection, '/health');
     if (typeof runtimeId !== 'string' || !runtimeId) throw new Error('Ara did not return a runtime ID.');
     return runtimeId;
   }
 
-  private async push(runtimeId: string, configured: McpServerSummary[]): Promise<void> {
-    const byName = new Map(configured.map((server) => [server.name, server]));
-    const servers = Object.fromEntries(this.vault.listMcpSecretsForOrigin(this.origin).flatMap(([name, entry]) => {
+  private async push(connection: McpConnection, runtimeId?: string, configured?: McpServerSummary[]): Promise<void> {
+    connection.signal.throwIfAborted();
+    const pending = this.removals.get(connection.origin);
+    const remove = [...pending ?? []];
+    const saved = this.vault.listMcpSecretsForOrigin(connection.origin).filter(([, entry]) =>
+      Object.keys(entry.envSecrets).length || Object.keys(entry.headerSecrets).length);
+    if (!saved.length && !remove.length) return;
+
+    const byName = new Map((configured ?? await this.getServers(connection)).map((server) => [server.name, server]));
+    const servers = Object.fromEntries(saved.flatMap(([name, entry]) => {
       const server = byName.get(name);
-      if (!server || !complete(entry, server) || (server.transport === 'stdio' && !this.allowStdio)) return [];
+      if (server?.scope !== 'user' || !complete(entry, server) || pending?.has(name) ||
+          (server.transport === 'stdio' && !isLoopbackServer(connection.origin))) return [];
       const { targetDigest, envSecrets, headerSecrets } = entry;
       return [[name, { targetDigest, envSecrets, headerSecrets }]];
     }));
-    await this.request('/runtime/mcp-credentials', 'PUT', { runtimeId, servers });
+    if (!Object.keys(servers).length && !remove.length) return;
+
+    // Console credentials belong to the root runtime. Hub project workers keep
+    // separate runtime IDs and do not inherit this overlay.
+    const result = await this.request(connection, '/runtime/mcp-credentials', 'PUT', {
+      runtimeId: runtimeId ?? await this.getRuntimeId(connection), servers, ...(remove.length ? { remove } : {}),
+    });
+    if (result.ok !== true) throw new Error('Ara did not confirm the MCP credential update.');
+    connection.signal.throwIfAborted();
+    this.removals.delete(connection.origin);
+    if (Object.keys(object(result.rejected)).length) {
+      throw new Error('Ara rejected some MCP credentials. Check the saved target and credential names.');
+    }
   }
 
   syncCredentialsForRuntime(runtimeId: string): Promise<void> {
-    return this.serialize(async () => {
+    return this.serialize(async (connection) => {
       if (typeof runtimeId !== 'string' || !runtimeId) throw new Error('Invalid Ara runtime ID.');
-      await this.push(runtimeId, await this.getServers());
+      await this.push(connection, runtimeId);
     });
   }
 
-  connectionChanged(change?: () => void): Promise<void> {
-    return this.serialize(async () => {
-      change?.();
+  private queueRemoval(connection: McpConnection, name: string): void {
+    const pending = this.removals.get(connection.origin) ?? new Set<string>();
+    pending.add(name);
+    this.removals.set(connection.origin, pending);
+  }
+
+  private async syncSaved(connection: McpConnection, configured: McpServerSummary[]): Promise<string | null> {
+    try {
       try {
-        await this.push(await this.getRuntimeId(), await this.getServers());
-      } catch {
-        // Renderer reconciliation retries when the daemon is reachable.
+        await this.push(connection, undefined, configured);
+      } catch (error) {
+        if (!(error instanceof McpRequestError && error.runtimeMismatch)) throw error;
+        await this.push(connection, undefined, configured);
       }
-    });
+      return null;
+    } catch (error) {
+      connection.signal.throwIfAborted();
+      const detail = error instanceof Error ? error.message : 'Could not synchronize MCP credentials.';
+      return `MCP configuration and credentials were saved. Credential sync is pending. ${detail}`;
+    }
   }
 
-  upsert(input: McpServerUpsert): Promise<McpConnectionList> {
-    return this.serialize(async () => {
+  private async savedResult(
+    connection: McpConnection, configured: McpServerSummary[], warning: string | null, secrets: string[] = [],
+  ): Promise<McpConnectionMutation> {
+    let servers = configured;
+    if (!warning) {
+      try {
+        servers = await this.getServers(connection);
+      } catch {
+        connection.signal.throwIfAborted();
+      }
+    }
+    const result = this.expose(connection, servers, secrets);
+    return warning ? { ...result, ok: true, syncPending: true, warning } : { ...result, ok: true };
+  }
+
+  upsert(input: McpServerUpsert): Promise<McpConnectionMutation> {
+    return this.serialize(async (connection) => {
       if (!input || typeof input.enabled !== 'boolean' || typeof input.managedSecrets !== 'boolean') {
         throw new Error('Invalid MCP server settings.');
       }
       const path = serverPath(input.name);
-      const target = publicTarget(input, this.allowStdio);
+      const target = publicTarget(input, isLoopbackServer(connection.origin));
       const headers = target.transport === 'http' ? target.headerNames : [];
       const env = target.transport === 'stdio' ? target.envNames : [];
       if ((headers.length || env.length) && !input.managedSecrets) throw new Error('Enable managed MCP credentials.');
       const headerChanges = secretChanges(input.headerSecrets, headers, true);
       const envChanges = secretChanges(input.envSecrets, env, false);
+      const before = (await this.getServers(connection)).find((server) => server.name === input.name);
+      if (before?.scope === 'workspace') {
+        throw new Error(`MCP server "${input.name}" is already configured in this workspace.`);
+      }
+      connection.signal.throwIfAborted();
       const previous = this.vault.getMcpSecrets(input.name);
-      const before = previous && (await this.getServers()).find((server) => server.name === input.name);
-      const runtimeId = await this.getRuntimeId();
-      const configured = summaries(await this.request(path, 'PUT', {
+      const configured = summaries(await this.request(connection, path, 'PUT', {
         ...target, enabled: input.enabled, managedSecrets: input.managedSecrets,
       }));
       const updated = configured.find((server) => server.name === input.name);
@@ -285,18 +401,26 @@ export class McpConnections {
       const keep = previous && (previous.targetDigest === updated.targetDigest ||
         (before && previous.targetDigest === before.targetDigest && before.targetDigest === previousTargetDigest(target, before)))
         ? previous : null;
-      this.vault.setMcpSecrets(input.name, {
-        araOrigin: this.origin, targetDigest: updated.targetDigest,
+      connection.signal.throwIfAborted();
+      const entry = {
+        araOrigin: connection.origin, targetDigest: updated.targetDigest,
         headerSecrets: mergeSecrets(headers, normalizedHeaders(keep?.headerSecrets ?? {}), headerChanges, true),
         envSecrets: mergeSecrets(env, keep?.envSecrets ?? {}, envChanges, false),
-      }, target, {
+      };
+      const cleared = {
         headers: Object.keys(headerChanges).filter((key) => headerChanges[key] === null),
         env: Object.keys(envChanges).filter((key) => envChanges[key] === null),
-      });
-      await this.push(runtimeId, configured);
-      if (input.enabled) {
+      };
+      this.vault.setMcpSecrets(input.name, entry, target, cleared);
+      if (complete(entry, updated) && (headers.length || env.length)) {
+        this.removals.get(connection.origin)?.delete(input.name);
+      } else if (cleared.headers.length || cleared.env.length || (!input.managedSecrets && before?.managedSecrets)) {
+        this.queueRemoval(connection, input.name);
+      }
+      const warning = await this.syncSaved(connection, configured);
+      if (input.enabled && !warning) {
         try {
-          await this.request(`${path}/reconnect`, 'POST');
+          await this.request(connection, `${path}/reconnect`, 'POST');
         } catch {
           // The configuration is saved. Report connection state from the daemon.
         }
@@ -304,46 +428,46 @@ export class McpConnections {
       const changes = [...Object.values(headerChanges), ...Object.values(envChanges),
         ...Object.values(previous?.headerSecrets ?? {}), ...Object.values(previous?.envSecrets ?? {})]
         .filter((value): value is string => value !== null);
-      return this.expose(await this.getServers(), changes);
+      return this.savedResult(connection, configured, warning, changes);
     });
   }
 
-  remove(name: string): Promise<McpConnectionList> {
-    return this.serialize(async () => {
-      const runtimeId = await this.getRuntimeId();
+  remove(name: string): Promise<McpConnectionMutation> {
+    return this.serialize(async (connection) => {
       const secrets = this.vault.getMcpSecrets(name);
-      const configured = summaries(await this.request(serverPath(name), 'DELETE'));
+      const configured = summaries(await this.request(connection, serverPath(name), 'DELETE'));
+      connection.signal.throwIfAborted();
       this.vault.deleteMcpSecrets(name);
-      await this.push(runtimeId, configured);
-      return this.expose(await this.getServers(), secrets ? [...Object.values(secrets.envSecrets), ...Object.values(secrets.headerSecrets)] : []);
+      this.queueRemoval(connection, name);
+      const warning = await this.syncSaved(connection, configured);
+      const redacted = secrets ? [...Object.values(secrets.envSecrets), ...Object.values(secrets.headerSecrets)] : [];
+      return this.savedResult(connection, configured, warning, redacted);
     });
   }
 
-  setEnabled(name: string, enabled: boolean, scope?: McpServerScope): Promise<McpConnectionList> {
-    return this.serialize(async () => {
+  setEnabled(name: string, enabled: boolean, scope?: McpServerScope): Promise<McpConnectionMutation> {
+    return this.serialize(async (connection) => {
       if (typeof enabled !== 'boolean' || (scope !== undefined && scope !== 'user' && scope !== 'workspace')) {
         throw new Error('Invalid MCP toggle.');
       }
       const path = serverPath(name);
-      this.guardStdio(await this.getServers(), enabled, name);
-      const runtimeId = await this.getRuntimeId();
-      const configured = summaries(await this.request(path, 'PATCH', { enabled, scope }));
-      await this.push(runtimeId, configured);
-      return this.expose(await this.getServers());
+      this.guardStdio(connection, await this.getServers(connection), enabled, name);
+      const configured = summaries(await this.request(connection, path, 'PATCH', { enabled, scope }));
+      return this.savedResult(connection, configured, await this.syncSaved(connection, configured));
     });
   }
 
   reconnect(name?: string): Promise<McpConnectionList> {
-    return this.serialize(async () => {
+    return this.serialize(async (connection) => {
       const path = name === undefined ? '/mcp/reconnect' : `${serverPath(name)}/reconnect`;
-      this.guardStdio(await this.getServers(), true, name);
-      await this.request(path, 'POST');
-      return this.expose(await this.getServers());
+      this.guardStdio(connection, await this.getServers(connection), true, name);
+      await this.request(connection, path, 'POST');
+      return this.expose(connection, await this.getServers(connection));
     });
   }
 
-  private guardStdio(servers: McpServerSummary[], starting: boolean, name?: string): void {
-    if (starting && !this.allowStdio && servers.some((server) =>
+  private guardStdio(connection: McpConnection, servers: McpServerSummary[], starting: boolean, name?: string): void {
+    if (starting && !isLoopbackServer(connection.origin) && servers.some((server) =>
       server.transport === 'stdio' && (name === undefined ? server.enabled : server.name === name))) {
       throw new Error('Stdio MCP servers require a loopback Ara connection.');
     }

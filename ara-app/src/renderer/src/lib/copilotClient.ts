@@ -11,8 +11,12 @@ export async function createChatSession(
   return response.data?.summary?.session_id ?? response.data?.session_id ?? response.data?.id ?? null;
 }
 
-export function codriverThreadId(moduleId: string): string {
-  const id = /^[A-Za-z0-9_-]+$/.test(moduleId)
-    ? moduleId : Array.from(new TextEncoder().encode(moduleId), (byte) => byte.toString(16).padStart(2, '0')).join('');
-  return `codriver-${id}`;
+function encodeId(id: string): string {
+  return Array.from(new TextEncoder().encode(id), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+export function codriverThreadId(moduleId: string, viewId: string): string {
+  const module = /^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(moduleId) ? moduleId : `_${encodeId(moduleId)}`;
+  const view = /^win-[A-Za-z0-9]+$/.test(viewId) ? viewId : `view_${encodeId(viewId)}`;
+  return `codriver-${module}-${view}`;
 }

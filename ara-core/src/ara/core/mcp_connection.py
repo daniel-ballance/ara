@@ -9,7 +9,9 @@ import asyncio
 import contextvars
 import logging
 import os
+from collections.abc import Callable
 from contextlib import AsyncExitStack
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -27,28 +29,77 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("ara.mcp.plugin")
 
+McpErrorCode = Literal[
+    "credentials_required", "connection_failed", "timeout", "http_error", "tool_discovery_failed", "error",
+]
+
+_ERROR_DETAILS: dict[McpErrorCode, str] = {
+    "credentials_required": "Credentials required for managed MCP server",
+    "connection_failed": "Could not connect to the MCP server. Check its address or launch command.",
+    "timeout": "The MCP server did not respond in time.",
+    "http_error": "The MCP endpoint returned an HTTP error. Check its URL and credentials.",
+    "tool_discovery_failed": "Connected to the MCP server but could not list its tools.",
+    "error": "MCP server setup failed. Check the server configuration.",
+}
+
 
 class _ConnectionSetupError(RuntimeError):
     """An MCP setup error whose text is safe for projection and telemetry."""
 
+    def __init__(self, code: McpErrorCode = "error", detail: str | None = None) -> None:
+        super().__init__(detail or _ERROR_DETAILS[code])
+        self.code = code
 
-def _credential_http_client(
+
+def _setup_error(exc: Exception, default: McpErrorCode) -> _ConnectionSetupError:
+    import httpx2
+    from mcp.shared.exceptions import MCPError
+    from mcp_types import REQUEST_TIMEOUT
+
+    pending: list[BaseException] = [exc]
+    seen: set[int] = set()
+    while pending:
+        error = pending.pop()
+        if id(error) in seen:
+            continue
+        seen.add(id(error))
+        if isinstance(error, _ConnectionSetupError):
+            return error
+        if isinstance(error, (TimeoutError, httpx2.TimeoutException)) or (
+            isinstance(error, MCPError) and error.code == REQUEST_TIMEOUT
+        ):
+            return _ConnectionSetupError("timeout")
+        if isinstance(error, httpx2.HTTPStatusError):
+            return _ConnectionSetupError("http_error")
+        if isinstance(error, BaseExceptionGroup):
+            pending.extend(error.exceptions)
+        cause = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
+        if cause is not None:
+            pending.append(cause)
+    return _ConnectionSetupError(default)
+
+
+def _mcp_http_client(
     *, headers: dict[str, str] | None = None, auth: httpx2.Auth | None = None,
-    timeout: httpx2.Timeout | None = None, **_options: Any,
+    timeout: httpx2.Timeout | None = None, follow_redirects: bool = True,
+    protect_credentials: bool, report_http_status: Callable[[int], None], **_options: Any,
 ) -> httpx2.AsyncClient:
     import httpx2
 
     from ara.providers._http import create_async_http_client
 
     client = create_async_http_client(headers=headers, auth=auth, timeout=timeout or httpx2.Timeout(30, read=300))
-    client.follow_redirects = False
+    client.follow_redirects = follow_redirects and not protect_credentials
 
-    async def reject_redirect(response: httpx2.Response) -> None:
+    async def observe_response(response: httpx2.Response) -> None:
+        # The SDK can reduce a transport status to a generic JSON-RPC error.
+        if response.request.method == "POST":
+            report_http_status(response.status_code)
         # The MCP SDK also follows same-origin redirects independently of the HTTP client.
-        if response.has_redirect_location:
-            raise _ConnectionSetupError("MCP HTTP redirects are disabled for credential-bearing servers.")
+        if protect_credentials and response.has_redirect_location:
+            raise _ConnectionSetupError("http_error", "MCP HTTP redirects are disabled for credential-bearing servers.")
 
-    client.event_hooks.setdefault("response", []).append(reject_redirect)
+    client.event_hooks.setdefault("response", []).append(observe_response)
     return client
 
 
@@ -82,7 +133,8 @@ class _ServerConnection:
         self.skills_cap: Any | None = None
         self.res_prompts_cap: Any | None = None
         self.connected: bool = False
-        self.last_error: str | None = None
+        self.tool_count: int | None = None
+        self._setup_failure: _ConnectionSetupError | None = None
         # Track active in-flight call threads for elicitation routing when FastMCP invokes
         # elicitation outside the caller's ContextVar.
         self._active_call_threads: list[str] = []
@@ -106,6 +158,22 @@ class _ServerConnection:
         if self.task_bridge is None:
             return 0
         return len(self.task_bridge.pending_tasks)
+
+    @property
+    def error_code(self) -> McpErrorCode | None:
+        if self._setup_failure is not None:
+            return self._setup_failure.code
+        cfg = self.config
+        if cfg.managed_secrets and (cfg.env_names or cfg.header_names) and cfg.credential_override is None:
+            return "credentials_required"
+        return None
+
+    @property
+    def last_error(self) -> str | None:
+        if self._setup_failure is not None:
+            return str(self._setup_failure)
+        code = self.error_code
+        return _ERROR_DETAILS[code] if code else None
 
     def raw_tool_name(self, exposed_name: str) -> str:
         """Strip this server's tool prefix when multi-server prefixing is enabled."""
@@ -154,17 +222,19 @@ class _ServerConnection:
                         await self._start_owner_task()
                     except (McpCredentialsRequired, _ConnectionSetupError):
                         raise
-                    except Exception:
-                        raise _ConnectionSetupError("MCP server connection failed.") from None
+                    except Exception as exc:
+                        raise _setup_error(exc, "connection_failed") from None
                 return True
             except asyncio.CancelledError:
                 raise
             except (McpCredentialsRequired, _ConnectionSetupError) as exc:
-                self.last_error = str(exc)
+                self._setup_failure = (
+                    _ConnectionSetupError("credentials_required") if isinstance(exc, McpCredentialsRequired) else exc
+                )
                 log_event(
                     logger,
                     logging.WARNING,
-                    self.last_error,
+                    str(self._setup_failure),
                     event="mcp.connect_error",
                     server=self.config.name,
                     error_type=type(exc).__name__,
@@ -193,6 +263,7 @@ class _ServerConnection:
                 self.connected = False
                 self.client = None
                 self.toolset = None
+                self.tool_count = None
                 self.subscribers.clear()
                 self.task_bridge = None
                 self.skills_cap = None
@@ -219,7 +290,7 @@ class _ServerConnection:
             await self._stop_owner_task()
             raise err
 
-    def _build_transport(self) -> Any:
+    def _build_transport(self, report_http_status: Callable[[int], None]) -> Any:
         cfg = self.config
         env, headers = cfg.connection_credentials()
         from fastmcp.client.transports import StdioTransport, StreamableHttpTransport
@@ -230,7 +301,9 @@ class _ServerConnection:
             return StreamableHttpTransport(
                 url=cfg.url,
                 headers=headers or None,
-                httpx_client_factory=_credential_http_client if headers else None,
+                httpx_client_factory=partial(
+                    _mcp_http_client, protect_credentials=bool(headers), report_http_status=report_http_status,
+                ),
             )
         if cfg.command:
             return StdioTransport(
@@ -241,7 +314,7 @@ class _ServerConnection:
                 keep_alive=False,
                 log_file=Path(os.devnull) if cfg.managed_secrets else None,
             )
-        raise _ConnectionSetupError("MCP server must configure `command`, `url`, or `server`.")
+        raise _ConnectionSetupError(detail="MCP server must configure `command`, `url`, or `server`.")
 
     async def _enter_stack(self, stack: AsyncExitStack) -> Any:
         cfg = self.config
@@ -250,10 +323,16 @@ class _ServerConnection:
             from pydantic_ai.mcp import MCPToolset
         except ImportError:
             raise _ConnectionSetupError(
-                "MCP 2.0 support requires the `mcp` extra (`uv sync --extra mcp`)."
+                detail="MCP 2.0 support requires the `mcp` extra (`uv sync --extra mcp`)."
             ) from None
 
-        transport = self._build_transport()
+        http_status = 0
+
+        def report_http_status(status: int) -> None:
+            nonlocal http_status
+            http_status = status
+
+        transport = self._build_transport(report_http_status)
         extensions: list[Any] = []
         if cfg.events:
             try:
@@ -291,21 +370,14 @@ class _ServerConnection:
             client_kwargs["mode"] = "legacy"
 
         client = Client(transport, **client_kwargs)
-        await stack.enter_async_context(client)
+        try:
+            await stack.enter_async_context(client)
+        except Exception as exc:
+            raise _setup_error(exc, "http_error" if http_status >= 400 else "connection_failed") from None
 
-        subscribers: dict[str, Any] = {}
-        if cfg.events:
-            from ara._shims.mcp.events import MCPEventSubscriber
+        subscribers = await self._subscribe_events(client, stack)
 
-            for ev_name in cfg.events:
-                sub = MCPEventSubscriber(client, event_name=ev_name, delivery="push")
-                sub.add_callback(
-                    lambda occ, _ev=ev_name: self._state.on_push_event(cfg.name, _ev, occ)
-                )
-                await stack.enter_async_context(sub)
-                subscribers[ev_name] = sub
-
-        base_toolset: AbstractToolset[Any] = MCPToolset(
+        base_toolset = MCPToolset(
             client,
             id=f"mcp_{cfg.name}",
             max_retries=1,
@@ -342,6 +414,11 @@ class _ServerConnection:
             combined = combined.prefixed(cfg.name)
 
         await stack.enter_async_context(combined)
+        try:
+            capabilities = client.server_capabilities
+            tool_count = 0 if capabilities is not None and capabilities.tools is None else len(await base_toolset.list_tools())
+        except Exception as exc:
+            raise _setup_error(exc, "http_error" if http_status >= 400 else "tool_discovery_failed") from None
 
         self.client = client
         self.subscribers = subscribers
@@ -350,9 +427,24 @@ class _ServerConnection:
         self.res_prompts_cap = res_prompts_cap
         self.toolset = combined
         self.connected = True
-        self.last_error = None
+        self.tool_count = tool_count
+        self._setup_failure = None
         self._state.schedule_status_refresh()
         return client
+
+    async def _subscribe_events(self, client: Any, stack: AsyncExitStack) -> dict[str, Any]:
+        cfg = self.config
+        if not cfg.events:
+            return {}
+        from ara._shims.mcp.events import MCPEventSubscriber
+
+        subscribers: dict[str, Any] = {}
+        for ev_name in cfg.events:
+            sub = MCPEventSubscriber(client, event_name=ev_name, delivery="push")
+            sub.add_callback(lambda occ, _ev=ev_name: self._state.on_push_event(cfg.name, _ev, occ))
+            await stack.enter_async_context(sub)
+            subscribers[ev_name] = sub
+        return subscribers
 
     async def _add_remote_capabilities(
         self, client: Any, toolsets_to_combine: list[AbstractToolset[Any]],
@@ -418,5 +510,5 @@ class _ServerConnection:
         async with self._connect_lock:
             await self._stop_owner_task()
             self._closing = False
-            self.last_error = None
+            self._setup_failure = None
         return await self.ensure_connected()

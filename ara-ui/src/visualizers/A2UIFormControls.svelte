@@ -47,6 +47,7 @@
         value={val}
         {placeholder}
         {disabled}
+        aria-label={a11yLabel}
         aria-invalid={visibleErrors.length > 0 ? 'true' : undefined}
         aria-describedby={visibleErrors.length > 0 ? errId : undefined}
         oninput={(e) => writeBoundValue(comp.value, e.currentTarget.value)}
@@ -63,6 +64,7 @@
         value={val}
         {placeholder}
         {disabled}
+        aria-label={a11yLabel}
         aria-invalid={visibleErrors.length > 0 ? 'true' : undefined}
         aria-describedby={visibleErrors.length > 0 ? errId : undefined}
         oninput={(e) => {
@@ -86,6 +88,7 @@
   <div class="a2ui-checkbox-row" style={weightStyle}>
     <input
       id={cbId}
+      aria-label={a11yLabel}
       aria-invalid={visibleErrors.length > 0 ? 'true' : undefined}
       aria-describedby={visibleErrors.length > 0 ? errId : undefined}
       type="checkbox"
@@ -169,7 +172,7 @@
           aria-label={label ? `Filter ${label}` : 'Filter options'}
         />
       {/if}
-      <div class={displayStyle === 'chips' ? 'a2ui-row' : 'a2ui-choice-list'}>
+      <div class={displayStyle === 'chips' ? 'a2ui-choice-chips' : 'a2ui-choice-list'}>
         {#each filteredOpts as opt, idx (`${opt.value}-${idx}`)}
           {@const isSelected = selected.includes(opt.value)}
           {@const optId = `${uid}-opt-${idx}`}
@@ -257,6 +260,7 @@
     {#if label}<label class="a2ui-field-label" for={dtId}>{label}</label>{/if}
     <input
       id={dtId}
+      aria-label={a11yLabel}
       aria-invalid={visibleErrors.length > 0 ? 'true' : undefined}
       aria-describedby={visibleErrors.length > 0 ? errId : undefined}
       type={inputType}
@@ -278,45 +282,11 @@
 
 <style>
 
-  .a2ui-row {
+  .a2ui-choice-chips {
     display: flex;
     flex-wrap: wrap;
     gap: var(--sp-2h);
     align-items: center;
-  }
-
-  .a2ui-row:has(> :global(.a2ui-metric)) {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
-    align-items: stretch;
-  }
-
-  /* Keep 4-KPI summary strips balanced (4-up wide -> 2x2 medium -> 1-up ultra-narrow)
-   * so narrow 3-pane iPad / Duo splits never cram 4 columns or orphan a 4th card. */
-  .a2ui-row:has(> :global(.a2ui-metric:nth-child(4):last-child)) {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-  }
-
-  @container a2ui-surface (inline-size < 38rem) {
-    .a2ui-row:has(> :global(.a2ui-metric:nth-child(4):last-child)) {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-  }
-
-  @container a2ui-surface (inline-size < 18rem) {
-    .a2ui-row:has(> :global(.a2ui-metric:nth-child(4):last-child)) {
-      grid-template-columns: minmax(0, 1fr);
-    }
-  }
-
-  .a2ui-row > :global(.a2ui-card) {
-    flex: 1 1 15rem;
-    align-self: stretch;
-  }
-
-  .a2ui-row > :global(.a2ui-metric) {
-    align-self: stretch;
-    min-inline-size: 0;
   }
 
   .a2ui-choice-chip:focus-within {

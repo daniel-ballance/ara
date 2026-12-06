@@ -18,7 +18,8 @@
       </div>
       {#if server.target}<div class="target">{server.target}</div>{/if}
       {#if server.toolCount !== null}<small>{server.toolCount} {server.toolCount === 1 ? 'tool' : 'tools'}</small>{/if}
-      {#if server.managedSecrets && (server.headerNames.length || server.envNames.length) && !server.hasCredentials}
+      {#if server.state !== 'credentials_required' && server.managedSecrets &&
+          (server.headerNames.length || server.envNames.length) && !server.hasCredentials}
         <small class="warning">Credentials required</small>
       {/if}
       {#if server.lastError}<p class="console-error">{server.lastError}</p>{/if}

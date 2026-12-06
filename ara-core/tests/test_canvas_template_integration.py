@@ -129,17 +129,19 @@ def test_read_only_agent_omits_save_canvas_template_tool(tmp_path: Path, make_ru
     assert "save_canvas_template" in set(cap_rw.get_toolset().tools.keys())
 
 
-def test_plugin_host_apply_canvas_template(tmp_path: Path, make_runtime) -> None:
+@pytest.mark.parametrize("kind", ["template", "snapshot"])
+def test_plugin_host_apply_canvas_template(tmp_path: Path, make_runtime, asgi_client, kind) -> None:
     async def _run() -> None:
         spec = CanvasTemplateSpec(
             name="deploy-status",
             title="Deploy Status",
+            kind=kind,
             tiles=[
                 CanvasTemplateTile(
                     id="panel",
                     title="Deploy",
                     size="wide",
-                    components=_simple_components("/status"),
+                    components=_simple_components("/status", with_button=True),
                     data_model={"status": "idle"},
                 )
             ],
@@ -170,6 +172,18 @@ def test_plugin_host_apply_canvas_template(tmp_path: Path, make_runtime) -> None
             assert rec.owner_kind == "extension"
             assert isinstance(rec.payload, A2UIPayload)
             assert rec.payload.data_model["status"] == "green"
+            if kind == "snapshot":
+                assert rec.frozen
+                assert all("action" not in component for component in rec.payload.components)
+                async with asgi_client(create_agui_app(rt, serve_web=False)) as client:
+                    refused = await client.post("/a2ui/action", json={
+                        "threadId": rt.thread_id,
+                        "action": {
+                            "name": "bump", "surfaceId": rec.surface_id, "sourceComponentId": "btn",
+                            "timestamp": "2026-12-03T19:00:00Z", "context": {},
+                        },
+                    })
+                assert refused.status_code == 400 and "Frozen snapshot" in refused.text
         finally:
             await rt.aclose()
 

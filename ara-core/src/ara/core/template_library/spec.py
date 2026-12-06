@@ -44,6 +44,25 @@ def normalize_template_name(raw: str) -> str:
     return cleaned
 
 
+def frozen_components(components: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep the display content of action controls in a static snapshot."""
+    frozen = []
+    for component in components:
+        node = {key: value for key, value in component.items() if key != "action"}
+        if node.get("component") == "Button" and "child" in node:
+            # Basic Catalog buttons require an action. A Column retains the child
+            # and component identity without rendering an interactive control.
+            node = {
+                **{key: node[key] for key in ("id", "weight", "@accessibility") if key in node},
+                "component": "Column",
+                "children": [node["child"]],
+            }
+        if node.get("component") == "ActionForm":
+            node["disabled"] = True
+        frozen.append(node)
+    return frozen
+
+
 class CanvasTemplateTile(BaseModel):
     """One declarative A2UI v1.0 tile inside a Canvas template."""
 
@@ -194,6 +213,11 @@ class CanvasTemplateSpec(BaseModel):
         if self.tiles and self.pages:
             raise ValueError("Canvas template cannot specify both top-level `tiles` and `pages`.")
         all_tiles = self.all_tiles()
+        if self.kind == "snapshot" and (self.recipes or any(
+            tile.tool_bindings or tile.recipe_binding is not None or tile.handler_code is not None
+            for tile in all_tiles
+        )):
+            raise ValueError("Snapshot templates cannot contain recipes, tool bindings, or handlers.")
         if not all_tiles:
             raise ValueError("Canvas template must define at least one tile.")
         if len(self.pages) > MAX_CANVAS_PAGES:

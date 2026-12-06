@@ -43,6 +43,8 @@ class SurfaceActions:
             if ":" not in surface_ref and not surface_ref.startswith("sf_"):
                 raise ValueError("Direct A2UI actions require a plugin-owned '<plugin>:<local>' surfaceId.")
             raise LookupError(f"Surface {surface_ref!r} is stale or not found on this thread.")
+        if rec.frozen:
+            raise ValueError("Frozen snapshot tiles cannot execute surface actions.")
         if rec.owner_kind != "extension" or ":" not in rec.surface_id:
             raise ValueError("Direct A2UI actions require a plugin-owned '<plugin>:<local>' surfaceId.")
         if rec.stale or rec.extension_binding is None:
@@ -167,6 +169,9 @@ class SurfaceActions:
         if data_model is not None and len(to_json(data_model)) > 65_536:
             raise ValueError("Surface action dataModel exceeds 64 KiB.")
         if confirmed or confirmation_token is not None:
+            rec = rt.get_surface_state(thread_id).get_active(surface_ref)
+            if rec is not None and rec.frozen:
+                raise PermissionError("Frozen snapshot tiles cannot execute surface actions.")
             return await rt._canvas_bindings.execute_human_binding(
                 thread_id=thread_id, instance_id=surface_ref, action_id=action_id,
                 source_component_id=source_component_id, label=label or action_id,
@@ -183,6 +188,8 @@ class SurfaceActions:
             rec = state.get_active(surface_ref)
             if rec is None:
                 raise LookupError(f"Surface {surface_ref!r} is no longer active.")
+            if rec.frozen:
+                raise PermissionError("Frozen snapshot tiles cannot execute surface actions.")
             if rec.owner_kind not in ("model", "module"):
                 raise ValueError("Model/module surface action cannot target an extension-owned surface.")
             if surface_id is not None and surface_id != rec.surface_id:

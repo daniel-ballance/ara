@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import type { McpServerSummary } from '../../../shared/ipc';
   import type { AraAppStore } from '../lib/appStore.svelte';
   import { navigateTabs } from '../lib/tabKeys';
@@ -15,7 +16,7 @@
   $effect(() => {
     if (dialog && !dialog.open) {
       dialog.showModal();
-      void store.mcp.refresh();
+      untrack(() => void store.mcp.refresh());
     }
   });
 
@@ -48,7 +49,8 @@
     {#if tab === 0}
       {#key store.status?.activeEnv + ':' + store.status?.serverUrl}
         {#if edit}
-          <McpServerForm store={store.mcp} server={edit === 'new' ? null : edit} onBack={() => { edit = null; }} />
+          <McpServerForm store={store.mcp} server={edit === 'new' ? null : edit}
+            sessionMemory={store.status?.storageMode === 'session-memory'} onBack={() => { edit = null; }} />
         {:else}
           <div class="actions">
             <button type="button" class="console-button" disabled={store.mcp.busy} onclick={() => void store.mcp.refresh()}>Refresh</button>
@@ -59,6 +61,7 @@
         {/if}
       {/key}
       {#if store.mcp.error}<p class="console-error" role="alert">{store.mcp.error}</p>{/if}
+      {#if store.mcp.syncWarning}<p role="status">{store.mcp.syncWarning}</p>{/if}
     {/if}
   </div>
   <div class="panel" id={`${uid}-panel-1`} role="tabpanel" aria-labelledby={`${uid}-tab-1`} hidden={tab !== 1}>

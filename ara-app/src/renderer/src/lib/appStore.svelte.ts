@@ -36,6 +36,7 @@ export class AraAppStore {
   private navigation = 0;
   private connection = 0;
   private changingConnection = false;
+  private mcpSync: { runtimeId: string } | null = null;
 
   viewId = $state('');
   status = $state<AraBridgeStatus | null>(null);
@@ -62,7 +63,13 @@ export class AraAppStore {
   auditEntries = $state<AuditEntryRecord[]>([]);
   logBuffers = $state<Record<string, LogBufferState>>({});
   pendingConfirmation = $state<PendingModuleConfirmation | null>(null);
-  notice = $state<StatusNotice | null>(null);
+  private statusNotice = $state<StatusNotice | null>(null);
+  private dismissedMcpWarning = $state('');
+  get notice(): StatusNotice | null {
+    const warning = this.mcp.syncWarning;
+    return this.statusNotice ?? (warning && warning !== this.dismissedMcpWarning ? { tone: 'warn', text: warning } : null);
+  }
+  set notice(value: StatusNotice | null) { this.statusNotice = value; }
   actionBusy = $state(false);
 
   readonly codriverSession: ChatSession;
@@ -97,7 +104,7 @@ export class AraAppStore {
     this.codriverSession = new ChatSession(this.bridge, {
       ...canvasCallbacks,
       identity: () => this.activeModuleId ? {
-        sessionId: codriverThreadId(this.activeModuleId), title: `CoDriver · ${this.activeModuleId}`,
+        sessionId: codriverThreadId(this.activeModuleId, this.viewId), title: `CoDriver · ${this.activeModuleId}`,
       } : undefined,
       onAskUser: () => {
         if (this.activeModuleId) {
@@ -127,6 +134,7 @@ export class AraAppStore {
     this.disposed = true;
     this.navigation++;
     this.connection++;
+    this.mcpSync = null;
     this.stopSubscriptions();
     this.stopDeepLinks?.();
     this.stopEnvListener?.();
@@ -181,6 +189,8 @@ export class AraAppStore {
       } else {
         // Main closes streams even when only the daemon token changed.
         this.codriverSession.reset();
+        this.mcpSync = null;
+        this.mcp.reset();
       }
       this.status = status;
       await this.syncFromServer();
@@ -201,6 +211,7 @@ export class AraAppStore {
     this.templates = [];
     this.recentChats = [];
     this.auditEntries = [];
+    this.mcpSync = null;
     this.mcp.reset();
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
@@ -239,17 +250,6 @@ export class AraAppStore {
       return;
     }
     const runtimeId = health.data?.runtimeId ?? null;
-    if (runtimeId) {
-      try {
-        await this.bridge.mcp.syncCredentials(runtimeId);
-      } catch (error) {
-        if (connection !== this.connection) return;
-        this.connectionError(error);
-        this.scheduleReconnect();
-        return;
-      }
-    }
-    if (connection !== this.connection) return;
     const restarted = Boolean(this.runtimeId && runtimeId !== this.runtimeId);
     this.runtimeId = runtimeId;
     this.connected = true;
@@ -257,12 +257,13 @@ export class AraAppStore {
     this.reconnectAttempt = 0;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
+    void this.syncMcp(runtimeId);
 
     const auto = await this.bridge.request<{ autonomyMode?: AutonomyMode; mode?: AutonomyMode }>({ path: '/runtime/autonomy' });
     if (connection !== this.connection) return;
     const mode = auto.data?.autonomyMode ?? auto.data?.mode;
     if (mode === 'observe' || mode === 'assist') this.autonomyMode = mode;
-    await Promise.all([this.refreshTemplates(), this.refreshRecentChats(), this.mcp.refresh()]);
+    await Promise.all([this.refreshTemplates(), this.refreshRecentChats()]);
     if (connection !== this.connection) return;
 
     if (this.workspace?.kind === 'chat') {
@@ -277,6 +278,29 @@ export class AraAppStore {
       this.subscribeWorkspace();
       if (!this.codriverSession.streaming) await this.restoreCoDriver(module);
     } else this.openNewChat();
+  }
+
+  private async syncMcp(runtimeId: string | null): Promise<void> {
+    if (runtimeId && runtimeId !== this.mcpSync?.runtimeId) {
+      const attempt = { runtimeId };
+      this.mcpSync = attempt;
+      this.mcp.syncWarning = '';
+      this.dismissedMcpWarning = '';
+      try {
+        await this.bridge.mcp.syncCredentials(runtimeId);
+      } catch (error) {
+        if (this.mcpSync !== attempt) return;
+        const detail = error instanceof Error ? error.message : 'Could not reach the credential endpoint.';
+        this.mcp.syncWarning = `MCP credentials could not be synchronized. ${detail}`;
+      }
+      if (this.mcpSync !== attempt) return;
+    }
+    if (!this.disposed && this.runtimeId === runtimeId) await this.mcp.refresh();
+  }
+
+  dismissNotice(): void {
+    if (!this.statusNotice) this.dismissedMcpWarning = this.mcp.syncWarning;
+    this.statusNotice = null;
   }
 
   private connectionError(error: unknown): void {
@@ -364,7 +388,7 @@ export class AraAppStore {
 
   private async restoreCoDriver(moduleId: string): Promise<void> {
     const navigation = this.navigation;
-    const threadId = codriverThreadId(moduleId);
+    const threadId = codriverThreadId(moduleId, this.viewId);
     const snapshot = await this.codriverSession.hydrateFromSnapshot(threadId);
     if (navigation !== this.navigation) return;
     if (!snapshot?.summary && !snapshot?.activeRunId && !this.codriverSession.askUser) this.codriverSession.reset();
@@ -561,7 +585,7 @@ export class AraAppStore {
       this.handleBackgroundEvent(event, this.workspace?.kind === 'chat' ? this.chatWorkspaceSession : null);
     });
     if (this.activeModuleId) {
-      const id = codriverThreadId(this.activeModuleId);
+      const id = codriverThreadId(this.activeModuleId, this.viewId);
       this.stopCodriverEvents = this.bridge.subscribe(`/events?thread_id=${encodeURIComponent(id)}`, (event) => {
         if (navigation === this.navigation) this.handleBackgroundEvent(event, this.codriverSession);
       });

@@ -79,6 +79,7 @@ def create_agui_app(
         hub=hub,
         shutdown_event=asyncio.Event(),
         events_keepalive_seconds=events_keepalive_seconds,
+        has_server_token=bool(auth_token),
     )
     asset_index = WebAssetIndex(
         runtime.workspace_dir,

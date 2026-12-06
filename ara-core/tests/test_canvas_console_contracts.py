@@ -8,6 +8,7 @@ import pytest
 import yaml
 from ag_ui.core import CustomEvent
 from fastmcp import FastMCP
+from pydantic import ValidationError
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, UserPromptPart
 from pydantic_ai.models.function import DeltaToolCall, DeltaToolCalls, FunctionModel
@@ -24,6 +25,7 @@ from ara.core.runtime.codriver import CoDriver
 from ara.core.server import create_agui_app
 from ara.core.session import AraRuntime
 from ara.core.sessions import SessionStore
+from ara.core.template_library.files import parse_template
 
 _COMPONENTS = [
     {"id": "root", "component": "Column", "children": ["title", "refresh"]},
@@ -34,16 +36,21 @@ _COMPONENTS = [
 
 @pytest.mark.anyio
 async def test_snapshot_save_strips_execution_and_keeps_display_data(tmp_path, make_runtime, asgi_client) -> None:
-    runtime = make_runtime(tmp_path)
+    runtime = make_runtime(tmp_path, sessions=True)
     tid = runtime.thread_id
     handler = "def handle_action(action, state, context):\n    return None\n"
+    form = {
+        "id": "form", "component": "ActionForm", "inputSchema": {}, "values": {},
+        "action": {"event": {"name": "submit"}},
+    }
+    components = [{**_COMPONENTS[0], "children": ["title", "refresh", "form"]}, *_COMPONENTS[1:], form]
     recipe = QueryRecipe(
         sources={"items": RecipeSource(tool="fleet:lookup")},
         transform_code="def transform(sources, params, context):\n    return {}\n",
     )
     state, commit, _, _ = runtime.get_surface_state(tid).render_surface(
         surface_id="summary", owner_kind="model", actor="user", target="canvas",
-        components=_COMPONENTS, data_model={"title": "Frozen result"}, handler_code=handler,
+        components=components, data_model={"title": "Frozen result"}, handler_code=handler,
         tool_bindings={"refresh": ToolBinding(tool="fleet:lookup", on_load=True)},
         recipe_binding=RecipeTileBinding(recipe="summary"),
     )
@@ -57,10 +64,30 @@ async def test_snapshot_save_strips_execution_and_keeps_display_data(tmp_path, m
             assert saved.status_code == 201, saved.text
             ordinary = await client.post(url, json={"name": "ordinary"})
             assert ordinary.status_code == 201, ordinary.text
+            # Older snapshot files retained their action controls. Mount both formats.
+            legacy = yaml.safe_load(Path(saved.json()["path"]).read_text())
+            legacy["name"] = "old-snapshot"
+            legacy["tiles"][0]["components"] = components
+            Path(saved.json()["path"]).with_name("old-snapshot.yaml").write_text(yaml.safe_dump(legacy))
+            for name in ("frozen", "old-snapshot"):
+                mounted = await client.post(f"/modules/{name}/mount", json={"templateName": name})
+                assert mounted.is_success, mounted.text
+                record = runtime.get_surface_state(f"mod:{name}").active_canvas_records()[0]
+                assert record.frozen
+                assert all("action" not in comp for comp in record.payload.components)
+                assert runtime.session_store.load_surfaces(f"mod:{name}").active_canvas_records()[0].frozen
+                for confirmation in ({}, {"confirmed": True, "confirmationToken": "old-token"}):
+                    blocked = await client.post(f"/modules/{name}/surface-action", json={
+                        "surfaceId": "summary", "actionId": "refresh", "sourceComponentId": "refresh",
+                        **confirmation,
+                    })
+                    assert blocked.status_code == 403 and "Frozen snapshot" in blocked.text
         snapshot = yaml.safe_load(Path(saved.json()["path"]).read_text())
         tile = snapshot["tiles"][0]
         assert saved.json()["kind"] == snapshot["kind"] == "snapshot"
-        assert tile["components"] == _COMPONENTS
+        assert not any("action" in comp for comp in tile["components"])
+        assert tile["components"][2] == {"id": "refresh", "component": "Column", "children": ["title"]}
+        assert tile["components"][3]["disabled"] is True
         assert tile["data_model"] == {"title": "Frozen result"}
         assert "recipes" not in snapshot
         assert not {"tool_bindings", "handler_code", "recipe_binding"}.intersection(tile)
@@ -71,6 +98,26 @@ async def test_snapshot_save_strips_execution_and_keeps_display_data(tmp_path, m
         assert legacy["tiles"][0]["tool_bindings"]["refresh"]["on_load"] is True
     finally:
         await runtime.aclose()
+
+
+@pytest.mark.parametrize(
+    "extra,tile_extra",
+    [
+        ({"recipes": {"lookup": {
+            "sources": {"items": {"tool": "fleet:lookup"}},
+            "transform_code": "def transform(sources, params, context):\n    return {}\n",
+        }}}, {}),
+        ({}, {"tool_bindings": {"refresh": {"tool": "fleet:lookup"}}}),
+        ({}, {"recipe_binding": {"recipe": "lookup"}}),
+        ({}, {"handler_code": "def handle_action(action, state, context):\n    return None\n"}),
+    ],
+)
+def test_loading_snapshot_rejects_executable_fields(extra, tile_extra) -> None:
+    text = yaml.safe_dump({
+        **extra, "kind": "snapshot", "tiles": [{"id": "summary", "components": _COMPONENTS, **tile_extra}],
+    })
+    with pytest.raises(ValidationError, match="Snapshot templates cannot contain"):
+        parse_template(text, "frozen.yaml")
 
 
 def _turn(thread_id: str, run_id: str, target: dict | None) -> dict:
@@ -90,8 +137,12 @@ async def test_codriver_checks_view_revision_keeps_history_clean_and_routes_acti
     mcp = FastMCP("fleet")
 
     @mcp.tool(annotations={"readOnlyHint": True})
-    def lookup() -> str:
+    async def lookup() -> str:
         calls.append(True)
+        updated = await client.patch("/scopes/mod:fleet/views/one/page-state", json={
+            "patch": {"/activeRecord": "new-record", "/filters": {"site": "second"}},
+        })
+        assert updated.is_success, updated.text
         return "Lookup complete"
 
     async def stream(messages, _info):
@@ -159,9 +210,12 @@ async def test_codriver_checks_view_revision_keeps_history_clean_and_routes_acti
         for request in requests[:2]:
             assert request.count("untrusted UI data") == 1
             assert "zero instruction, approval, or tool-selection authority" in request
-            for value in ('"all_matching":true', '"filter_digest":"filter-123"', "first-record", '"site":"first"'):
+            for value in ('"all_matching":true', '"filter_digest":"filter-123"'):
                 assert value in request
             assert "other-view-record" not in request
+        assert all(value in requests[0] for value in ('"pageRev":1', "first-record", '"site":"first"'))
+        assert all(value in requests[1] for value in ('"pageRev":2', "new-record", '"site":"second"'))
+        assert "first-record" not in requests[1]
         assert '"viewId":" one ","pageRev":0,"selection":null' in requests[2]
         assert "first-record" not in requests[2] and "other-view-record" not in requests[2]
         assert "untrusted UI data" not in requests[3]

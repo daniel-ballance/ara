@@ -76,6 +76,8 @@ interface InstalledPackageSummary {
   resources: string[];
 }
 
+export type McpErrorCode = 'credentials_required' | 'connection_failed' | 'timeout' | 'http_error' | 'tool_discovery_failed' | 'error';
+
 export interface McpServerItem {
   name: string;
   scope: 'user' | 'workspace' | 'runtime';
@@ -85,14 +87,21 @@ export interface McpServerItem {
   events: string[];
   taskMode: string;
   canToggle: boolean;
-  state: 'connected' | 'lazy' | 'error' | 'disabled';
+  state: 'connected' | 'lazy' | 'error' | 'disabled' | 'credentials_required';
   lastError: string | null;
+  errorCode: McpErrorCode | null;
+  toolCount: number | null;
   pendingTasks: number;
   headerNames: string[];
   envNames: string[];
   managedSecrets: boolean;
   targetDigest: string | null;
   hasCredentials: boolean;
+  hasLiteralCredentials: boolean;
+  command?: string;
+  args?: string[];
+  cwd?: string | null;
+  publicEnv?: Record<string, string>;
 }
 
 export interface McpRecentEvent {

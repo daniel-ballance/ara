@@ -9,10 +9,12 @@ import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
+import httpx2
 import pytest
 from pydantic_ai import Agent
 from pydantic_ai.models.test import TestModel
-from pydantic_core import from_json
+from pydantic_core import from_json, to_json
+from starlette.responses import JSONResponse
 
 from ara.core.mcp_config import MCPServerConfig
 from ara.core.mcp_credentials import compute_mcp_target_digest
@@ -68,6 +70,7 @@ async def test_stdio_managed_credentials_admission_rotation_redaction_and_config
         "with Path(sys.argv[1]).open('a') as marker:\n"
         "    marker.write(hashlib.sha256(os.environ['FLEET_TOKEN'].encode()).hexdigest() + '\\n')\n"
         "app = FastMCP('credential-test')\n"
+        "@app.tool\ndef count_me() -> int: return 1\n"
         "app.run()\n",
     )
     runtime = _runtime(tmp_path)
@@ -78,7 +81,7 @@ async def test_stdio_managed_credentials_admission_rotation_redaction_and_config
         "managedSecrets": True, "envNames": ["FLEET_TOKEN"], "publicEnv": {"PUBLIC_MODE": "test"},
     }
     try:
-        async with asgi_client(create_agui_app(runtime, serve_web=False)) as client:
+        async with asgi_client(create_agui_app(runtime, serve_web=False), base_url="http://localhost") as client:
             rejected = await client.put(path, json={**settings, "env": {"FLEET_TOKEN": canary}})
             assert rejected.status_code == 422 and canary not in rejected.text
             assert not file.exists()
@@ -86,6 +89,7 @@ async def test_stdio_managed_credentials_admission_rotation_redaction_and_config
             assert created.status_code == 200, created.text
             info = created.json()["extensions"]["mcp"]["servers"][0]
             assert info["managedSecrets"] and not info["hasCredentials"]
+            assert info["state"] == info["errorCode"] == "credentials_required"
             assert info["envNames"] == ["FLEET_TOKEN"] and info["headerNames"] == []
             target = info["targetDigest"]
             assert stat.S_IMODE(file.stat().st_mode) == 0o600
@@ -99,7 +103,8 @@ async def test_stdio_managed_credentials_admission_rotation_redaction_and_config
             wrong_target = await client.put(
                 credentials, json=_replacement(runtime, "fleet", "0" * 64, envSecrets={"FLEET_TOKEN": canary}),
             )
-            assert wrong_target.status_code == 409 and wrong_target.headers["cache-control"] == "no-store"
+            assert wrong_target.status_code == 200 and wrong_target.headers["cache-control"] == "no-store"
+            assert wrong_target.json()["rejected"] == {"fleet": "target_mismatch"}
             assert canary not in wrong_target.text
             packet = _replacement(runtime, "fleet", target, envSecrets={"FLEET_TOKEN": canary})
             wrong_runtime = await client.put(credentials, json={**packet, "runtimeId": "old-runtime"})
@@ -111,6 +116,8 @@ async def test_stdio_managed_credentials_admission_rotation_redaction_and_config
             assert runtime.plugins.current.generation_id > generation
             connected = await client.post(path + "/connect")
             assert connected.json()["ok"], connected.text
+            status = connected.json()["extensions"]["mcp"]["servers"][0]
+            assert (status["state"], status["toolCount"], status["errorCode"]) == ("connected", 1, None)
 
             updated = await client.put(
                 credentials, json=_replacement(runtime, "fleet", target, envSecrets={"FLEET_TOKEN": rotated}),
@@ -126,7 +133,7 @@ async def test_stdio_managed_credentials_admission_rotation_redaction_and_config
                 assert all(secret not in value for value in (extensions.text, file.read_text(), caplog.text))
                 assert secret not in os.environ.values()
 
-            removed = await client.put(credentials, json={"runtimeId": runtime.runtime_id, "servers": {}})
+            removed = await client.put(credentials, json={"runtimeId": runtime.runtime_id, "servers": {}, "remove": ["fleet"]})
             assert removed.json()["revision"] > updated.json()["revision"]
             assert (await client.post(path + "/connect")).json()["error"] == "Credentials required for managed MCP server"
             assert (await client.put(credentials, json=packet)).status_code == 200
@@ -144,15 +151,19 @@ async def test_stdio_managed_credentials_admission_rotation_redaction_and_config
 
 
 @pytest.mark.anyio
-async def test_managed_http_headers_are_sent_only_to_original_target(tmp_path, ara_config_dir, asgi_client, caplog):
+@pytest.mark.parametrize("status", [307, 401])
+async def test_managed_http_status_is_safe_and_headers_stay_on_target(
+    tmp_path, ara_config_dir, asgi_client, caplog, status,
+):
     secret = "header-canary-secret"
     observed = []
 
     class Redirect(BaseHTTPRequestHandler):
         def do_POST(self):
             observed.append((self.path, self.headers.get("X-Fleet-Token")))
-            self.send_response(307)
-            self.send_header("Location", f"/leak?token={secret}")
+            self.send_response(status)
+            if status == 307:
+                self.send_header("Location", f"/leak?token={secret}")
             self.end_headers()
 
         def log_message(self, *_args):
@@ -164,7 +175,7 @@ async def test_managed_http_headers_are_sent_only_to_original_target(tmp_path, a
     runtime = _runtime(tmp_path)
     cfg = None
     try:
-        async with asgi_client(create_agui_app(runtime, serve_web=False)) as client:
+        async with asgi_client(create_agui_app(runtime, serve_web=False), base_url="http://[::1]:8000") as client:
             created = await client.put("/mcp/fleet", json={
                 "url": f"http://127.0.0.1:{upstream.server_port}/mcp",
                 "managedSecrets": True, "headerNames": ["X-Fleet-Token"],
@@ -176,8 +187,12 @@ async def test_managed_http_headers_are_sent_only_to_original_target(tmp_path, a
             assert (await client.put("/runtime/mcp-credentials", json=packet)).status_code == 200
             failed = await client.post("/mcp/fleet/connect")
             assert not failed.json()["ok"]
+            row = failed.json()["extensions"]["mcp"]["servers"][0]
+            assert (row["state"], row["errorCode"], row["toolCount"]) == ("error", "http_error", None)
             assert secret not in failed.text and secret not in caplog.text
-            assert observed == [("/mcp", secret)]
+            assert observed and set(observed) == {("/mcp", secret)}
+            if status == 307:
+                assert len(observed) == 1
             assert secret not in (ara_config_dir / "mcp.json").read_text()
             cfg = runtime.configured_mcp_servers()[0]
             assert runtime.mcp_credentials.matching(cfg) is not None
@@ -187,3 +202,170 @@ async def test_managed_http_headers_are_sent_only_to_original_target(tmp_path, a
         upstream.server_close()
         thread.join()
     assert cfg is not None and runtime.mcp_credentials.matching(cfg) is None
+
+
+@pytest.mark.anyio
+async def test_user_upsert_merges_config_and_migrates_literal_credentials(tmp_path, ara_config_dir, asgi_client):
+    canary = "legacy-literal-secret"
+    flags = {
+        "events": ["ready"], "task_tools": ["lookup"], "task_mode": "wait", "auto_wake": False,
+        "enable_skills": False, "enable_resources_prompts": False, "enable_elicitation": False, "legacy_mode": True,
+    }
+    literal = {"env": {"OLD_TOKEN": canary}, "headers": {"X-Legacy": canary}}
+    config_path = ara_config_dir / "mcp.json"
+    config_path.write_bytes(to_json({"mcpServers": {"fleet": {
+        **flags, **literal, "command": "fleet-mcp", "args": ["--mode", "read"], "cwd": "/srv/fleet",
+        "public_env": {"REGION": "east"}, "disabled": True,
+    }, "redacted": {"command": "fleet-mcp", "args": [canary], **literal, "disabled": True}}}))
+    runtime = _runtime(tmp_path)
+    try:
+        async with asgi_client(create_agui_app(runtime, serve_web=False), base_url="http://localhost") as client:
+            response = await client.get("/extensions")
+            rows = {row["name"]: row for row in response.json()["mcp"]["servers"]}
+            row = rows["fleet"]
+            assert (row["command"], row["args"], row["cwd"], row["publicEnv"]) == (
+                "fleet-mcp", ["--mode", "read"], "/srv/fleet", {"REGION": "east"},
+            )
+            assert row["hasLiteralCredentials"] is True
+            assert "args" not in rows["redacted"]
+            assert canary not in response.text
+            target = {
+                "command": row["command"], "args": row["args"], "cwd": row["cwd"],
+                "publicEnv": row["publicEnv"], "enabled": False,
+            }
+            updated = await client.put("/mcp/fleet", json=target)
+            assert updated.is_success, updated.text
+            entry = from_json(config_path.read_bytes())["mcpServers"]["fleet"]
+            assert all(entry[key] == value for key, value in (flags | literal).items())
+
+            migrated = await client.put("/mcp/fleet", json={**target, "managedSecrets": True, "envNames": ["OLD_TOKEN"]})
+            assert migrated.is_success, migrated.text
+            entry = from_json(config_path.read_bytes())["mcpServers"]["fleet"]
+            assert all(entry[key] == value for key, value in flags.items())
+            assert not {"env", "headers"}.intersection(entry)
+            assert migrated.json()["extensions"]["mcp"]["servers"][0]["hasLiteralCredentials"] is False
+    finally:
+        await runtime.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "peer,host,origin,token,status",
+    [
+        ("127.0.0.1", "evil.example", None, None, 403),
+        ("127.0.0.1", "localhost", "https://evil.example", None, 403),
+        ("127.0.0.1", "localhost", "https://evil.example", "test-token", 403),
+        ("192.0.2.12", "127.0.0.1", None, None, 403),
+        ("127.0.0.1", "testserver", None, None, 403),
+        ("testclient", "testserver", None, None, 200),
+        ("::1", "[::1]:8000", "http://localhost:5173", None, 200),
+        ("192.0.2.12", "ara.example", None, "test-token", 200),
+    ],
+)
+async def test_stdio_admin_socket_and_origin_admission(tmp_path, ara_config_dir, peer, host, origin, token, status):
+    runtime = _runtime(tmp_path)
+    app = create_agui_app(runtime, serve_web=False, auth_token=token)
+    headers = {"Host": host}
+    if origin:
+        headers["Origin"] = origin
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    transport = httpx2.ASGITransport(app=app, client=(peer, 123))
+    try:
+        async with httpx2.AsyncClient(transport=transport, base_url="http://localhost", headers=headers) as client:
+            res = await client.put("/mcp/fleet", json={"command": "fleet-mcp", "enabled": False})
+            assert res.status_code == status, res.text
+            assert (ara_config_dir / "mcp.json").exists() == (status == 200)
+            if origin == "https://evil.example" or host in ("evil.example", "testserver") and peer != "testclient":
+                delete = await client.delete("/mcp/fleet")
+                update = await client.put("/runtime/mcp-credentials", json={"runtimeId": runtime.runtime_id, "servers": {}})
+                assert delete.status_code == update.status_code == 403
+                assert update.headers["cache-control"] == "no-store"
+            if token and status == 200:
+                unauthenticated = await client.put(
+                    "/mcp/fleet", headers={"Authorization": ""}, json={"command": "fleet-mcp", "enabled": False},
+                )
+                assert unauthenticated.status_code == 401
+    finally:
+        await runtime.aclose()
+
+
+@pytest.mark.anyio
+async def test_credential_overlay_merges_and_isolates_invalid_entries(tmp_path, ara_config_dir, asgi_client):
+    runtime = _runtime(tmp_path)
+    path = "/runtime/mcp-credentials"
+    try:
+        async with asgi_client(create_agui_app(runtime, serve_web=False), base_url="http://localhost") as client:
+            servers = {}
+            for name in ("first", "second"):
+                created = await client.put(f"/mcp/{name}", json={
+                    "url": f"https://{name}.example/mcp", "managedSecrets": True, "headerNames": ["X-Token"],
+                })
+                assert created.is_success, created.text
+                row = next(row for row in created.json()["extensions"]["mcp"]["servers"] if row["name"] == name)
+                servers[name] = {"targetDigest": row["targetDigest"], "headerSecrets": {"X-Token": f"{name}-secret"}}
+
+            packet = {"runtimeId": runtime.runtime_id}
+            first = await client.put(path, json={**packet, "servers": {"first": servers["first"]}})
+            assert first.json()["rejected"] == {}
+            second = await client.put(path, json={**packet, "servers": {
+                "first": {"headerSecrets": {"X-Token": "malformed-secret"}},
+                "second": servers["second"],
+                "missing": {**servers["second"], "targetDigest": "0" * 64},
+            }})
+            assert second.is_success and "secret" not in second.text
+            assert second.json()["rejected"] == {"first": "invalid_credentials", "missing": "target_mismatch"}
+            revision = second.json()["revision"]
+            empty = await client.put(path, json={**packet, "servers": {}})
+            assert empty.json()["revision"] == revision
+            configured = await client.get("/extensions")
+            assert [row["hasCredentials"] for row in configured.json()["mcp"]["servers"]] == [True, True]
+
+            cleared = await client.put(path, json={**packet, "servers": {}, "remove": ["first"]})
+            assert cleared.json()["revision"] > revision
+            configured = await client.get("/extensions")
+            assert [row["hasCredentials"] for row in configured.json()["mcp"]["servers"]] == [False, True]
+            replaced = await client.put(path, json={**packet, "servers": {"first": servers["first"]}, "replace": True})
+            assert replaced.json()["rejected"] == {}
+            configured = await client.get("/extensions")
+            assert [row["hasCredentials"] for row in configured.json()["mcp"]["servers"]] == [True, False]
+
+        worker_dir = tmp_path / "project"
+        worker_dir.mkdir()
+        worker = _runtime(worker_dir)
+        try:
+            worker_app = create_agui_app(worker, serve_web=False, child_worker=True, auth_token="worker-token")
+            async with asgi_client(worker_app, headers={"Authorization": "Bearer worker-token"}) as worker_client:
+                rows = (await worker_client.get("/extensions")).json()["mcp"]["servers"]
+                assert [row["hasCredentials"] for row in rows] == [False, False]
+                mismatch = await worker_client.put(path, json={**packet, "servers": servers})
+                assert mismatch.status_code == 409 and mismatch.json()["code"] == "runtime_mismatch"
+        finally:
+            await worker.aclose()
+    finally:
+        await runtime.aclose()
+
+
+@pytest.mark.anyio
+async def test_hub_checks_caller_before_relaying_mcp_delete(tmp_path, asgi_client):
+    class Hub:
+        primary_id = "root"
+        relays = 0
+
+        async def proxy_request(self, _request, *, project_id, subpath):
+            self.relays += 1
+            return JSONResponse({"project": project_id, "path": subpath})
+
+    hub = Hub()
+    runtime = _runtime(tmp_path)
+    try:
+        app = create_agui_app(runtime, serve_web=False, hub=hub)
+        async with asgi_client(app, base_url="http://localhost") as client:
+            url = "/p/project/mcp/fleet"
+            assert (await client.delete(url, headers={"Host": "evil.example"})).status_code == 403
+            assert (await client.delete(url, headers={"Origin": "https://evil.example"})).status_code == 403
+            assert hub.relays == 0
+            assert (await client.delete(url)).json() == {"project": "project", "path": "mcp/fleet"}
+            assert hub.relays == 1
+    finally:
+        await runtime.aclose()

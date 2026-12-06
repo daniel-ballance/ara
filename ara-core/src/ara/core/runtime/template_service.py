@@ -23,6 +23,7 @@ from ara.core.canvas import (
     SurfaceRecord,
 )
 from ara.core.canvas.binding_spec import binding_inputs_changed
+from ara.core.template_library.spec import frozen_components
 from ara.trust import is_workspace_trusted
 
 if TYPE_CHECKING:
@@ -109,6 +110,7 @@ class CanvasTemplateService:
                 tile_ids=tile_ids,
             )
             effective_mode = mode or loaded.spec.default_mode
+            frozen = loaded.spec.kind == "snapshot"
             pages_spec, tile_inputs = _template_tile_inputs(
                 loaded,
                 resolved_groups,
@@ -117,7 +119,7 @@ class CanvasTemplateService:
                     "title": tile.title,
                     "size": tile.size,
                     "catalog_id": tile.catalog_id,
-                    "components": tile.components,
+                    "components": frozen_components(tile.components) if frozen else tile.components,
                     "data_model": merged_data,
                     "handler_code": tile.handler_code,
                     "tool_bindings": tile.tool_bindings,
@@ -145,6 +147,7 @@ class CanvasTemplateService:
                     tiles=tile_inputs,
                     pages_spec=pages_spec,
                     recipes=loaded.spec.recipes,
+                    frozen=frozen,
                     owner_kind=owner_kind,
                     actor=actor,
                     mode=effective_mode,
@@ -233,6 +236,7 @@ class CanvasTemplateService:
             tile_ids=tile_ids,
         )
         effective_mode = mode or loaded.spec.default_mode
+        frozen = loaded.spec.kind == "snapshot"
         # Extension tiles are namespaced `<extension>:<tile>` and never carry MCP tool bindings.
         pages_spec, tile_inputs = _template_tile_inputs(
             loaded,
@@ -242,7 +246,7 @@ class CanvasTemplateService:
                 "title": tile.title,
                 "size": tile.size,
                 "catalog_id": tile.catalog_id,
-                "components": tile.components,
+                "components": frozen_components(tile.components) if frozen else tile.components,
                 "data_model": merged_data,
                 "handler_code": tile.handler_code,
                 "send_data_model": tile.send_data_model,
@@ -261,6 +265,7 @@ class CanvasTemplateService:
             next_state, commit, created = state.apply_template(
                 tiles=tile_inputs,
                 pages_spec=pages_spec,
+                frozen=frozen,
                 owner_kind="extension",
                 actor="extension",
                 mode=effective_mode,

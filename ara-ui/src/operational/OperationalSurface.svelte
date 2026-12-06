@@ -14,6 +14,7 @@
     resolveDynamicString,
     resolveDynamicValue,
     type A2UIActionMessage,
+    type A2UIAccessibility,
     type A2UIComponentDef,
     type A2UISurfaceState,
   } from '../a2ui';
@@ -74,6 +75,13 @@
     return s;
   });
   const kind = $derived(comp?.component ?? '');
+  const a11y = $derived(comp?.['@accessibility'] ?? comp?.accessibility as A2UIAccessibility | undefined);
+  const a11yLabel = $derived(
+    a11y?.label === undefined ? undefined : resolveDynamicString(a11y.label, surface.dataModel, basePath, itemIndex) || undefined,
+  );
+  const weightStyle = $derived(
+    typeof comp?.weight === 'number' && Number.isFinite(comp.weight) ? `flex: ${comp.weight} 1 0%;` : undefined,
+  );
   const checkResult = $derived(
     comp?.['@checks']
       ? evaluateChecks(comp['@checks'], surface.dataModel, basePath, itemIndex)
@@ -113,6 +121,8 @@
       {basePath}
       {itemIndex}
       {disabled}
+      {a11yLabel}
+      {weightStyle}
       {pageState}
       {onAction}
       {onDataChange}
@@ -145,7 +155,7 @@
     {/if}
 
   {:else if kind === 'Card'}
-    <div class="op-card">
+    <div class="op-card" style={weightStyle} aria-label={a11yLabel}>
       {#if typeof comp.child === 'string'}
         <Self {surface} componentId={comp.child} {basePath} {itemIndex} depth={depth + 1} ancestors={nextAncestors} {disabled} {pageState} {onAction} {onDataChange} {onPageStatePatch} {onSelectionMirror} {onRowActivate} {onLogBackfill} {onLogRefresh} {logBuffers} />
       {/if}
@@ -154,7 +164,8 @@
   {:else if kind === 'Column' || kind === 'Row' || kind === 'List'}
     {@const isRow = kind === 'Row'}
     {@const entries = resolveA2UIChildren(comp.children, surface.dataModel, basePath, itemIndex)}
-    <div class={isRow ? 'op-row' : 'op-column'} role={kind === 'List' && entries.length ? 'list' : undefined}>
+    <div class={isRow ? 'op-row' : 'op-column'} role={kind === 'List' && entries.length ? 'list' : undefined}
+      style={weightStyle} aria-label={a11yLabel}>
       {#each entries as entry (entry.key)}
         <Self
           {surface}
@@ -178,15 +189,15 @@
     </div>
 
   {:else if kind === 'Divider'}
-    <hr class="op-divider" />
+    <hr class="op-divider" style={weightStyle} />
 
   {:else if kind === 'Text'}
     {@const txt = resolveDynamicString(comp.text, surface.dataModel, basePath, itemIndex)}
     {@const variant = resolveDynamicString(comp.variant, surface.dataModel, basePath, itemIndex) || 'body'}
-    <p class="op-text" class:op-caption={variant === 'caption'}>{txt}</p>
+    <p class="op-text" class:op-caption={variant === 'caption'} style={weightStyle} aria-label={a11yLabel}>{txt}</p>
 
   {:else if VISUAL_LEAF_KINDS.has(kind)}
-    <A2UIVisualLeaf {comp} dataModel={surface.dataModel} {basePath} {itemIndex}
+    <A2UIVisualLeaf {comp} dataModel={surface.dataModel} {basePath} {itemIndex} {a11yLabel} {weightStyle}
       allowRemoteMedia={false} highlight={highlightCodeElement} />
 
   {:else if kind === 'Button'}
@@ -195,6 +206,8 @@
       type="button"
       class="op-btn"
       data-variant={variant}
+      style={weightStyle}
+      aria-label={a11yLabel}
       disabled={disabled || !checkResult.valid}
       onclick={handleButtonClick}
     >
@@ -206,7 +219,7 @@
     </button>
 
   {:else if kind === 'TextField' || kind === 'CheckBox' || kind === 'ChoicePicker' || kind === 'Slider' || kind === 'DateTimeInput'}
-    <A2UIFormControls {comp} {surface} {uid} {basePath} {itemIndex} {disabled}
+    <A2UIFormControls {comp} {surface} {uid} {basePath} {itemIndex} {disabled} {a11yLabel} {weightStyle}
       bind:pickerFilter bind:touched {visibleErrors} {onDataChange} />
 
   {:else if kind === 'Tabs' || kind === 'Modal'}
@@ -215,7 +228,7 @@
         ancestors={nextAncestors} {disabled} {pageState} {onAction} {onDataChange} {onPageStatePatch}
         {onSelectionMirror} {onRowActivate} {onLogBackfill} {onLogRefresh} {logBuffers} />
     {/snippet}
-    <A2UITabsModal {comp} {surface} {uid} {basePath} {itemIndex} {disabled} bind:activeTab {renderChild} />
+    <A2UITabsModal {comp} {surface} {uid} {basePath} {itemIndex} {disabled} {a11yLabel} {weightStyle} bind:activeTab {renderChild} />
 
   {:else}
     <pre class="op-json"><code>{JSON.stringify(comp, null, 2)}</code></pre>

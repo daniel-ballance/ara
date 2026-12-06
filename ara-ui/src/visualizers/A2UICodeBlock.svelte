@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
+  import { copyTextToClipboard } from '../clipboard';
 
   interface Props {
     code: string;
@@ -25,8 +26,6 @@
   const safeLang = $derived((language || '').replace(/[^a-z0-9_+-]/gi, ''));
 
   $effect(() => {
-    void code;
-    void safeLang;
     if (codeEl && safeLang && highlight) {
       void highlight(codeEl, safeLang);
     }
@@ -34,11 +33,7 @@
 
   async function handleCopy() {
     const request = ++copyRequest;
-    try {
-      await navigator.clipboard.writeText(code);
-    } catch {
-      return;
-    }
+    if (!await copyTextToClipboard(code)) return;
     if (request === copyRequest) {
       if (copyTimer !== undefined) window.clearTimeout(copyTimer);
       copied = true;
@@ -62,13 +57,18 @@
       {/if}
     </span>
     <button type="button" class="a2ui-codeblock-copy" onclick={handleCopy} aria-label="Copy code">
+      <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+        stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="8" y="8" width="12" height="12" rx="2" />
+        <path d="M16 4H6a2 2 0 0 0-2 2v10" />
+      </svg>
       <span>{copied ? 'Copied' : 'Copy'}</span>
     </button>
   </div>
   <pre
     class="a2ui-codeblock-pre"
     style={maxHeight ? `max-block-size:${maxHeight}px;` : undefined}
-  ><code bind:this={codeEl} class={safeLang ? `language-${safeLang}` : undefined}>{code}</code></pre>
+  >{#key code}<code bind:this={codeEl} class={safeLang ? `language-${safeLang}` : undefined}>{code}</code>{/key}</pre>
 </div>
 
 <style>

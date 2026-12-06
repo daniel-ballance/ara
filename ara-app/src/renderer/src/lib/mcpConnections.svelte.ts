@@ -1,11 +1,13 @@
-import type { McpBridge, McpConnectionList, McpServerSummary, McpServerUpsert } from '../../../shared/ipc';
+import type { McpBridge, McpConnectionList, McpConnectionMutation, McpServerSummary, McpServerUpsert } from '../../../shared/ipc';
 
 export class McpConnectionsStore {
   servers = $state.raw<McpServerSummary[]>([]);
   allowStdio = $state(false);
   busy = $state(false);
   error = $state('');
-  hasErrors = $derived(this.servers.some((server) => server.state === 'error' || server.state === 'failed' || server.lastError));
+  syncWarning = $state('');
+  hasErrors = $derived(Boolean(this.syncWarning) || this.servers.some((server) =>
+    ['error', 'failed', 'credentials_required'].includes(server.state) || server.lastError));
   private generation = 0;
 
   constructor(private bridge: McpBridge) {}
@@ -16,9 +18,10 @@ export class McpConnectionsStore {
     this.allowStdio = false;
     this.busy = false;
     this.error = '';
+    this.syncWarning = '';
   }
 
-  private async perform(run: () => Promise<McpConnectionList>): Promise<boolean> {
+  private async perform(run: () => Promise<McpConnectionList | McpConnectionMutation>): Promise<boolean> {
     if (this.busy) return false;
     const generation = this.generation;
     this.busy = true;
@@ -28,6 +31,7 @@ export class McpConnectionsStore {
       if (generation !== this.generation) return false;
       this.servers = result.servers;
       this.allowStdio = result.allowStdio;
+      if ('ok' in result) this.syncWarning = result.syncPending ? result.warning : '';
       return true;
     } catch (error) {
       if (generation === this.generation) {

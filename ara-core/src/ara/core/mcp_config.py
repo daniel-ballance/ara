@@ -128,6 +128,7 @@ def mcp_credential_metadata(
         "envNames": sorted(set(cfg.env_names)),
         "managedSecrets": cfg.managed_secrets,
         "targetDigest": compute_mcp_target_digest(cfg),
+        "hasLiteralCredentials": bool(cfg.env or cfg.headers),
         "hasCredentials": (
             credentials is not None and credentials.matching(cfg) is not None
             if cfg.managed_secrets else bool(cfg.env or cfg.headers)
@@ -193,7 +194,6 @@ def _sanitize_mcp_target(
     *,
     url: str | None = None,
     command: str | None = None,
-    args: Sequence[str] = (),
     in_process: bool = False,
 ) -> tuple[Literal["stdio", "http", "in_process", "unknown"], str]:
     """Return `(transport, safe_display_target)` without leaking query params, userinfo, env, or headers."""
@@ -211,12 +211,21 @@ def _sanitize_mcp_target(
             safe_url = "Invalid URL"
         return "http", safe_url
     if command:
-        pieces = [str(command), *(str(a) for a in args)]
-        rendered = " ".join(pieces)
-        if len(rendered) > 120:
-            rendered = rendered[:117] + "..."
-        return "stdio", rendered
+        return "stdio", command if len(command) <= 120 else command[:117] + "..."
     return "unknown", ""
+
+
+def _public_stdio_settings(cfg: MCPServerConfig, literal_values: list[str]) -> dict[str, Any]:
+    if not cfg.command or cfg.url:
+        return {}
+    fields = {
+        "command": cfg.command, "args": cfg.args, "cwd": cfg.cwd, "publicEnv": cfg.public_env,
+    }
+    values = [cfg.command, *cfg.args, cfg.cwd or "", *cfg.public_env, *cfg.public_env.values()]
+    if any(any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+           or any(secret in value for secret in literal_values) for value in values):
+        return {}
+    return fields
 
 
 def list_mcp_server_entries(
@@ -252,26 +261,31 @@ def list_mcp_server_entries(
             if not isinstance(name, str) or not isinstance(entry, dict):
                 continue
             disabled = entry.get("disabled") is True
-            raw_args = entry.get("args")
-            args_list = [str(a) for a in raw_args] if isinstance(raw_args, list) else []
             transport, target = _sanitize_mcp_target(
                 url=entry.get("url") if isinstance(entry.get("url"), str) else None,
                 command=entry.get("command") if isinstance(entry.get("command"), str) else None,
-                args=args_list,
             )
             raw_events = entry.get("events")
             events_list = [str(e) for e in raw_events] if isinstance(raw_events, list) else []
             task_mode = entry.get("task_mode")
             cfg = _config_from_entry(name, entry)
+            literal_values = [
+                value for key in ("env", "headers") if isinstance(entry.get(key), dict)
+                for value in entry[key].values() if isinstance(value, str) and value
+            ]
             merged[name] = {
                 **(mcp_credential_metadata(cfg, credentials) if cfg is not None else {
                     "headerNames": [], "envNames": [], "managedSecrets": False,
                     "targetDigest": None, "hasCredentials": False,
+                    "hasLiteralCredentials": bool(literal_values),
                 }),
+                **(_public_stdio_settings(cfg, literal_values) if cfg is not None and scope == "user" else {}),
                 "name": name,
                 "scope": scope,
                 "transport": transport,
-                "target": target,
+                "target": "Redacted target" if any(
+                    secret in target or (cfg and cfg.command and secret in cfg.command) for secret in literal_values
+                ) else target,
                 "enabled": not disabled,
                 "events": events_list,
                 "taskMode": task_mode if task_mode in ("wait", "fire_and_wake") else "fire_and_wake",
@@ -367,11 +381,20 @@ def _read_user_mcp_doc(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
 
 
 def upsert_mcp_server_config(name: str, settings: McpServerUpsert, *, workspace_dir: Path) -> Path:
-    """Replace one user-scope server with its public configuration."""
+    """Update one user-scope server, keeping settings outside the editor intact."""
     path = user_config_dir() / "mcp.json"
     with file_lock(_config_lock_path(path)):
         doc, servers = _read_user_mcp_doc(path)
-        entry = settings.model_dump(mode="json", exclude={"enabled", "transport"}, exclude_defaults=True)
+        existing = servers.get(name)
+        entry = dict(existing) if isinstance(existing, dict) else {}
+        public_fields = {"command", "args", "cwd", "url", "public_env", "managed_secrets", "header_names", "env_names"}
+        changed_fields = public_fields | (settings.model_fields_set - {"enabled", "transport"})
+        for field in changed_fields | {"disabled"}:
+            entry.pop(field, None)
+        if settings.managed_secrets:
+            entry.pop("env", None)
+            entry.pop("headers", None)
+        entry.update(settings.model_dump(mode="json", include=changed_fields, exclude_defaults=True))
         if not settings.enabled:
             entry["disabled"] = True
         servers[name] = entry

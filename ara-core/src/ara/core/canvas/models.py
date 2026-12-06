@@ -195,6 +195,7 @@ class SurfaceRecord(BaseModel):
     payload: SurfacePayload
     anchor: TranscriptAnchor | None = None
     extension_binding: ExtensionBinding | None = None
+    frozen: bool = Field(default=False, exclude_if=lambda value: not value)
     stale: bool = False
     last_interaction: SurfaceInteraction | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))

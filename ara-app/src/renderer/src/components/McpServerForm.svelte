@@ -6,8 +6,8 @@
   type Row = { name: string; value: string; clear: boolean };
   type Auth = 'none' | 'bearer' | 'headers';
 
-  let { store, server = null, onBack }: {
-    store: McpConnectionsStore; server?: McpServerSummary | null; onBack: () => void;
+  let { store, server = null, sessionMemory = false, onBack }: {
+    store: McpConnectionsStore; server?: McpServerSummary | null; sessionMemory?: boolean; onBack: () => void;
   } = $props();
   const uid = $props.id();
 
@@ -92,9 +92,10 @@
         managedSecrets: env.length > 0, envNames: env.map((field) => field.name.trim()), envSecrets: changes(env),
       };
     }
-    const pending = store.upsert(input);
-    clearDrafts();
-    if (await pending) onBack();
+    if (await store.upsert(input)) {
+      clearDrafts();
+      onBack();
+    }
   }
 
   async function remove() {
@@ -103,7 +104,6 @@
       removing = true;
       return;
     }
-    clearDrafts();
     if (await store.remove(server.name)) onBack();
   }
 </script>
@@ -124,6 +124,10 @@
 
 <form class="console-fields" onsubmit={submit}>
   <h2>{server ? `Edit ${server.name}` : 'Add MCP server'}</h2>
+  {#if sessionMemory}<small>Session memory mode: secrets stay in memory until restart.</small>{/if}
+  {#if server?.hasLiteralCredentials}
+    <small>This server uses credentials from mcp.json. Saving managed credentials replaces those entries.</small>
+  {/if}
   <fieldset class="console-fields" disabled={store.busy}>
     <div class="console-field">
       <label for={`${uid}-name`}>Server name</label>
@@ -132,9 +136,9 @@
     </div>
     <div class="transport" role="group" aria-label="Transport">
       <button type="button" class="console-button" aria-pressed={transport === 'http'}
-        onclick={() => { clearDrafts(); transport = 'http'; }}>HTTP</button>
+        onclick={() => { transport = 'http'; }}>HTTP</button>
       <button type="button" class="console-button" aria-pressed={transport === 'stdio'} disabled={!store.allowStdio}
-        onclick={() => { clearDrafts(); transport = 'stdio'; }}>Stdio</button>
+        onclick={() => { transport = 'stdio'; }}>Stdio</button>
     </div>
     {#if !store.allowStdio}<small>Stdio requires a loopback Ara server.</small>{/if}
     {#if transport === 'http'}
@@ -145,7 +149,6 @@
       <div class="console-field">
         <label for={`${uid}-auth`}>Authentication</label>
         <select id={`${uid}-auth`} value={auth} onchange={(event) => {
-          clearDrafts();
           auth = event.currentTarget.value as Auth;
         }}>
           <option value="none">None</option>

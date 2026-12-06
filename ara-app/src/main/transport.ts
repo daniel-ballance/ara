@@ -200,14 +200,13 @@ export class AraMainTransport {
       try {
         const resp = await this.fetchFn(url, init);
         if (!resp.ok || !resp.body) {
-          let code: string | undefined;
-          if (options.method === 'POST' && resp.status === 409) {
-            const problem: unknown = await resp.json().catch(() => null);
-            if (problem && typeof problem === 'object' && 'code' in problem && problem.code === 'stale_page_rev') {
-              code = problem.code;
-            }
-          }
-          options.onError(`Stream failed with HTTP ${resp.status}`, resp.status, code);
+          const problem = await resp.json().catch(() => null) as { detail?: unknown; code?: unknown } | null;
+          if (controller.signal.aborted) return;
+          const detail = typeof problem?.detail === 'string' && problem.detail.trim()
+            ? problem.detail : `Stream failed with HTTP ${resp.status}`;
+          const code = options.method === 'POST' && resp.status === 409 && problem?.code === 'stale_page_rev'
+            ? problem.code : undefined;
+          options.onError(detail, resp.status, code);
           return;
         }
         options.onOpen?.();

@@ -47,9 +47,9 @@ function makeMockBridge(
   return {
     mcp: options?.mcp ?? {
       list: async () => ({ servers: [], allowStdio: true }),
-      upsert: async () => ({ servers: [], allowStdio: true }),
-      remove: async () => ({ servers: [], allowStdio: true }),
-      setEnabled: async () => ({ servers: [], allowStdio: true }),
+      upsert: async () => ({ ok: true, servers: [], allowStdio: true }),
+      remove: async () => ({ ok: true, servers: [], allowStdio: true }),
+      setEnabled: async () => ({ ok: true, servers: [], allowStdio: true }),
       reconnect: async () => ({ servers: [], allowStdio: true }),
       syncCredentials: async () => {},
     },
@@ -374,9 +374,14 @@ function projection(threadId: string, rev = 1, surfaces = [visualTile]) {
 const ok = (data: unknown): AraRequestResult => ({ ok: true, status: 200, data });
 const missing = (): AraRequestResult => ({ ok: false, status: 404, data: null });
 
-function studioFixture(options: { mcp?: AraAppBridge['mcp']; extra?: (input: AraRequestInput) => AraRequestResult | undefined } = {}) {
+function studioFixture(options: {
+  windowId?: string;
+  mcp?: AraAppBridge['mcp'];
+  extra?: (input: AraRequestInput) => AraRequestResult | undefined;
+  syncCredentials?: AraAppBridge['mcp']['syncCredentials'];
+} = {}) {
   const calls: AraRequestInput[] = [];
-  const sync = vi.fn(async (_id: string) => {});
+  const sync = vi.fn(async (id: string) => options.syncCredentials?.(id));
   const streams: Array<{ body: Record<string, unknown>; emit: (event: AraStreamEvent) => void }> = [];
   const subscribers = new Map<string, (event: AraStreamEvent) => void>();
   const templates = [{ name: 'fleet-ops', title: 'Fleet Ops', kind: 'live_module' }];
@@ -398,7 +403,8 @@ function studioFixture(options: { mcp?: AraAppBridge['mcp']; extra?: (input: Ara
       return ok({ summary: { session_id: (input.body as { sessionId?: string })?.sessionId ?? 'chat-new' } });
     }
     if (input.path.startsWith('/sessions?')) return ok({ sessions: [
-      { session_id: 'codriver-fleet-ops', title: 'Hidden CoDriver session' },
+      { session_id: 'codriver-fleet-ops', title: 'Hidden legacy CoDriver session' },
+      { session_id: 'codriver-fleet-ops-win-test', title: 'Hidden CoDriver session' },
       { session_id: 'thread-1', title: 'Fleet chat' },
     ] });
     if (input.path.endsWith('/page-state')) {
@@ -420,6 +426,7 @@ function studioFixture(options: { mcp?: AraAppBridge['mcp']; extra?: (input: Ara
     return missing();
   }, {
     mcp: options.mcp,
+    windowId: options.windowId,
     onSubscribe: (path, emit) => { subscribers.set(path, emit); },
     onStream: (body, emit) => {
       structuredClone(body);
@@ -428,10 +435,61 @@ function studioFixture(options: { mcp?: AraAppBridge['mcp']; extra?: (input: Ara
     },
   });
   bridge.mcp.syncCredentials = sync;
-  return { store: new AraAppStore(bridge), calls, streams, subscribers, templates, setTiles: (tiles: SurfaceRecord[]) => { currentTiles = tiles; } };
+  return { store: new AraAppStore(bridge), calls, streams, subscribers, sync, templates, setTiles: (tiles: SurfaceRecord[]) => { currentTiles = tiles; } };
 }
 
 describe('Wave 2 console workspaces', () => {
+  it.each([401, 404, 405, 409])('stays connected when credential sync receives HTTP %i', async (status) => {
+    const { store, sync } = studioFixture({
+      syncCredentials: async () => { throw new Error(`Ara MCP request failed (HTTP ${status}).`); },
+    });
+    try {
+      await store.bootstrap();
+      expect(store.connected).toBe(true);
+      expect(store.activeModuleId).toBe('fleet-ops');
+      expect(store.notice).toEqual({ tone: 'warn', text: expect.stringContaining(`HTTP ${status}`) });
+      expect(store.mcp.hasErrors).toBe(true);
+      expect(store.mcp.syncWarning).toContain('credentials could not be synchronized');
+      await store.reconcileAfterReconnect();
+      expect(store.connected).toBe(true);
+      expect(sync).toHaveBeenCalledTimes(1);
+    } finally {
+      store.destroy();
+    }
+  });
+
+  it('opens the same module in two independent CoDriver sessions', async () => {
+    const first = studioFixture({ windowId: 'win-1' });
+    const second = studioFixture({ windowId: 'win-2' });
+    try {
+      await Promise.all([first.store.bootstrap(), second.store.bootstrap()]);
+      await Promise.all([first.store.sendCopilotPrompt('First window'), second.store.sendCopilotPrompt('Second window')]);
+      const firstId = 'codriver-fleet-ops-win-1';
+      const secondId = 'codriver-fleet-ops-win-2';
+      expect(first.streams[0].body.threadId).toBe(firstId);
+      expect(second.streams[0].body.threadId).toBe(secondId);
+      expect(first.calls.some((call) => call.path === `/threads/${firstId}/snapshot`)).toBe(true);
+      expect(second.calls.some((call) => call.path === `/threads/${secondId}/snapshot`)).toBe(true);
+      expect(first.store.recentChats.map((chat) => chat.session_id)).toEqual(['thread-1']);
+      expect(second.store.recentChats.map((chat) => chat.session_id)).toEqual(['thread-1']);
+      expect(first.store.codriverSession.items).toContainEqual(expect.objectContaining({ text: 'First window' }));
+      expect(second.store.codriverSession.items).toContainEqual(expect.objectContaining({ text: 'Second window' }));
+      const prompt = {
+        streamId: 'run', kind: 'event' as const, data: { type: 'CUSTOM', name: 'ara.ask_user', value: {
+          threadId: firstId, request_id: 'ask-first',
+          questions: [{ header: 'Region', question: 'Which region?', options: [] }],
+        } },
+      };
+      first.streams[0].emit(prompt);
+      second.streams[0].emit(prompt);
+      expect(first.store.codriverSession.askUser?.request_id).toBe('ask-first');
+      expect(second.store.codriverSession.askUser).toBeNull();
+    } finally {
+      first.store.destroy();
+      second.store.destroy();
+    }
+  });
+
   it('renders shared visualizers, hydrates a recent chat, and switches to a blank Dynamic Canvas', async () => {
     const { store, subscribers } = studioFixture();
     await store.bootstrap();
@@ -515,20 +573,20 @@ describe('Wave 2 console workspaces', () => {
     message.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     await vi.waitFor(() => expect(streams).toHaveLength(1));
     expect(streams[0].body).toMatchObject({
-      threadId: 'codriver-fleet-ops', forwardedProps: { ara: { coDriver: { moduleId: 'fleet-ops', viewId: 'win-test', pageRev: 6 } } },
+      threadId: 'codriver-fleet-ops-win-test', forwardedProps: { ara: { coDriver: { moduleId: 'fleet-ops', viewId: 'win-test', pageRev: 6 } } },
       messages: [{ content: 'Summarize these nodes' }],
     });
     expect(calls.find((call) => call.path === '/sessions' && call.method === 'POST')?.body).toMatchObject({
-      sessionId: 'codriver-fleet-ops',
+      sessionId: 'codriver-fleet-ops-win-test',
     });
     expect(root.textContent).toContain('3 selected');
     click(button(root.querySelector('aside[aria-label="Docked Copilot"]')!, 'Close'));
     const emit = (name: string, value: unknown) => flushSync(() => streams[0].emit({
       streamId: 'run', kind: 'event', data: { type: 'CUSTOM', name, value },
     }));
-    emit('ara.canvas.activity', { threadId: 'codriver-fleet-ops', instanceId: 'tile-viz', callId: 'call1', tool: 'fleet:list_nodes', phase: 'running' });
+    emit('ara.canvas.activity', { threadId: 'codriver-fleet-ops-win-test', instanceId: 'tile-viz', callId: 'call1', tool: 'fleet:list_nodes', phase: 'running' });
     expect(root.querySelector('[data-surface-id="fleet-summary"]')?.textContent).toContain('Ara · fleet:list_nodes');
-    emit('ara.ask_user', { threadId: 'codriver-fleet-ops', request_id: 'ask1', questions: [{
+    emit('ara.ask_user', { threadId: 'codriver-fleet-ops-win-test', request_id: 'ask1', questions: [{
       header: 'Region', question: 'Which region?', options: [{ label: 'East', description: 'East cluster' }],
     }] });
     expect(root.querySelector('aside[aria-label="Docked Copilot"]')).toBeTruthy();
@@ -540,23 +598,25 @@ describe('Wave 2 console workspaces', () => {
     expect(calls.find((call) => call.path === '/ask-user/ask1')?.body).toEqual({
       answers: { Region: ['East'] }, custom_answers: {}, cancelled: false,
     });
-    emit('ara.canvas.activity', { threadId: 'codriver-fleet-ops', instanceId: 'tile-viz', callId: 'call1', tool: 'fleet:list_nodes', phase: 'completed' });
+    emit('ara.canvas.activity', { threadId: 'codriver-fleet-ops-win-test', instanceId: 'tile-viz', callId: 'call1', tool: 'fleet:list_nodes', phase: 'completed' });
     expect(root.querySelector('[data-activity="completed"]')?.textContent).toContain('Complete');
   });
 
   it('opens Connections tabs and submits write-only credentials without exposing them on edit', async () => {
     const summary = {
       name: 'reports', scope: 'user' as const, transport: 'http' as const, target: 'https://mcp.example/rpc',
-      enabled: true, state: 'connected', toolCount: 2, lastError: null,
-      managedSecrets: true, headerNames: ['session'], envNames: [], targetDigest: 'abcd', hasCredentials: true,
+      enabled: true, state: 'connected', toolCount: 2, lastError: null, errorCode: null,
+      managedSecrets: true, headerNames: ['session'], envNames: [], targetDigest: 'abcd', hasCredentials: true, hasLiteralCredentials: false,
     };
     let listed: typeof summary[] = [];
     const mcp: AraAppBridge['mcp'] = {
       list: async () => ({ servers: listed, allowStdio: false }),
-      upsert: vi.fn(async () => { listed = [summary]; return { servers: listed, allowStdio: false }; }),
-      remove: async () => ({ servers: [], allowStdio: false }),
+      upsert: vi.fn<AraAppBridge['mcp']['upsert']>()
+        .mockRejectedValueOnce(new Error('The server rejected these changes.'))
+        .mockImplementation(async () => { listed = [summary]; return { ok: true, servers: listed, allowStdio: false }; }),
+      remove: async () => ({ ok: true, servers: [], allowStdio: false }),
       reconnect: async () => ({ servers: listed, allowStdio: false }),
-      setEnabled: async () => ({ servers: listed, allowStdio: false }),
+      setEnabled: async () => ({ ok: true, servers: listed, allowStdio: false }),
       syncCredentials: async () => {},
     };
     const { store } = studioFixture({ mcp });
@@ -571,6 +631,7 @@ describe('Wave 2 console workspaces', () => {
     await vi.waitFor(() => expect(button(dialog, 'Add MCP server').disabled).toBe(false));
     click(button(dialog, 'Add MCP server'));
     expect(button(dialog, 'Stdio').disabled).toBe(true);
+    expect(dialog.textContent).toContain('Session memory mode: secrets stay in memory until restart.');
     setField(field(dialog, 'Server name'), 'reports');
     setField(field(dialog, 'MCP URL'), 'https://mcp.example/rpc');
     setField(field(dialog, 'Authentication'), 'headers');
@@ -579,6 +640,9 @@ describe('Wave 2 console workspaces', () => {
     const password = field<HTMLInputElement>(dialog, 'Header value');
     expect(password.type).toBe('password');
     setField(password, 'private-key-value');
+    click(button(dialog, 'Add server'));
+    await vi.waitFor(() => expect(dialog.textContent).toContain('The server rejected these changes.'));
+    expect(password.value).toBe('private-key-value');
     click(button(dialog, 'Add server'));
     await vi.waitFor(() => expect(dialog.textContent).toContain('2 tools'));
     expect(mcp.upsert).toHaveBeenCalledWith({
@@ -592,7 +656,7 @@ describe('Wave 2 console workspaces', () => {
     expect(field<HTMLInputElement>(dialog, 'Server name').readOnly).toBe(true);
     click(button(dialog, 'Clear'));
     click(button(dialog, 'Save changes'));
-    await vi.waitFor(() => expect(mcp.upsert).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(mcp.upsert).toHaveBeenCalledTimes(3));
     expect(mcp.upsert).toHaveBeenLastCalledWith(expect.objectContaining({ headerSecrets: { session: null } }));
     click(button(dialog, 'Close'));
     await vi.waitFor(() => expect(root.querySelector('dialog[open]')).toBeNull());

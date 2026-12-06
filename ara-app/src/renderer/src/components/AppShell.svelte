@@ -32,7 +32,7 @@
           {#if store.notice.action}
             <button type="button" class="link-btn" onclick={store.notice.action.run}>{store.notice.action.label}</button>
           {/if}
-          <button type="button" class="link-btn" onclick={() => { store.notice = null; }}>Dismiss</button>
+          <button type="button" class="link-btn" onclick={() => store.dismissNotice()}>Dismiss</button>
         </div>
       </div>
     {/if}

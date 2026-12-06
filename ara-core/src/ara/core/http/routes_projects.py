@@ -14,6 +14,7 @@ from starlette.routing import Route
 from starlette.types import ASGIApp
 
 from ara.core.http.common import ApiError, ServerContext, api_endpoint, map_errors, parse_json_body
+from ara.core.http.mcp_admin import validate_mcp_admin_request
 from ara.core.http.models import AddProjectRequest, PatchProjectRequest
 from ara.core.http.routes_runtime import _agent_choices
 
@@ -102,9 +103,13 @@ def build_project_routes(ctx: ServerContext) -> list[Route]:
             listing = browse_directories(request.query_params.get("path") or None)
         return JSONResponse(listing)
 
+    @api_endpoint
     async def hub_proxy_endpoint(request: Request) -> ASGIApp:
         project_id = request.path_params["project_id"]
         subpath = request.path_params.get("subpath") or ""
+        # The relay attaches its own worker bearer, so check the original caller.
+        if request.method == "DELETE" and subpath.startswith("mcp/"):
+            validate_mcp_admin_request(request, has_server_token=ctx.has_server_token)
         if subpath == "agents" or subpath == "context" or subpath.startswith("context/"):
             project = hub.registry.get(project_id)
             if project is None:
