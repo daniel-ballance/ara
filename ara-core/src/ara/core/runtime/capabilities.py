@@ -92,6 +92,9 @@ class RunCapabilities:
             from ara.core.context_store import WorkspaceContextCapability
 
             capabilities.append(WorkspaceContextCapability(rt._profiles.state_for(thread_id or rt._thread_id)))
+        from ara.core.bots.capability import build_bot_worker_capabilities
+
+        capabilities.extend(build_bot_worker_capabilities(rt.workspace_dir))
         if (rt._allow_extensions if allow_extensions is None else allow_extensions) and effective_mode != "read-only":
             active_gen = generation or rt.plugins.current
             capabilities.extend(active_gen.capabilities())

@@ -69,6 +69,7 @@ def create_agui_app(
     web_dir: Path | None = None,
     serve_web: bool = True,
     hub: Any | None = None,
+    bot_service: Any | None = None,
     child_worker: bool = False,
 ) -> Any:
     """Create a Starlette ASGI app serving `runtime` with optional Bearer auth, CORS, Hub, and OTel."""
@@ -80,6 +81,7 @@ def create_agui_app(
         shutdown_event=asyncio.Event(),
         events_keepalive_seconds=events_keepalive_seconds,
         has_server_token=bool(auth_token),
+        bot_service=bot_service,
     )
     asset_index = WebAssetIndex(
         runtime.workspace_dir,
@@ -97,11 +99,15 @@ def create_agui_app(
         await runtime.start()
         if hub is not None:
             hub.start()
+        if bot_service is not None:
+            bot_service.start()
         try:
             yield
         finally:
             ctx.shutdown_event.set()
             runtime.remove_reload_listener(_refresh_assets)
+            if bot_service is not None:
+                await bot_service.close()
             if hub is not None:
                 await hub.aclose()
             await runtime.aclose()
@@ -121,6 +127,10 @@ def create_agui_app(
         from ara.core.http.routes_projects import build_project_routes
 
         routes.extend(build_project_routes(ctx))
+    if bot_service is not None:
+        from ara.core.http.routes_bots import build_bot_routes
+
+        routes.extend(build_bot_routes(ctx))
     resolved_web_dir = resolve_web_dir(web_dir) if serve_web else None
     if resolved_web_dir is not None:
         routes.extend(build_web_shell_routes(resolved_web_dir))
@@ -153,6 +163,47 @@ def create_agui_app(
     return wrapped
 
 
+def _build_hub_and_bots(
+    *,
+    workspace_root: Path,
+    resolved_agent: str,
+    selected_model: str | None,
+    raw_mode: str,
+    settings: Any,
+    registry: Any,
+    primary: Any,
+    resolved_host: str,
+    resolved_port: int,
+    resolved_token: str | None,
+) -> tuple[Any, Any]:
+    from ara.core.bots.hub_service import BotHubService
+    from ara.core.hub import ProjectHub
+
+    internal_host = "127.0.0.1" if resolved_host in ("0.0.0.0", "::", "") else resolved_host
+    bot_service = BotHubService(
+        public_base_url=settings.server.public_base_url,
+        hub_internal_url=f"http://{internal_host}:{resolved_port}",
+        hub_auth_token=resolved_token,
+        trust_tailscale_headers=settings.server.trust_tailscale_headers,
+        allow_dev_user_header=settings.server.allow_dev_user_header,
+    )
+    hub = ProjectHub(
+        primary_workspace=workspace_root,
+        primary_agent=resolved_agent,
+        primary_model=selected_model,
+        primary_permission_mode=raw_mode,
+        telemetry_settings=settings.telemetry,
+        registry=registry,
+        primary_project=primary,
+        worker_idle_timeout_seconds=settings.server.worker_idle_timeout_seconds,
+        worker_idle_check_interval_seconds=settings.server.worker_idle_check_interval_seconds,
+        extra_project_lookup=bot_service.lookup_hub_project,
+        worker_spawn_hook=bot_service.worker_spawn_overrides,
+    )
+    bot_service.bind_hub(hub)
+    return hub, bot_service
+
+
 def serve_agui(
     *,
     agent_name: str | None = None,
@@ -174,7 +225,6 @@ def serve_agui(
     from typing import cast
     from pydantic_ai_harness.permissions import PermissionMode
 
-    from ara.core.hub import ProjectHub
     from ara.main import load_bound_agent
     from ara.core.projects import ProjectRegistry
     from ara.state_paths import resolve_project_state_layout, migrate_legacy_dbs
@@ -235,18 +285,15 @@ def serve_agui(
             project_mode=effective_mode, state_dir=layout.state_dir, is_chats_worker=chats_worker,
             default_agent_spec_path=spec_path, default_agent_name=spec_path.stem,
         )
-        hub = (
-            ProjectHub(
-                primary_workspace=workspace_root,
-                primary_agent=resolved_agent,
-                primary_model=selected_model,
-                primary_permission_mode=raw_mode,
-                telemetry_settings=settings.telemetry, registry=registry, primary_project=primary,
-                worker_idle_timeout_seconds=settings.server.worker_idle_timeout_seconds,
-                worker_idle_check_interval_seconds=settings.server.worker_idle_check_interval_seconds,
+        hub, bot_service = (
+            _build_hub_and_bots(
+                workspace_root=workspace_root, resolved_agent=resolved_agent,
+                selected_model=selected_model, raw_mode=raw_mode, settings=settings,
+                registry=registry, primary=primary, resolved_host=resolved_host,
+                resolved_port=resolved_port, resolved_token=resolved_token,
             )
             if enable_hub
-            else None
+            else (None, None)
         )
         app = create_agui_app(
             runtime,
@@ -255,6 +302,7 @@ def serve_agui(
             web_dir=settings.server.web_dir,
             serve_web=serve_web,
             hub=hub,
+            bot_service=bot_service,
             child_worker=project_id is not None and not enable_hub,
         )
 

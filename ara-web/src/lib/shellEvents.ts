@@ -5,6 +5,7 @@ export interface ShellOverlayState {
   modelDialogOpen: boolean;
   settingsDialogOpen: boolean;
   addProjectDialogOpen: boolean;
+  botsDialogOpen?: boolean;
 }
 
 interface ShellEventOptions {
@@ -47,6 +48,7 @@ export function createShellEvents(options: ShellEventOptions) {
       overlays.modelDialogOpen ||
       overlays.settingsDialogOpen ||
       overlays.addProjectDialogOpen ||
+      overlays.botsDialogOpen ||
       Boolean(options.getMobileDrawer()?.open) ||
       Boolean(document.querySelector('dialog[open]'));
 

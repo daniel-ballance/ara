@@ -1,13 +1,14 @@
 <script lang="ts">
   import Icon from '../Icon.svelte';
 
-  let { undo, hubEnabled, authRequired, onUndo, onAddProject, onOpenSettings }: {
+  let { undo, hubEnabled, authRequired, onUndo, onAddProject, onOpenSettings, onOpenBots }: {
     undo: { id: number; label: string } | null;
     hubEnabled: boolean;
     authRequired: boolean;
     onUndo: () => void;
     onAddProject: () => void;
     onOpenSettings: () => void;
+    onOpenBots?: () => void;
   } = $props();
 </script>
 
@@ -24,6 +25,12 @@
         <Icon name="folder-plus" size={14} />
         <span>Add project…</span>
       </button>
+      {#if onOpenBots}
+        <button type="button" class="footer-row" onclick={onOpenBots}>
+          <Icon name="sparkles" size={14} />
+          <span>Bots</span>
+        </button>
+      {/if}
     {/if}
     <button
       type="button"

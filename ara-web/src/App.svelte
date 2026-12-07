@@ -23,7 +23,7 @@
   import type { UserAttachmentPreview, UserContentPart } from './lib/types';
 
   const overlays = $state<ShellOverlayState>({
-    modelDialogOpen: false, settingsDialogOpen: false, addProjectDialogOpen: false, paletteOpen: false,
+    modelDialogOpen: false, settingsDialogOpen: false, addProjectDialogOpen: false, paletteOpen: false, botsDialogOpen: false,
   });
   let mobileDrawerEl: HTMLDialogElement | undefined = $state();
   let workspaceBodyEl: HTMLElement | undefined = $state();
@@ -354,6 +354,7 @@
   const focusComposer = () => composerRef?.focusInput();
   const openAddProject = () => { overlays.addProjectDialogOpen = true; };
   const openSettings = () => { overlays.settingsDialogOpen = true; };
+  const openBots = () => { overlays.botsDialogOpen = true; };
 
   const events = createShellEvents({
     store, overlays,
@@ -397,7 +398,7 @@
     aria-label="Projects and threads"
     aria-hidden={store.sidebarCollapsed}
   >
-    <ShellSidebar placement="desktop" {connectionState} {closeMobileDrawer} {focusComposer} {openAddProject} {openSettings} />
+    <ShellSidebar placement="desktop" {connectionState} {closeMobileDrawer} {focusComposer} {openAddProject} {openSettings} {openBots} />
   </aside>
 
   {#snippet appCanvasSlot()}
@@ -631,7 +632,7 @@
   {focusComposer} {openModelPicker} {handleSubmitPrompt} {toggleAllWork} {toggleSettleActiveThread}
 >
   {#snippet sidebar()}
-    <ShellSidebar placement="mobile" {connectionState} {closeMobileDrawer} {focusComposer} {openAddProject} {openSettings} />
+    <ShellSidebar placement="mobile" {connectionState} {closeMobileDrawer} {focusComposer} {openAddProject} {openSettings} {openBots} />
   {/snippet}
 </ShellOverlays>
 <ShellNotifications />

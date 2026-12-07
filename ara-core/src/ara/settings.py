@@ -242,6 +242,9 @@ class ServerSettings(_AraBaseSettings):
     token: SecretStr | None = None
     cors_origins: Annotated[list[str], NoDecode] = Field(default_factory=list)
     web_dir: Path | None = None
+    public_base_url: str | None = None
+    trust_tailscale_headers: bool = True
+    allow_dev_user_header: bool = False
 
     @field_validator("cors_origins", mode="before")
     @classmethod
@@ -586,6 +589,8 @@ _PROTECTED_DOTENV_KEYS: frozenset[str] = frozenset(
         "XDG_CONFIG_HOME",
         "ARA_NO_OVERLAY",
         "ARA_SERVER_TOKEN",
+        "ARA_SERVER_ALLOW_DEV_USER_HEADER", "ARA_SERVER_TRUST_TAILSCALE_HEADERS",
+        "ARA_SERVER_PUBLIC_BASE_URL", "ARA_BOT_HUB_PEERS_TOKEN", "ARA_BOT_HUB_PEERS_URL",
         "ARA_TELEMETRY",
         "TELEMETRY",
         "HTTP_PROXY",

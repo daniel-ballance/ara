@@ -17,6 +17,7 @@ from ara.cli.app import (
     show_logs,
     trust_cmd,
 )
+from ara.cli.bots import bots_app
 from ara.cli.evals import run_evals
 from ara.cli.perf import _perf_value, show_perf
 from ara.cli.pkg import (
@@ -42,6 +43,7 @@ __all__ = [
     "_perf_value",
     "_start_tui",
     "app",
+    "bots_app",
     "console",
     "delete_saved_session",
     "fork_saved_session",

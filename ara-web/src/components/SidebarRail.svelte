@@ -59,6 +59,7 @@
     onToggleShowArchived: () => void;
     onSearch: (query: string) => void;
     onOpenSettings: () => void;
+    onOpenBots?: () => void;
     onCollapse?: () => void;
     onClose?: () => void;
   }
@@ -101,6 +102,7 @@
     onToggleShowArchived,
     onSearch,
     onOpenSettings,
+    onOpenBots,
     onCollapse,
     onClose,
   }: Props = $props();
@@ -397,7 +399,7 @@
       {/if}
     </nav>
 
-    <SidebarFooter {undo} {hubEnabled} {authRequired} {onUndo} {onAddProject} {onOpenSettings} />
+    <SidebarFooter {undo} {hubEnabled} {authRequired} {onUndo} {onAddProject} {onOpenSettings} {onOpenBots} />
   </div>
 </div>
 

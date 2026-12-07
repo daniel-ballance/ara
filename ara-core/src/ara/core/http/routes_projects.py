@@ -19,6 +19,18 @@ from ara.core.http.models import AddProjectRequest, PatchProjectRequest
 from ara.core.http.routes_runtime import _agent_choices
 
 
+def _authorize_bot_proxy(request: Request, project_id: str, bot_service: object | None) -> None:
+    if not project_id.startswith("bot-") or bot_service is None:
+        return
+    from ara.core.http.routes_bots import resolve_http_identity
+
+    bot = bot_service.bots.get_by_project_id(project_id)
+    if bot is not None and not bot_service.bots.can_user_access(
+        resolve_http_identity(request, bot_service), bot
+    ):
+        raise ApiError.detail(403, "You do not have access to this bot.")
+
+
 def build_project_routes(ctx: ServerContext) -> list[Route]:
     """Return Hub project registry, directory browser, and per-project proxy routes."""
     from ara.core.context_routes import context_response
@@ -107,11 +119,14 @@ def build_project_routes(ctx: ServerContext) -> list[Route]:
     async def hub_proxy_endpoint(request: Request) -> ASGIApp:
         project_id = request.path_params["project_id"]
         subpath = request.path_params.get("subpath") or ""
+        _authorize_bot_proxy(request, project_id, ctx.bot_service)
         # The relay attaches its own worker bearer, so check the original caller.
         if request.method == "DELETE" and subpath.startswith("mcp/"):
             validate_mcp_admin_request(request, has_server_token=ctx.has_server_token)
         if subpath == "agents" or subpath == "context" or subpath.startswith("context/"):
-            project = hub.registry.get(project_id)
+            project = hub.registry.get(project_id) or (
+                ctx.bot_service.lookup_hub_project(project_id) if ctx.bot_service else None
+            )
             if project is None:
                 return JSONResponse({"detail": "Project not found."}, status_code=404)
             workspace = Path(project.path)
@@ -133,9 +148,5 @@ def build_project_routes(ctx: ServerContext) -> list[Route]:
         Route("/projects/{project_id}", delete_project_endpoint, methods=["DELETE"]),
         Route("/projects/{project_id}/wake", wake_project_endpoint, methods=["POST"]),
         Route("/fs/dirs", browse_dirs_endpoint, methods=["GET"]),
-        Route(
-            "/p/{project_id}/{subpath:path}",
-            hub_proxy_endpoint,
-            methods=["GET", "POST", "PATCH", "DELETE", "HEAD"],
-        ),
+        Route("/p/{project_id}/{subpath:path}", hub_proxy_endpoint, methods=["GET", "POST", "PATCH", "DELETE", "HEAD"]),
     ]

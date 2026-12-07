@@ -38,20 +38,10 @@ from ara.perf_summary import PerfQuery, PerfReport, SpawnRow, TurnStats, WorkerP
 from ara.providers._http import create_async_http_client
 from ara.settings import TelemetrySettings, get_settings
 from ara.telemetry import (
-    client_perf_enabled,
-    inject_trace_headers,
-    log_event,
-    normalize_http_method,
-    normalize_http_route,
-    otel_active,
-    perf_enabled,
-    record_span_cancelled,
-    record_span_error,
-    record_span_ok,
-    safe_log_name,
-    skip_http_route,
-    start_active_span,
-    telemetry_status,
+    client_perf_enabled, inject_trace_headers, log_event, normalize_http_method,
+    normalize_http_route, otel_active, perf_enabled, record_span_cancelled,
+    record_span_error, record_span_ok, safe_log_name, skip_http_route,
+    start_active_span, telemetry_status,
 )
 
 logger = logging.getLogger("ara.core.hub")
@@ -156,16 +146,19 @@ class ProjectHub:
         worker_idle_check_interval_seconds: float = 60.0,
         child_factory: ChildFactory | None = None,
         telemetry_settings: TelemetrySettings | None = None,
+        extra_project_lookup: Callable[[str], Project | None] | None = None,
+        worker_spawn_hook: Callable[[Project], tuple[str | None, dict[str, str]]] | None = None,
     ) -> None:
         self.registry = registry or ProjectRegistry()
         self.primary_project = primary_project or self.registry.ensure_workspace(
-            primary_workspace,
-            agent=primary_agent,
+            primary_workspace, agent=primary_agent,
         )
         self._primary_model = primary_model
         self._primary_permission_mode = primary_permission_mode
         self._child_factory = child_factory
         self._telemetry_settings = telemetry_settings
+        self._extra_project_lookup = extra_project_lookup
+        self._worker_spawn_hook = worker_spawn_hook
         self._workers: dict[str, ChildWorker] = {}
         self._spawns: deque[SpawnRow] = deque(maxlen=256)
         self._spawn_locks: dict[str, asyncio.Lock] = {}
@@ -252,18 +245,24 @@ class ProjectHub:
             self._spawn_locks[project_id] = lock
         return lock
 
+    def _lookup_project(self, project_id: str) -> Project | None:
+        proj = self.registry.get(project_id, primary_id=self.primary_id)
+        if proj is None and self._extra_project_lookup is not None:
+            proj = self._extra_project_lookup(project_id)
+        return proj
+
     async def ensure_worker(self, project_id: str, *, lease: bool = False) -> ChildWorker:
         """Return a live `ChildWorker` for `project_id`, spawning it lazily if needed."""
         if self._closed:
             raise RuntimeError("ProjectHub is closed.")
-        proj = self.registry.get(project_id, primary_id=self.primary_id)
+        proj = self._lookup_project(project_id)
         if proj is None:
             raise FileNotFoundError(f"Unknown project: {project_id}")
 
         async with self._lock_for(project_id):
             if self._closed:
                 raise RuntimeError("ProjectHub is closed.")
-            proj = self.registry.get(project_id, primary_id=self.primary_id)
+            proj = self._lookup_project(project_id)
             if proj is None:
                 raise FileNotFoundError(f"Unknown project: {project_id}")
             existing = self._workers.get(project_id)
@@ -345,31 +344,25 @@ class ProjectHub:
         cwd.mkdir(parents=True, exist_ok=True)
 
         cmd = [
-            sys.executable,
-            "-m",
-            "ara.cli",
-            "serve",
-            "--agent",
-            proj.agent or ("py" if proj.is_scratch else "ara"),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-            "--permission-mode",
-            self._primary_permission_mode,
-            "--no-web",
-            "--no-hub",
-            "--project-mode", proj.mode,
-            "--project-id", proj.id,
+            sys.executable, "-m", "ara.cli", "serve",
+            "--agent", proj.agent or ("py" if proj.is_scratch else "ara"),
+            "--host", "127.0.0.1", "--port", str(port),
+            "--permission-mode", self._primary_permission_mode,
+            "--no-web", "--no-hub",
+            "--project-mode", proj.mode, "--project-id", proj.id,
         ]
         if proj.is_scratch:
             cmd.append("--chats-worker")
-        if self._primary_model:
-            cmd.extend(["--model", self._primary_model])
+        override_model, extra_env = self._worker_spawn_hook(proj) if self._worker_spawn_hook else (None, {})
+        effective_model = override_model or self._primary_model
+        if effective_model:
+            cmd.extend(["--model", effective_model])
 
         env = dict(os.environ)
         env["ARA_SERVER_TOKEN"] = token
         env["PYDANTIC_AI_NO_BANNER"] = "1"
+        if extra_env:
+            env.update(extra_env)
 
         if (cfg := self._telemetry_settings) is not None:
             logs_dir = (
@@ -699,7 +692,7 @@ class ProjectHub:
         project_id: str, subpath: str, body: bytes, stats: dict[str, Any] | None,
         propagate_trace: bool,
     ) -> int:
-        project = self.registry.get(project_id, primary_id=self.primary_id)
+        project = self._lookup_project(project_id)
         segments = subpath.split("/")
         if (
             project is None or "_internal" in segments or "." in segments or ".." in segments

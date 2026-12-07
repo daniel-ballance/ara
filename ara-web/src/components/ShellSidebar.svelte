@@ -9,9 +9,10 @@
     focusComposer: () => void;
     openAddProject: () => void;
     openSettings: () => void;
+    openBots?: () => void;
   }
 
-  let { placement, connectionState, closeMobileDrawer, focusComposer, openAddProject, openSettings }: Props = $props();
+  let { placement, connectionState, closeMobileDrawer, focusComposer, openAddProject, openSettings, openBots }: Props = $props();
 
   // Thread lifecycle wiring shared by the desktop rail and the mobile drawer.
   const sidebarLifecycle = $derived({
@@ -76,6 +77,12 @@
     if (placement === 'mobile') closeMobileDrawer();
     openSettings();
   }}
+  onOpenBots={openBots
+    ? () => {
+        if (placement === 'mobile') closeMobileDrawer();
+        openBots();
+      }
+    : undefined}
   onClose={placement === 'mobile' ? closeMobileDrawer : undefined}
   onCollapse={placement === 'desktop' ? () => store.toggleSidebar() : undefined}
 />

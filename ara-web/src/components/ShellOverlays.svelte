@@ -1,10 +1,14 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import type { Snippet } from 'svelte';
   import { attachBackdropLightDismiss } from '../lib/sheet';
   import { store } from '../lib/state.svelte';
   import type { ShellOverlayState } from '../lib/shellEvents';
+  import { parseBotBoardUrl, type BotBoardTarget } from '../lib/api/bots';
   import {
     lazyAddProjectDialog,
+    lazyBotBoardView,
+    lazyBotsDialog,
     lazyCanvasToolConfirmDialog,
     lazyCommandPalette,
     lazyModelDialog,
@@ -33,6 +37,29 @@
     activeSettled, canSettleThread, focusComposer, openModelPicker, handleSubmitPrompt,
     toggleAllWork, toggleSettleActiveThread,
   }: Props = $props();
+
+  let activeBotBoard = $state<BotBoardTarget | null>(null);
+
+  onMount(() => {
+    const initial = parseBotBoardUrl(window.location.search);
+    if (initial) activeBotBoard = initial;
+  });
+
+  function openBotBoard(botId: string, boardId: string): void {
+    activeBotBoard = { botId, boardId };
+    const url = new URL(window.location.href);
+    url.searchParams.set('bot', botId);
+    url.searchParams.set('board', boardId);
+    window.history.replaceState({}, '', url.toString());
+  }
+
+  function closeBotBoard(): void {
+    activeBotBoard = null;
+    const url = new URL(window.location.href);
+    url.searchParams.delete('bot');
+    url.searchParams.delete('board');
+    window.history.replaceState({}, '', url.toString());
+  }
 
   $effect(() => {
     if (!mobileDrawerEl) return;
@@ -237,5 +264,35 @@
       onTrustWorkspace={(scope) => void store.trustActiveWorkspace(scope)}
       onRevokeTrust={() => void store.revokeActiveWorkspaceTrust()}
     />
+  {/snippet}
+</LazyMount>
+
+<LazyMount component={lazyBotsDialog} when={Boolean(overlays.botsDialogOpen)}>
+  {#snippet children(BotsDialog)}
+    <BotsDialog
+      open={Boolean(overlays.botsDialogOpen)}
+      authToken={store.authToken}
+      onClose={() => {
+        overlays.botsDialogOpen = false;
+      }}
+      onOpenBoard={(botId, boardId) => openBotBoard(botId, boardId)}
+    />
+  {/snippet}
+</LazyMount>
+
+<LazyMount component={lazyBotBoardView} when={activeBotBoard !== null}>
+  {#snippet children(BotBoardView)}
+    {#if activeBotBoard}
+      <BotBoardView
+        botId={activeBotBoard.botId}
+        boardId={activeBotBoard.boardId}
+        authToken={store.authToken}
+        onClose={closeBotBoard}
+        onOpenBotsManager={() => {
+          overlays.botsDialogOpen = true;
+        }}
+        onSwitchBot={(nextBotId, nextBoardId) => openBotBoard(nextBotId, nextBoardId)}
+      />
+    {/if}
   {/snippet}
 </LazyMount>

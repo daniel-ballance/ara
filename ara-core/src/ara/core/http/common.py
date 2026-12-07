@@ -52,6 +52,7 @@ class ServerContext:
     # In-flight non-passive HTTP requests (child workers only; read by `/_internal/drain`).
     active_requests: int = 0
     has_server_token: bool = False
+    bot_service: Any | None = None
 
 
 class ApiError(Exception):

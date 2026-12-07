@@ -15,6 +15,8 @@ const menus = () => import('../components/chunks/menus');
 export const lazyCommandPalette = lazyImport(() => overlays().then((m) => m.CommandPalette));
 export const lazySettingsDialog = lazyImport(() => overlays().then((m) => m.SettingsDialog));
 export const lazyAddProjectDialog = lazyImport(() => overlays().then((m) => m.AddProjectDialog));
+export const lazyBotBoardView = lazyImport(() => overlays().then((m) => m.BotBoardView));
+export const lazyBotsDialog = lazyImport(() => overlays().then((m) => m.BotsDialog));
 export const lazyModelDialog = lazyImport(() => overlays().then((m) => m.ModelDialog));
 export const lazySaveCanvasTemplateDialog = lazyImport(
   () => overlays().then((m) => m.SaveCanvasTemplateDialog),

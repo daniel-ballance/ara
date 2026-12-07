@@ -30,7 +30,7 @@ from ara.settings import user_config_dir
 from ara.trust import is_workspace_trusted
 
 BUILTIN_AGENTS_DIR: Path = Path(__file__).parent / "agents"
-BUILTIN_AGENT_NAMES: frozenset[str] = frozenset({"ara", "py", "review"})
+BUILTIN_AGENT_NAMES: frozenset[str] = frozenset({"ara", "bot", "py", "review"})
 _WORKSPACE_HOST_DISTS: frozenset[str] = frozenset({"ara-core", "ara-tui", "ara-mcp"})
 _ACTIVATED_SITE_PACKAGES: set[str] = set()
 _REQ_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
