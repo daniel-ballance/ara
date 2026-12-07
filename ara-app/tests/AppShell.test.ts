@@ -421,7 +421,7 @@ function studioFixture(options: {
       },
       liveEvents: [], pendingAskUser: null,
     });
-    if (input.path === '/threads/thread-1/surfaces') return ok({ surfaces: projection('thread-1', 3, currentTiles) });
+    if (input.path === '/threads/thread-1/surfaces') return ok(projection('thread-1', 3, currentTiles));
     if (input.path.startsWith('/ask-user/') || input.path.endsWith('/presence')) return ok({ ok: true });
     return missing();
   }, {

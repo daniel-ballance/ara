@@ -20,7 +20,15 @@ import { extractLogStreamIds, normalizeMountedTiles, type MountedTile } from './
 
 export type { AuditEntryRecord, AutonomyMode, LayoutMode, LogBufferState, ModuleTemplateSummary } from './appTypes';
 
-interface SurfacesResponse { surfaces?: ThreadSurfacesProjection }
+type SurfacesResponse = ThreadSurfacesProjection | { surfaces?: ThreadSurfacesProjection };
+
+function unwrapProjection(data?: SurfacesResponse | null): ThreadSurfacesProjection | undefined {
+  if (!data || typeof data !== 'object') return undefined;
+  const nested = 'surfaces' in data ? data.surfaces : undefined;
+  if (Array.isArray(nested)) return data as ThreadSurfacesProjection;
+  if (nested && typeof nested === 'object') return nested;
+  return undefined;
+}
 
 export class AraAppStore {
   private readonly bridge: AraAppBridge;
@@ -342,7 +350,7 @@ export class AraAppStore {
       if (!result.ok) throw new Error(`Failed to mount ${moduleId}: ${result.error || `HTTP ${result.status}`}`);
       await this.page.load(moduleId, this.viewId);
       if (navigation !== this.navigation) return;
-      this.applyProjection(result.data?.surfaces);
+      this.applyProjection(unwrapProjection(result.data));
       const record = this.pageState.activeRecord;
       this.activeRecordId = typeof record === 'string' || typeof record === 'number' ? record : previousRecord;
       const restore: Record<string, unknown> = {};
@@ -432,7 +440,7 @@ export class AraAppStore {
     if (!routes) return;
     const navigation = this.navigation;
     const result = await this.bridge.request<SurfacesResponse>({ path: routes.surfaces });
-    if (result.ok && navigation === this.navigation) this.applyProjection(result.data?.surfaces);
+    if (result.ok && navigation === this.navigation) this.applyProjection(unwrapProjection(result.data));
   }
 
   private applyProjection(projection?: ThreadSurfacesProjection): void {
