@@ -91,3 +91,62 @@ export function rowIdKey(id: string | number | null | undefined): string {
   if (id === null || id === undefined) return '';
   return `${typeof id}:${String(id)}`;
 }
+
+export interface CsvColumnLike {
+  key: string;
+  label: string;
+  format?: OperationalFieldFormat;
+}
+
+export function rowMatchesFilter(
+  row: Record<string, unknown>,
+  rowId: string | number,
+  columns: readonly CsvColumnLike[],
+  query: string,
+): boolean {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  if (String(rowId).toLowerCase().includes(needle)) return true;
+  for (const col of columns) {
+    const raw = readFieldValue(row, col.key);
+    const formatted = formatOperationalValue(raw, col.format).toLowerCase();
+    if (formatted.includes(needle)) return true;
+  }
+  return false;
+}
+
+const CSV_FORMULA_PREFIX = /^[=+\-@\t\r]/;
+
+function escapeCsvCell(raw: string): string {
+  const safe = CSV_FORMULA_PREFIX.test(raw) ? `'${raw}` : raw;
+  if (/[",\r\n]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+  return safe;
+}
+
+export function serializeRowsToCsv(
+  columns: readonly CsvColumnLike[],
+  rows: readonly Record<string, unknown>[],
+): string {
+  const header = columns.map((col) => escapeCsvCell(col.label)).join(',');
+  const lines = rows.map((row) =>
+    columns
+      .map((col) => {
+        const raw = readFieldValue(row, col.key);
+        const text = raw === null || raw === undefined ? '' : formatOperationalValue(raw, col.format);
+        return escapeCsvCell(text === '—' ? '' : text);
+      })
+      .join(','),
+  );
+  return [header, ...lines].join('\r\n') + '\r\n';
+}
+
+export function safeCsvFilename(title: string): string {
+  const slug = title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 48);
+  return `${slug || 'data-export'}.csv`;
+}

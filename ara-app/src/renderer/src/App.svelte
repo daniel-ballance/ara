@@ -2,14 +2,12 @@
   import { onDestroy, onMount } from 'svelte';
   import AppShell from './components/AppShell.svelte';
   import { AraAppStore } from './lib/appStore.svelte';
+  import { handleDesktopShortcut } from './lib/shortcuts';
 
   const store = new AraAppStore();
 
   function handleGlobalKeydown(e: KeyboardEvent) {
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-      e.preventDefault();
-      store.omnibarOpen = !store.omnibarOpen;
-    }
+    handleDesktopShortcut(e, store);
   }
 
   onMount(() => {

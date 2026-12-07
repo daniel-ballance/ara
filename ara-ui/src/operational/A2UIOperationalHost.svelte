@@ -114,6 +114,9 @@
     activeRowId={typeof rawActive === 'string' || typeof rawActive === 'number' ? rawActive : null}
     sortBy={typeof comp.sortBy === 'string' ? comp.sortBy : undefined}
     sortDir={comp.sortDir === 'desc' ? 'desc' : comp.sortDir === 'asc' ? 'asc' : undefined}
+    searchable={comp.searchable !== false}
+    exportable={comp.exportable !== false}
+    pageSize={typeof comp.pageSize === 'number' && comp.pageSize >= 5 ? Math.floor(comp.pageSize) : 50}
     emptyMessage={resolveDynamicString(comp.emptyMessage, surface.dataModel, basePath, itemIndex) || undefined}
     {disabled}
     style={weightStyle}

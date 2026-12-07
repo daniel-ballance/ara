@@ -5,6 +5,9 @@
     normalizeRowId,
     readFieldValue,
     rowIdKey,
+    rowMatchesFilter,
+    safeCsvFilename,
+    serializeRowsToCsv,
     type OperationalFieldFormat,
   } from './operationalFormat';
 
@@ -26,6 +29,9 @@
     activeRowId?: string | number | null;
     sortBy?: string;
     sortDir?: 'asc' | 'desc';
+    searchable?: boolean;
+    exportable?: boolean;
+    pageSize?: number;
     emptyMessage?: string;
     disabled?: boolean;
     style?: string;
@@ -44,6 +50,9 @@
     activeRowId = null,
     sortBy,
     sortDir,
+    searchable = true,
+    exportable = true,
+    pageSize = 50,
     emptyMessage = 'No records found.',
     disabled = false,
     style,
@@ -54,9 +63,12 @@
 
   const uid = $props.id();
   const captionId = $derived(`${uid}-caption`);
+  const filterId = $derived(`${uid}-filter`);
   const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
   let userSort = $state<{ key: string; dir: 'asc' | 'desc' } | null>(null);
+  let filterQuery = $state('');
+  let pageIndex = $state(0);
   const sortKey = $derived(userSort?.key ?? sortBy ?? null);
   const sortDirection = $derived<'asc' | 'desc'>(
     userSort?.dir ?? (sortDir === 'desc' ? 'desc' : 'asc'),
@@ -102,14 +114,27 @@
     });
   });
 
+  const filteredRows = $derived.by(() => {
+    const q = filterQuery.trim();
+    if (!q) return indexedRows;
+    return indexedRows.filter((entry) => rowMatchesFilter(entry.row, entry.id, columns, q));
+  });
+
+  const effectivePageSize = $derived(Math.max(5, Math.floor(pageSize || 50)));
+  const totalPages = $derived(Math.max(1, Math.ceil(filteredRows.length / effectivePageSize)));
+  const clampedPage = $derived(Math.min(pageIndex, totalPages - 1));
+  const pagedRows = $derived(
+    filteredRows.slice(clampedPage * effectivePageSize, (clampedPage + 1) * effectivePageSize),
+  );
+
   const selectedKeySet = $derived(new Set((Array.isArray(selectedIds) ? selectedIds : []).map((id) => rowIdKey(id))));
   const activeKey = $derived(activeRowId === null || activeRowId === undefined ? '' : rowIdKey(activeRowId));
 
   const visibleSelectedCount = $derived(
-    indexedRows.reduce((count, entry) => count + (selectedKeySet.has(entry.idKey) ? 1 : 0), 0),
+    filteredRows.reduce((count, entry) => count + (selectedKeySet.has(entry.idKey) ? 1 : 0), 0),
   );
-  const allVisibleSelected = $derived(indexedRows.length > 0 && visibleSelectedCount === indexedRows.length);
-  const someVisibleSelected = $derived(visibleSelectedCount > 0 && visibleSelectedCount < indexedRows.length);
+  const allVisibleSelected = $derived(filteredRows.length > 0 && visibleSelectedCount === filteredRows.length);
+  const someVisibleSelected = $derived(visibleSelectedCount > 0 && visibleSelectedCount < filteredRows.length);
 
   $effect(() => {
     if (selectAllEl) {
@@ -117,11 +142,31 @@
     }
   });
 
+  $effect(() => {
+    if (pageIndex !== clampedPage) pageIndex = clampedPage;
+  });
+
   function toggleSort(col: DataGridColumn) {
     if (col.sortable === false) return;
     const nextDir: 'asc' | 'desc' = sortKey === col.key && sortDirection === 'asc' ? 'desc' : 'asc';
     userSort = { key: col.key, dir: nextDir };
-    statusMessage = `Sorted by ${col.label}, ${nextDir === 'asc' ? 'ascending' : 'descending'}, ${indexedRows.length} rows.`;
+    pageIndex = 0;
+    statusMessage = `Sorted by ${col.label}, ${nextDir === 'asc' ? 'ascending' : 'descending'}, ${filteredRows.length} rows.`;
+  }
+
+  function exportCsv() {
+    if (!filteredRows.length) return;
+    const csv = serializeRowsToCsv(columns, filteredRows.map((entry) => entry.row));
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = safeCsvFilename(title || ariaLabel || rowKey);
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    statusMessage = `Exported ${filteredRows.length} rows to CSV.`;
   }
 
   function toggleRowSelection(id: string | number) {
@@ -143,12 +188,12 @@
 
   function toggleSelectAll() {
     if (disabled || selectionMode !== 'multi' || !onSelectionChange) return;
-    const visibleKeys = new Set(indexedRows.map((entry) => entry.idKey));
+    const visibleKeys = new Set(filteredRows.map((entry) => entry.idKey));
     const existing = Array.isArray(selectedIds) ? selectedIds : [];
     const preserved = existing.filter((item) => !visibleKeys.has(rowIdKey(item)));
-    const next = allVisibleSelected ? preserved : [...preserved, ...indexedRows.map((entry) => entry.id)];
+    const next = allVisibleSelected ? preserved : [...preserved, ...filteredRows.map((entry) => entry.id)];
     onSelectionChange(next);
-    statusMessage = allVisibleSelected ? 'Cleared visible selection.' : `Selected all ${indexedRows.length} rows.`;
+    statusMessage = allVisibleSelected ? 'Cleared visible selection.' : `Selected all ${filteredRows.length} rows.`;
   }
 
   function activateRow(id: string | number) {
@@ -194,16 +239,31 @@
 </script>
 
 <div class="a2ui-dg-wrap" {style}>
-  {#if title || (selectionMode !== 'none' && selectedIds.length > 0)}
+  {#if title || (searchable && indexedRows.length > 0) || (exportable && indexedRows.length > 0) || selectionMode !== 'none'}
     <div class="a2ui-dg-toolbar">
-      {#if title}
-        <span class="a2ui-dg-title">{title}</span>
-      {/if}
-      {#if selectionMode !== 'none'}
-        <span class="a2ui-dg-count" data-has-selection={selectedIds.length > 0 ? 'true' : undefined}>
-          {selectedIds.length} selected
-        </span>
-      {/if}
+      <div class="a2ui-dg-toolbar-left">
+        {#if title}<span class="a2ui-dg-title">{title}</span>{/if}
+        {#if filterQuery.trim()}
+          <span class="a2ui-dg-count" data-testid="dg-filter-count">{filteredRows.length} of {indexedRows.length}</span>
+        {/if}
+        {#if selectionMode !== 'none'}
+          <span class="a2ui-dg-count" data-has-selection={selectedIds.length > 0 ? 'true' : undefined}>
+            {selectedIds.length} selected
+          </span>
+        {/if}
+      </div>
+      <div class="a2ui-dg-toolbar-right">
+        {#if searchable && indexedRows.length > 0}
+          <label class="sr-only" for={filterId}>Filter {title || 'rows'}</label>
+          <input id={filterId} type="search" class="a2ui-dg-filter" data-testid="dg-filter-input"
+            placeholder="Filter…" bind:value={filterQuery} oninput={() => { pageIndex = 0; }} />
+        {/if}
+        {#if exportable && filteredRows.length > 0}
+          <button type="button" class="a2ui-dg-tool-btn" data-testid="dg-export-csv" onclick={exportCsv}>
+            Export CSV
+          </button>
+        {/if}
+      </div>
     </div>
   {/if}
 
@@ -228,7 +288,7 @@
                     type="checkbox"
                     class="a2ui-dg-check"
                     checked={allVisibleSelected}
-                    disabled={disabled || indexedRows.length === 0}
+                    disabled={disabled || filteredRows.length === 0}
                     aria-label="Select all visible rows"
                     onchange={toggleSelectAll}
                   />
@@ -266,7 +326,7 @@
         </tr>
       </thead>
       <tbody bind:this={tbodyEl}>
-        {#each indexedRows as entry, idx (entry.idKey)}
+        {#each pagedRows as entry, idx (entry.idKey)}
           {@const isSelected = selectedKeySet.has(entry.idKey)}
           {@const isActive = activeKey !== '' && activeKey === entry.idKey}
           <tr
@@ -323,13 +383,25 @@
         {:else}
           <tr>
             <td colspan={columns.length + (selectionMode !== 'none' ? 1 : 0)} class="a2ui-dg-empty">
-              {emptyMessage}
+              {filterQuery.trim() ? `No rows match "${filterQuery.trim()}".` : emptyMessage}
             </td>
           </tr>
         {/each}
       </tbody>
     </table>
   </div>
+
+  {#if totalPages > 1}
+    <nav class="a2ui-dg-pager" aria-label="Grid pagination" data-testid="dg-pager">
+      <span class="a2ui-dg-page-info">Page {clampedPage + 1} of {totalPages} ({filteredRows.length} rows)</span>
+      <div class="a2ui-dg-pager-btns">
+        <button type="button" class="a2ui-dg-tool-btn" disabled={clampedPage <= 0}
+          onclick={() => { pageIndex = Math.max(0, clampedPage - 1); }}>Prev</button>
+        <button type="button" class="a2ui-dg-tool-btn" disabled={clampedPage >= totalPages - 1}
+          onclick={() => { pageIndex = Math.min(totalPages - 1, clampedPage + 1); }}>Next</button>
+      </div>
+    </nav>
+  {/if}
 
   <div role="status" class="sr-only">{statusMessage}</div>
 </div>
@@ -342,13 +414,22 @@
     min-inline-size: 0;
   }
 
-  .a2ui-dg-toolbar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--sp-2);
-    flex-wrap: wrap;
+  .a2ui-dg-toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); flex-wrap: wrap; }
+  .a2ui-dg-toolbar-left, .a2ui-dg-toolbar-right, .a2ui-dg-pager-btns { display: flex; align-items: center; gap: var(--sp-1h); flex-wrap: wrap; }
+  .a2ui-dg-filter {
+    min-block-size: 1.75rem; inline-size: clamp(8rem, 22vi, 13rem); padding: 0 var(--sp-2);
+    border-radius: var(--r-sm); border: 1px solid var(--border); background: var(--bg);
+    color: var(--text); font-size: var(--text-xs);
   }
+  .a2ui-dg-tool-btn {
+    min-block-size: 1.75rem; padding: 0 var(--sp-2); border-radius: var(--r-sm);
+    border: 1px solid var(--border); background: var(--surface); color: var(--text-muted);
+    font-size: var(--text-2xs); cursor: pointer;
+  }
+  .a2ui-dg-tool-btn:hover:not(:disabled) { color: var(--text); border-color: var(--accent-border); }
+  .a2ui-dg-tool-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .a2ui-dg-pager { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); flex-wrap: wrap; font-size: var(--text-2xs); color: var(--text-muted); }
+  .a2ui-dg-page-info { font-family: var(--font-mono); }
 
   .a2ui-dg-title {
     font-size: var(--text-sm);
@@ -446,9 +527,7 @@
     color: var(--text);
   }
 
-  .a2ui-dg tbody th {
-    font-weight: 500;
-  }
+  .a2ui-dg tbody th { font-weight: 500; position: sticky; inset-inline-start: 0; z-index: 1; background: var(--surface-raised); }
 
   .a2ui-dg tbody tr {
     cursor: pointer;

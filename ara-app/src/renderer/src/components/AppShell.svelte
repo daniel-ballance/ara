@@ -15,8 +15,13 @@
   let { store }: { store: AraAppStore } = $props();
 
   const masterTiles = $derived(store.tiles.filter((tile) => tile.role === 'master'));
-  const detailTiles = $derived(store.tiles.filter((tile) => tile.role === 'detail'));
-  const split = $derived(store.layoutMode === 'master-detail' && masterTiles.length && detailTiles.length);
+  const wideSummaryTiles = $derived(store.tiles.filter((tile) => tile.role === 'detail' && tile.size === 'wide'));
+  const detailTiles = $derived(store.tiles.filter((tile) => tile.role === 'detail' && tile.size !== 'wide'));
+  const split = $derived(
+    store.layoutMode === 'master-detail'
+      && masterTiles.length > 0
+      && (detailTiles.length > 0 || wideSummaryTiles.length > 0),
+  );
   const showCopilot = $derived(store.workspace?.kind === 'module' && store.copilotOpen);
 </script>
 
@@ -44,13 +49,20 @@
     {:else if !store.tiles.length}
       <div class="empty-stage">Select a module or start a chat.</div>
     {:else if split}
-      <div class="split-stage" data-testid="stage-master-detail">
+      <div class="split-stage" data-single-body={detailTiles.length === 0 ? 'true' : undefined} data-testid="stage-master-detail">
+        {#if wideSummaryTiles.length > 0}
+          <section class="split-summary" aria-label="Overview">
+            {#each wideSummaryTiles as tile (tile.instanceId)}<TileCard {tile} {store} />{/each}
+          </section>
+        {/if}
         <section class="split-master" aria-label="Master list">
           {#each masterTiles as tile (tile.instanceId)}<TileCard {tile} {store} />{/each}
         </section>
-        <section class="split-detail" aria-label="Record details and actions">
-          {#each detailTiles as tile (tile.instanceId)}<TileCard {tile} {store} />{/each}
-        </section>
+        {#if detailTiles.length > 0}
+          <section class="split-detail" aria-label="Record details and actions">
+            {#each detailTiles as tile (tile.instanceId)}<TileCard {tile} {store} />{/each}
+          </section>
+        {/if}
       </div>
     {:else}
       <div class="dashboard-stage" data-testid="stage-dashboard">
@@ -176,6 +188,18 @@
     grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
     gap: var(--sp-3h);
     align-items: start;
+  }
+
+  .split-stage[data-single-body='true'] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .split-summary {
+    grid-column: 1 / -1;
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
+    min-inline-size: 0;
   }
 
   @container workspace (inline-size < 780px) {

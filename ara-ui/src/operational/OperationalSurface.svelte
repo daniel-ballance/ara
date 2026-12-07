@@ -164,7 +164,15 @@
   {:else if kind === 'Column' || kind === 'Row' || kind === 'List'}
     {@const isRow = kind === 'Row'}
     {@const entries = resolveA2UIChildren(comp.children, surface.dataModel, basePath, itemIndex)}
+    {@const rowHasWideVisual = isRow && entries.some((entry) => {
+      const childKind = surface.components[entry.id]?.component;
+      return childKind === 'Chart' || childKind === 'SegmentedBar' || childKind === 'Table'
+        || childKind === 'DataGrid' || childKind === 'GeoMap' || childKind === 'Diagram' || childKind === 'CodeBlock';
+    })}
+    {@const rowHasMetric = isRow && entries.some((entry) => surface.components[entry.id]?.component === 'Metric')}
     <div class={isRow ? 'op-row' : 'op-column'} role={kind === 'List' && entries.length ? 'list' : undefined}
+      data-visual-row={rowHasWideVisual ? 'true' : undefined}
+      data-metric-row={rowHasMetric && !rowHasWideVisual ? 'true' : undefined}
       style={weightStyle} aria-label={a11yLabel}>
       {#each entries as entry (entry.key)}
         <Self
@@ -248,6 +256,7 @@
   }
 
   .op-column {
+    container: op-tile / inline-size;
     display: flex;
     flex-direction: column;
     gap: var(--sp-3);
@@ -257,8 +266,31 @@
   .op-row {
     display: flex;
     flex-wrap: wrap;
-    gap: var(--sp-2h);
-    align-items: center;
+    gap: var(--sp-3);
+    align-items: stretch;
+    min-inline-size: 0;
+  }
+
+  .op-row > :global(*) {
+    min-inline-size: 0;
+  }
+
+  .op-row[data-metric-row='true'] > :global(*) {
+    flex: 1 1 min(100%, 11rem);
+  }
+
+  .op-row[data-visual-row='true'] > :global(*) {
+    flex: 1 1 min(100%, 20rem);
+  }
+
+  @container op-tile (inline-size < 40rem) {
+    .op-row[data-visual-row='true'] {
+      flex-direction: column;
+    }
+    .op-row[data-visual-row='true'] > :global(*) {
+      flex: 1 1 auto;
+      inline-size: 100%;
+    }
   }
 
   .op-divider {
