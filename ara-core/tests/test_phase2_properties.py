@@ -155,13 +155,15 @@ def test_page_state_strict_size_depth_scalar_and_selection_bounds() -> None:
 @settings(max_examples=80, deadline=None)
 @given(
     mode=st.sampled_from(["observe", "assist"]),
+    ceiling=st.sampled_from(["observe", "assist"]),
     read_only=st.booleans(),
     destructive=st.booleans(),
     rules=st.lists(
         st.builds(
-            lambda tp, act: ToolPolicyRule(tool_pattern=tp, action=act),
+            lambda tp, act, spec: ToolPolicyRule(tool_pattern=tp, action=act, speculate=spec),
             tp=st.sampled_from(["*", "netbox:*", "kestra:*", "kestra:trigger_flow_execution", "other:*"]),
             act=st.sampled_from(["allow", "confirm", "deny"]),
+            spec=st.sampled_from([None, True, False]),
         ),
         max_size=5,
     ),
@@ -170,6 +172,7 @@ def test_page_state_strict_size_depth_scalar_and_selection_bounds() -> None:
 )
 def test_autonomy_policy_invariants(
     mode: Any,
+    ceiling: Any,
     read_only: bool,
     destructive: bool,
     rules: list[ToolPolicyRule],
@@ -177,7 +180,11 @@ def test_autonomy_policy_invariants(
     raw_tool: str,
 ) -> None:
     policy = ToolPolicy(rules=rules)
-    ctrl = AutonomyPolicyController(mode=mode, policy=policy)
+    ctrl = AutonomyPolicyController(mode=mode, ceiling=ceiling, policy=policy)
+    if ceiling == "observe":
+        assert ctrl.mode == "observe"
+        with pytest.raises(PermissionError):
+            ctrl.set_mode("assist")
     exposed = f"{server}_{raw_tool}"
     decision = ctrl.evaluate_call(
         server_name=server,
@@ -196,10 +203,22 @@ def test_autonomy_policy_invariants(
     )
     is_mutating = (not read_only) or destructive
 
-    # ObserveNeverMutates: observe mode NEVER allows or exposes mutating/destructive tools.
-    if mode == "observe" and is_mutating:
+    # ObserveNeverMutates: observe mode (or observe ceiling) NEVER allows or exposes mutating/destructive tools.
+    if ctrl.mode == "observe" and is_mutating:
         assert decision.action == "deny"
         assert visible is False
+
+    # Any matching rule with `speculate=False` disables speculation regardless of ordering.
+    has_no_spec = any(
+        r.speculate is False
+        and not ToolPolicy(rules=[r]).allows_speculation(
+            server_name=server, raw_tool_name=raw_tool, exposed_name=exposed,
+        )
+        for r in rules
+    )
+    assert ctrl.allows_speculation(
+        server_name=server, raw_tool_name=raw_tool, exposed_name=exposed,
+    ) is (not has_no_spec)
 
     # Destructive tools can NEVER silently execute as "allow".
     if destructive:

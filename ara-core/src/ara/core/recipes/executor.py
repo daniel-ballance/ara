@@ -96,10 +96,10 @@ class RecipeExecutor:
         thread_id: str,
         tool_spec: str,
         args: dict[str, Any],
-    ) -> Any:
+    ) -> tuple[Any, ResolvedMCPToolInfo]:
         tool = await self._resolve(tool_spec)
         if tool is None or tool.handle is None:
-            raise RecipeError("tool_unavailable", f"MCP tool {tool_spec!r} is not connected.")
+            raise RecipeError("missing_tool", f"MCP tool {tool_spec!r} is not connected.")
         if not tool.read_only or tool.destructive:
             raise RecipeError(
                 "non_readonly_tool",
@@ -110,7 +110,48 @@ class RecipeExecutor:
             if not tool.is_current() or not self._is_open():
                 raise RecipeError("tool_reloaded", f"MCP tool {tool_spec!r} reloaded before invocation.")
             raw = await tool.handle(args, thread_id)
-        return _extract_raw_mcp_dict(raw)
+        return _extract_raw_mcp_dict(raw), tool
+
+    @staticmethod
+    def _drift_fields(source: RecipeSource, tool: ResolvedMCPToolInfo | None) -> dict[str, Any]:
+        expected = source.schema_digest
+        actual = tool.schema_digest if tool is not None and tool.schema_digest else None
+        if expected and actual and expected != actual:
+            return {
+                "schema_drifted": True,
+                "expected_schema_digest": expected,
+                "actual_schema_digest": actual,
+            }
+        return {}
+
+    async def check_recipe_compatibility(
+        self, recipes: Mapping[str, QueryRecipe],
+    ) -> list[dict[str, Any]]:
+        """Check whether connected MCP tools satisfy every recipe's sources and pinned schema digests."""
+        warnings: list[dict[str, Any]] = []
+        for recipe_name, recipe in recipes.items():
+            for src_name, source in recipe.sources.items():
+                tool = await self._resolve(source.tool)
+                if tool is None or tool.handle is None:
+                    warnings.append({
+                        "recipe": recipe_name,
+                        "source": src_name,
+                        "tool": source.tool,
+                        "code": "missing_tool",
+                        "message": f"MCP tool {source.tool!r} is not connected.",
+                    })
+                    continue
+                if source.schema_digest and tool.schema_digest and tool.schema_digest != source.schema_digest:
+                    warnings.append({
+                        "recipe": recipe_name,
+                        "source": src_name,
+                        "tool": source.tool,
+                        "code": "schema_drift",
+                        "expectedSchemaDigest": source.schema_digest,
+                        "actualSchemaDigest": tool.schema_digest,
+                        "message": f"MCP tool {source.tool!r} schema changed since this Live Module was saved.",
+                    })
+        return warnings
 
     async def _fetch_source(
         self,
@@ -123,25 +164,42 @@ class RecipeExecutor:
         try:
             base_args = resolve_source_args(source.args, params=params, as_of=as_of)
         except RecipeError as exc:
-            return SourceOutcome(ok=False, error=exc.message)
+            return SourceOutcome(ok=False, error_code=exc.code, error=exc.message)
 
         if not source.paginate:
             try:
-                data = await self._invoke_source_page(thread_id, source.tool, base_args)
+                data, tool = await self._invoke_source_page(thread_id, source.tool, base_args)
+            except RecipeError as exc:
+                return SourceOutcome(ok=False, error_code=exc.code, error=exc.message)
             except Exception as exc:
-                return SourceOutcome(ok=False, error=str(exc) or type(exc).__name__)
+                return SourceOutcome(ok=False, error_code="source_error", error=str(exc) or type(exc).__name__)
             items = list(data.get(source.items_key) or []) if isinstance(data, Mapping) else []
-            return SourceOutcome(ok=True, data=data, items=items, pages_fetched=1, truncated=False)
+            return SourceOutcome(
+                ok=True, data=data, items=items, pages_fetched=1, truncated=False,
+                **self._drift_fields(source, tool),
+            )
 
         merged_items: list[Any] = []
         last_data: Any = None
+        last_tool: ResolvedMCPToolInfo | None = None
         offset: Any = base_args.get(source.offset_arg, 0)
         pages = 0
         truncated = False
         while pages < source.max_pages:
             page_args = {**base_args, source.limit_arg: source.page_size, source.offset_arg: offset}
             try:
-                data = await self._invoke_source_page(thread_id, source.tool, page_args)
+                data, last_tool = await self._invoke_source_page(thread_id, source.tool, page_args)
+            except RecipeError as exc:
+                return SourceOutcome(
+                    ok=False,
+                    data=last_data,
+                    items=merged_items,
+                    pages_fetched=pages,
+                    truncated=True,
+                    error_code=exc.code,
+                    error=exc.message,
+                    **self._drift_fields(source, last_tool),
+                )
             except Exception as exc:
                 return SourceOutcome(
                     ok=False,
@@ -149,7 +207,9 @@ class RecipeExecutor:
                     items=merged_items,
                     pages_fetched=pages,
                     truncated=True,
+                    error_code="source_error",
                     error=str(exc) or type(exc).__name__,
+                    **self._drift_fields(source, last_tool),
                 )
             pages += 1
             last_data = data
@@ -176,6 +236,7 @@ class RecipeExecutor:
             items=merged_items,
             pages_fetched=pages,
             truncated=truncated,
+            **self._drift_fields(source, last_tool),
         )
 
     async def execute_recipe_spec(
@@ -215,20 +276,27 @@ class RecipeExecutor:
         )
         outcomes = dict(zip(source_names, fetched, strict=True))
         required_failures = [
-            f"{name}: {outcomes[name].error}"
+            (name, outcomes[name])
             for name in source_names
             if recipe.sources[name].required and not outcomes[name].ok
         ]
-        degraded = any(not src.ok or src.truncated for src in outcomes.values())
+        drifted_sources = [name for name in source_names if outcomes[name].schema_drifted]
+        degraded = any(not src.ok or src.truncated or src.schema_drifted for src in outcomes.values())
 
         if required_failures:
+            fail_code = (
+                "missing_tool"
+                if any(src.error_code == "missing_tool" for _, src in required_failures)
+                else "source_error"
+            )
             return RecipeRunResult(
                 ok=False,
                 recipe_name=recipe_name,
                 as_of=as_of_iso,
                 degraded=True,
                 output=None,
-                error="Required source failure: " + "; ".join(required_failures),
+                error="Required source failure: " + "; ".join(f"{name}: {src.error}" for name, src in required_failures),
+                error_code=fail_code,
                 sources=outcomes,
                 last_complete_as_of=last_complete,
             )
@@ -244,13 +312,22 @@ class RecipeExecutor:
             if recipe.output_schema is not None:
                 validate_against_json_schema(output, recipe.output_schema, label=f"Recipe {recipe_name!r} output")
         except Exception as exc:
+            err_code = "schema_drift" if drifted_sources else (exc.code if isinstance(exc, RecipeError) else "transform_failed")
+            err_msg = str(exc)
+            if drifted_sources:
+                drifted_tools = ", ".join(f"{n} ({recipe.sources[n].tool})" for n in drifted_sources)
+                err_msg = (
+                    f"Upstream MCP tool schema drifted for {drifted_tools}; "
+                    f"re-inspect tool schemas or repair this Live Module with CoDriver. Detail: {err_msg}"
+                )
             return RecipeRunResult(
                 ok=False,
                 recipe_name=recipe_name,
                 as_of=as_of_iso,
                 degraded=True,
                 output=None,
-                error=str(exc),
+                error=err_msg,
+                error_code=err_code,
                 sources=outcomes,
                 last_complete_as_of=last_complete,
             )
@@ -265,6 +342,7 @@ class RecipeExecutor:
             degraded=degraded,
             output=output,
             error=None,
+            error_code="schema_drift" if drifted_sources else None,
             sources=outcomes,
             last_complete_as_of=last_complete,
         )

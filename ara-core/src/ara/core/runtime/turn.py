@@ -47,6 +47,7 @@ from ara.core.runtime.agui import (
     build_resume_entries,
     cancelled_run_history,
 )
+from ara.core.mcp_toolset import mcp_confirm_defaults
 from ara.core.runtime.codriver import CoDriverContext, codriver_activity
 from ara.core.runtime.turn_state import (
     TurnState,
@@ -167,6 +168,9 @@ class TurnRunner:
             permission_mode=t.run_permission_mode,
             generation=t.active_gen,
             allow_extensions=t.profile.allow_extensions and rt._allow_extensions,
+        )
+        contexts.enter_context(
+            mcp_confirm_defaults(rt._enable_permissions and t.run_permission_mode != "full")
         )
         if t.codriver is not None:
             capabilities.append(t.codriver)

@@ -14,7 +14,7 @@ from ara.core.codrive.execution import CanvasToolBindingExecutor
 from ara.core.modules.audit import AuditLedger
 from ara.core.modules.log_stream import LogStreamRegistry
 from ara.core.modules.page_state import PageStateStore
-from ara.core.modules.policy import AutonomyPolicyController
+from ara.core.modules.policy import AutonomyPolicyController, load_host_module_policy
 from ara.core.modules.reactive import ChangeLogCursorPoller, OnChangeController, SubscriptionCoalescer
 from ara.core.modules.state import ModuleDescriptor
 from ara.core.modules.triage import DurableTriageCoordinator
@@ -92,7 +92,8 @@ def create_canvas_codrive(
     handler = SurfaceHandlerRunner()
     presence = CanvasPresenceStore(on_change=publish_presence)
     page_states = PageStateStore()
-    autonomy = AutonomyPolicyController(mode="assist")
+    initial_mode, autonomy_ceiling, host_policy = load_host_module_policy(runtime.workspace_dir)
+    autonomy = AutonomyPolicyController(mode=initial_mode, ceiling=autonomy_ceiling, policy=host_policy)
     audit = AuditLedger(runtime.workspace_dir)
     log_streams = LogStreamRegistry()
     triage = DurableTriageCoordinator()

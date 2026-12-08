@@ -38,6 +38,7 @@ class _McpPublicSettings(BaseModel):
     env_names: list[str] = Field(default_factory=list)
     events: list[str] = Field(default_factory=list)
     task_tools: list[str] = Field(default_factory=list)
+    no_speculate_tools: list[str] = Field(default_factory=list)
     task_mode: Literal["wait", "fire_and_wake"] = "fire_and_wake"
     auto_wake: bool = True
     enable_skills: bool = True

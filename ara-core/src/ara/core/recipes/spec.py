@@ -30,6 +30,7 @@ _RECIPE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _SOURCE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]{0,47}$")
 _TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,128}$")
 _ACTION_NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_SCHEMA_DIGEST_RE = re.compile(r"^(?:sha256:)?[0-9a-f]{64}$")
 
 
 class RecipeError(Exception):
@@ -118,6 +119,19 @@ class RecipeSource(BaseModel):
     items_key: str = Field(default="items", alias="itemsKey")
     next_offset_key: str = Field(default="next_offset", alias="nextOffsetKey")
     required: bool = True
+    schema_digest: str | None = Field(default=None, alias="schemaDigest")
+
+    @field_validator("schema_digest")
+    @classmethod
+    def _validate_schema_digest(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = str(value).strip().lower()
+        if not cleaned:
+            return None
+        if not _SCHEMA_DIGEST_RE.fullmatch(cleaned):
+            raise ValueError(f"Invalid recipe source schema_digest {value!r}.")
+        return cleaned if cleaned.startswith("sha256:") else f"sha256:{cleaned}"
 
     @field_validator("tool")
     @classmethod

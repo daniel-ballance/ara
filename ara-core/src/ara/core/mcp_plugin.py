@@ -96,6 +96,7 @@ class _MCPState:
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self.tool_call_observer: Any = None
         self.autonomy_controller: Any = None
+        self.audit_ledger: Any = None
         self._push_mailbox = PushEventMailbox(maxsize=256)
         self.capability: _MCPCapability | None = (
             _MCPCapability(state=self) if self.connections else None

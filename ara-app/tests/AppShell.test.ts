@@ -573,7 +573,8 @@ describe('Wave 2 console workspaces', () => {
     message.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     await vi.waitFor(() => expect(streams).toHaveLength(1));
     expect(streams[0].body).toMatchObject({
-      threadId: 'codriver-fleet-ops-win-test', forwardedProps: { ara: { coDriver: { moduleId: 'fleet-ops', viewId: 'win-test', pageRev: 6 } } },
+      threadId: 'codriver-fleet-ops-win-test',
+      forwardedProps: { ara: { agent: 'console', coDriver: { moduleId: 'fleet-ops', viewId: 'win-test', pageRev: 6 } } },
       messages: [{ content: 'Summarize these nodes' }],
     });
     expect(calls.find((call) => call.path === '/sessions' && call.method === 'POST')?.body).toMatchObject({
@@ -660,5 +661,36 @@ describe('Wave 2 console workspaces', () => {
     expect(mcp.upsert).toHaveBeenLastCalledWith(expect.objectContaining({ headerSecrets: { session: null } }));
     click(button(dialog, 'Close'));
     await vi.waitFor(() => expect(root.querySelector('dialog[open]')).toBeNull());
+  });
+
+  it('locks Assist when host autonomyCeiling is observe and routes console chat to the console agent', async () => {
+    const streams: Array<{ body: Record<string, unknown> }> = [];
+    const bridge = makeMockBridge(
+      (input) => {
+        if (input.path === '/health') return { ok: true, status: 200, data: { runtimeId: 'rt-ro' } };
+        if (input.path === '/runtime/autonomy') {
+          return { ok: true, status: 200, data: { autonomyMode: 'observe', autonomyCeiling: 'observe' } };
+        }
+        if (input.path === '/canvas/templates') return { ok: true, status: 200, data: { templates: [] } };
+        if (input.path === '/sessions' && input.method === 'POST') return { ok: true, status: 201, data: { session_id: 'chat-1' } };
+        if (input.path === '/sessions') return { ok: true, status: 200, data: { sessions: [] } };
+        return { ok: true, status: 200, data: {} };
+      },
+      {
+        onStream: (body) => {
+          streams.push({ body });
+          return () => {};
+        },
+      },
+    );
+    const store = new AraAppStore(bridge, 'win-ro');
+    await store.bootstrap();
+    const root = mountShell(store);
+    expect(root.querySelector<HTMLButtonElement>('[data-testid="autonomy-assist"]')?.disabled).toBe(true);
+    const input = field<HTMLTextAreaElement>(root, 'Message');
+    setField(input, 'Check sites');
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await vi.waitFor(() => expect(streams).toHaveLength(1));
+    expect(streams[0].body).toMatchObject({ forwardedProps: { ara: { agent: 'console' } } });
   });
 });

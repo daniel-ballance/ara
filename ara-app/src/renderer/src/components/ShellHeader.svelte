@@ -66,6 +66,8 @@
         type="button"
         class="seg-btn"
         aria-pressed={store.autonomyMode === 'assist'}
+        disabled={store.autonomyCeiling === 'observe'}
+        title={store.autonomyCeiling === 'observe' ? 'Locked to Observe by host autonomy ceiling' : undefined}
         data-testid="autonomy-assist"
         onclick={() => void store.setAutonomyMode('assist')}
       >

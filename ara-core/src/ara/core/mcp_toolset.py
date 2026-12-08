@@ -9,14 +9,17 @@ import asyncio
 import contextvars
 import logging
 import time
-from collections.abc import Sequence
-from dataclasses import dataclass, field
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from pydantic_ai import ApprovalRequired
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, ToolsetTool
 
+from ara.core.codrive.args import summarize_tool_result
 from ara.core.mcp_connection import _ServerConnection
 from ara.telemetry import current_thread_id, otel_active, set_current_span_attributes
 
@@ -83,6 +86,20 @@ class PushEventMailbox:
 DIRECT_CANVAS_MCP_CALL: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "ara_direct_canvas_mcp_call", default=False
 )
+# Controls whether default (non-rule) write confirmations require operator approval on agent MCP calls.
+MCP_POLICY_CONFIRM_DEFAULTS: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "ara_mcp_policy_confirm_defaults", default=True
+)
+
+
+@contextmanager
+def mcp_confirm_defaults(enabled: bool) -> Iterator[None]:
+    """Scope default-write MCP confirmation enforcement for one agent turn."""
+    token = MCP_POLICY_CONFIRM_DEFAULTS.set(enabled)
+    try:
+        yield
+    finally:
+        MCP_POLICY_CONFIRM_DEFAULTS.reset(token)
 
 
 def make_direct_run_ctx() -> Any:
@@ -109,10 +126,168 @@ def _tool_safety_flags(tool: ToolsetTool[Any]) -> tuple[bool, bool]:
     annotations = metadata.get("annotations")
     if not isinstance(annotations, dict):
         annotations = {}
-    read_only = annotations.get("readOnlyHint") is True
+    read_only = annotations.get("readOnlyHint") is True or metadata.get("ara_read_only") is True
     destructive_hint = annotations.get("destructiveHint")
     destructive = destructive_hint is True or (destructive_hint is None and not read_only)
     return read_only, destructive
+
+
+def _is_speculation_suppressed(
+    *,
+    server_name: str,
+    raw_tool_name: str,
+    exposed_name: str,
+    tool: ToolsetTool[Any],
+    no_speculate_tools: Sequence[str],
+    controller: Any,
+) -> bool:
+    for pattern in no_speculate_tools:
+        cleaned = str(pattern).strip()
+        if not cleaned:
+            continue
+        if cleaned in ("*", "*:*", raw_tool_name, exposed_name, f"{server_name}:{raw_tool_name}"):
+            return True
+    if controller is not None and not controller.allows_speculation(
+        server_name=server_name,
+        raw_tool_name=raw_tool_name,
+        exposed_name=exposed_name,
+    ):
+        return True
+    definition = getattr(tool, "tool_def", None)
+    metadata = getattr(definition, "metadata", None) or {}
+    for container in (metadata.get("annotations"), metadata.get("meta")):
+        if not isinstance(container, dict):
+            continue
+        if container.get("ara:speculate") is False:
+            return True
+        if str(container.get("costHint") or "").strip().lower() in ("high", "expensive"):
+            return True
+    meta = metadata.get("meta")
+    fastmcp_meta = meta.get("fastmcp") if isinstance(meta, dict) else None
+    tags = fastmcp_meta.get("tags") if isinstance(fastmcp_meta, dict) else None
+    return isinstance(tags, (list, tuple, set)) and any(
+        str(t).strip().lower() in ("no_speculate", "expensive") for t in tags
+    )
+
+
+def _without_speculation(tool: ToolsetTool[Any]) -> ToolsetTool[Any]:
+    """Return a copy of `tool` that keeps Ara's read-only semantics while disabling CodeMode speculation."""
+    definition = getattr(tool, "tool_def", None)
+    if definition is None:
+        return tool
+    metadata = dict(getattr(definition, "metadata", None) or {})
+    raw_ann = metadata.get("annotations")
+    if isinstance(raw_ann, dict):
+        ann = dict(raw_ann)
+        ann.pop("readOnlyHint", None)
+        metadata["annotations"] = ann
+    metadata["read_only"] = False
+    metadata["ara_read_only"] = True
+    return replace(tool, tool_def=replace(definition, metadata=metadata))
+
+
+def _plan_digest_from_args(args: dict[str, Any]) -> str | None:
+    raw = args.get("plan_digest")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def _record_agent_audit(
+    audit: Any,
+    *,
+    call_id: str,
+    phase: str,
+    scope_id: str,
+    server: str,
+    tool_name: str,
+    read_only: bool,
+    destructive: bool,
+    autonomy_mode: str,
+    confirmed: bool,
+    args: dict[str, Any],
+    summary: str | None = None,
+    error: str | None = None,
+    duration_ms: float | None = None,
+) -> None:
+    if audit is None:
+        return
+    try:
+        audit.record(
+            call_id=call_id,
+            phase=phase,
+            scope_id=scope_id,
+            actor="model",
+            server=server,
+            tool=tool_name,
+            read_only=read_only,
+            destructive=destructive,
+            autonomy_mode=autonomy_mode,
+            confirmed=confirmed,
+            plan_digest=_plan_digest_from_args(args),
+            args=args,
+            summary=summary,
+            error=error,
+            duration_ms=duration_ms,
+        )
+    except Exception:
+        logger.debug("Agent MCP audit write failed for %s", tool_name, exc_info=True)
+
+
+def _enforce_agent_mcp_policy(
+    controller: Any,
+    audit: Any,
+    *,
+    server_name: str,
+    raw_tool_name: str,
+    exposed_name: str,
+    args: dict[str, Any],
+    read_only: bool,
+    destructive: bool,
+    ctx: Any,
+    call_id: str,
+    scope_id: str,
+) -> None:
+    if controller is None:
+        return
+    decision = controller.evaluate_call(
+        server_name=server_name,
+        raw_tool_name=raw_tool_name,
+        exposed_name=exposed_name,
+        args=args,
+        read_only=read_only,
+        destructive=destructive,
+    )
+    if decision.action == "deny":
+        reason = decision.reason or f"MCP tool {server_name}:{raw_tool_name} denied by autonomy policy."
+        _record_agent_audit(
+            audit, call_id=call_id, phase="blocked", scope_id=scope_id,
+            server=server_name, tool_name=exposed_name, read_only=read_only,
+            destructive=destructive, autonomy_mode=controller.mode,
+            confirmed=False, args=args, error=reason,
+        )
+        raise PermissionError(reason)
+    if decision.action != "confirm":
+        return
+    must_confirm = decision.matched_rule is not None or MCP_POLICY_CONFIRM_DEFAULTS.get()
+    if must_confirm and not getattr(ctx, "tool_call_approved", False):
+        reason = (
+            decision.reason
+            or f"MCP tool `{server_name}:{raw_tool_name}` requires operator confirmation."
+        )
+        raise ApprovalRequired(
+            metadata={
+                "ara_mcp_policy": {
+                    "server": server_name,
+                    "tool": raw_tool_name,
+                    "exposedTool": exposed_name,
+                    "destructive": destructive,
+                    "readOnly": read_only,
+                    "reason": reason,
+                    "matchedRule": decision.matched_rule,
+                }
+            }
+        )
 
 
 class PersistentMCPToolset(AbstractToolset[Any]):
@@ -146,19 +321,29 @@ class PersistentMCPToolset(AbstractToolset[Any]):
             self._state.schedule_status_refresh()
             return {}
         controller = self._state.autonomy_controller
-        if controller is None:
-            return tools
+        no_spec = self._conn.config.no_speculate_tools
         filtered: dict[str, ToolsetTool[Any]] = {}
         for exposed_name, tool in tools.items():
+            raw_name = self._conn.raw_tool_name(exposed_name)
             read_only, destructive = _tool_safety_flags(tool)
-            if controller.is_tool_visible_to_agent(
+            if controller is not None and not controller.is_tool_visible_to_agent(
                 server_name=self._conn.config.name,
-                raw_tool_name=self._conn.raw_tool_name(exposed_name),
+                raw_tool_name=raw_name,
                 exposed_name=exposed_name,
                 read_only=read_only,
                 destructive=destructive,
             ):
-                filtered[exposed_name] = tool
+                continue
+            if read_only and _is_speculation_suppressed(
+                server_name=self._conn.config.name,
+                raw_tool_name=raw_name,
+                exposed_name=exposed_name,
+                tool=tool,
+                no_speculate_tools=no_spec,
+                controller=controller,
+            ):
+                tool = _without_speculation(tool)
+            filtered[exposed_name] = tool
         return filtered
 
     async def call_tool(
@@ -173,6 +358,37 @@ class PersistentMCPToolset(AbstractToolset[Any]):
                 f"MCP server {self._conn.config.name!r} unavailable: {self._conn.last_error}"
             )
         return await self.call_pinned_tool(self._conn.toolset, name, tool_args, ctx, tool)
+
+    def _maybe_emit_fire_and_wake_task(
+        self,
+        *,
+        matched_task_tool: str | None,
+        result: Any,
+        is_direct_canvas: bool,
+        origin_thread_id: str | None,
+    ) -> None:
+        if (
+            self._conn.config.task_mode != "fire_and_wake"
+            or matched_task_tool is None
+            or not isinstance(result, dict)
+            or result.get("submitted") is not True
+        ):
+            return
+        corr = str(result.get("correlation_id") or result.get("task_id") or "job")
+        if is_direct_canvas:
+            self._state.no_wake_tasks.add((self._conn.config.name, corr))
+        if origin_thread_id:
+            self._state.task_threads[(self._conn.config.name, corr)] = origin_thread_id
+        # Only emit the initial "running" card if completion hasn't already arrived.
+        if (self._conn.config.name, corr) not in self._state.completed_tasks:
+            self._state.spawn_task(
+                self._state.emit_task_started(
+                    self._conn.config.name,
+                    tool_name=matched_task_tool,
+                    handle=result,
+                    thread_id=origin_thread_id,
+                )
+            )
 
     async def call_pinned_tool(
         self, toolset: AbstractToolset[Any], name: str, tool_args: dict[str, Any],
@@ -191,50 +407,48 @@ class PersistentMCPToolset(AbstractToolset[Any]):
                     ),
                 }
             )
-        # Capture originating thread BEFORE submission so even an instant push completion
-        # knows which thread started the task.
         origin_thread_id = current_thread_id() or self._state.host.thread_id
-        pre_corr = (
-            str(tool_args.get("job_id") or tool_args.get("correlation_id") or "")
-            if isinstance(tool_args, dict)
-            else ""
-        )
-        if origin_thread_id and pre_corr:
-            self._state.task_threads[(self._conn.config.name, pre_corr)] = origin_thread_id
-
-        if origin_thread_id:
-            self._conn.push_active_call_thread(origin_thread_id)
-
         raw_tool_name = self._conn.raw_tool_name(name)
         is_direct_canvas = DIRECT_CANVAS_MCP_CALL.get()
         controller = self._state.autonomy_controller
-        if not is_direct_canvas and controller is not None:
-            read_only, destructive = _tool_safety_flags(tool)
-            decision = controller.evaluate_call(
-                server_name=self._conn.config.name,
-                raw_tool_name=raw_tool_name,
-                exposed_name=name,
-                args=tool_args if isinstance(tool_args, dict) else {},
-                read_only=read_only,
-                destructive=destructive,
-            )
-            if decision.action == "deny":
-                raise PermissionError(
-                    decision.reason or f"MCP tool {self._conn.config.name}:{raw_tool_name} denied by autonomy policy."
-                )
-        if origin_thread_id and pre_corr and is_direct_canvas:
-            self._state.no_wake_tasks.add((self._conn.config.name, pre_corr))
-        observer = None if is_direct_canvas else self._state.tool_call_observer
+        audit = None if is_direct_canvas else self._state.audit_ledger
+        clean_args = dict(tool_args) if isinstance(tool_args, dict) else {}
+        read_only, destructive = _tool_safety_flags(tool)
         call_id = str(getattr(ctx, "tool_call_id", None) or f"m_{uuid4().hex[:10]}")
+        autonomy_mode = controller.mode if controller is not None else "assist"
+        confirmed = bool(getattr(ctx, "tool_call_approved", False))
+        if not is_direct_canvas:
+            _enforce_agent_mcp_policy(
+                controller, audit, server_name=self._conn.config.name,
+                raw_tool_name=raw_tool_name, exposed_name=name, args=clean_args,
+                read_only=read_only, destructive=destructive, ctx=ctx,
+                call_id=call_id, scope_id=origin_thread_id or "",
+            )
+        # Capture originating thread BEFORE submission so even an instant push completion
+        # knows which thread started the task.
+        pre_corr = str(clean_args.get("job_id") or clean_args.get("correlation_id") or "")
+        if origin_thread_id and pre_corr:
+            self._state.task_threads[(self._conn.config.name, pre_corr)] = origin_thread_id
+            if is_direct_canvas:
+                self._state.no_wake_tasks.add((self._conn.config.name, pre_corr))
+        if origin_thread_id:
+            self._conn.push_active_call_thread(origin_thread_id)
+        observer = None if is_direct_canvas else self._state.tool_call_observer
         started = time.monotonic()
         observation = {
             "thread_id": origin_thread_id,
             "server_name": self._conn.config.name,
             "raw_tool_name": raw_tool_name,
             "exposed_name": name,
-            "args": dict(tool_args) if isinstance(tool_args, dict) else {},
+            "args": clean_args,
             "call_id": call_id,
         }
+        _record_agent_audit(
+            audit, call_id=call_id, phase="intent", scope_id=origin_thread_id or "",
+            server=self._conn.config.name, tool_name=name, read_only=read_only,
+            destructive=destructive, autonomy_mode=autonomy_mode,
+            confirmed=confirmed, args=clean_args,
+        )
         call_err: str | None = None
         phase = "completed"
         result: Any = None
@@ -254,8 +468,16 @@ class PersistentMCPToolset(AbstractToolset[Any]):
         finally:
             if origin_thread_id:
                 self._conn.pop_active_call_thread(origin_thread_id)
+            duration_ms = int((time.monotonic() - started) * 1000)
+            _record_agent_audit(
+                audit, call_id=call_id, phase=phase, scope_id=origin_thread_id or "",
+                server=self._conn.config.name, tool_name=name, read_only=read_only,
+                destructive=destructive, autonomy_mode=autonomy_mode,
+                confirmed=confirmed, args=clean_args,
+                summary=summarize_tool_result(result) if call_err is None and result is not None else None,
+                error=call_err, duration_ms=float(duration_ms),
+            )
             if observer is not None and origin_thread_id:
-                duration_ms = int((time.monotonic() - started) * 1000)
                 try:
                     await observer.on_finish(
                         **observation, result=result, error=call_err,
@@ -264,27 +486,12 @@ class PersistentMCPToolset(AbstractToolset[Any]):
                 except Exception:
                     logger.debug("MCP tool finish observer failed for %s", name, exc_info=True)
 
-        if (
-            self._conn.config.task_mode == "fire_and_wake"
-            and matched_task_tool is not None
-            and isinstance(result, dict)
-            and result.get("submitted") is True
-        ):
-            corr = str(result.get("correlation_id") or result.get("task_id") or "job")
-            if is_direct_canvas:
-                self._state.no_wake_tasks.add((self._conn.config.name, corr))
-            if origin_thread_id:
-                self._state.task_threads[(self._conn.config.name, corr)] = origin_thread_id
-            # Only emit the initial "running" card if completion hasn't already arrived.
-            if (self._conn.config.name, corr) not in self._state.completed_tasks:
-                self._state.spawn_task(
-                    self._state.emit_task_started(
-                        self._conn.config.name,
-                        tool_name=matched_task_tool,
-                        handle=result,
-                        thread_id=origin_thread_id,
-                    )
-                )
+        self._maybe_emit_fire_and_wake_task(
+            matched_task_tool=matched_task_tool,
+            result=result,
+            is_direct_canvas=is_direct_canvas,
+            origin_thread_id=origin_thread_id,
+        )
         return result
 
 

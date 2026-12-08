@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from ag_ui.core import BaseEvent, CustomEvent
@@ -135,6 +136,36 @@ class AskUserBroker:
         question = AskUserQuestion(
             header="Approval",
             question=f"Approve {call.tool_name}({call.args_as_json_str()})?",
+            options=[AskUserOption(label="Deny"), AskUserOption(label="Approve")],
+        )
+        response = await self.wait_for_answer(
+            AskUserPrompt(request_id=str(uuid4()), approval_tool=call.tool_name, questions=[question]),
+            thread_id,
+        )
+        answer = next((a for a in response.answers if a.header == question.header), None)
+        return PermissionDecision(
+            approved=bool(not response.cancelled and answer and answer.selected == ("Approve",)),
+            reason=answer.custom_answer if answer else None,
+        )
+
+    async def approve_mcp_policy_call(
+        self,
+        call: Any,
+        meta: Mapping[str, Any],
+        *,
+        thread_id: str | None,
+    ) -> PermissionDecision:
+        args_str = call.args_as_json_str()
+        if len(args_str) > 400:
+            args_str = args_str[:397] + "..."
+        reason = str(meta.get("reason") or "").strip()
+        prefix = "Destructive MCP action: " if meta.get("destructive") else ""
+        detail = f"{prefix}Approve `{call.tool_name}({args_str})`?"
+        if reason:
+            detail = f"{detail} ({reason})"
+        question = AskUserQuestion(
+            header="MCP Approval",
+            question=detail,
             options=[AskUserOption(label="Deny"), AskUserOption(label="Approve")],
         )
         response = await self.wait_for_answer(

@@ -20,6 +20,10 @@ class SourceOutcome(BaseModel):
     pages_fetched: int = 0
     truncated: bool = False
     error: str | None = None
+    error_code: str | None = None
+    schema_drifted: bool = False
+    expected_schema_digest: str | None = None
+    actual_schema_digest: str | None = None
 
 
 class RecipeRunResult(BaseModel):
@@ -31,11 +35,13 @@ class RecipeRunResult(BaseModel):
     degraded: bool = False
     output: dict[str, Any] | None = None
     error: str | None = None
+    error_code: str | None = None
     sources: dict[str, SourceOutcome] = Field(default_factory=dict)
     last_complete_as_of: str | None = None
 
     def status_payload(self) -> dict[str, Any]:
-        return {
+        drifted = [name for name, src in self.sources.items() if src.schema_drifted]
+        payload: dict[str, Any] = {
             "ok": self.ok,
             "recipe": self.recipe_name,
             "asOf": self.as_of,
@@ -46,12 +52,19 @@ class RecipeRunResult(BaseModel):
                 name: {
                     "ok": src.ok,
                     "error": src.error,
+                    "errorCode": src.error_code,
                     "truncated": src.truncated,
                     "pagesFetched": src.pages_fetched,
+                    "schemaDrifted": src.schema_drifted,
                 }
                 for name, src in self.sources.items()
             },
         }
+        if self.error_code:
+            payload["code"] = self.error_code
+        if drifted:
+            payload["driftedSources"] = drifted
+        return payload
 
 
 def _format_utc_iso(dt: datetime) -> str:

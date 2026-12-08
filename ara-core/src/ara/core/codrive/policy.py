@@ -27,6 +27,7 @@ class ResolvedMCPToolInfo:
     read_only: bool = False
     destructive: bool = False
     annotations: dict[str, Any] = field(default_factory=dict)
+    schema_digest: str = ""
     handle: Callable[[dict[str, Any], str], Awaitable[Any]] | None = None
     generation: tuple[int, int, str] = (0, 0, "")
     is_current: Callable[[], bool] = lambda: True

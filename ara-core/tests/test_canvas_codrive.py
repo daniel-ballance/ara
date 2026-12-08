@@ -365,15 +365,27 @@ async def test_agent_mcp_call_mirrors_live_onto_canvas_and_refreshes_tables(
         mcp_state = runtime._active_mcp_state()
         assert mcp_state is not None
         conn, exposed_name, tool, _info = await mcp_state.resolve_tool("workbench:upsert_note")
+        from dataclasses import replace
+
+        from pydantic_ai import ApprovalRequired
+
         from ara.core.mcp_plugin import _PersistentMCPToolset, _make_direct_run_ctx
         from ara.telemetry import _THREAD_ID_VAR
 
         tok = _THREAD_ID_VAR.set(tid)
         try:
+            with pytest.raises(ApprovalRequired):
+                await _PersistentMCPToolset(conn, mcp_state).call_tool(
+                    exposed_name,
+                    {"note_id": "agent-1", "title": "From Agent", "body": "Live mirrored!"},
+                    _make_direct_run_ctx(),
+                    tool,
+                )
+            approved_ctx = replace(_make_direct_run_ctx(), tool_call_approved=True)
             await _PersistentMCPToolset(conn, mcp_state).call_tool(
                 exposed_name,
                 {"note_id": "agent-1", "title": "From Agent", "body": "Live mirrored!"},
-                _make_direct_run_ctx(),
+                approved_ctx,
                 tool,
             )
         finally:

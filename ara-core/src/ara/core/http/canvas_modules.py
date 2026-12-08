@@ -41,22 +41,28 @@ async def mount_module(request: Request, *, runtime: AraRuntime) -> JSONResponse
     module_id = str(request.path_params["module_id"])
     req = await parse_json_body(request, MountModuleRequest)
     with canvas_errors(default=400), map_errors((ValueError, 400), ok=False):
-        descriptor, commit, created, _loaded = await runtime.mount_module_template(
+        descriptor, commit, created, loaded = await runtime.mount_module_template(
             module_id,
             template_name=req.template_name,
             data=req.data,
             recipe_params=req.recipe_params,
             wait_for_hydration=req.wait_for_hydration,
         )
-    return JSONResponse(
-        {
-            "ok": True,
-            "module": descriptor.to_wire(),
-            "tileCount": len(created),
-            "commit": commit.to_wire_value() if commit is not None else None,
-            "surfaces": runtime.get_surface_state(descriptor.scope_id).to_client_projection(),
-        }
+    compatibility = (
+        await runtime._recipes.check_recipe_compatibility(loaded.spec.recipes)
+        if loaded.spec.recipes
+        else []
     )
+    payload: dict[str, Any] = {
+        "ok": True,
+        "module": descriptor.to_wire(),
+        "tileCount": len(created),
+        "commit": commit.to_wire_value() if commit is not None else None,
+        "surfaces": runtime.get_surface_state(descriptor.scope_id).to_client_projection(),
+    }
+    if compatibility:
+        payload["compatibilityWarnings"] = compatibility
+    return JSONResponse(payload)
 
 
 async def get_module_surfaces(request: Request, *, runtime: AraRuntime) -> JSONResponse:
@@ -158,7 +164,7 @@ async def get_runtime_autonomy(request: Request, *, runtime: AraRuntime) -> JSON
 
 async def put_runtime_autonomy(request: Request, *, runtime: AraRuntime) -> JSONResponse:
     req = await parse_json_body(request, AutonomyModeRequest)
-    with map_errors((ValueError, 400), ok=False):
+    with map_errors((PermissionError, 403), (ValueError, 400), ok=False):
         runtime._modules.autonomy.set_mode(req.mode)
     return JSONResponse({"ok": True, **runtime._modules.autonomy.snapshot()})
 

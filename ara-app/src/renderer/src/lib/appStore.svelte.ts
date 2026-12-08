@@ -62,6 +62,7 @@ export class AraAppStore {
   get pageState() { return this.page.data; }
   get pageRev() { return this.page.rev; }
   autonomyMode = $state<AutonomyMode>('assist');
+  autonomyCeiling = $state<AutonomyMode>('assist');
   layoutMode = $state<LayoutMode>('master-detail');
   omnibarOpen = $state(false);
   copilotOpen = $state(false);
@@ -267,10 +268,12 @@ export class AraAppStore {
     this.reconnectTimer = null;
     void this.syncMcp(runtimeId);
 
-    const auto = await this.bridge.request<{ autonomyMode?: AutonomyMode; mode?: AutonomyMode }>({ path: '/runtime/autonomy' });
+    const auto = await this.bridge.request<{ autonomyMode?: AutonomyMode; autonomyCeiling?: AutonomyMode; mode?: AutonomyMode }>({ path: '/runtime/autonomy' });
     if (connection !== this.connection) return;
     const mode = auto.data?.autonomyMode ?? auto.data?.mode;
     if (mode === 'observe' || mode === 'assist') this.autonomyMode = mode;
+    const ceiling = auto.data?.autonomyCeiling;
+    this.autonomyCeiling = ceiling === 'observe' || ceiling === 'assist' ? ceiling : 'assist';
     await Promise.all([this.refreshTemplates(), this.refreshRecentChats()]);
     if (connection !== this.connection) return;
 
@@ -523,11 +526,13 @@ export class AraAppStore {
   }
 
   async setAutonomyMode(mode: AutonomyMode): Promise<void> {
-    const result = await this.bridge.request<{ autonomyMode?: AutonomyMode; mode?: AutonomyMode }>({
+    const result = await this.bridge.request<{ autonomyMode?: AutonomyMode; autonomyCeiling?: AutonomyMode; mode?: AutonomyMode }>({
       method: 'PUT', path: '/runtime/autonomy', body: { mode },
     });
     const active = result.data?.autonomyMode ?? result.data?.mode;
     if (result.ok && (active === 'observe' || active === 'assist')) this.autonomyMode = active;
+    if (result.data?.autonomyCeiling === 'observe' || result.data?.autonomyCeiling === 'assist') this.autonomyCeiling = result.data.autonomyCeiling;
+    if (!result.ok && result.error) this.notice = { tone: 'err', text: result.error };
   }
 
   setLayoutMode(mode: LayoutMode): void { this.layoutMode = mode; }
@@ -564,7 +569,7 @@ export class AraAppStore {
   }
 
   private forwardedCoDriverProps() {
-    return { ara: { coDriver: { ...this.codriverContext.payload } } };
+    return { ara: { agent: 'console', coDriver: { ...this.codriverContext.payload } } };
   }
 
   private handleCanvasCommit(commit: CanvasCommitValue): void {

@@ -30,6 +30,7 @@ from ara.core.modules.policy import (
     ToolPolicyAction,
     ToolPolicyDecision,
     ToolPolicyRule,
+    load_host_module_policy,
 )
 lazy from ara.core.modules.reactive import (
     ChangeLogCursorPoller,
@@ -88,6 +89,7 @@ __all__ = [
     "TriageDecision",
     "TriageRule",
     "canonical_args_digest",
+    "load_host_module_policy",
     "is_module_scope",
     "module_scope_id",
     "normalize_module_id",

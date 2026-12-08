@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
 import yaml
 
-from ara.core.a2ui import BASIC_CATALOG_ID
+from ara.core.a2ui import BASIC_CATALOG_ID, get_basic_catalog
 from ara.core.canvas import (
     DEFAULT_PAGE_ID, DEFAULT_PAGE_TITLE, A2UIPayload, SurfaceRecord, ThreadSurfaceState, normalize_page_id,
 )
@@ -92,6 +92,7 @@ def _export_tile_from_record(
     include_data: bool,
     live_module: bool,
     snapshot: bool,
+    source_schema_digests: Mapping[str, str] | None = None,
 ) -> tuple[CanvasTemplateTile, bool]:
     assert isinstance(rec.payload, A2UIPayload)
     rb = rec.payload.recipe_binding
@@ -134,6 +135,7 @@ def _collect_export_tiles(
     include_data: bool,
     live_module: bool,
     snapshot: bool,
+    source_schema_digests: Mapping[str, str] | None = None,
 ) -> tuple[
     list[CanvasTemplateTile],
     dict[str, list[CanvasTemplateTile]],
@@ -179,6 +181,11 @@ def _collect_export_tiles(
                     f"Tile {tid!r} references recipe {r_name!r}, which is not registered on this thread.",
                 )
             recipe_copy = r_spec.model_copy(deep=True)
+            if live_module and source_schema_digests:
+                for src in recipe_copy.sources.values():
+                    digest = source_schema_digests.get(src.tool)
+                    if digest:
+                        src.schema_digest = digest
             if not operator_reviewed and recipe_copy.authored_by == "model":
                 authored_by = "model"
             exported_recipes[r_name] = recipe_copy
@@ -217,6 +224,7 @@ def export_canvas_state_to_template(
     live_module: bool = False,
     snapshot: bool = False,
     inputs_schema: dict[str, Any] | None = None,
+    source_schema_digests: Mapping[str, str] | None = None,
 ) -> ExportedCanvasTemplate:
     """Export active model-owned A2UI Canvas tiles (single- or multi-page) into a `CanvasTemplateSpec`."""
     if live_module and snapshot:
@@ -239,6 +247,7 @@ def export_canvas_state_to_template(
         include_data=include_data,
         live_module=live_module,
         snapshot=snapshot,
+        source_schema_digests=source_schema_digests,
     )
 
     if not flat_tiles:
@@ -277,6 +286,16 @@ def export_canvas_state_to_template(
     else:
         tiles_field = flat_tiles
 
+    basic_names = set(get_basic_catalog().components.keys())
+    required_components = sorted({
+        str(node["component"])
+        for tile in flat_tiles
+        for node in tile.components
+        if isinstance(node, Mapping)
+        and isinstance(node.get("component"), str)
+        and node["component"] not in basic_names
+    }) if live_module else []
+
     spec = CanvasTemplateSpec(
         version=TEMPLATE_SCHEMA_VERSION,
         name=norm_name,
@@ -288,6 +307,7 @@ def export_canvas_state_to_template(
         default_mode=default_mode,
         prompt_hint=prompt_hint.strip() if isinstance(prompt_hint, str) and prompt_hint.strip() else None,
         inputs_schema=copy.deepcopy(inputs_schema) if inputs_schema is not None else None,
+        required_components=required_components,
         recipes=exported_recipes,
         tiles=tiles_field,
         pages=pages_field,
@@ -351,6 +371,8 @@ def dump_canvas_template_yaml(spec: CanvasTemplateSpec) -> str:
         doc["prompt_hint"] = spec.prompt_hint
     if spec.inputs_schema is not None:
         doc["inputs_schema"] = spec.inputs_schema
+    if spec.required_components:
+        doc["required_components"] = list(spec.required_components)
     if spec.recipes:
         doc["recipes"] = {
             r_name: r_spec.model_dump(mode="json", exclude_defaults=True)

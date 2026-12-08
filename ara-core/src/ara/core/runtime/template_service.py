@@ -308,6 +308,16 @@ class CanvasTemplateService:
         rt = self._rt
         async with rt._canvas.surface_lock(thread_id):
             state = rt.get_surface_state(thread_id, create_cache=False).model_copy(deep=True)
+        source_schema_digests: dict[str, str] = {}
+        if live_module and state.recipes:
+            tool_specs = sorted({src.tool for r in state.recipes.values() for src in r.sources.values()})
+            for spec_name in tool_specs:
+                try:
+                    resolved = await rt._extensions.resolve_mcp_tool_for_canvas(spec_name)
+                except Exception:
+                    resolved = None
+                if resolved is not None and resolved.schema_digest:
+                    source_schema_digests[spec_name] = resolved.schema_digest
         exported = await asyncio.to_thread(
             export_canvas_state_to_template,
             state,
@@ -325,6 +335,7 @@ class CanvasTemplateService:
             live_module=live_module,
             snapshot=snapshot,
             inputs_schema=inputs_schema,
+            source_schema_digests=source_schema_digests or None,
         )
         saved_path = await asyncio.to_thread(
             save_canvas_template_file,

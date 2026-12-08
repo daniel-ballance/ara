@@ -159,6 +159,7 @@ class CanvasTemplateSpec(BaseModel):
     default_mode: TemplateApplyMode = Field(default="replace", alias="defaultMode")
     prompt_hint: str | None = Field(default=None, alias="promptHint")
     inputs_schema: dict[str, Any] | None = Field(default=None, alias="inputsSchema")
+    required_components: list[str] = Field(default_factory=list, alias="requiredComponents")
     recipes: dict[str, QueryRecipe] = Field(default_factory=dict)
     tiles: list[CanvasTemplateTile] = Field(default_factory=list)
     pages: list[CanvasTemplatePage] = Field(default_factory=list)

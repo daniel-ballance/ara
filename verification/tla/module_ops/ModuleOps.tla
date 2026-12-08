@@ -11,7 +11,9 @@ MaxExecs == 2
 
 VARIABLES
     open,           \* Runtime open flag
+    autonomyCeiling,\* "observe" | "assist": downward-only host/manifest ceiling
     autonomyMode,   \* "observe" | "assist"
+    agentState,     \* "idle" | "pending" | "done": bounded agent MCP write approval cycle
     pageSel,        \* [Views -> Selections]: human-owned /selection per view
     pageRev,        \* [Views -> 0..MaxPageRev]: monotonic per-view PageState rev
     agentTainted,   \* [Views -> BOOLEAN]: whether model wrote /agent/* in view
@@ -28,7 +30,7 @@ VARIABLES
     autoCascade     \* Ghost flag: TRUE iff any reactive on_change/subscribe_on wrote state or mutated
 
 vars == <<
-    open, autonomyMode, pageSel, pageRev, agentTainted, upstreamRev,
+    open, autonomyCeiling, autonomyMode, agentState, pageSel, pageRev, agentTainted, upstreamRev,
     challenges, execCount, executed, tileMounted, subRefCount,
     pageVisible, pageDirty, refreshRunning, refreshPending, autoCascade
 >>
@@ -37,7 +39,9 @@ None == [kind |-> "none"]
 
 TypeOK ==
     /\ open \in BOOLEAN
+    /\ autonomyCeiling \in {"observe", "assist"}
     /\ autonomyMode \in {"observe", "assist"}
+    /\ agentState \in {"idle", "pending", "done"}
     /\ pageSel \in [Views -> Selections]
     /\ pageRev \in [Views -> 0..MaxPageRev]
     /\ agentTainted \in [Views -> BOOLEAN]
@@ -53,7 +57,9 @@ TypeOK ==
 
 Init ==
     /\ open = TRUE
+    /\ autonomyCeiling = "assist"
     /\ autonomyMode = "assist"
+    /\ agentState = "idle"
     /\ pageSel = [v \in Views |-> CHOOSE s \in Selections : TRUE]
     /\ pageRev = [v \in Views |-> 0]
     /\ agentTainted = [v \in Views |-> FALSE]
@@ -78,7 +84,7 @@ UserSelect(v, s) ==
     /\ pageSel[v] # s
     /\ pageSel' = [pageSel EXCEPT ![v] = s]
     /\ pageRev' = [pageRev EXCEPT ![v] = @ + 1]
-    /\ UNCHANGED <<open, autonomyMode, agentTainted, upstreamRev, challenges,
+    /\ UNCHANGED <<open, autonomyCeiling, autonomyMode, agentState, agentTainted, upstreamRev, challenges,
                    execCount, executed, tileMounted, subRefCount, pageVisible,
                    pageDirty, refreshRunning, refreshPending, autoCascade>>
 
@@ -87,16 +93,68 @@ ModelWriteAgent(v) ==
     /\ open
     /\ ~agentTainted[v]
     /\ agentTainted' = [agentTainted EXCEPT ![v] = TRUE]
-    /\ UNCHANGED <<open, autonomyMode, pageSel, pageRev, upstreamRev, challenges,
+    /\ UNCHANGED <<open, autonomyCeiling, autonomyMode, agentState, pageSel, pageRev, upstreamRev, challenges,
                    execCount, executed, tileMounted, subRefCount, pageVisible,
                    pageDirty, refreshRunning, refreshPending, autoCascade>>
 
-\* Operator toggles runtime autonomy mode between observe and assist.
+\* Operator toggles runtime autonomy mode between observe and assist, bounded by host ceiling.
 SetAutonomy(m) ==
     /\ open
     /\ autonomyMode # m
+    /\ (m = "observe" \/ autonomyCeiling = "assist")
     /\ autonomyMode' = m
-    /\ UNCHANGED <<open, pageSel, pageRev, agentTainted, upstreamRev, challenges,
+    /\ UNCHANGED <<open, autonomyCeiling, agentState, pageSel, pageRev, agentTainted, upstreamRev, challenges,
+                   execCount, executed, tileMounted, subRefCount, pageVisible,
+                   pageDirty, refreshRunning, refreshPending, autoCascade>>
+
+\* Host config or app manifest lowers the autonomy ceiling to observe, immediately clamping live mode.
+LowerCeiling ==
+    /\ open
+    /\ autonomyCeiling = "assist"
+    /\ autonomyCeiling' = "observe"
+    /\ autonomyMode' = "observe"
+    /\ UNCHANGED <<open, agentState, pageSel, pageRev, agentTainted, upstreamRev, challenges,
+                   execCount, executed, tileMounted, subRefCount, pageVisible,
+                   pageDirty, refreshRunning, refreshPending, autoCascade>>
+
+\* Agent inside CodeMode invokes a mutating MCP tool: blocked in observe, otherwise suspends on operator approval.
+AgentRequestWrite ==
+    /\ open
+    /\ autonomyMode = "assist"
+    /\ agentState = "idle"
+    /\ execCount < MaxExecs
+    /\ agentState' = "pending"
+    /\ UNCHANGED <<open, autonomyCeiling, autonomyMode, pageSel, pageRev, agentTainted, upstreamRev, challenges,
+                   execCount, executed, tileMounted, subRefCount, pageVisible,
+                   pageDirty, refreshRunning, refreshPending, autoCascade>>
+
+\* Operator approves pending agent MCP write and PersistentMCPToolset re-admits while still in assist mode.
+AgentApproveSuccess ==
+    /\ open
+    /\ agentState = "pending"
+    /\ autonomyMode = "assist"
+    /\ execCount < MaxExecs
+    /\ agentState' = "done"
+    /\ execCount' = execCount + 1
+    /\ executed' = executed \cup {[
+           actor |-> "agent",
+           selMatch |-> TRUE,
+           upstreamMatch |-> TRUE,
+           mode |-> autonomyMode,
+           confirmed |-> TRUE,
+           tainted |-> FALSE,
+           fromAuto |-> FALSE
+       ]}
+    /\ UNCHANGED <<open, autonomyCeiling, autonomyMode, pageSel, pageRev, agentTainted, upstreamRev, challenges,
+                   tileMounted, subRefCount, pageVisible, pageDirty,
+                   refreshRunning, refreshPending, autoCascade>>
+
+\* Operator denies pending agent MCP write OR autonomy downgraded to observe before re-admission (zero mutation).
+AgentApproveRejected ==
+    /\ open
+    /\ agentState = "pending"
+    /\ agentState' = "done"
+    /\ UNCHANGED <<open, autonomyCeiling, autonomyMode, pageSel, pageRev, agentTainted, upstreamRev, challenges,
                    execCount, executed, tileMounted, subRefCount, pageVisible,
                    pageDirty, refreshRunning, refreshPending, autoCascade>>
 
@@ -105,7 +163,7 @@ UpstreamDrift ==
     /\ open
     /\ upstreamRev = 1
     /\ upstreamRev' = 2
-    /\ UNCHANGED <<open, autonomyMode, pageSel, pageRev, agentTainted, challenges,
+    /\ UNCHANGED <<open, autonomyCeiling, autonomyMode, agentState, pageSel, pageRev, agentTainted, challenges,
                    execCount, executed, tileMounted, subRefCount, pageVisible,
                    pageDirty, refreshRunning, refreshPending, autoCascade>>
 
@@ -128,7 +186,7 @@ PreviewAction(v, readsTainted) ==
            tainted |-> readsTainted,
            used |-> FALSE
        ]]
-    /\ UNCHANGED <<open, autonomyMode, pageSel, pageRev, agentTainted, upstreamRev,
+    /\ UNCHANGED <<open, autonomyCeiling, autonomyMode, agentState, pageSel, pageRev, agentTainted, upstreamRev,
                    execCount, executed, tileMounted, subRefCount, pageVisible,
                    pageDirty, refreshRunning, refreshPending, autoCascade>>
 
@@ -147,18 +205,15 @@ RedeemSuccess(v) ==
     /\ challenges' = [challenges EXCEPT ![v] = None]
     /\ execCount' = execCount + 1
     /\ executed' = executed \cup {[
-           id |-> execCount + 1,
-           view |-> v,
-           sel |-> challenges[v].sel,
-           digestSel |-> challenges[v].digestSel,
-           digestUpstream |-> challenges[v].digestUpstream,
-           liveUpstream |-> upstreamRev,
+           actor |-> "user",
+           selMatch |-> (challenges[v].sel = challenges[v].digestSel /\ challenges[v].sel = pageSel[v]),
+           upstreamMatch |-> (challenges[v].digestUpstream = upstreamRev),
            mode |-> autonomyMode,
            confirmed |-> TRUE,
            tainted |-> challenges[v].tainted,
            fromAuto |-> FALSE
        ]}
-    /\ UNCHANGED <<open, autonomyMode, pageSel, pageRev, agentTainted, upstreamRev,
+    /\ UNCHANGED <<open, autonomyCeiling, autonomyMode, agentState, pageSel, pageRev, agentTainted, upstreamRev,
                    tileMounted, subRefCount, pageVisible, pageDirty,
                    refreshRunning, refreshPending, autoCascade>>
 
@@ -169,7 +224,7 @@ RedeemRejected(v) ==
     /\ challenges[v].kind = "pending"
     /\ (autonomyMode = "observe" \/ challenges[v].rev # pageRev[v] \/ challenges[v].digestUpstream # upstreamRev)
     /\ challenges' = [challenges EXCEPT ![v] = None]
-    /\ UNCHANGED <<open, autonomyMode, pageSel, pageRev, agentTainted, upstreamRev,
+    /\ UNCHANGED <<open, autonomyCeiling, autonomyMode, agentState, pageSel, pageRev, agentTainted, upstreamRev,
                    execCount, executed, tileMounted, subRefCount, pageVisible,
                    pageDirty, refreshRunning, refreshPending, autoCascade>>
 
@@ -187,7 +242,7 @@ EventArrives ==
                     /\ UNCHANGED <<refreshPending, pageDirty>>
        ELSE /\ pageDirty' = TRUE
             /\ UNCHANGED <<refreshRunning, refreshPending>>
-    /\ UNCHANGED <<open, autonomyMode, pageSel, pageRev, agentTainted, upstreamRev,
+    /\ UNCHANGED <<open, autonomyCeiling, autonomyMode, agentState, pageSel, pageRev, agentTainted, upstreamRev,
                    challenges, execCount, executed, tileMounted, subRefCount,
                    pageVisible, autoCascade>>
 
@@ -204,7 +259,7 @@ FocusPage ==
                ELSE /\ refreshRunning' = TRUE
                     /\ UNCHANGED refreshPending
        ELSE UNCHANGED <<pageDirty, refreshRunning, refreshPending>>
-    /\ UNCHANGED <<open, autonomyMode, pageSel, pageRev, agentTainted, upstreamRev,
+    /\ UNCHANGED <<open, autonomyCeiling, autonomyMode, agentState, pageSel, pageRev, agentTainted, upstreamRev,
                    challenges, execCount, executed, tileMounted, subRefCount, autoCascade>>
 
 \* Operator blurs / leaves the page (cancels in-flight refresh cleanly if none visible).
@@ -213,7 +268,7 @@ BlurPage ==
     /\ pageVisible
     /\ ~refreshRunning
     /\ pageVisible' = FALSE
-    /\ UNCHANGED <<open, autonomyMode, pageSel, pageRev, agentTainted, upstreamRev,
+    /\ UNCHANGED <<open, autonomyCeiling, autonomyMode, agentState, pageSel, pageRev, agentTainted, upstreamRev,
                    challenges, execCount, executed, tileMounted, subRefCount,
                    pageDirty, refreshRunning, refreshPending, autoCascade>>
 
@@ -226,7 +281,7 @@ FinishRefresh ==
             /\ refreshRunning' = TRUE
        ELSE /\ refreshRunning' = FALSE
             /\ refreshPending' = FALSE
-    /\ UNCHANGED <<open, autonomyMode, pageSel, pageRev, agentTainted, upstreamRev,
+    /\ UNCHANGED <<open, autonomyCeiling, autonomyMode, agentState, pageSel, pageRev, agentTainted, upstreamRev,
                    challenges, execCount, executed, tileMounted, subRefCount,
                    pageVisible, pageDirty, autoCascade>>
 
@@ -240,7 +295,7 @@ UnmountTile ==
     /\ refreshRunning' = FALSE
     /\ refreshPending' = FALSE
     /\ challenges' = [v \in Views |-> None]
-    /\ UNCHANGED <<open, autonomyMode, pageSel, pageRev, agentTainted, upstreamRev,
+    /\ UNCHANGED <<open, autonomyCeiling, autonomyMode, agentState, pageSel, pageRev, agentTainted, upstreamRev,
                    execCount, executed, pageVisible, autoCascade>>
 
 \* Close runtime cleanly once quiescent.
@@ -252,8 +307,9 @@ Close ==
     /\ tileMounted' = FALSE
     /\ subRefCount' = 0
     /\ pageDirty' = FALSE
+    /\ agentState' = "done"
     /\ challenges' = [v \in Views |-> None]
-    /\ UNCHANGED <<autonomyMode, pageSel, pageRev, agentTainted, upstreamRev,
+    /\ UNCHANGED <<autonomyCeiling, autonomyMode, pageSel, pageRev, agentTainted, upstreamRev,
                    execCount, executed, pageVisible, refreshRunning, refreshPending, autoCascade>>
 
 TerminalStutter ==
@@ -264,6 +320,10 @@ Next ==
     \/ \E v \in Views, s \in Selections : UserSelect(v, s)
     \/ \E v \in Views : ModelWriteAgent(v)
     \/ \E m \in {"observe", "assist"} : SetAutonomy(m)
+    \/ LowerCeiling
+    \/ AgentRequestWrite
+    \/ AgentApproveSuccess
+    \/ AgentApproveRejected
     \/ UpstreamDrift
     \/ \E v \in Views, t \in BOOLEAN : PreviewAction(v, t)
     \/ \E v \in Views : RedeemSuccess(v)
@@ -287,8 +347,8 @@ ScopeIsolation ==
 PreviewBoundExecution ==
     \A e \in executed :
         /\ e.confirmed = TRUE
-        /\ e.sel = e.digestSel
-        /\ e.digestUpstream = e.liveUpstream
+        /\ e.selMatch = TRUE
+        /\ e.upstreamMatch = TRUE
 
 NoTaintedSilentWrite ==
     \A e \in executed : e.tainted => e.confirmed = TRUE
@@ -303,6 +363,7 @@ SubscriptionLifecycle ==
     /\ (tileMounted /\ open => subRefCount = 1)
 
 ObserveNeverMutates ==
-    \A e \in executed : e.mode # "observe"
+    /\ (autonomyCeiling = "observe" => autonomyMode = "observe")
+    /\ \A e \in executed : e.mode # "observe"
 
 =============================================================================

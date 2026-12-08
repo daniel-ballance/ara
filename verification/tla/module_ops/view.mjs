@@ -2,7 +2,9 @@ export const title = 'Module operational safety';
 
 export function state({
   open,
+  autonomyCeiling,
   autonomyMode,
+  agentState,
   upstreamRev,
   tileMounted,
   subRefCount,
@@ -13,7 +15,8 @@ export function state({
   execCount,
 }) {
   return [
-    open ? `open (${autonomyMode})` : 'closed',
+    open ? `open (${autonomyMode}/${autonomyCeiling})` : 'closed',
+    `agent ${agentState}`,
     `upstream rev ${upstreamRev}`,
     tileMounted ? `mounted (refs=${subRefCount})` : `unmounted (refs=${subRefCount})`,
     pageVisible ? 'visible' : pageDirty ? 'hidden+dirty' : 'hidden',
@@ -25,7 +28,11 @@ export function state({
 const steps = {
   UserSelect: 'user updates per-view PageState selection',
   ModelWriteAgent: 'model writes tainted /agent/* path',
-  SetAutonomy: 'operator toggles autonomy mode (observe/assist)',
+  SetAutonomy: 'operator toggles autonomy mode (observe/assist) under host ceiling',
+  LowerCeiling: 'host config or manifest lowers autonomy ceiling to observe',
+  AgentRequestWrite: 'agent CodeMode MCP write suspends for operator approval',
+  AgentApproveSuccess: 'operator approves agent MCP write and toolset re-admits in assist mode',
+  AgentApproveRejected: 'operator denies agent MCP write or observe downgrade blocks re-admission',
   UpstreamDrift: 'upstream NetBox/Kestra state or revision drifts',
   PreviewAction: 'run read-only preview and issue pinned plan_digest challenge',
   RedeemSuccess: 'redeem single-use challenge under matching page_rev and live plan_digest',
