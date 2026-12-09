@@ -116,18 +116,11 @@ def build_thread_routes(ctx: ServerContext) -> list[Route]:
             if req.agent is not None:
                 runtime.resolve_thread_profile(thread_id, requested_agent=req.agent)
             info = runtime.start_thread_run(
-                thread_id,
-                prompt=req.prompt,
-                content=req.content,
-                run_id=req.run_id,
-                message_id=req.message_id,
-                resume=req.resume,
-                a2ui_action=req.a2ui_action,
-                model=req.model,
-                reasoning_effort=req.reasoning_effort,
-                permission_mode=req.permission_mode,
-                queue_mode=req.queue_mode,
-                agent=req.agent,
+                thread_id, prompt=req.prompt, content=req.content, run_id=req.run_id,
+                message_id=req.message_id, resume=req.resume, a2ui_action=req.a2ui_action,
+                model=req.model, reasoning_effort=req.reasoning_effort,
+                permission_mode=req.permission_mode, queue_mode=req.queue_mode,
+                agent=req.agent, client_id=req.client_id,
             )
         return JSONResponse(info, status_code=202)
 

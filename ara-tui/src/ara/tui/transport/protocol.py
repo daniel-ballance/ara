@@ -26,7 +26,7 @@ UnsubscribeFn = Callable[[], Awaitable[None]]
 
 
 CanvasLayoutMode = Literal["auto", "chat-first", "canvas-first"]
-CanvasClientKind = Literal["web", "tui", "other"]
+CanvasClientKind = Literal["web", "app", "tui", "other"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,6 +95,8 @@ class AGUITransport(Protocol):
     async def aclose(self) -> None: ...
 
     async def sync_metadata(self) -> None: ...
+
+    async def register_ui_capabilities(self, capabilities: dict[str, Any]) -> None: ...
 
     def apply_runtime_settings(self, settings: Any) -> None: ...
 

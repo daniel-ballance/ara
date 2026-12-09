@@ -98,6 +98,7 @@ class A2UISurfaceBlock(Vertical):
         item: A2UISurfaceItem,
         *,
         custom_renderers: Mapping[str, Callable[[dict[str, Any]], Widget]] | None = None,
+        custom_specs: Mapping[str, Any] | None = None,
         widget_id: str | None = None,
         canvas_drafts: CanvasDrafts | None = None,
     ) -> None:
@@ -107,6 +108,7 @@ class A2UISurfaceBlock(Vertical):
         self._custom_renderers: dict[str, Callable[[dict[str, Any]], Widget]] = self._filter_custom(
             custom_renderers
         )
+        self._custom_specs: dict[str, Any] = dict(custom_specs or {})
         self._processor: MessageProcessor | None = None
         self._resolver: NodeResolver | None = None
         self._rendered_revision: int = -1
@@ -193,7 +195,7 @@ class A2UISurfaceBlock(Vertical):
             self._processor = None
 
         self._processor = MessageProcessor(
-            catalogs=get_supported_catalogs(),
+            catalogs=get_supported_catalogs(extra_components=self._custom_specs or None),
             action_handler=self._on_processor_action,
         )
         self._last_error = None
@@ -247,12 +249,15 @@ class A2UISurfaceBlock(Vertical):
         item: A2UISurfaceItem | None = None,
         *,
         custom_renderers: Mapping[str, Callable[[dict[str, Any]], Widget]] | None = None,
+        custom_specs: Mapping[str, Any] | None = None,
         reset: bool = False,
     ) -> None:
         if item is not None:
             self._item = item
         if custom_renderers is not None:
             self._custom_renderers = self._filter_custom(custom_renderers)
+        if custom_specs is not None:
+            self._custom_specs = dict(custom_specs)
         self._sync_processor(reset=reset)
         await self._rerender()
 

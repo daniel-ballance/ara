@@ -12,6 +12,7 @@
  *  - Protected built-in A2UI kinds (`button`, `action`) can never be overridden.
  */
 
+import type { ClientComponentRegistrationSpec, ClientComponentSpec } from '@ara/ui/catalog';
 import {
   fetchCustomizationAsset,
   fetchCustomizations,
@@ -54,7 +55,11 @@ export interface WebCommandSpec {
 }
 
 export interface AraWebAPI {
-  registerComponent: (kind: string, renderer: CustomA2UIRenderer) => () => void;
+  registerComponent: (
+    kind: string,
+    renderer: CustomA2UIRenderer,
+    spec?: ClientComponentRegistrationSpec,
+  ) => () => void;
   registerCommand: (
     name: string,
     opts: { description?: string; run: (arg: string) => void | Promise<void> },
@@ -71,6 +76,7 @@ export interface CustomizationHostCallbacks {
   toast: (text: string, tone?: 'info' | 'warning' | 'error') => void;
   onAuthRequired?: () => void;
   onThemesChanged?: (themes: CustomThemeMeta[]) => void;
+  onComponentsChanged?: () => void;
   loadModule?: (code: string, name: string) => Promise<Record<string, unknown>>;
 }
 
@@ -119,8 +125,11 @@ export class CustomizationManager {
   private styleEls: HTMLStyleElement[] = [];
   private disposers: Array<() => void> = [];
   private renderers = new Map<string, CustomA2UIRenderer>();
+  private componentNames = new Map<string, string>();
+  private componentSpecs = new Map<string, ClientComponentSpec>();
   private commands = new Map<string, WebCommandSpec>();
   private eventListeners = new Set<(ev: AGUIEvent) => void>();
+  private activatingScripts = false;
   private callbacks: CustomizationHostCallbacks;
 
   constructor(callbacks: CustomizationHostCallbacks) {
@@ -135,6 +144,14 @@ export class CustomizationManager {
     const norm = kind.toLowerCase();
     if (PROTECTED_A2UI_KINDS.has(norm)) return undefined;
     return this.renderers.get(norm);
+  }
+
+  listCustomComponentNames(): string[] {
+    return Array.from(this.componentNames.values());
+  }
+
+  listCustomComponentSpecs(): ClientComponentSpec[] {
+    return Array.from(this.componentSpecs.values());
   }
 
   getCommand(name: string): WebCommandSpec | undefined {
@@ -186,6 +203,8 @@ export class CustomizationManager {
       }
     }
     this.renderers.clear();
+    this.componentNames.clear();
+    this.componentSpecs.clear();
     this.commands.clear();
     this.eventListeners.clear();
     for (const el of this.styleEls.splice(0)) {
@@ -213,19 +232,34 @@ export class CustomizationManager {
       this.activeLoadGen === loadGen && this.activeProjectId === owningProjectId;
 
     return {
-      registerComponent: (kind: string, renderer: CustomA2UIRenderer) => {
+      registerComponent: (
+        kind: string,
+        renderer: CustomA2UIRenderer,
+        spec?: ClientComponentRegistrationSpec,
+      ) => {
         if (!isAlive()) return () => {};
-        const norm = String(kind || '').trim().toLowerCase();
+        const displayName = String(kind || '').trim();
+        const norm = displayName.toLowerCase();
         if (!norm || PROTECTED_A2UI_KINDS.has(norm)) {
           this.recordError('registerComponent', `Cannot override protected A2UI kind '${norm}'`);
           return () => {};
         }
         this.renderers.set(norm, renderer);
+        this.componentNames.set(norm, displayName);
+        if (spec && typeof spec === 'object') {
+          this.componentSpecs.set(norm, { ...spec, name: displayName });
+        } else {
+          this.componentSpecs.delete(norm);
+        }
         this.componentVersion++;
+        if (!this.activatingScripts) this.callbacks.onComponentsChanged?.();
         return () => {
           if (this.renderers.get(norm) === renderer) {
             this.renderers.delete(norm);
+            this.componentNames.delete(norm);
+            this.componentSpecs.delete(norm);
             this.componentVersion++;
+            if (!this.activatingScripts) this.callbacks.onComponentsChanged?.();
           }
         };
       },
@@ -373,56 +407,61 @@ export class CustomizationManager {
 
     // 3. Load and activate single-file ESM modules via Blob URL + immediate revoke.
     const api = this.createApi(loadGen, projectId);
-    for (const script of fetchedScripts) {
-      if (controller.signal.aborted || loadGen !== this.activeLoadGen) return;
-      let blobUrl: string | null = null;
-      try {
-        let mod: {
-          activate?: (a: AraWebAPI) => unknown;
-          default?: (a: AraWebAPI) => unknown;
-          deactivate?: () => void;
-        };
-        if (this.callbacks.loadModule) {
-          mod = (await this.callbacks.loadModule(script.code, script.name)) as typeof mod;
-        } else {
-          const blob = new Blob([`${script.code}\n//# sourceURL=ara-ext/${script.name}.js`], {
-            type: 'text/javascript',
-          });
-          blobUrl = URL.createObjectURL(blob);
-          mod = (await import(/* @vite-ignore */ blobUrl)) as typeof mod;
-        }
+    this.activatingScripts = true;
+    try {
+      for (const script of fetchedScripts) {
         if (controller.signal.aborted || loadGen !== this.activeLoadGen) return;
-        const activateFn = typeof mod.activate === 'function' ? mod.activate : typeof mod.default === 'function' ? mod.default : null;
-        if (activateFn) {
-          const maybeDispose = await activateFn(api);
-          if (controller.signal.aborted || loadGen !== this.activeLoadGen) {
-            if (typeof maybeDispose === 'function') {
-              try {
-                (maybeDispose as () => void)();
-              } catch {
-                // ignore
+        let blobUrl: string | null = null;
+        try {
+          let mod: {
+            activate?: (a: AraWebAPI) => unknown;
+            default?: (a: AraWebAPI) => unknown;
+            deactivate?: () => void;
+          };
+          if (this.callbacks.loadModule) {
+            mod = (await this.callbacks.loadModule(script.code, script.name)) as typeof mod;
+          } else {
+            const blob = new Blob([`${script.code}\n//# sourceURL=ara-ext/${script.name}.js`], {
+              type: 'text/javascript',
+            });
+            blobUrl = URL.createObjectURL(blob);
+            mod = (await import(/* @vite-ignore */ blobUrl)) as typeof mod;
+          }
+          if (controller.signal.aborted || loadGen !== this.activeLoadGen) return;
+          const activateFn = typeof mod.activate === 'function' ? mod.activate : typeof mod.default === 'function' ? mod.default : null;
+          if (activateFn) {
+            const maybeDispose = await activateFn(api);
+            if (controller.signal.aborted || loadGen !== this.activeLoadGen) {
+              if (typeof maybeDispose === 'function') {
+                try {
+                  (maybeDispose as () => void)();
+                } catch {
+                  // ignore
+                }
+              } else if (typeof mod.deactivate === 'function') {
+                try {
+                  mod.deactivate();
+                } catch {
+                  // ignore
+                }
               }
-            } else if (typeof mod.deactivate === 'function') {
-              try {
-                mod.deactivate();
-              } catch {
-                // ignore
-              }
+              return;
             }
-            return;
+            if (typeof maybeDispose === 'function') {
+              this.disposers.push(maybeDispose as () => void);
+            } else if (typeof mod.deactivate === 'function') {
+              this.disposers.push(() => mod.deactivate?.());
+            }
           }
-          if (typeof maybeDispose === 'function') {
-            this.disposers.push(maybeDispose as () => void);
-          } else if (typeof mod.deactivate === 'function') {
-            this.disposers.push(() => mod.deactivate?.());
-          }
+        } catch (err) {
+          if (controller.signal.aborted || loadGen !== this.activeLoadGen) return;
+          this.recordError(`script:${script.name}`, err);
+        } finally {
+          if (blobUrl) URL.revokeObjectURL(blobUrl);
         }
-      } catch (err) {
-        if (controller.signal.aborted || loadGen !== this.activeLoadGen) return;
-        this.recordError(`script:${script.name}`, err);
-      } finally {
-        if (blobUrl) URL.revokeObjectURL(blobUrl);
       }
+    } finally {
+      this.activatingScripts = false;
     }
   }
 }

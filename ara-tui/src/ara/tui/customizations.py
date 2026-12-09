@@ -51,6 +51,42 @@ def _remove_stylesheet_sources(stylesheet: Any, keys: list[tuple[str, str]]) -> 
     stylesheet._rules_map = None
 
 
+def _ingest_custom_components(
+    mod: types.ModuleType,
+    source_label: str,
+    components: dict[str, Callable[[dict[str, Any]], Widget]],
+    component_names: dict[str, str],
+    component_specs: dict[str, dict[str, Any]],
+    errors: list[CustomizationError],
+) -> None:
+    raw_comps = getattr(mod, "A2UI_COMPONENTS", None)
+    if isinstance(raw_comps, dict):
+        for kind, fn in raw_comps.items():
+            display_name = str(kind).strip()
+            norm_kind = display_name.lower()
+            if norm_kind in PROTECTED_A2UI_KINDS:
+                errors.append(
+                    CustomizationError(
+                        source=source_label,
+                        error=f"Cannot override protected built-in A2UI component {norm_kind!r}.",
+                    )
+                )
+                continue
+            if callable(fn):
+                components[norm_kind] = fn
+                component_names[norm_kind] = display_name
+
+    raw_specs = getattr(mod, "A2UI_COMPONENT_SPECS", None)
+    if isinstance(raw_specs, dict):
+        for kind, spec in raw_specs.items():
+            display_name = str(kind).strip()
+            norm_kind = display_name.lower()
+            if not display_name or norm_kind in PROTECTED_A2UI_KINDS or not isinstance(spec, dict):
+                continue
+            component_specs[norm_kind] = {**spec, "name": str(spec.get("name") or display_name)}
+            component_names.setdefault(norm_kind, display_name)
+
+
 @dataclass(frozen=True, slots=True)
 class CustomizationError:
     """One non-fatal error encountered while loading a TUI customization file."""
@@ -79,6 +115,7 @@ class TuiCustomizations:
         workspace_dir: Path | None = None,
         tui_dirs: Sequence[Path] = (),
         extra_components: dict[str, Callable[[dict[str, Any]], Widget]] | None = None,
+        extra_component_specs: dict[str, dict[str, Any]] | None = None,
         extra_themes: Sequence[Theme] = (),
         load_entry_points: bool = False,
         trust_workspace_override: bool | None = None,
@@ -90,11 +127,23 @@ class TuiCustomizations:
             for k, v in (extra_components or {}).items()
             if k.lower() not in PROTECTED_A2UI_KINDS
         }
+        self._extra_component_names = {
+            k.lower(): k
+            for k in (extra_components or {})
+            if k.lower() not in PROTECTED_A2UI_KINDS
+        }
+        self._extra_component_specs = {
+            k.lower(): {**spec, "name": str(spec.get("name") or k)}
+            for k, spec in (extra_component_specs or {}).items()
+            if k.lower() not in PROTECTED_A2UI_KINDS and isinstance(spec, dict)
+        }
         self._extra_themes = [t for t in extra_themes if t.name not in BUILTIN_THEME_NAMES]
         self._load_entry_points = load_entry_points
         self._trust_override = trust_workspace_override
 
         self._components: dict[str, Callable[[dict[str, Any]], Widget]] = {}
+        self._component_names: dict[str, str] = {}
+        self._component_specs: dict[str, dict[str, Any]] = {}
         self._themes: dict[str, Theme] = {}
         self._css_blocks: list[tuple[str, str]] = []  # (source_id, tcss)
         self._keybindings: list[tuple[str, str, str]] = []  # (keys, action, description)
@@ -115,6 +164,14 @@ class TuiCustomizations:
     @property
     def a2ui_components(self) -> dict[str, Callable[[dict[str, Any]], Widget]]:
         return dict(self._components)
+
+    @property
+    def a2ui_component_names(self) -> tuple[str, ...]:
+        return tuple(self._component_names.values())
+
+    @property
+    def a2ui_component_specs(self) -> dict[str, dict[str, Any]]:
+        return dict(self._component_specs)
 
     @property
     def themes(self) -> dict[str, Theme]:
@@ -143,6 +200,8 @@ class TuiCustomizations:
         """Discover and reload all TUI customizations (trust-gated for project-local code)."""
         self._generation += 1
         components: dict[str, Callable[[dict[str, Any]], Widget]] = dict(self._extra_components)
+        component_names: dict[str, str] = dict(self._extra_component_names)
+        component_specs: dict[str, dict[str, Any]] = dict(self._extra_component_specs)
         themes: dict[str, Theme] = {t.name: t for t in self._extra_themes}
         css_blocks: list[tuple[str, str]] = []
         keybindings: list[tuple[str, str, str]] = []
@@ -153,20 +212,7 @@ class TuiCustomizations:
         configs = read_plugin_configs(self._workspace_dir, trusted=trusted)
 
         def _ingest_module(mod: types.ModuleType, source_label: str) -> None:
-            raw_comps = getattr(mod, "A2UI_COMPONENTS", None)
-            if isinstance(raw_comps, dict):
-                for kind, fn in raw_comps.items():
-                    norm_kind = str(kind).lower()
-                    if norm_kind in PROTECTED_A2UI_KINDS:
-                        errors.append(
-                            CustomizationError(
-                                source=source_label,
-                                error=f"Cannot override protected built-in A2UI component {norm_kind!r}.",
-                            )
-                        )
-                        continue
-                    if callable(fn):
-                        components[norm_kind] = fn
+            _ingest_custom_components(mod, source_label, components, component_names, component_specs, errors)
 
             raw_themes = getattr(mod, "THEMES", None)
             if isinstance(raw_themes, Sequence):
@@ -283,6 +329,8 @@ class TuiCustomizations:
                     )
 
         self._components = components
+        self._component_names = component_names
+        self._component_specs = component_specs
         self._themes = themes
         self._css_blocks = css_blocks
         self._keybindings = keybindings

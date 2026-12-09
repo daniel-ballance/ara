@@ -1,5 +1,6 @@
 import { reqOptsFor } from './connection.svelte';
 import { workbenchInternals } from './workbenchInternals';
+import { syncWebCapabilities } from '../uiCapabilities';
 import type { WorkbenchStore } from './workbench.svelte';
 import { EFFORT_CYCLE } from '../protocol';
 import {
@@ -210,11 +211,26 @@ export async function selectPermissionMode(this: WorkbenchStore, mode: Permissio
 }
 
 export async function loadActiveCustomizations(store: WorkbenchStore, projectId: string, force = false): Promise<void> {
+  const opts = reqOptsFor(store, projectId);
   try {
-    await store.customizations.loadForProject(projectId, reqOptsFor(store, projectId), { force });
+    await store.customizations.loadForProject(projectId, opts, { force });
+    await syncWebCapabilities(opts, store[workbenchInternals].stage.presence.clientId, store.customizations, { force });
   } catch (err) {
     if (err instanceof UnauthorizedError) {
       store.authRequired = true;
     }
   }
+}
+
+export function syncActiveWebCapabilities(store: WorkbenchStore, force = false): void {
+  const projectId = store.customizations.currentProjectId ?? store.activeProjectId;
+  if (!projectId) return;
+  void syncWebCapabilities(
+    reqOptsFor(store, projectId),
+    store[workbenchInternals].stage.presence.clientId,
+    store.customizations,
+    { force },
+  ).catch((err) => {
+    if (err instanceof UnauthorizedError) store.authRequired = true;
+  });
 }

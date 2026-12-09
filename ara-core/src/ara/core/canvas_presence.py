@@ -17,7 +17,7 @@ MAX_TRACKED_THREADS = 128
 MAX_CLIENTS_PER_THREAD = 16
 MAX_USER_EVENTS_PER_THREAD = 12
 
-ClientKind = Literal["web", "tui", "other"]
+ClientKind = Literal["web", "app", "tui", "other"]
 
 
 class ViewportPresence(BaseModel):

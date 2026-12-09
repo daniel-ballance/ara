@@ -25,6 +25,7 @@ from ara.tui.canvas_layout import CanvasLayout
 from ara.tui.models import A2UISurfaceItem, CanvasUpdatedAction
 from ara.tui.transport.protocol import CanvasLayoutMode
 from ara.tui.widgets import A2UIActionTriggered, A2UICanvasControlRequested, A2UISurfaceBlock, Composer, StatusFooter
+from ara.tui.widgets.a2ui.capabilities import tui_custom_component_specs
 from ara.tui.widgets.canvas_header import CanvasHeader
 
 if TYPE_CHECKING:
@@ -136,12 +137,19 @@ class CanvasController:
                 widget = self.tile_widgets.get(tile.id)
                 if widget is None:
                     widget = A2UISurfaceBlock(
-                        tile, custom_renderers=app.customizations.a2ui_components, canvas_drafts=self.drafts,
+                        tile,
+                        custom_renderers=app.customizations.a2ui_components,
+                        custom_specs=tui_custom_component_specs(app.customizations),
+                        canvas_drafts=self.drafts,
                     )
                     await pane.mount(widget)
                     self.tile_widgets[tile.id] = widget
                 elif self.tile_items[tile.id] != tile:
-                    await widget.refresh_from_item(tile, custom_renderers=app.customizations.a2ui_components)
+                    await widget.refresh_from_item(
+                        tile,
+                        custom_renderers=app.customizations.a2ui_components,
+                        custom_specs=tui_custom_component_specs(app.customizations),
+                    )
                 self.tile_items[tile.id] = tile
                 if pane.children[pane.children.index(previous) + 1] is not widget:
                     pane.move_child(widget, after=previous)

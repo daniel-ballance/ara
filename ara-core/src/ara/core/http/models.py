@@ -84,6 +84,7 @@ class StartThreadRunRequest(BaseModel):
     queue_mode: Literal["steer", "followUp"] | None = Field(default=None, alias="queueMode")
     resume: list[ResumeEntry] | None = None
     a2ui_action: dict[str, Any] | None = Field(default=None, alias="a2uiAction")
+    client_id: str | None = Field(default=None, alias="clientId", max_length=80)
 
     model_config = {"populate_by_name": True}
 
@@ -271,7 +272,7 @@ class CanvasPresenceRequest(BaseModel):
     active_page_id: str | None = Field(default=None, alias="activePageId")
     focused_instance_id: str | None = Field(default=None, alias="focusedInstanceId")
     client_id: str | None = Field(default=None, alias="clientId")
-    client_kind: Literal["web", "tui", "other"] = Field(default="web", alias="clientKind")
+    client_kind: Literal["web", "app", "tui", "other"] = Field(default="web", alias="clientKind")
     leaving: bool = False
 
 

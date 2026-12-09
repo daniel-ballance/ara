@@ -6,6 +6,7 @@ const ALLOWED_METHODS = new Set<ApiMethod>(['GET', 'POST', 'PUT', 'PATCH', 'DELE
 const ALLOWED_PATH_PREFIXES = [
   /^\/health(?:\?.*)?$/,
   /^\/customizations(?:\?.*)?$/,
+  /^\/ui\/capabilities(?:\/[A-Za-z0-9_.:%-]+)?(?:\?.*)?$/,
   /^\/events(?:\?.*)?$/,
   /^\/runtime\/autonomy(?:\?.*)?$/,
   /^\/runtime\/audit(?:\?.*)?$/,

@@ -17,6 +17,7 @@ import { fetchAuditEntries, fetchLogStreamBatch } from './opsApi';
 import { PageState } from './pageState.svelte';
 import { scopeRoutes, type Workspace } from './scopeRoutes';
 import { extractLogStreamIds, normalizeMountedTiles, type MountedTile } from './surfaces';
+import { syncAppCapabilities } from './uiCapabilities';
 
 export type { AuditEntryRecord, AutonomyMode, LayoutMode, LogBufferState, ModuleTemplateSummary } from './appTypes';
 
@@ -267,6 +268,7 @@ export class AraAppStore {
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     void this.syncMcp(runtimeId);
+    void syncAppCapabilities(this.bridge, this.viewId);
 
     const auto = await this.bridge.request<{ autonomyMode?: AutonomyMode; autonomyCeiling?: AutonomyMode; mode?: AutonomyMode }>({ path: '/runtime/autonomy' });
     if (connection !== this.connection) return;
@@ -367,7 +369,7 @@ export class AraAppStore {
       if (navigation !== this.navigation) return;
       void this.bridge.request({
         method: 'POST', path: `${path}/presence`,
-        body: { clientId: this.viewId, clientKind: 'other', activePageId: 'main' },
+        body: { clientId: this.viewId, clientKind: 'app', activePageId: 'main' },
       });
     } catch (error) {
       if (navigation === this.navigation) this.notice = { tone: 'err', text: String(error) };
@@ -569,7 +571,7 @@ export class AraAppStore {
   }
 
   private forwardedCoDriverProps() {
-    return { ara: { agent: 'console', coDriver: { ...this.codriverContext.payload } } };
+    return { ara: { agent: 'console', clientId: this.viewId, coDriver: { ...this.codriverContext.payload } } };
   }
 
   private handleCanvasCommit(commit: CanvasCommitValue): void {

@@ -36,6 +36,7 @@ from ara.core.attachments import (
     extract_text_from_content,
     materialize_non_native_parts,
 )
+from ara.core.a2ui.client_catalog import active_client_ui_capabilities
 from ara.core.a2ui.custom_components import active_custom_ui_components
 from ara.core.plugins import bind_active_hosts
 from ara.core.protocol import USER_SUBMITTED_EVENT_NAME, ThreadStatus
@@ -265,6 +266,12 @@ class TurnRunner:
         t.active_gen.acquire()
         contexts.enter_context(bind_active_hosts(t.active_gen.hosts_map()))
         contexts.enter_context(active_custom_ui_components(t.active_gen.custom_ui_components))
+        raw_client_id = ara_props.get("clientId")
+        turn_client_caps = rt.ui_capabilities.resolve_for_turn(
+            raw_client_id.strip() if isinstance(raw_client_id, str) and raw_client_id.strip() else None,
+            peer_client_ids=[peer.client_id for peer in rt._canvas_presence.peers(t.thread_id)],
+        )
+        contexts.enter_context(active_client_ui_capabilities(turn_client_caps))
         contexts.enter_context(active_surface_store(rt._canvas.surface_store(t.thread_id)))
 
         thread_id, run_id = t.thread_id, t.run_id

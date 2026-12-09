@@ -13,6 +13,7 @@ from ag_ui.core import CustomEvent, MessagesSnapshotEvent
 from pydantic_ai.messages import ModelMessage
 
 from ara.core.a2ui import ThreadSurfaceStore
+from ara.core.a2ui.client_catalog import current_client_ui_capabilities
 from ara.core.a2ui.custom_components import active_custom_ui_components
 from ara.core.canvas import (
     UNSET as _CANVAS_UNSET,
@@ -169,7 +170,12 @@ class CanvasService:
             if guard is not None:
                 guard()
             state = rt.get_surface_state(thread_id, create_cache=create_cache)
-            with active_custom_ui_components(rt.plugins.current.custom_ui_components):
+            extra_components = rt.plugins.current.custom_ui_components
+            if current_client_ui_capabilities() is None:
+                client_custom = rt.ui_capabilities.all_custom_component_specs()
+                if client_custom:
+                    extra_components = {**client_custom, **extra_components}
+            with active_custom_ui_components(extra_components):
                 next_state, commit, *extra = transition(state)
             if next_state is not state:
                 await rt._commit_surface_state(

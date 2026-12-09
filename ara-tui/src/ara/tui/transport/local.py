@@ -140,6 +140,11 @@ class InProcessAGUITransport:
     async def sync_metadata(self) -> None:
         return None
 
+    async def register_ui_capabilities(self, capabilities: dict[str, Any]) -> None:
+        from ara.core.a2ui.client_catalog import ClientUICapabilities
+
+        self.runtime.ui_capabilities.register(ClientUICapabilities.model_validate(capabilities))
+
     def apply_runtime_settings(self, settings: Any) -> None:
         return None
 

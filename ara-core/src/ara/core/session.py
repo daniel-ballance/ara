@@ -37,7 +37,7 @@ from pydantic_ai.models import Model
 from pydantic_ai_harness.ask_user import AskUserResponse
 from pydantic_ai_harness.permissions import PermissionMode, Permissions
 
-from ara.core.a2ui import ThreadSurfaceStore
+from ara.core.a2ui import ClientCapabilityRegistry, ThreadSurfaceStore
 from ara.core.canvas import ThreadSurfaceState
 from ara.core.mcp_credentials import McpCredentialOverlayStore
 from ara.core.plugins import PluginGeneration, PluginRegistry, ReloadResult
@@ -308,6 +308,7 @@ class AraRuntime:
             self._modules,
         ) = create_canvas_codrive(self)
         self.codriver = CoDriver(self._modules.mounted, self._modules.page_states)
+        self.ui_capabilities = ClientCapabilityRegistry()
         self._mcp_tool_observer = _CanvasMCPToolObserver(self._canvas_bindings)
         self._deprecated_inline_replace_warned: set[str] = set()
         self._surface_issue_seq: int = 0

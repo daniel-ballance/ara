@@ -50,6 +50,7 @@ from ara.tui.state import TranscriptState
 from ara.tui.transport import AGUITransport, UnsubscribeFn
 from ara.tui.transport.protocol import CanvasLayoutMode
 from ara.tui.turn_controller import QueuedEntry, TurnController
+from ara.tui.widgets.a2ui.capabilities import build_tui_capabilities, tui_custom_component_specs
 from ara.tui.widgets.canvas_confirm import CanvasConfirmCard
 from ara.tui.widgets.canvas_header import CanvasHeader
 from ara.tui.widgets.footer import short_project_name
@@ -198,6 +199,7 @@ class AraTuiApp(App[None], inherit_bindings=False):
 
         await self.transport.start()
         await self.transport.sync_metadata()
+        await self.sync_ui_capabilities()
         self._sync_metadata_chrome()
         await self._resubscribe_events()
         self._sync_status_chips_from_transport()
@@ -276,6 +278,7 @@ class AraTuiApp(App[None], inherit_bindings=False):
                     pass
                 self.customizations.reload()
                 self.customizations.apply_to_app(self)
+                await self.sync_ui_capabilities()
                 self._sync_status_chips_from_transport()
                 return
             actions = self.state.apply(event)
@@ -289,6 +292,16 @@ class AraTuiApp(App[None], inherit_bindings=False):
     def _on_background_wakeup(self, prompt: str) -> None:
         if not self._unmounting:
             self.call_later(self._submit_user_input, prompt)
+
+    async def sync_ui_capabilities(self) -> None:
+        reg = getattr(self.transport, "register_ui_capabilities", None)
+        if not callable(reg):
+            return
+        try:
+            caps = build_tui_capabilities(self._canvas.presence.client_id, self.customizations)
+            await reg(caps.model_dump(mode="json", by_alias=True, exclude_none=True))
+        except Exception:
+            pass
 
     def _sync_composer_mode(self) -> None:
         if not (composers := self.query(w.Composer)):
@@ -467,7 +480,11 @@ class AraTuiApp(App[None], inherit_bindings=False):
                     elif isinstance(widget, w.ReasoningBlock) and isinstance(item, m.ReasoningItem) or isinstance(widget, w.McpAppBlock) and isinstance(item, m.McpAppItem):
                         widget.refresh_from_item(item)
                     elif isinstance(widget, w.A2UISurfaceBlock) and isinstance(item, m.A2UISurfaceItem):
-                        await widget.refresh_from_item(item, custom_renderers=self.customizations.a2ui_components)
+                        await widget.refresh_from_item(
+                            item,
+                            custom_renderers=self.customizations.a2ui_components,
+                            custom_specs=tui_custom_component_specs(self.customizations),
+                        )
 
                 case m.RemoveItemAction(item_id=item_id):
                     if (widget := self._widgets_by_id.pop(item_id, None)) is not None:
@@ -528,7 +545,11 @@ class AraTuiApp(App[None], inherit_bindings=False):
             case m.McpAppItem():
                 return w.McpAppBlock(item, expanded=False)
             case m.A2UISurfaceItem():
-                return w.A2UISurfaceBlock(item, custom_renderers=self.customizations.a2ui_components)
+                return w.A2UISurfaceBlock(
+                    item,
+                    custom_renderers=self.customizations.a2ui_components,
+                    custom_specs=tui_custom_component_specs(self.customizations),
+                )
             case m.NoticeItem():
                 return w.NoticeBlock(item)
 

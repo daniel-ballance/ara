@@ -22,9 +22,10 @@ lazy from a2ui.core.catalog.components import ComponentApi
 
 UIComponentCategory = Literal["data", "charts", "geo", "diagrams", "layout", "content", "inputs"]
 
-_COMPONENT_NAME_RE = re.compile(r"^[A-Z][A-Za-z0-9_]{1,63}$")
+COMPONENT_NAME_RE = re.compile(r"^[A-Z][A-Za-z0-9_]{1,63}$")
+_COMPONENT_NAME_RE = COMPONENT_NAME_RE
 
-_RESERVED_BUILTIN_LOWER: frozenset[str] = frozenset(
+RESERVED_BUILTIN_LOWER: frozenset[str] = frozenset(
     {
         # Basic catalog
         "text",
@@ -58,12 +59,15 @@ _RESERVED_BUILTIN_LOWER: frozenset[str] = frozenset(
         "datagrid",
         "recordview",
         "actionform",
+        "logstream",
     }
 )
+_RESERVED_BUILTIN_LOWER = RESERVED_BUILTIN_LOWER
 
-_RESERVED_PROP_NAMES: frozenset[str] = frozenset(
+RESERVED_PROP_NAMES: frozenset[str] = frozenset(
     {"id", "component", "weight", "@catalogId", "@accessibility", "@metadata", "@checks"}
 )
+_RESERVED_PROP_NAMES = RESERVED_PROP_NAMES
 
 _ACTIVE_CUSTOM_UI_COMPONENTS: contextvars.ContextVar[Mapping[str, CustomUIComponentSpec] | None] = (
     contextvars.ContextVar("ara_active_custom_ui_components", default=None)

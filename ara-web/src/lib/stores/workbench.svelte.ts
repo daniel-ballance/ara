@@ -7,7 +7,7 @@ import {
   hydrateThread,
 } from './connection.svelte';
 import {
-  loadActiveCustomizations,
+  loadActiveCustomizations, syncActiveWebCapabilities,
   compactActiveThread,
   exportActiveThread,
   isolateActiveThreadWorktree,
@@ -436,6 +436,7 @@ export class WorkbenchStore {
         requireAuth: () => { this.authRequired = true; },
         isForeground: (thread) => thread.projectId === this.activeProjectId && thread.id === this.activeThreadId,
         refreshSessions: (id) => this.refreshSessionsForProject(id),
+        clientId: () => this[workbenchInternals].stage.presence.clientId,
       }),
     };
     this.customizations = new CustomizationManager({
@@ -443,18 +444,11 @@ export class WorkbenchStore {
         const cleaned = raw.trim();
         await handleSlashCommand(this, cleaned.startsWith('/') ? cleaned : `/${cleaned}`);
       },
-      sendPrompt: async (text) => {
-        await this.sendPrompt(text);
-      },
-      toast: (text, tone = 'info') => {
-        this.showToast(text, tone);
-      },
-      onAuthRequired: () => {
-        this.authRequired = true;
-      },
-      onThemesChanged: () => {
-        this.applyThemeAttribute();
-      },
+      sendPrompt: async (text) => { await this.sendPrompt(text); },
+      toast: (text, tone = 'info') => { this.showToast(text, tone); },
+      onAuthRequired: () => { this.authRequired = true; },
+      onThemesChanged: () => { this.applyThemeAttribute(); },
+      onComponentsChanged: () => { syncActiveWebCapabilities(this, true); },
     });
     this.ensureThread(this.activeProjectId, this.activeThreadId);
   }

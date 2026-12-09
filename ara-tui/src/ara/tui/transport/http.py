@@ -172,6 +172,18 @@ class HttpAGUITransport(CanvasHttpRoutes):
             StatusChip.model_validate(c) for c in (data.get("statusChips") or []) if isinstance(c, dict)
         ]
 
+    async def register_ui_capabilities(self, capabilities: dict[str, Any]) -> None:
+        """Best-effort advertisement of TUI UI component capabilities to `PUT /ui/capabilities`."""
+        try:
+            headers = {"Content-Type": "application/json", **self._headers}
+            await self._client.put(
+                urljoin(self._base_url, "ui/capabilities"),
+                content=_dump_json(capabilities),
+                headers=headers,
+            )
+        except Exception:
+            return None
+
     def apply_runtime_settings(self, settings: Any) -> None:
         if not isinstance(settings, dict):
             return

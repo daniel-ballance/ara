@@ -250,19 +250,24 @@ Tiles can bind canonical A2UI `Button` event names 1:1 to active MCP tools via `
 ## Interface Customizations
 
 ### `ara-tui` (`.ara/tui/*.{py,tcss}`)
-Modules may export `A2UI_COMPONENTS` (cannot override `button`), `THEMES`, `CSS`, `KEYBINDINGS`, and `setup(app) -> dispose?`. `/reload` cleanly disposes old hooks, unbinds custom keys, removes deleted `.tcss` sources, and unregisters deleted themes.
+Modules may export `A2UI_COMPONENTS` (cannot override `button`), optional `A2UI_COMPONENT_SPECS` (declarative JSON Schema prop definitions advertised to `ara-core` for automatic LLM discovery without writing a core plugin), `THEMES`, `CSS`, `KEYBINDINGS`, and `setup(app) -> dispose?`. `/reload` cleanly disposes old hooks, unbinds custom keys, removes deleted `.tcss` sources, unregisters deleted themes, and re-advertises TUI UI capabilities to `ara-core`.
 
 ### `ara-web` (`.ara/web/*.{css,js,mjs}`)
-Served Bearer-authenticated from `GET /customizations` and `GET /ext/{asset_id}` (content-hashed, `Cache-Control: no-store`). CSS is wrapped safely inside `@layer customizations`; single-file ESM modules export `activate(api)` or a `default` function returning an optional dispose callback (or export `deactivate()`). Component renderers may return a cleanup function or `{ update?(nextComp), destroy?() }`:
+Served Bearer-authenticated from `GET /customizations` and `GET /ext/{asset_id}` (content-hashed, `Cache-Control: no-store`). CSS is wrapped safely inside `@layer customizations`; single-file ESM modules export `activate(api)` or a `default` function returning an optional dispose callback (or export `deactivate()`). Component renderers may return a cleanup function or `{ update?(nextComp), destroy?() }`, and may pass an optional 3rd `spec` object (`{ description, category, props, required, keywords, notes, example }`) to `api.registerComponent(...)` so `ara-core` discovers and validates the component dynamically via `PUT /ui/capabilities`:
 
 ```js
 export function activate(api) {
-  api.registerComponent('sparkline', (el, comp) => {
+  api.registerComponent('Sparkline', (el, comp) => {
     const render = (c) => {
       el.textContent = `Spark: ${(c.values || []).join(', ')}`;
     };
     render(comp);
     return { update: render, destroy: () => { el.innerHTML = ''; } };
+  }, {
+    description: 'Inline sparkline value strip.',
+    category: 'data',
+    props: { values: { type: 'array', items: { type: 'number' } } },
+    required: ['values'],
   });
   api.registerCommand('/ping-web', {
     description: 'Show a toast',

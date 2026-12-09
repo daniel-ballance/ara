@@ -371,6 +371,14 @@ class TurnController:
             display_label=summary,
         )
 
+    def _with_client_props(self, forwarded_props: dict[str, Any] | None) -> dict[str, Any]:
+        merged = dict(forwarded_props or {})
+        ara_raw = merged.get("ara")
+        ara_props = dict(ara_raw) if isinstance(ara_raw, dict) else {}
+        ara_props.setdefault("clientId", self._app._canvas.presence.client_id)
+        merged["ara"] = ara_props
+        return merged
+
     async def start_run(
         self, *, prompt: UserMessageContent | None = None, attachments: list[ClipboardAttachment] | None = None,
         resume: list[InterruptDecision] | None = None, forwarded_props: dict[str, Any] | None = None,
@@ -442,7 +450,7 @@ class TurnController:
                     tui_outcome = "ok"
                     try:
                         stream_iter = self._app.transport.stream_run(
-                            wire_prompt, resume=resume, forwarded_props=forwarded_props
+                            wire_prompt, resume=resume, forwarded_props=self._with_client_props(forwarded_props)
                         )
                         async for event in stream_iter:
                             if turn_perf is not None:

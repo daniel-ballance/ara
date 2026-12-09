@@ -43,7 +43,7 @@
         {/key}
       {/if}
       <ChatComposer streaming={session.streaming} disabled={Boolean(session.askUser) || !store.connected || store.loading}
-        onSend={(prompt) => void session.send(prompt, { forwardedProps: { ara: { agent: 'console' } } })} onStop={() => void session.stop()} />
+        onSend={(prompt) => void session.send(prompt, { forwardedProps: { ara: { agent: 'console', clientId: store.viewId } } })} onStop={() => void session.stop()} />
     </section>
     <section class="canvas-pane" id={`${uid}-panel-1`} role={narrow ? 'tabpanel' : undefined}
       aria-labelledby={narrow ? `${uid}-tab-1` : `${uid}-canvas-title`} data-current={tab === 1}>

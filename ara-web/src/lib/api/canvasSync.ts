@@ -23,7 +23,7 @@ export async function postCanvasPresence(
     activePageId?: string | null;
     focusedInstanceId?: string | null;
     clientId: string;
-    clientKind: 'web' | 'tui' | 'other';
+    clientKind: 'web' | 'app' | 'tui' | 'other';
     leaving?: boolean;
   },
 ): Promise<void> {

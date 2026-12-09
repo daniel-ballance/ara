@@ -36,6 +36,28 @@ if TYPE_CHECKING:
     from ara.core.session import AraRuntime
 
 
+def _build_ara_props(
+    *,
+    agent: str | None,
+    model: str | None,
+    reasoning_effort: str | None,
+    permission_mode: PermissionMode | None,
+    client_id: str | None,
+) -> dict[str, Any]:
+    props: dict[str, Any] = {}
+    if agent:
+        props["agent"] = agent
+    if model:
+        props["model"] = model
+    if reasoning_effort is not None:
+        props["reasoningEffort"] = reasoning_effort
+    if permission_mode is not None:
+        props["permissionMode"] = permission_mode
+    if client_id:
+        props["clientId"] = client_id
+    return props
+
+
 class ThreadRuns:
     """Per-thread run locks, detached server-owned runs, cancellation, and `stream_run`."""
 
@@ -71,6 +93,7 @@ class ThreadRuns:
         reasoning_effort: str | None = None,
         permission_mode: PermissionMode | None = None,
         queue_mode: Literal["steer", "followUp"] | None = None,
+        client_id: str | None = None,
     ) -> dict[str, Any]:
         """Launch a server-owned detached run for `thread_id` (survives client disconnect)."""
         rt = self._rt
@@ -108,15 +131,10 @@ class ThreadRuns:
             raise RuntimeError(f"Thread {thread_id} already has an active run.")
 
         run_id = run_input.run_id if run_input is not None else (run_id or str(uuid4()))
-        ara_props: dict[str, Any] = {}
-        if agent:
-            ara_props["agent"] = agent
-        if model:
-            ara_props["model"] = model
-        if reasoning_effort is not None:
-            ara_props["reasoningEffort"] = reasoning_effort
-        if permission_mode is not None:
-            ara_props["permissionMode"] = permission_mode
+        ara_props = _build_ara_props(
+            agent=agent, model=model, reasoning_effort=reasoning_effort,
+            permission_mode=permission_mode, client_id=client_id,
+        )
 
         if run_input is not None:
             initial_input = run_input

@@ -20,6 +20,10 @@
       "types": "./src/a2ui/*.ts",
       "default": "./src/a2ui/*.ts"
     },
+    "./catalog": {
+      "types": "./src/catalog.ts",
+      "default": "./src/catalog.ts"
+    },
     "./canvas-core": {
       "types": "./src/canvas/canvasDiff.ts",
       "default": "./src/canvas/canvasDiff.ts"

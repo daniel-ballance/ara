@@ -33,6 +33,7 @@ from ara.core.http.routes_extensions import build_extension_routes
 from ara.core.http.routes_runtime import build_drain_route, build_runtime_routes
 from ara.core.http.routes_sessions import build_session_routes
 from ara.core.http.routes_threads import build_thread_routes
+from ara.core.http.routes_ui import build_ui_capability_routes
 from ara.core.http.web_shell import _resolve_web_dir, build_web_shell_routes, resolve_web_dir
 from ara.core.session import AraRuntime
 from ara.telemetry import (
@@ -120,6 +121,7 @@ def create_agui_app(
         *build_session_routes(ctx),
         *build_thread_routes(ctx),
         *build_canvas_routes(ctx),
+        *build_ui_capability_routes(ctx),
     ]
     if child_worker and auth_token and hub is None:
         routes.append(build_drain_route(ctx))

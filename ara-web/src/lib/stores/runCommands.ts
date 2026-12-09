@@ -53,6 +53,7 @@ interface RunCommandsPort {
   requireAuth(): void;
   isForeground(thread: ThreadStore): boolean;
   refreshSessions(projectId: string): Promise<void>;
+  clientId?: () => string;
 }
 
 export class RunCommands {
@@ -88,10 +89,12 @@ export class RunCommands {
     clientPerf.beginRun(runId, thread.id, baseUrl, opts.token ?? null, upload, trace);
 
     try {
+      const clientId = this.port.clientId?.();
       const started = await startThreadRun(opts, thread.id, {
         ...payload,
         runId,
         traceparent,
+        ...(clientId ? { clientId } : {}),
         ...(this.port.isScratch(projectId) ? { agent: this.port.chatAgentFor(thread.id) } : {}),
         model: thread.modelLabel ?? undefined,
         reasoningEffort: thread.reasoningEffort,
@@ -181,6 +184,11 @@ export class RunCommands {
     let accepted = false;
     try {
       const messages = thread.wireMessages;
+      const clientId = this.port.clientId?.();
+      const araProps: Record<string, unknown> = {
+        ...(this.port.isScratch(projectId) ? { agent: this.port.chatAgentFor(thread.id) } : {}),
+        ...(clientId ? { clientId } : {}),
+      };
       for await (const ev of streamAguiRun(opts, {
         runId: run.runId,
         traceparent: run.traceparent,
@@ -189,7 +197,7 @@ export class RunCommands {
         messages,
         forwardedProps: {
           ...(run.a2uiAction ? { a2uiAction: run.a2uiAction } : {}),
-          ...(this.port.isScratch(projectId) ? { ara: { agent: this.port.chatAgentFor(thread.id) } } : {}),
+          ...(Object.keys(araProps).length > 0 ? { ara: araProps } : {}),
         },
         signal: controller.signal,
       })) {

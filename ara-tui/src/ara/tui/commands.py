@@ -301,6 +301,7 @@ async def _cmd_reload(app: AraTuiApp, _arg: str = "") -> None:
 
     custom_res = app.customizations.reload()
     app.customizations.apply_to_app(app)
+    await app.sync_ui_capabilities()
     if custom_res.components:
         parts_msg.append(f"tui a2ui: {', '.join(custom_res.components)}")
     if custom_res.themes:

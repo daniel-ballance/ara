@@ -19,7 +19,10 @@ from ara.core.a2ui import (
     QueryRecipeRunResult,
     SurfaceActionTestResult,
     SurfaceToolResult,
+    current_client_ui_capabilities,
+    format_client_ui_manifest,
 )
+from ara.core.a2ui_catalog import BUILTIN_COMPONENT_NAMES
 from ara.core.canvas import (
     UNSET as _CANVAS_UNSET,
     A2UIPayload,
@@ -542,6 +545,13 @@ class ThreadCanvasBackend:
     def manifest(self) -> str:
         rt, thread_id = self._rt, self._thread_id
         parts: list[str] = []
+        client_manifest = format_client_ui_manifest(
+            current_client_ui_capabilities(),
+            builtin_names=BUILTIN_COMPONENT_NAMES,
+            plugin_components=rt.plugins.current.custom_ui_components,
+        )
+        if client_manifest:
+            parts.append(client_manifest)
         surface_manifest = rt.get_surface_state(thread_id).format_agent_manifest()
         if surface_manifest:
             parts.append(surface_manifest)

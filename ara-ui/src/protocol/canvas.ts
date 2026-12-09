@@ -73,7 +73,7 @@ export interface ToolConfirmationPayload {
 
 export interface CanvasPresencePeer {
   clientId: string;
-  clientKind: 'web' | 'tui' | 'other';
+  clientKind: 'web' | 'app' | 'tui' | 'other';
   activePageId?: string | null;
   focusedInstanceId?: string | null;
   updatedAt: string;

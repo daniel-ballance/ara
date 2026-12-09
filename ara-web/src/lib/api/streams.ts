@@ -16,6 +16,7 @@ export async function startThreadRun(
     permissionMode?: PermissionMode;
     queueMode?: 'steer' | 'followUp';
     resume?: InterruptDecision[];
+    clientId?: string;
     a2uiAction?: {
       version: '1.0';
       action: {
@@ -46,6 +47,7 @@ export async function startThreadRun(
   if (payload.reasoningEffort !== undefined) body.reasoningEffort = payload.reasoningEffort;
   if (payload.permissionMode) body.permissionMode = payload.permissionMode;
   if (payload.queueMode) body.queueMode = payload.queueMode;
+  if (payload.clientId) body.clientId = payload.clientId;
   if (payload.a2uiAction) body.a2uiAction = payload.a2uiAction;
   if (payload.resume && payload.resume.length > 0) {
     body.resume = payload.resume.map((dec) => ({

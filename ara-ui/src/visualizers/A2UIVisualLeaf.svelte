@@ -1,8 +1,7 @@
 <script module lang="ts">
-  export const VISUAL_LEAF_KINDS: ReadonlySet<string> = new Set([
-    'Metric', 'SegmentedBar', 'Table', 'CodeBlock', 'Chart', 'GeoMap', 'Diagram',
-    'Image', 'Video', 'AudioPlayer',
-  ]);
+  import { VISUAL_LEAF_COMPONENTS } from '../catalog';
+
+  export const VISUAL_LEAF_KINDS: ReadonlySet<string> = new Set<string>(VISUAL_LEAF_COMPONENTS);
 
   const loadA2UIChart = () => import('./A2UIChart.svelte');
   const loadA2UIGeoMap = () => import('./A2UIGeoMap.svelte');

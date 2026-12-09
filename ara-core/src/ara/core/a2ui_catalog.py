@@ -25,6 +25,11 @@ from typing import Any
 lazy from a2ui.core.catalog.functions import FunctionApi, create_function_implementation
 from pydantic import BaseModel, Field
 
+from ara.core.a2ui.client_catalog import (
+    ClientUICapabilities,
+    ComponentFidelity,
+    current_client_ui_capabilities,
+)
 from ara.core.a2ui.custom_components import (
     CustomUIComponentSpec,
     build_custom_component_api,
@@ -35,11 +40,13 @@ from ara.core.a2ui.operational_components import (
     OPERATIONAL_COMPONENT_NAMES,
     build_operational_component_apis,
 )
+from ara.core.a2ui.schema_summary import summarize_schema_props
 from ara.core.a2ui_docs import _COMPONENT_DOCS, UIComponentCategory, _ComponentDoc
 from ara.core.protocol import BASIC_CATALOG_ID
 
 __all__ = [
     "ARA_CATALOG_ID",
+    "BUILTIN_COMPONENT_NAMES",
     "EXTENDED_COMPONENT_NAMES",
     "EXTENDED_FUNCTION_NAMES",
     "UIComponentCategory",
@@ -57,6 +64,7 @@ __all__ = [
 ]
 
 ARA_CATALOG_ID = "https://ara.dev/specification/v1_0/catalogs/ara/catalog.json"
+BUILTIN_COMPONENT_NAMES: tuple[str, ...] = tuple(doc.name for doc in _COMPONENT_DOCS)
 
 
 EXTENDED_COMPONENT_NAMES: frozenset[str] = (
@@ -244,15 +252,37 @@ def _derive_catalog_with_custom(
 
 def _resolve_extra_components(
     extra_components: Mapping[str, CustomUIComponentSpec] | None = None,
+    *,
+    client_capabilities: ClientUICapabilities | None = None,
 ) -> Mapping[str, CustomUIComponentSpec]:
-    return extra_components if extra_components is not None else current_custom_ui_components()
+    caps = (
+        client_capabilities
+        if client_capabilities is not None
+        else current_client_ui_capabilities()
+    )
+    plugin_extras = (
+        extra_components if extra_components is not None else current_custom_ui_components()
+    )
+    if caps is None:
+        return plugin_extras
+    client_specs = caps.custom_component_specs()
+    if not client_specs:
+        return plugin_extras
+    if not plugin_extras:
+        return client_specs
+    # Core plugin schemas take precedence over client-provided specs on name collisions.
+    merged: dict[str, CustomUIComponentSpec] = dict(client_specs)
+    merged.update(plugin_extras)
+    return merged
 
 
 def get_ara_catalog(
     extra_components: Mapping[str, CustomUIComponentSpec] | None = None,
+    *,
+    client_capabilities: ClientUICapabilities | None = None,
 ) -> Any:
-    """Return the Ara Extended A2UI v1.0 Catalog merged with any active plugin UI components."""
-    extras = _resolve_extra_components(extra_components)
+    """Return the Ara Extended A2UI v1.0 Catalog merged with active plugin and client components."""
+    extras = _resolve_extra_components(extra_components, client_capabilities=client_capabilities)
     if not extras:
         return _get_base_ara_catalog()
     ordered = tuple(extras[name] for name in sorted(extras))
@@ -262,11 +292,16 @@ def get_ara_catalog(
 
 def get_supported_catalogs(
     extra_components: Mapping[str, CustomUIComponentSpec] | None = None,
+    *,
+    client_capabilities: ClientUICapabilities | None = None,
 ) -> list[Any]:
     """Return all A2UI v1.0 catalogs accepted by Ara validators and renderers."""
     from ara.core.a2ui import get_basic_catalog
 
-    return [get_basic_catalog(), get_ara_catalog(extra_components)]
+    return [
+        get_basic_catalog(),
+        get_ara_catalog(extra_components, client_capabilities=client_capabilities),
+    ]
 
 
 def _value_uses_extended_function(value: Any) -> bool:
@@ -320,146 +355,6 @@ _DOCS_BY_NAME: dict[str, _ComponentDoc] = {doc.name: doc for doc in _COMPONENT_D
 _DOCS_BY_LOWER: dict[str, _ComponentDoc] = {doc.name.lower(): doc for doc in _COMPONENT_DOCS}
 
 
-def _format_inline_type(branch: Mapping[str, Any], defs: Mapping[str, Any]) -> str:
-    if "enum" in branch:
-        return f"enum({', '.join(map(str, branch['enum']))})"
-    if "$ref" in branch:
-        return str(branch["$ref"]).rsplit("/", 1)[-1]
-    if "anyOf" in branch or "oneOf" in branch:
-        summary = _summarize_prop_spec(branch, defs)
-        if "enum" in summary:
-            return f"enum({', '.join(map(str, summary['enum']))})"
-        if "type" in summary:
-            return str(summary["type"])
-        return "any"
-    if "allOf" in branch and isinstance(branch["allOf"], list) and branch["allOf"]:
-        first = branch["allOf"][0]
-        if isinstance(first, Mapping):
-            return _format_inline_type(first, defs)
-    if branch.get("type") == "array":
-        items = branch.get("items")
-        if isinstance(items, Mapping):
-            resolved_items = items
-            if "$ref" in items:
-                ref_name = str(items["$ref"]).rsplit("/", 1)[-1]
-                target = defs.get(ref_name)
-                if isinstance(target, Mapping):
-                    resolved_items = target
-            if isinstance(resolved_items.get("properties"), Mapping):
-                item_fields = [
-                    f"{k}{'' if k in set(resolved_items.get('required') or []) else '?'}"
-                    for k in resolved_items["properties"]
-                ]
-                return f"array<{{{', '.join(item_fields)}}}>"
-            if "type" in resolved_items:
-                return f"array<{resolved_items['type']}>"
-            if "$ref" in items:
-                return f"array<{str(items['$ref']).rsplit('/', 1)[-1]}>"
-        return "array"
-    if "type" in branch:
-        return str(branch["type"])
-    return "any"
-
-
-def _summarize_prop_spec(raw_spec: Mapping[str, Any], defs: Mapping[str, Any]) -> dict[str, Any]:
-    spec: dict[str, Any] = {}
-    if "enum" in raw_spec:
-        spec["enum"] = list(raw_spec["enum"])
-        return spec
-    if "$ref" in raw_spec:
-        spec["type"] = str(raw_spec["$ref"]).rsplit("/", 1)[-1]
-        return spec
-    if "allOf" in raw_spec and isinstance(raw_spec["allOf"], list) and raw_spec["allOf"]:
-        first = raw_spec["allOf"][0]
-        if isinstance(first, Mapping):
-            return _summarize_prop_spec(first, defs)
-    union_key = "anyOf" if "anyOf" in raw_spec else ("oneOf" if "oneOf" in raw_spec else None)
-    if union_key is not None and isinstance(raw_spec[union_key], list):
-        non_null = [
-            b
-            for b in raw_spec[union_key]
-            if isinstance(b, Mapping) and b.get("type") != "null"
-        ]
-        if len(non_null) == 1:
-            return _summarize_prop_spec(non_null[0], defs)
-        parts: list[str] = []
-        for branch in non_null:
-            formatted = _format_inline_type(branch, defs)
-            if formatted not in parts:
-                parts.append(formatted)
-        part_set = set(parts)
-        if part_set == {"string", "DataBinding", "FunctionCall"}:
-            spec["type"] = "DynamicString"
-        elif part_set == {"boolean", "DataBinding", "FunctionCall"}:
-            spec["type"] = "DynamicBoolean"
-        elif part_set in (
-            {"number", "DataBinding", "FunctionCall"},
-            {"number", "integer", "DataBinding", "FunctionCall"},
-        ):
-            spec["type"] = "DynamicNumber"
-        elif part_set == {"array<string>", "DataBinding", "FunctionCall"}:
-            spec["type"] = "array<string> | DataBinding"
-        elif parts:
-            spec["type"] = " | ".join(parts)
-        return spec
-    if raw_spec.get("type") == "array":
-        items = raw_spec.get("items")
-        resolved_items = items
-        if isinstance(items, Mapping) and "$ref" in items:
-            ref_name = str(items["$ref"]).rsplit("/", 1)[-1]
-            target = defs.get(ref_name)
-            if isinstance(target, Mapping):
-                resolved_items = target
-        if isinstance(resolved_items, Mapping) and isinstance(resolved_items.get("properties"), Mapping):
-            item_props: dict[str, Any] = {}
-            item_req = set(resolved_items.get("required") or [])
-            for ik, iv in resolved_items["properties"].items():
-                if isinstance(iv, Mapping):
-                    label = _format_inline_type(iv, defs)
-                    if ik in item_req:
-                        label = f"{label} (required)"
-                    item_props[ik] = label
-            spec["items"] = item_props
-        elif isinstance(resolved_items, Mapping) and "type" in resolved_items:
-            spec["type"] = f"array<{resolved_items['type']}>"
-        elif isinstance(items, Mapping) and "$ref" in items:
-            spec["type"] = f"array<{str(items['$ref']).rsplit('/', 1)[-1]}>"
-        else:
-            spec["type"] = "array"
-        return spec
-    if raw_spec.get("type") == "object" and isinstance(raw_spec.get("properties"), Mapping):
-        sub_req = set(raw_spec.get("required") or [])
-        spec["fields"] = {
-            k: _format_inline_type(v, defs) + (" (required)" if k in sub_req else "")
-            for k, v in raw_spec["properties"].items()
-            if isinstance(v, Mapping)
-        }
-        return spec
-    if "type" in raw_spec:
-        spec["type"] = str(raw_spec["type"])
-    return spec
-
-
-def _summarize_schema_props(schema: Mapping[str, Any]) -> dict[str, Any]:
-    """Derive a concise, token-efficient prop spec straight from a live `ComponentApi` JSON schema."""
-    props = schema.get("properties")
-    if not isinstance(props, Mapping):
-        return {}
-    defs = schema.get("$defs") if isinstance(schema.get("$defs"), Mapping) else {}
-    required = set(schema.get("required") or [])
-    out: dict[str, Any] = {}
-    for prop_name, raw_spec in props.items():
-        if prop_name in ("id", "component", "weight", "@catalogId", "@accessibility", "@metadata"):
-            continue
-        if not isinstance(raw_spec, Mapping):
-            continue
-        spec = _summarize_prop_spec(raw_spec, defs)
-        if prop_name in required:
-            spec = {"required": True, **spec}
-        out[prop_name] = spec
-    return out
-
-
 class UIComponentMatch(BaseModel):
     """Compact summary returned by `search_ui_components`."""
 
@@ -467,6 +362,7 @@ class UIComponentMatch(BaseModel):
     category: str
     catalog: str
     summary: str
+    fidelity: ComponentFidelity = "full"
 
 
 class UIComponentSearchResult(BaseModel):
@@ -474,6 +370,7 @@ class UIComponentSearchResult(BaseModel):
 
     ok: bool = True
     total: int
+    client_kind: str | None = None
     categories: list[str] = Field(default_factory=list)
     matches: list[UIComponentMatch] = Field(default_factory=list)
     hint: str | None = None
@@ -486,6 +383,7 @@ class UIComponentDetail(BaseModel):
     category: str
     catalog: str
     summary: str
+    fidelity: ComponentFidelity = "full"
     props: dict[str, Any] = Field(default_factory=dict)
     notes: str | None = None
     example: dict[str, Any] | None = None
@@ -497,12 +395,23 @@ class UIComponentDescribeResult(BaseModel):
     ok: bool = True
     components: list[UIComponentDetail] = Field(default_factory=list)
     unknown: list[str] = Field(default_factory=list)
+    unsupported: list[str] = Field(default_factory=list)
+
+
+def _custom_catalog_label(extension_name: str) -> str:
+    if not extension_name:
+        return "plugin"
+    if extension_name.startswith("client:"):
+        return extension_name
+    return f"plugin:{extension_name}"
 
 
 def _custom_component_docs(
     extra_components: Mapping[str, CustomUIComponentSpec] | None = None,
+    *,
+    client_capabilities: ClientUICapabilities | None = None,
 ) -> list[_ComponentDoc]:
-    extras = _resolve_extra_components(extra_components)
+    extras = _resolve_extra_components(extra_components, client_capabilities=client_capabilities)
     docs: list[_ComponentDoc] = []
     for name in sorted(extras):
         spec = extras[name]
@@ -510,9 +419,9 @@ def _custom_component_docs(
             _ComponentDoc(
                 name=spec.name,
                 category=spec.category,
-                catalog=f"plugin:{spec.extension_name}" if spec.extension_name else "plugin",
-                summary=spec.description or f"Plugin-registered `{spec.name}` component.",
-                keywords=spec.keywords or (spec.name.lower(), spec.category, "plugin"),
+                catalog=_custom_catalog_label(spec.extension_name),  # type: ignore[arg-type]
+                summary=spec.description or f"Registered `{spec.name}` component.",
+                keywords=spec.keywords or (spec.name.lower(), spec.category, "custom"),
                 notes=spec.notes,
                 example=spec.example,
             )
@@ -520,25 +429,50 @@ def _custom_component_docs(
     return docs
 
 
+def _merge_notes(base_notes: str, client_notes: str) -> str | None:
+    if base_notes and client_notes and client_notes not in base_notes:
+        return f"{base_notes} Client note: {client_notes}"
+    return base_notes or client_notes or None
+
+
 def search_ui_components(
     query: str = "",
     *,
     category: str | None = None,
     extra_components: Mapping[str, CustomUIComponentSpec] | None = None,
+    client_capabilities: ClientUICapabilities | None = None,
 ) -> UIComponentSearchResult:
-    """Search available A2UI Basic + Ara extended + active plugin components by intent or category."""
+    """Search A2UI components supported by the connected UI (or default catalog when headless)."""
+    caps = (
+        client_capabilities
+        if client_capabilities is not None
+        else current_client_ui_capabilities()
+    )
+    has_filter = caps is not None and caps.has_component_filter()
+    supported_lower = caps.supported_names_lower() if has_filter and caps is not None else frozenset()
+    client_specs = caps.specs_by_lower() if caps is not None else {}
+
     cat_filter = category.strip().lower() if isinstance(category, str) and category.strip() else None
     tokens = [tok for tok in query.lower().replace(",", " ").replace("-", " ").split() if tok]
-    all_docs = [*_COMPONENT_DOCS, *_custom_component_docs(extra_components)]
+    all_docs = [
+        *_COMPONENT_DOCS,
+        *_custom_component_docs(extra_components, client_capabilities=caps),
+    ]
 
-    scored: list[tuple[int, int, _ComponentDoc]] = []
+    scored: list[tuple[int, int, int, _ComponentDoc, ComponentFidelity]] = []
     for idx, doc in enumerate(all_docs):
+        lower = doc.name.lower()
+        if has_filter and lower not in supported_lower:
+            continue
         if cat_filter and doc.category != cat_filter:
             continue
+        c_spec = client_specs.get(lower)
+        fidelity: ComponentFidelity = c_spec.fidelity if c_spec is not None else "full"
+        fid_rank = 0 if fidelity == "full" else 1
         if not tokens:
-            scored.append((1, idx, doc))
+            scored.append((1, fid_rank, idx, doc, fidelity))
             continue
-        haystack_name = doc.name.lower()
+        haystack_name = lower
         haystack_kw = " ".join(doc.keywords)
         haystack_sum = doc.summary.lower()
         score = 0
@@ -552,17 +486,18 @@ def search_ui_components(
             elif tok in haystack_sum:
                 score += 1
         if score > 0:
-            scored.append((score, idx, doc))
+            scored.append((score, fid_rank, idx, doc, fidelity))
 
-    scored.sort(key=lambda item: (-item[0], item[1]))
+    scored.sort(key=lambda item: (-item[0], item[1], item[2]))
     matches = [
         UIComponentMatch(
             name=doc.name,
             category=doc.category,
             catalog=doc.catalog,
             summary=doc.summary,
+            fidelity=fidelity,
         )
-        for _score, _idx, doc in scored
+        for _score, _fid_rank, _idx, doc, fidelity in scored
     ]
     categories = ["data", "charts", "geo", "diagrams", "layout", "content", "inputs"]
     hint = (
@@ -573,6 +508,7 @@ def search_ui_components(
     return UIComponentSearchResult(
         ok=True,
         total=len(matches),
+        client_kind=caps.client_kind if caps is not None else None,
         categories=categories,
         matches=matches,
         hint=hint,
@@ -583,14 +519,25 @@ def describe_ui_components(
     names: Sequence[str],
     *,
     extra_components: Mapping[str, CustomUIComponentSpec] | None = None,
+    client_capabilities: ClientUICapabilities | None = None,
 ) -> UIComponentDescribeResult:
     """Return exact machine-derived prop schemas and examples for named A2UI components."""
-    catalog = get_ara_catalog(extra_components)
-    custom_docs = _custom_component_docs(extra_components)
+    caps = (
+        client_capabilities
+        if client_capabilities is not None
+        else current_client_ui_capabilities()
+    )
+    has_filter = caps is not None and caps.has_component_filter()
+    supported_lower = caps.supported_names_lower() if has_filter and caps is not None else frozenset()
+    client_specs = caps.specs_by_lower() if caps is not None else {}
+
+    catalog = get_ara_catalog(extra_components, client_capabilities=caps)
+    custom_docs = _custom_component_docs(extra_components, client_capabilities=caps)
     docs_by_name = {**_DOCS_BY_NAME, **{d.name: d for d in custom_docs}}
     docs_by_lower = {**_DOCS_BY_LOWER, **{d.name.lower(): d for d in custom_docs}}
     details: list[UIComponentDetail] = []
     unknown: list[str] = []
+    unsupported: list[str] = []
     seen: set[str] = set()
 
     for raw_name in names:
@@ -604,22 +551,31 @@ def describe_ui_components(
         if doc.name in seen:
             continue
         seen.add(doc.name)
+        lower = doc.name.lower()
+        if has_filter and lower not in supported_lower:
+            unsupported.append(doc.name)
+            continue
         api = catalog.get_component(doc.name)
         schema = api.schema if api is not None and isinstance(api.schema, Mapping) else {}
+        c_spec = client_specs.get(lower)
+        fidelity: ComponentFidelity = c_spec.fidelity if c_spec is not None else "full"
+        merged_notes = _merge_notes(doc.notes, c_spec.notes if c_spec is not None else "")
         details.append(
             UIComponentDetail(
                 name=doc.name,
                 category=doc.category,
                 catalog=doc.catalog,
                 summary=doc.summary,
-                props=_summarize_schema_props(schema),
-                notes=doc.notes or None,
+                fidelity=fidelity,
+                props=summarize_schema_props(schema),
+                notes=merged_notes,
                 example=doc.example,
             )
         )
 
     return UIComponentDescribeResult(
-        ok=len(details) > 0 or not unknown,
+        ok=len(details) > 0 or (not unknown and not unsupported),
         components=details,
         unknown=unknown,
+        unsupported=unsupported,
     )
