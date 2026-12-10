@@ -316,3 +316,105 @@ def test_model_display_names_prefer_provider_labels_with_smart_fallback(monkeypa
     # Raw lowercase slug echoes from a catalog still fall back to smart formatting.
     providers.register_model_display_names("chatgpt", {"gpt-6.1-terra": "gpt-6.1-terra"})
     assert fmt("chatgpt:gpt-6.1-terra") == "GPT-6.1 Terra (ChatGPT)"
+
+
+def test_subscription_providers_stay_isolated_from_metered_api_names() -> None:
+    """Every subscription provider uses its distinct name and Model.system (never metered API IDs)."""
+    from openai import AsyncOpenAI
+    from ara.providers.chatgpt.model import ChatGPTModel
+    from ara.providers.chatgpt.provider import ChatGPTProvider
+    from ara.providers.claude.model import ClaudeModel
+    from ara.providers.claude.provider import ClaudeProvider
+    from ara.providers.google_ai.model import GoogleAIModel
+    from ara.providers.google_ai.provider import GoogleAIProvider
+    from ara.providers.x.model import XModel
+    from ara.providers.x.provider import XProvider
+
+    metered_names = {"openai", "openai-codex", "xai", "anthropic", "google", "google-gla"}
+    dummy_openai = AsyncOpenAI(api_key="test-token")
+    cases = [
+        ("chatgpt", ChatGPTProvider(openai_client=dummy_openai), ChatGPTModel),
+        ("x", XProvider(openai_client=dummy_openai), XModel),
+        ("claude", ClaudeProvider(), ClaudeModel),
+        ("google-ai", GoogleAIProvider(), GoogleAIModel),
+    ]
+    for expected_name, provider, model_cls in cases:
+        assert provider.name == expected_name
+        assert provider.name not in metered_names
+        model = model_cls("test-model", provider=provider)
+        assert model.system == expected_name
+        assert model.system not in metered_names
+
+
+def test_claude_and_google_ai_env_isolation_never_mutates_parent_environ(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Subscription providers unconditionally mask/strip API-key env vars without mutating os.environ."""
+    from ara.providers.claude.auth import sdk_env as claude_sdk_env
+    from ara.providers.claude.auth import subprocess_env as claude_subprocess_env
+    from ara.providers.google_ai.auth import subprocess_env as google_subprocess_env
+
+    secrets = {
+        "ANTHROPIC_API_KEY": "sk-ant-parent",
+        "ANTHROPIC_AUTH_TOKEN": "tok-ant-parent",
+        "GEMINI_API_KEY": "gem-parent",
+        "GOOGLE_API_KEY": "goog-parent",
+    }
+    for key, val in secrets.items():
+        monkeypatch.setenv(key, val)
+
+    c_sdk = claude_sdk_env()
+    assert c_sdk["ANTHROPIC_API_KEY"] == ""
+    assert c_sdk["ANTHROPIC_AUTH_TOKEN"] == ""
+
+    c_sub = claude_subprocess_env()
+    assert "ANTHROPIC_API_KEY" not in c_sub
+    assert "ANTHROPIC_AUTH_TOKEN" not in c_sub
+
+    g_sub = google_subprocess_env()
+    assert "GEMINI_API_KEY" not in g_sub
+    assert "GOOGLE_API_KEY" not in g_sub
+
+    for key, val in secrets.items():
+        assert os.environ[key] == val
+
+
+def test_custom_providers_resolve_context_window_via_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every custom provider model_profile() populates context_window from lookup_context_window()."""
+    from ara.providers.chatgpt import provider as chatgpt_mod
+    from ara.providers.claude import provider as claude_mod
+    from ara.providers.google_ai import provider as google_mod
+    from ara.providers.x import provider as x_mod
+
+    for mod, cls, expected_canon, sample_model in (
+        (chatgpt_mod, chatgpt_mod.ChatGPTProvider, "openai", "gpt-5"),
+        (x_mod, x_mod.XProvider, "xai", "grok-4"),
+        (claude_mod, claude_mod.ClaudeProvider, "anthropic", "claude-sonnet-4-5"),
+        (google_mod, google_mod.GoogleAIProvider, "google", "gemini-2.5-pro"),
+    ):
+        calls: list[tuple[str, str]] = []
+
+        def fake_lookup(canon: str, model_name: str, *, _calls=calls) -> int:
+            _calls.append((canon, model_name))
+            return 321_000
+
+        monkeypatch.setattr(mod, "lookup_context_window", fake_lookup)
+        profile = cls.model_profile(sample_model)
+        assert calls == [(expected_canon, sample_model)]
+        window = profile.get("context_window") if isinstance(profile, dict) else getattr(profile, "context_window", None)
+        assert window == 321_000
+
+
+def test_missing_optional_provider_extra_mentions_uv_sync_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Missing optional provider packages raise a clear UserError with `uv sync --extra <name>`."""
+    import sys
+    from pydantic_ai.exceptions import UserError
+    from ara.providers import PROVIDERS, resolve_model
+
+    for prefix, spec in PROVIDERS.items():
+        pkg = f"ara.providers.{prefix.replace('-', '_')}"
+        monkeypatch.setitem(sys.modules, pkg, None)
+        with pytest.raises(UserError, match=rf"uv sync --extra {spec.extra}"):
+            resolve_model(f"{prefix}:demo-model")

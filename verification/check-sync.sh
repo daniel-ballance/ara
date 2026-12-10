@@ -1,20 +1,19 @@
 #!/usr/bin/env bash
-# Check whether files covered by .agents/skills/formal-verify-*/SKILL.md have changed
-# since each skill's recorded sync commit.
+# Check whether source files tracked in verification/manifest.json have changed
+# since each area's recorded sync commit.
 #
 # Usage:
 #   ./verification/check-sync.sh [--json] [--warn-only]
 #
 # Exit codes:
-#   0  All formal-verify-* skills are in sync with HEAD and working tree (or --warn-only).
-#   1  One or more covered source files changed since their skill's sync commit.
-#   2  Usage, git, or skill parsing error.
+#   0  All verified areas are in sync with HEAD and working tree (or --warn-only).
+#   1  One or more covered source files changed since their area's sync commit.
+#   2  Usage, git, or manifest parsing error.
 set -euo pipefail
 
 ROOT="$(git rev-parse --show-toplevel)"
 exec python3 - "$ROOT" "$@" <<'PY'
 import json
-import os
 import re
 import subprocess
 import sys
@@ -36,15 +35,32 @@ for a in args:
         print(f"Unknown option: {a}", file=sys.stderr)
         sys.exit(2)
 
-skills_dir = root / ".agents" / "skills"
-skill_files = sorted(skills_dir.glob("formal-verify-*/SKILL.md"))
-if not skill_files:
-    print("No formal-verify-*/SKILL.md files found.", file=sys.stderr)
+manifest_path = root / "verification" / "manifest.json"
+if not manifest_path.is_file():
+    print(f"Missing {manifest_path}", file=sys.stderr)
     sys.exit(2)
 
-SYNC_RE = re.compile(r"Synced to commit\s+`([0-9a-f]{7,40})`")
-LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)")
-SOURCE_PREFIXES = ("ara-core/src/", "ara-tui/src/", "ara-mcp/src/", "ara-web/src/", "ara-ui/src/", "ara-app/src/")
+try:
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+except (OSError, json.JSONDecodeError) as exc:
+    print(f"Invalid verification/manifest.json: {exc}", file=sys.stderr)
+    sys.exit(2)
+
+areas = manifest.get("areas")
+if not isinstance(areas, list) or not areas:
+    print("verification/manifest.json must contain a non-empty 'areas' list.", file=sys.stderr)
+    sys.exit(2)
+
+COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
+SOURCE_PREFIXES = (
+    "ara-core/src/",
+    "ara-tui/src/",
+    "ara-mcp/src/",
+    "ara-web/src/",
+    "ara-ui/src/",
+    "ara-app/src/",
+)
+
 
 def git(*cmd: str) -> str:
     res = subprocess.run(
@@ -57,66 +73,64 @@ def git(*cmd: str) -> str:
         raise RuntimeError(f"git {' '.join(cmd)} failed: {res.stderr.strip()}")
     return res.stdout
 
+
 results = []
 any_drift = False
 any_error = False
 
-for skill_md in skill_files:
-    skill_name = skill_md.parent.name
-    text = skill_md.read_text(encoding="utf-8")
+for entry in areas:
+    area_name = entry.get("name", "<unnamed>")
+    sync_commit = entry.get("sync_commit", "")
+    covered = entry.get("covered", [])
+    commands = entry.get("commands", [])
 
-    # Isolate the "## Coverage and synchronization" section
-    m_sec = re.search(r"^##\s+Coverage and synchronization\b.*?(?=^##\s+|\Z)", text, re.M | re.S)
-    section = m_sec.group(0) if m_sec else text
+    if not isinstance(area_name, str) or not area_name:
+        results.append({"area": "<unnamed>", "status": "error", "error": "Missing area name"})
+        any_error = True
+        continue
 
-    m_sync = SYNC_RE.search(section)
-    if not m_sync:
+    if not isinstance(sync_commit, str) or not COMMIT_RE.match(sync_commit):
         results.append({
-            "skill": skill_name,
+            "area": area_name,
             "status": "error",
-            "error": "Missing 'Synced to commit `<sha>`' in Coverage and synchronization section",
+            "error": f"Invalid sync_commit {sync_commit!r}",
         })
         any_error = True
         continue
 
-    sync_commit = m_sync.group(1)
-    # Resolve covered source files referenced in the coverage section
-    covered: list[str] = []
-    seen: set[str] = set()
-    for raw_target in LINK_RE.findall(section):
-        if raw_target.startswith(("http://", "https://", "mailto:")):
-            continue
-        resolved = (skill_md.parent / raw_target).resolve()
-        try:
-            rel = resolved.relative_to(root).as_posix()
-        except ValueError:
-            continue
-        if not rel.startswith(SOURCE_PREFIXES):
-            continue
-        if "/tests/" in f"/{rel}" or rel.endswith((".test.ts", ".test.js", ".spec.ts")):
-            continue
-        if rel not in seen:
-            seen.add(rel)
-            covered.append(rel)
-
-    if not covered:
+    if not isinstance(covered, list) or not covered:
         results.append({
-            "skill": skill_name,
+            "area": area_name,
             "sync_commit": sync_commit,
             "status": "error",
-            "error": "No covered source files found in Coverage and synchronization section",
+            "error": "No covered source files listed",
         })
         any_error = True
         continue
 
-    # Verify commit exists
+    bad_paths = [
+        p for p in covered
+        if not isinstance(p, str)
+        or not p.startswith(SOURCE_PREFIXES)
+        or not (root / p).is_file()
+    ]
+    if bad_paths:
+        results.append({
+            "area": area_name,
+            "sync_commit": sync_commit,
+            "status": "error",
+            "error": f"Invalid or missing covered files: {', '.join(map(str, bad_paths))}",
+        })
+        any_error = True
+        continue
+
     check_rev = subprocess.run(
         ["git", "-C", str(root), "cat-file", "-e", f"{sync_commit}^{{commit}}"],
         capture_output=True,
     )
     if check_rev.returncode != 0:
         results.append({
-            "skill": skill_name,
+            "area": area_name,
             "sync_commit": sync_commit,
             "covered": covered,
             "status": "error",
@@ -147,9 +161,11 @@ for skill_md in skill_files:
         any_drift = True
 
     results.append({
-        "skill": skill_name,
+        "area": area_name,
+        "skill": f"formal-verify-{area_name}",
         "sync_commit": sync_commit[:12],
         "covered": covered,
+        "commands": commands,
         "status": status,
         "commits_since_sync": commit_count,
         "changed_committed": committed_changes,
@@ -167,17 +183,22 @@ else:
             "error":   "ERROR   ",
         }[r["status"]]
         if r["status"] == "in_sync":
-            print(f"[{tag}] {r['skill']:28s} sync={r['sync_commit']} ({len(r['covered'])} covered files)")
+            print(f"[{tag}] {r['area']:20s} sync={r['sync_commit']} ({len(r['covered'])} covered files)")
         elif r["status"] == "drifted":
             dirty_note = f", {len(r['changed_working_tree'])} dirty" if r["changed_working_tree"] else ""
             print(
-                f"[{tag}] {r['skill']:28s} sync={r['sync_commit']} "
+                f"[{tag}] {r['area']:20s} sync={r['sync_commit']} "
                 f"({r['commits_since_sync']} commits{dirty_note}): {', '.join(r['changed'])}"
             )
+            for cmd in r.get("commands", []):
+                print(f"           verify: {cmd}")
         else:
-            print(f"[{tag}] {r['skill']:28s} {r['error']}")
+            print(f"[{tag}] {r['area']:20s} {r['error']}")
     if any_drift:
-        print("\nRun `maintain-formal-verification-skill` for each DRIFTED skill before shipping.")
+        print(
+            "\nReconcile TLA+ models/property tests for each DRIFTED area, rerun the commands above, "
+            "and update sync_commit in verification/manifest.json."
+        )
 
 if any_error:
     sys.exit(2)

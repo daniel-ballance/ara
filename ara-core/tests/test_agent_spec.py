@@ -57,11 +57,14 @@ def _load_without_warnings(spec: str, tmp_path: Path, monkeypatch: pytest.Monkey
     return agent, by_type
 
 
-@pytest.mark.parametrize("spec", ["ara", "py", "review"])
+BUNDLED_SPECS = tuple(sorted(p.stem for p in AGENTS_DIR.glob("*.yaml")))
+
+
+@pytest.mark.parametrize("spec", BUNDLED_SPECS)
 def test_bundled_specs_load_cleanly_and_respect_code_mode_safety_invariants(
     spec: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Every bundled spec loads warning-free and honours the AGENTS.md Code Mode tool contracts."""
+    """Every bundled spec loads warning-free and honours Code Mode tool safety contracts."""
     _agent, by_type = _load_without_warnings(spec, tmp_path, monkeypatch)
     assert "Instrumentation" not in by_type  # Owned centrally by `ara.telemetry`
 
@@ -272,6 +275,17 @@ def test_review_yaml_enforces_hard_read_only(
     assert not ({"write_file", "edit_file", "create_directory"} & set(fs.tools))
     assert "CodeMode" in by_type
     assert "PromptInjectionDefender" in by_type
+
+
+def test_console_yaml_enforces_hardened_console_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify console.yaml omits host Shell, filesystem, web egress, CDP, and SubAgents."""
+    _agent, by_type = _load_without_warnings("console", tmp_path, monkeypatch)
+    for forbidden in ("Shell", "FileSystem", "WebSearch", "WebFetch", "CDPBrowser", "SubAgents"):
+        assert forbidden not in by_type, f"console.yaml must omit {forbidden}"
+    assert "CodeMode" in by_type
+    assert by_type["PromptInjectionDefender"].block_high_risk is True
 
 
 @pytest.mark.anyio

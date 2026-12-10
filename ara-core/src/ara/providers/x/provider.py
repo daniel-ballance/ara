@@ -24,6 +24,7 @@ from pydantic_ai.providers import AsyncHTTPClient
 from pydantic_ai.providers._oauth_provider import OAuthCredentialsProvider, jwt_expires_at
 from pydantic_ai.providers.openai import OpenAIProvider
 
+from ara.providers import lookup_context_window
 from ara.providers.x.auth import (
     PROVIDER_NAME,
     StoredXCredentialSource,
@@ -60,10 +61,14 @@ class XProvider(OAuthCredentialsProvider[XCredentials]):
     def model_profile(model_name: str) -> ModelProfile | None:
         # Combine OpenAI Responses wire defaults with Grok-specific capabilities
         # (reasoning efforts, sealed system blocks, stop-sequence rules, etc.).
-        return merge_profile(
+        base = merge_profile(
             OpenAIProvider.model_profile(model_name),
             grok_model_profile(model_name),
         )
+        window = lookup_context_window("xai", model_name)
+        if window is not None:
+            return merge_profile(base, ModelProfile(context_window=window))
+        return base
 
     def __init__(
         self,

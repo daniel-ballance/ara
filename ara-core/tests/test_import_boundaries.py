@@ -38,21 +38,18 @@ HEAVY_ROOTS = frozenset({
     "stackone_defender",
 })
 
+_NON_LEAF_TOP_LEVEL = frozenset({"__init__", "main", "agent_spec"})
+_ARA_SRC_DIR = Path(__file__).resolve().parents[1] / "src" / "ara"
+_DISCOVERED_TOP_LEVEL_LEAVES = tuple(
+    f"ara.{p.stem}"
+    for p in sorted(_ARA_SRC_DIR.glob("*.py"))
+    if p.stem not in _NON_LEAF_TOP_LEVEL
+)
+
 LEAF_MODULES = (
     "ara.cli",
-    "ara.settings",
     "ara.telemetry",
-    "ara.perf",
-    "ara.perf_summary",
-    "ara.client_perf",
-    "ara.trust",
-    "ara.plugin_config",
-    "ara.packages",
-    "ara.apps",
-    "ara.themes",
-    "ara.fs_utils",
-    "ara.git_utils",
-    "ara.state_paths",
+    *_DISCOVERED_TOP_LEVEL_LEAVES,
     "ara.providers",
     "ara.providers._common",
     "ara._shims",

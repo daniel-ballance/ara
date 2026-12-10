@@ -10,6 +10,7 @@ import posixpath
 import re
 import sys
 import tempfile
+import tomllib
 from collections import Counter
 from importlib.util import resolve_name
 from itertools import pairwise
@@ -24,16 +25,49 @@ CLI = "ara-core/src/ara/cli/app.py"
 SETTINGS = "ara-core/src/ara/settings.py"
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 BLOCKS = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.TryStar, ast.Match)
-BLOCKING_IMPORTS = ("argparse", "httpx", "requests", "aiohttp", "urllib.request")
+BLOCKING_IMPORTS = (
+    "argparse", "httpx", "requests", "aiohttp", "urllib.request",
+    "pydantic_settings.CliApp", "dataclasses.asdict",
+)
 EAGER_IMPORTS = (
     "pydantic_ai", "pydantic_ai_harness", "textual", "ag_ui", "a2ui", "starlette", "uvicorn", "httpx2",
     "opentelemetry", "claude_agent_sdk", "acp", "fastmcp", "fastmcp_tasks", "fastmcp_events", "ara.core",
 )
-LEAF_MODULES = {
-    "ara.cli", "ara.telemetry", "ara.settings", "ara.perf", "ara.perf_summary", "ara.client_perf",
-    "ara.trust", "ara.plugin_config", "ara.packages", "ara.themes", "ara.fs_utils", "ara.git_utils",
-    "ara.state_paths", "ara.mcp", "ara._shims", "ara._shims.mcp", "ara.providers", "ara.providers._common",
+NON_LEAF_TOP_LEVEL = frozenset({"__init__", "main", "agent_spec"})
+STATIC_LEAF_MODULES = {
+    "ara.cli", "ara.telemetry", "ara.mcp", "ara._shims", "ara._shims.mcp", "ara.providers",
+    "ara.providers._common",
 }
+CORE_BANNED_DEPS = frozenset({
+    "textual", "pytest", "hypothesis", "ruff", "keyring", "openai",
+    "claude-agent-sdk", "agent-client-protocol", "fastmcp",
+})
+MCP_BANNED_DEPS = frozenset({"ara-core", "ara-tui", "textual"})
+JS_TEST_ONLY_DEPS = frozenset({"fast-check", "vitest", "happy-dom"})
+TLA_VIEW_ALLOWED_EXPORTS = frozenset({"state", "step", "group", "colors", "title"})
+DEP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*")
+STATIC_JS_IMPORT_RE = re.compile(
+    r"^\s*import\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['\"]([^'\"]+)['\"]",
+    re.MULTILINE,
+)
+TLA_EXPORT_RE = re.compile(
+    r"^\s*export\s+(?:async\s+)?(?:const|let|var|function|class)\s+([A-Za-z_$][\w$]*)",
+    re.MULTILINE,
+)
+TLA_EXPORT_BRACE_RE = re.compile(r"^\s*export\s*\{([^}]*)\}", re.MULTILINE)
+
+
+def discover_leaf_modules() -> set[str]:
+    top_dir = ROOT / "ara-core" / "src" / "ara"
+    discovered = {
+        f"ara.{p.stem}"
+        for p in top_dir.glob("*.py")
+        if p.stem not in NON_LEAF_TOP_LEVEL
+    }
+    return STATIC_LEAF_MODULES | discovered
+
+
+LEAF_MODULES = discover_leaf_modules()
 BOOTSTRAP_ENV = {
     # The package overlay must decide whether to activate before loading settings.
     ("ara-core/src/ara/packages.py", "ARA_NO_OVERLAY"),
@@ -296,6 +330,9 @@ class Scan:
         for i, line in enumerate(lines):
             if not SHIM.search(line):
                 continue
+            if path.startswith("ara-mcp/src/"):
+                self.issue(path, i + 1, "ara-mcp reference servers must stay 100% shim-free")
+                continue
             following = [line]
             for candidate in lines[i + 1:i + 6]:
                 if SHIM.search(candidate):
@@ -542,6 +579,77 @@ def write_ratchet(baseline: dict) -> None:
         path.replace(RATCHET)
 
 
+def _dep_name(spec: str) -> str:
+    match = DEP_NAME_RE.match(spec.strip())
+    return match.group(0).lower().replace("_", "-") if match else ""
+
+
+def check_manifests(scan: Scan) -> None:
+    core_path = ROOT / "ara-core/pyproject.toml"
+    core = tomllib.loads(core_path.read_text(encoding="utf-8")).get("project", {})
+    for dep in core.get("dependencies", []):
+        name = _dep_name(dep)
+        if name in CORE_BANNED_DEPS or name.startswith("opentelemetry-"):
+            scan.issue("ara-core/pyproject.toml", 1, f"forbidden core dependency ({dep}); keep UI/optional/dev deps out of ara-core core dependencies")
+    opt = core.get("optional-dependencies", {})
+    for extra, deps in opt.items():
+        for dep in deps:
+            if _dep_name(dep) == "textual":
+                scan.issue("ara-core/pyproject.toml", 1, f"ara-core optional extra {extra!r} must not depend on textual")
+    if "all" in opt:
+        all_spec = " ".join(opt["all"])
+        for extra in sorted(opt):
+            if extra != "all" and extra not in all_spec:
+                scan.issue("ara-core/pyproject.toml", 1, f"optional extra {extra!r} is missing from [project.optional-dependencies].all")
+
+    mcp_path = ROOT / "ara-mcp/pyproject.toml"
+    mcp = tomllib.loads(mcp_path.read_text(encoding="utf-8")).get("project", {})
+    for dep in mcp.get("dependencies", []):
+        if _dep_name(dep) in MCP_BANNED_DEPS:
+            scan.issue("ara-mcp/pyproject.toml", 1, f"ara-mcp must stay standalone (forbidden dependency {dep})")
+
+    for pkg_name in JS_PROJECTS:
+        pkg_file = ROOT / pkg_name / "package.json"
+        if not pkg_file.is_file():
+            continue
+        pkg = json.loads(pkg_file.read_text(encoding="utf-8"))
+        for dep in pkg.get("dependencies", {}):
+            if dep in JS_TEST_ONLY_DEPS:
+                scan.issue(f"{pkg_name}/package.json", 1, f"test-only package {dep!r} must stay in devDependencies")
+
+
+def check_js_boundaries(scan: Scan, path: str, text: str) -> None:
+    for match in STATIC_JS_IMPORT_RE.finditer(text):
+        target = match.group(1)
+        line = text.count("\n", 0, match.start()) + 1
+        if path.startswith("ara-ui/src/") and ("ara-web" in target or "ara-app" in target):
+            scan.issue(path, line, f"ara-ui must not import app/web package ({target})")
+        elif path.startswith("ara-app/src/") and "ara-web" in target:
+            scan.issue(path, line, f"ara-app must not import ara-web ({target})")
+        elif path.startswith("ara-web/src/") and target.startswith("@ara/ui/operational/"):
+            scan.issue(path, line, f"ara-web must lazy-load operational components instead of statically importing {target}")
+
+
+def check_tla_views(scan: Scan) -> None:
+    tla_root = ROOT / "verification" / "tla"
+    if not tla_root.is_dir():
+        return
+    for view in sorted(tla_root.glob("*/view.mjs")):
+        rel = view.relative_to(ROOT).as_posix()
+        text = view.read_text(encoding="utf-8")
+        if "export default" in text:
+            scan.issue(rel, 1, "TLA+ view.mjs must not use export default")
+        exports = set(TLA_EXPORT_RE.findall(text))
+        for group in TLA_EXPORT_BRACE_RE.findall(text):
+            for part in group.split(","):
+                item = part.strip()
+                if item:
+                    exports.add(item.split(" as ")[-1].strip())
+        illegal = sorted(exports - TLA_VIEW_ALLOWED_EXPORTS)
+        if illegal:
+            scan.issue(rel, 1, f"TLA+ view.mjs has disallowed /statechart exports: {', '.join(illegal)}")
+
+
 def scan_sources(skip_tests: bool) -> Scan:
     scan = Scan()
     for file in sorted(source_files(skip_tests)):
@@ -554,12 +662,16 @@ def scan_sources(skip_tests: bool) -> Scan:
             scan.metrics["file_loc"][path] = len(lines)
         if not testing:
             scan.check_shims(path, lines)
+            if path.startswith(("ara-ui/src/", "ara-web/src/", "ara-app/src/")) and file.suffix in (WEB_CODE | {".svelte"}):
+                check_js_boundaries(scan, path, text)
         if file.suffix == ".py":
             scan.check_python(path, text)
         elif web_test:
             scan.check_web_test(path, text)
     check_protocol(scan)
     check_tcss(scan)
+    check_manifests(scan)
+    check_tla_views(scan)
     return scan
 
 

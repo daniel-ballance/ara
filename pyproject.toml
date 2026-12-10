@@ -35,6 +35,8 @@ ignore = ["E501", "SIM105", "SIM108"]
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "argparse".msg = "Use Typer and Rich for Ara CLI commands."
+"pydantic_settings.CliApp".msg = "Use Typer and Rich for Ara CLI commands."
+"dataclasses.asdict".msg = "Use Pydantic BaseModel / TypeAdapter / pydantic_core instead of dataclasses.asdict."
 "httpx".msg = "Use httpx2 via ara.providers._http."
 "requests".msg = "Use httpx2 via ara.providers._http."
 "aiohttp".msg = "Use httpx2 via ara.providers._http."

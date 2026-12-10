@@ -1,0 +1,173 @@
+{
+  "version": 1,
+  "areas": [
+    {
+      "name": "bridge",
+      "sync_commit": "fd9a7ff",
+      "tla_dir": "mcp_bridge",
+      "commands": [
+        "./verification/run-tla.sh mcp_bridge",
+        "uv run pytest -q ara-core/tests/test_mcp_bridge.py ara-core/tests/test_providers.py"
+      ],
+      "covered": [
+        "ara-core/src/ara/providers/_mcp_bridge.py",
+        "ara-core/src/ara/providers/_bridged_model.py",
+        "ara-core/src/ara/providers/claude/model.py",
+        "ara-core/src/ara/providers/google_ai/session.py",
+        "ara-core/src/ara/providers/google_ai/model.py",
+        "ara-core/src/ara/providers/google_ai/events.py",
+        "ara-core/src/ara/providers/_common.py"
+      ]
+    },
+    {
+      "name": "canvas-codrive",
+      "sync_commit": "5fa9d17",
+      "tla_dir": "canvas_codrive",
+      "commands": [
+        "./verification/run-tla.sh canvas_codrive",
+        "uv run pytest -q ara-core/tests/test_canvas_codrive.py ara-core/tests/test_canvas_codrive_replay.py ara-core/tests/test_canvas_codrive_properties.py ara-core/tests/test_canvas_template_properties.py ara-core/tests/test_canvas_template_storage.py ara-core/tests/test_canvas_template_integration.py ara-core/tests/test_canvas_templates.py ara-core/tests/test_query_recipes.py ara-core/tests/test_canvas_console_contracts.py"
+      ],
+      "covered": [
+        "ara-core/src/ara/core/codrive/execution.py",
+        "ara-core/src/ara/core/codrive/policy.py",
+        "ara-core/src/ara/core/codrive/args.py",
+        "ara-core/src/ara/core/codrive/outcomes.py",
+        "ara-core/src/ara/core/codrive/mirroring.py",
+        "ara-core/src/ara/core/recipes/spec.py",
+        "ara-core/src/ara/core/recipes/runtime.py",
+        "ara-core/src/ara/core/recipes/executor.py",
+        "ara-core/src/ara/core/mcp_direct.py",
+        "ara-core/src/ara/core/mcp_connection.py",
+        "ara-core/src/ara/core/mcp_toolset.py",
+        "ara-core/src/ara/core/runtime/reload.py",
+        "ara-core/src/ara/core/session.py",
+        "ara-core/src/ara/core/canvas/pointers.py",
+        "ara-core/src/ara/core/canvas/data_patch.py",
+        "ara-core/src/ara/core/canvas/binding_spec.py",
+        "ara-core/src/ara/core/canvas/surfaces.py",
+        "ara-core/src/ara/core/canvas_presence.py",
+        "ara-core/src/ara/core/runtime/canvas_service.py",
+        "ara-core/src/ara/core/runtime/surface_actions.py",
+        "ara-core/src/ara/core/http/canvas_actions.py",
+        "ara-core/src/ara/core/runtime/template_service.py",
+        "ara-core/src/ara/core/canvas/templates_apply.py",
+        "ara-core/src/ara/core/template_library/spec.py",
+        "ara-core/src/ara/core/template_library/files.py",
+        "ara-core/src/ara/core/template_library/storage.py",
+        "ara-core/src/ara/core/template_library/validation.py",
+        "ara-core/src/ara/core/template_library/resolution.py",
+        "ara-core/src/ara/core/template_library/export.py",
+        "ara-core/src/ara/core/http/canvas_templates.py",
+        "ara-core/src/ara/core/runtime/codriver.py"
+      ]
+    },
+    {
+      "name": "extensions",
+      "sync_commit": "5fa9d17",
+      "tla_dir": "extension_reload",
+      "commands": [
+        "./verification/run-tla.sh extension_reload",
+        "uv run pytest -q ara-core/tests/test_extension_reload_verification.py ara-core/tests/test_extensions_properties.py ara-core/tests/test_mcp_managed_credentials.py"
+      ],
+      "covered": [
+        "ara-core/src/ara/core/session.py",
+        "ara-core/src/ara/core/runtime/reload.py",
+        "ara-core/src/ara/core/runtime/host.py",
+        "ara-core/src/ara/core/runtime/turn.py",
+        "ara-core/src/ara/core/plugins/lifespan.py",
+        "ara-core/src/ara/core/plugins/generation.py",
+        "ara-core/src/ara/core/plugins/registry.py",
+        "ara-core/src/ara/core/runtime/canvas_service.py",
+        "ara-core/src/ara/core/runtime/surface_actions.py",
+        "ara-core/src/ara/core/canvas/state.py",
+        "ara-core/src/ara/core/canvas/lifecycle.py",
+        "ara-core/src/ara/core/a2ui/validation.py",
+        "ara-core/src/ara/core/a2ui/canvas_capability.py",
+        "ara-core/src/ara/themes.py",
+        "ara-core/src/ara/settings.py",
+        "ara-core/src/ara/core/codrive/execution.py",
+        "ara-core/src/ara/core/mcp_direct.py",
+        "ara-core/src/ara/core/mcp_credentials.py",
+        "ara-core/src/ara/core/mcp_connection.py"
+      ]
+    },
+    {
+      "name": "hub",
+      "sync_commit": "5fa9d17",
+      "tla_dir": "hub_workers",
+      "commands": [
+        "./verification/run-tla.sh hub_workers",
+        "uv run pytest -q ara-core/tests/test_hub_projects.py ara-core/tests/test_hub_idle_spindown.py"
+      ],
+      "covered": [
+        "ara-core/src/ara/core/hub.py",
+        "ara-core/src/ara/core/server.py",
+        "ara-core/src/ara/core/http/middleware.py",
+        "ara-core/src/ara/core/http/routes_runtime.py"
+      ]
+    },
+    {
+      "name": "invariants",
+      "sync_commit": "5fa9d17",
+      "tla_dir": null,
+      "commands": [
+        "uv run pytest -q ara-core/tests/test_sessions_properties.py ara-core/tests/test_sessions_and_headless.py ara-core/tests/test_canvas.py ara-core/tests/test_canvas_persistence.py ara-core/tests/test_canvas_http.py ara-core/tests/test_canvas_capability.py ara-core/tests/test_canvas_codrive_properties.py ara-core/tests/test_canvas_template_properties.py ara-core/tests/test_canvas_template_storage.py ara-core/tests/test_canvas_template_integration.py ara-core/tests/test_canvas_console_contracts.py",
+        "pnpm --filter ara-web test -- src/lib/stores/reducer.property.test.ts src/lib/stores/canvasCoDrive.property.test.ts src/lib/stores/canvasDraftRecovery.test.ts src/lib/stores/canvasConfirmation.test.ts src/lib/threadLifecycle.property.test.ts"
+      ],
+      "covered": [
+        "ara-core/src/ara/core/sessions.py",
+        "ara-core/src/ara/core/session_transforms.py",
+        "ara-core/src/ara/core/runtime/session_ops.py",
+        "ara-core/src/ara/core/runtime/surface_actions.py",
+        "ara-core/src/ara/core/canvas/models.py",
+        "ara-core/src/ara/core/canvas/state.py",
+        "ara-core/src/ara/core/canvas/surfaces.py",
+        "ara-core/src/ara/core/canvas/layout.py",
+        "ara-core/src/ara/core/canvas/lifecycle.py",
+        "ara-core/src/ara/core/canvas/pointers.py",
+        "ara-core/src/ara/core/canvas/templates_apply.py",
+        "ara-core/src/ara/core/canvas_presence.py",
+        "ara-core/src/ara/core/codrive/policy.py",
+        "ara-core/src/ara/core/codrive/args.py",
+        "ara-core/src/ara/core/template_library/storage.py",
+        "ara-core/src/ara/core/template_library/validation.py",
+        "ara-core/src/ara/core/template_library/export.py",
+        "ara-web/src/lib/stores/reducer.ts",
+        "ara-web/src/lib/stores/canvasReducer.ts",
+        "ara-web/src/lib/stores/canvasCoDrive.ts",
+        "ara-ui/src/canvas/canvasDiff.ts",
+        "ara-ui/src/canvas/canvasConfirmation.svelte.ts",
+        "ara-web/src/lib/stores/canvasPresence.svelte.ts",
+        "ara-web/src/lib/stores/canvasDraftSync.ts",
+        "ara-web/src/lib/stores/wireHistory.ts",
+        "ara-web/src/lib/stores/thread.svelte.ts",
+        "ara-web/src/lib/threadLifecycle.ts"
+      ]
+    },
+    {
+      "name": "module-ops",
+      "sync_commit": "affd703",
+      "tla_dir": "module_ops",
+      "commands": [
+        "./verification/run-tla.sh module_ops",
+        "uv run pytest -q ara-core/tests/test_phase2_guarded_ops.py ara-core/tests/test_phase2_properties.py ara-core/tests/test_phase4_ops.py ara-core/tests/test_mvp_hardening.py ara-mcp/tests/test_mcp_guarded_writes.py ara-mcp/tests/test_mcp_fleet.py ara-core/tests/test_canvas_console_contracts.py"
+      ],
+      "covered": [
+        "ara-core/src/ara/core/modules/state.py",
+        "ara-core/src/ara/core/modules/page_state.py",
+        "ara-core/src/ara/core/modules/policy.py",
+        "ara-core/src/ara/core/modules/reactive.py",
+        "ara-core/src/ara/core/modules/audit.py",
+        "ara-core/src/ara/core/modules/log_stream.py",
+        "ara-core/src/ara/core/modules/triage.py",
+        "ara-core/src/ara/core/http/routes_ops.py",
+        "ara-core/src/ara/core/http/canvas_modules.py",
+        "ara-core/src/ara/core/runtime/canvas_codrive.py",
+        "ara-core/src/ara/core/a2ui/operational_components.py",
+        "ara-core/src/ara/core/runtime/codriver.py",
+        "ara-core/src/ara/core/codrive/mirroring.py",
+        "ara-core/src/ara/core/sessions.py"
+      ]
+    }
+  ]
+}
