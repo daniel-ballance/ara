@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 
 lazy import pydantic_ai_harness as harness
-from pydantic_ai._run_context import RunContext
+from pydantic_ai.tools import RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.tool_manager import _drop_superseded_tools
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset

@@ -51,7 +51,7 @@ try:
     from fastmcp_tasks import ToolTask, call_tool_task
 except ImportError as exc:  # pragma: no cover - guarded optional extra
     raise ImportError(
-        "MCP Events/Tasks shims require the `mcp` extra (`fastmcp[tasks,events]>=4.0.0`). "
+        "MCP Events/Tasks shims require the `mcp` extra (`fastmcp[tasks,events]>=4.2.6`). "
         "Install with: uv sync --extra mcp"
     ) from exc
 

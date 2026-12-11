@@ -47,7 +47,7 @@ google-ai = [
     "fastmcp>=2.0.0",
 ]
 mcp = [
-    "fastmcp[tasks,events]>=4.0.0",
+    "fastmcp[tasks,events]>=4.2.6",
 ]
 telemetry = [
     "opentelemetry-exporter-otlp-proto-http>=1.46.0",

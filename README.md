@@ -14,6 +14,7 @@ A scripted model saves a draft, finds it by tag and previews deletion. The tools
 
 - [Read the runnable example](examples/workbench.py)
 - [Follow a tool call, open the interactive Canvas and try a stale approval](examples/README.md)
+- [Check upstream compatibility and see which adapters Ara still needs](examples/upstream-alignment.md)
 
 ## Run the web app
 

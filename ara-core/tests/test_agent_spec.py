@@ -113,7 +113,9 @@ def test_ara_streaming_run_workflow_background_tools_and_lazy_cdp(
     """Verify streaming CodeMode + DynamicWorkflow workspace forwarding + lazy CDPBrowser + BackgroundTools."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PYDANTIC_AI_NO_BANNER", "1")
-    (tmp_path / "hello.txt").write_text("hello from workspace!", encoding="utf-8")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "hello.txt").write_text("hello from workspace!", encoding="utf-8")
 
     top_tools: dict[str, list[str]] = {}
     sub_tools_seen: list[list[str]] = []
@@ -156,7 +158,7 @@ def test_ara_streaming_run_workflow_background_tools_and_lazy_cdp(
             agent.run(
                 "Run researcher workflow",
                 model=FunctionModel(function=fake_sync, stream_function=fake_stream),
-                capabilities=[LocalWorkspace(tmp_path)],
+                capabilities=[LocalWorkspace(workspace)],
             )
         )
 

@@ -14,7 +14,6 @@
     "ara-web/src/lib/stores/workbench.svelte.ts": 754
   },
   "function_loc": {
-    "ara-core/src/ara/_shims/main/dynamic_workflow.py::build_dynamic_workflow_type": 150,
     "ara-core/src/ara/cli/evals.py::run_evals": 134,
     "ara-core/src/ara/core/evals.py::run_single_eval_case": 144,
     "ara-core/src/ara/core/headless.py::stream_headless_runtime": 158,

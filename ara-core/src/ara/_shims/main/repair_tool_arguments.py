@@ -1,9 +1,9 @@
 """YAML-spec adapter for `pydantic_ai_harness.repair_tool_arguments.RepairToolArguments`.
 
-SHIM(pydantic-ai-harness): `RepairToolArguments` is not re-exported at top-level
-`pydantic_ai_harness` and is not a `@dataclass` (required by `Agent.from_spec`).
-Remove when: `pydantic_ai_harness` exports `RepairToolArguments` at top level as
-a spec-loadable dataclass capability.
+SHIM(pydantic-ai-harness): Harness 0.77 lacks a top-level spec-loadable
+`RepairToolArguments`. In 0.80 resolving the export eagerly loads `json_repair`.
+Remove when: the native YAML capability passes
+`test_yaml_argument_repair_loads_on_first_run` without this adapter.
 """
 
 from dataclasses import dataclass

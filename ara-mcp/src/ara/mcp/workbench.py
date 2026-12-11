@@ -64,7 +64,7 @@ try:
 except ImportError as exc:  # pragma: no cover - guarded optional extra
     raise ImportError(
         "The Ara Workbench MCP server requires the `mcp` extra "
-        "(`fastmcp[tasks,events]>=4.0.0`). Install it with:\n"
+        "(`fastmcp[tasks,events]>=4.2.6`). Install it with:\n"
         "  uv sync --extra mcp"
     ) from exc
 
