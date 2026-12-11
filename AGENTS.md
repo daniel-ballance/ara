@@ -24,6 +24,8 @@ make check                       # hygiene + svelte-check, vitest, builds, pytes
 
 Keep `ara-web.service` (`127.0.0.1:8000`, Tailscale Serve `:443`) as the single persistent local service; stop ephemeral test servers when done.
 
+On Framework, [ara-web-deploy.timer](scripts/deploy/README.md) checks `origin/main` every minute. It builds and restarts `ara-web.service` from an isolated release. After pushing, verify the `ara-revision` meta tag at `/` matches the pushed SHA and check `/health`. To trigger the same deployment immediately, run `systemctl --user start ara-web-deploy.service`. Restarting the web process alone only reloads the selected release.
+
 Default delivery loop (unless asked for draft/PR-only):
 1. Commit verified changes on the working branch, fast-forward merge into `main`, and push `origin/main`.
 2. In `/home/danballance/Code/ara`, sync and restart:

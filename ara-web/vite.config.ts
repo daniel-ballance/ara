@@ -20,6 +20,10 @@ export default defineConfig({
       name: 'ara-theme-bootstrap',
       transformIndexHtml(html) {
         const colors = Object.fromEntries(BUILTIN_PRESETS.map(({ id, canvas }) => [id, canvas]));
+        const revision = process.env.ARA_BUILD_REVISION;
+        if (revision && /^[a-f0-9]{40}$/.test(revision)) {
+          html = html.replace('</head>', `<meta name="ara-revision" content="${revision}" /></head>`);
+        }
         return html.replace('/* @theme-preset-colors */ {}', JSON.stringify(colors));
       },
     },

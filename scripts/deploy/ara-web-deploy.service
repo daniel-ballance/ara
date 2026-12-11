@@ -1,0 +1,9 @@
+[Unit]
+Description=Deploy Ara from origin/main
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/Code/ara
+Environment=PATH=%h/.local/bin:%h/.local/share/mise/installs/pnpm/latest:%h/.local/share/mise/installs/node/latest/bin:/usr/local/bin:/usr/bin
+ExecStart=%h/.local/lib/ara-web/deploy-main.sh
+TimeoutStartSec=10min

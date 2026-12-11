@@ -48,9 +48,9 @@ make check                               # hygiene, tests, builds and diff check
 |---|---|
 | `ara-core/` | UI-free AG-UI 1.0 + A2UI v1.0 runtime, HTTP server, Hub, CLI, YAML agents, providers, extensions |
 | `ara-tui/` | Textual AG-UI 1.0 terminal client |
-| `ara-ui/` | Shared Svelte 5 A2UI visualizers, operational controls, and canonical TS protocol |
+| `ara-ui/` | [Renderer catalogs](ara-ui/src/ara/ui_catalog/), Svelte 5 visualizers, operational controls and TypeScript protocol |
 | `ara-web/` | Svelte 5 + Vite Web UI built to `ara-web/dist/` |
 | `ara-app/` | Electron operational desktop console |
 | `ara-mcp/` | Standalone FastMCP 4 Workbench server with Notes and Jobs |
 
-See [AGENTS.md](AGENTS.md).
+See [AGENTS.md](AGENTS.md) for contributor checks and [the deployment guide](scripts/deploy/README.md) for running the latest push to `main` on a private host.
