@@ -266,7 +266,7 @@ def active_surface_store(store: ThreadSurfaceStore | None) -> Iterator[None]:
 def _build_a2ui_instructions() -> str:
     """Generate concise, spec-accurate A2UI v1.0 model instructions."""
     return (
-        "You have official Google A2UI v1.0 + Ara Extended Visualization tools (`a2ui_create_surface`, "
+        "You have A2UI v1.0 tools (`a2ui_create_surface`, "
         "`a2ui_update_components`, `a2ui_update_data_model`, `a2ui_delete_surface`, "
         "`search_ui_components`, `describe_ui_components`) "
         f"backed by Basic Catalog (`{BASIC_CATALOG_ID}`) and Ara Catalog (`{ARA_CATALOG_ID}`). "

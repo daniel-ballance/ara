@@ -131,3 +131,45 @@ def test_mixed_surface_uses_catalog_override_from_discovery() -> None:
 def test_bad_inline_catalog_rejected_before_turn(inline) -> None:
     with pytest.raises(ValidationError):
         ClientUICapabilities(**_payload(ARA_CATALOG_ID, inline=inline))
+
+
+def test_interface_metadata_controls_builtin_discovery_without_changing_schema() -> None:
+    caps = ClientUICapabilities(
+        **_payload(BASIC_CATALOG_ID), components=["Text"],
+        componentSpecs=[{
+            "name": "Text", "description": "Plain text on a monochrome display.",
+            "keywords": ["monochrome"], "example": TEXT, "notes": "Use short lines.",
+        }],
+    )
+    with active_client_ui_capabilities(caps):
+        match, = search_ui_components("monochrome").matches
+        detail, = describe_ui_components([match.name]).components
+        assert match.summary == detail.summary == "Plain text on a monochrome display."
+        assert detail.example == TEXT
+        assert detail.notes == "Use short lines."
+        assert detail.props["text"]["required"]
+    assert not search_ui_components("monochrome").matches
+
+
+def test_visuals_are_discovered_per_renderer_and_replay_with_their_catalog() -> None:
+    from ara.core.a2ui import validate_a2ui_messages
+    from ara.ui_catalog import VISUALS
+
+    web = ClientUICapabilities(**_payload(BASIC_CATALOG_ID, ARA_CATALOG_ID, inline=[VISUALS]))
+    plain = ClientUICapabilities(**_payload(BASIC_CATALOG_ID, ARA_CATALOG_ID), components=["Text"])
+    with active_client_ui_capabilities(web):
+        match, = search_ui_components("donut").matches
+        detail, = describe_ui_components([match.name]).components
+        assert detail.catalog == "client:inline"
+        assert "donut" in detail.props["chartType"]["enum"]
+        layout = {"id": "root", "component": "Column", "children": ["sample"]}
+        chart = {**detail.example, "id": "sample", "chartType": "donut"}
+        assert chart["@catalogId"] == VISUALS["catalogId"]
+        msg = build_create_surface("chart", components=[layout, chart])
+        with pytest.raises(A2uiValidationError):
+            build_create_surface("chart", components=[layout, {**chart, "chartType": "invalid"}])
+    with active_client_ui_capabilities(plain):
+        assert not search_ui_components("donut").matches
+        assert not describe_ui_components([match.name]).components
+        assert unsupported_client_features([chart])
+    validate_a2ui_messages([msg])

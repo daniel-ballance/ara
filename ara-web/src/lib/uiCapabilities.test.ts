@@ -63,17 +63,23 @@ describe('ara-web UI capability discovery', () => {
     expect(caps.components).not.toContain('LogStream');
     expect(caps.components).toContain('StockTicker');
     expect(caps.components).toContain('LegacyBadge');
-    expect(caps.componentSpecs).toEqual([
+    const catalog = caps.a2uiRendererCapabilities['1.0'].inlineCatalogs![0];
+    expect(catalog.components.Chart.description).toContain('donut');
+    expect(catalog.components.Chart.properties).toMatchObject({
+      chartType: { enum: expect.arrayContaining(['donut']) },
+    });
+    expect(caps.componentSpecs?.find((s) => s.name === 'Text')?.description).toBeTruthy();
+    expect(caps.componentSpecs).toContainEqual(
       expect.objectContaining({
         name: 'StockTicker',
         example: expect.objectContaining({ component: 'StockTicker', symbol: 'NVDA', price: 142.5 }),
         required: ['symbol', 'price'],
       }),
-    ]);
+    );
 
     const render = mgr.getRenderer('StockTicker')!;
     const el = { textContent: '' } as HTMLElement;
-    const example = caps.componentSpecs![0].example!;
+    const example = caps.componentSpecs!.find((s) => s.name === 'StockTicker')!.example!;
     const component = { id: 'tick', component: 'StockTicker' };
     const context = { surfaceId: 'quote', disabled: false, resolvedProps: example, onAction: vi.fn() };
     const handle = render(el, component, context);
@@ -87,7 +93,8 @@ describe('ara-web UI capability discovery', () => {
     expect(onComponentsChanged).toHaveBeenCalledTimes(1);
     const after = buildWebCapabilities('web-tab-1', mgr);
     expect(after.components).not.toContain('StockTicker');
-    expect(after.componentSpecs).toBeUndefined();
+    expect(after.componentSpecs?.some((s) => s.name === 'StockTicker')).toBe(false);
+    expect(after.a2uiRendererCapabilities['1.0'].inlineCatalogs).toEqual([catalog]);
     expect(after.catalogHash).not.toBe(caps.catalogHash);
   });
 
@@ -118,6 +125,8 @@ describe('ara-web UI capability discovery', () => {
     const client = { clientKind: 'web' as const, clientId: 'tab', components: ['Text'] };
     const minimal = buildClientCapabilities({ ...client, functions: [] });
     expect(minimal.functions).toEqual([]);
+    expect(minimal.a2uiRendererCapabilities['1.0'].inlineCatalogs).toBeUndefined();
+    expect(minimal.componentSpecs?.map((spec) => spec.name)).toEqual(['Text']);
     expect(minimal.catalogHash).not.toBe(buildClientCapabilities(client).catalogHash);
   });
 

@@ -10,6 +10,7 @@ from ara.core.a2ui.custom_components import CustomUIComponentSpec
 from ara.core.protocol import A2UI_PROTOCOL_VERSION, ARA_CATALOG_ID, BASIC_CATALOG_ID
 from ara.tui.widgets.a2ui.client_actions import CLIENT_ACTION_CALLS
 from ara.tui.widgets.a2ui.renderers import COMPONENT_RENDERERS
+from ara.ui_catalog import COMPONENTS, TERMINAL_VISUALS
 
 if TYPE_CHECKING:
     from ara.tui.customizations import TuiCustomizations
@@ -105,14 +106,25 @@ def build_tui_capabilities(
         *customizations.a2ui_component_names,
         *(spec.name for spec in custom_specs),
     ]
+    names = set(components)
+    docs = {name: ClientComponentSpec(name=name, **doc) for name, doc in COMPONENTS.items() if name in names}
+    for spec in _TUI_DEGRADED_SPECS:
+        if spec.name in names:
+            docs[spec.name] = (docs.get(spec.name) or spec).model_copy(update={"notes": spec.notes, "fidelity": spec.fidelity})
+    active = names - {spec.name for spec in custom_specs if spec.props is not None}
+    schemas = {name: schema for name, schema in TERMINAL_VISUALS["components"].items() if name in active}
+    visuals = {**TERMINAL_VISUALS, "components": schemas}
     return ClientUICapabilities(
         clientId=client_id,
         clientKind="tui",
         a2uiRendererCapabilities={
-            A2UI_PROTOCOL_VERSION: {"supportedCatalogIds": [BASIC_CATALOG_ID, ARA_CATALOG_ID]},
+            A2UI_PROTOCOL_VERSION: {
+                "supportedCatalogIds": [BASIC_CATALOG_ID, ARA_CATALOG_ID],
+                "inlineCatalogs": [visuals] if visuals["components"] else [],
+            },
         },
         components=tuple(components),
-        componentSpecs=(*_TUI_DEGRADED_SPECS, *custom_specs),
+        componentSpecs=(*docs.values(), *custom_specs),
         functions=_TUI_STANDARD_FUNCTIONS,
         features={
             "markdown": True,

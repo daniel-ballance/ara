@@ -3,18 +3,21 @@
 #   - ara-core/  (Python: runtime, AG-UI server, hub, providers, agents, shims, `ara` CLI)
 #   - ara-tui/   (Python: Textual AG-UI 1.0 TUI client)
 #   - ara-mcp/   (Python: standalone FastMCP 4 / MCP 2.0 reference servers)
+#   - ara-ui/   (renderer catalog data shared between Python and TypeScript)
 #   - ara-web/   (Node/Vite/Svelte 5: AG-UI 1.0 + A2UI web client)
 
 [tool.uv.workspace]
 members = [
     "ara-core",
     "ara-tui",
+    "ara-ui",
     "ara-mcp",
 ]
 
 [tool.uv.sources]
 ara-core = { workspace = true }
 ara-tui = { workspace = true }
+ara-ui-catalog = { workspace = true }
 ara-mcp = { workspace = true }
 
 [dependency-groups]

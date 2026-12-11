@@ -7,6 +7,8 @@
  * `describe_ui_components`) to the active interface.
  */
 
+import componentDocs from './ara/ui_catalog/components.json';
+import visuals from './ara/ui_catalog/visuals.json';
 import { A2UI_PROTOCOL_VERSION, ARA_CATALOG_ID, BASIC_CATALOG_ID } from './protocol';
 
 export type UIComponentCategory =
@@ -200,21 +202,37 @@ export function buildClientCapabilities(input: {
     if (!seen.has(key)) seen.set(key, cleaned);
   }
   const specsByLower = new Map<string, ClientComponentSpec>();
+  for (const [name, doc] of Object.entries(componentDocs)) {
+    if (seen.has(name.toLowerCase())) {
+      specsByLower.set(name.toLowerCase(), { name, ...doc, category: doc.category as UIComponentCategory });
+    }
+  }
   for (const spec of input.componentSpecs ?? []) {
     const cleaned = String(spec.name || '').trim();
     if (!cleaned) continue;
     const key = cleaned.toLowerCase();
-    specsByLower.set(key, { ...spec, name: cleaned });
+    specsByLower.set(key, { ...specsByLower.get(key), ...spec, name: cleaned });
     seen.set(key, cleaned);
   }
   const components = Array.from(seen.values());
   const componentSpecs = Array.from(specsByLower.values());
   const functions = input.functions ? Array.from(new Set(input.functions)) : undefined;
   const features = input.features && Object.keys(input.features).length ? { ...input.features } : undefined;
+  const visualSchemas = Object.fromEntries(
+    Object.entries(visuals.components).filter(([name]) =>
+      seen.has(name.toLowerCase()) && !specsByLower.get(name.toLowerCase())?.props,
+    ),
+  );
+  const inlineCatalogs = Object.keys(visualSchemas).length
+    ? [{ catalogId: visuals.catalogId, protocolVersion: A2UI_PROTOCOL_VERSION, components: visualSchemas }]
+    : [];
   const manifest = {
     clientKind: input.clientKind,
     a2uiRendererCapabilities: input.a2uiRendererCapabilities ?? {
-      [A2UI_PROTOCOL_VERSION]: { supportedCatalogIds: [BASIC_CATALOG_ID, ARA_CATALOG_ID] },
+      [A2UI_PROTOCOL_VERSION]: {
+        supportedCatalogIds: [BASIC_CATALOG_ID, ARA_CATALOG_ID],
+        ...(inlineCatalogs.length ? { inlineCatalogs } : {}),
+      },
     },
     components,
     ...(componentSpecs.length ? { componentSpecs } : {}),

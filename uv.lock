@@ -11,6 +11,7 @@ members = [
     "ara-core",
     "ara-mcp",
     "ara-tui",
+    "ara-ui-catalog",
 ]
 
 [manifest.dependency-groups]
@@ -261,6 +262,7 @@ source = { editable = "ara-tui" }
 dependencies = [
     { name = "a2ui-core" },
     { name = "ara-core" },
+    { name = "ara-ui-catalog" },
     { name = "textual" },
 ]
 
@@ -268,8 +270,14 @@ dependencies = [
 requires-dist = [
     { name = "a2ui-core", specifier = ">=0.9.0" },
     { name = "ara-core", editable = "ara-core" },
+    { name = "ara-ui-catalog", editable = "ara-ui" },
     { name = "textual", specifier = ">=8.2.0" },
 ]
+
+[[package]]
+name = "ara-ui-catalog"
+version = "0.1.0"
+source = { editable = "ara-ui" }
 
 [[package]]
 name = "attrs"

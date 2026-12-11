@@ -7,6 +7,7 @@ same catalog used to validate emitted components.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from functools import lru_cache
 from typing import Any
 
@@ -176,9 +177,9 @@ def _build_extended_function_apis() -> tuple[Any, ...]:
     return (set_data, merge_data, toggle_data, reset_data, batch, eq, neq)
 
 
-@lru_cache(maxsize=1)
-def get_base_ara_catalog() -> Any:
-    """Return the singleton Ara Extended A2UI v1.0 Catalog (`BasicCatalog` + viz/operational extensions)."""
+@lru_cache(maxsize=2)
+def get_base_ara_catalog(*, include_defaults: bool = False) -> Any:
+    """Build the shared catalog. Only pre-negotiation clients need bundled visual schemas."""
     from ara.core.a2ui import get_basic_catalog
 
     basic = get_basic_catalog()
@@ -186,7 +187,7 @@ def get_base_ara_catalog() -> Any:
         catalog_id=ARA_CATALOG_ID,
         components=[
             *basic.components.keys(),
-            *build_extended_component_apis(),
+            *build_extended_component_apis(include_defaults=include_defaults),
             *build_operational_component_apis(),
         ],
         functions=[*basic.functions.keys(), *_build_extended_function_apis()],
@@ -199,11 +200,11 @@ _CUSTOM_CATALOG_CACHE: dict[tuple[tuple[str, str], ...], Any] = {}
 def _derive_catalog_with_custom(
     key: tuple[tuple[str, str], ...],
     specs: tuple[CustomUIComponentSpec, ...],
+    base: Any,
 ) -> Any:
     cached = _CUSTOM_CATALOG_CACHE.get(key)
     if cached is not None:
         return cached
-    base = get_base_ara_catalog()
     derived = base.derive(
         catalog_id=ARA_CATALOG_ID,
         components=[
@@ -251,11 +252,22 @@ def get_ara_catalog(
 ) -> Any:
     """Return the Ara Extended A2UI v1.0 Catalog merged with active plugin and client components."""
     extras = _resolve_extra_components(extra_components, client_capabilities=client_capabilities)
+    caps = client_capabilities or current_client_ui_capabilities()
+    include_defaults = caps is None or caps.negotiated is None
+    base = get_base_ara_catalog(include_defaults=include_defaults)
     if not extras:
-        return get_base_ara_catalog()
+        return base
     ordered = tuple(extras[name] for name in sorted(extras))
-    cache_key = tuple((spec.name, spec.fingerprint()) for spec in ordered)
-    return _derive_catalog_with_custom(cache_key, ordered)
+    cache_key = (("defaults", str(include_defaults)), *((spec.name, spec.fingerprint()) for spec in ordered))
+    return _derive_catalog_with_custom(cache_key, ordered, base)
+
+
+@lru_cache(maxsize=1)
+def _replay_catalogs() -> tuple[Any, ...]:
+    from a2ui.core import Catalog
+    from ara.core.a2ui_docs import REPLAY_CATALOGS
+
+    return tuple(Catalog.from_json(doc, protocol_version="1.0") for doc in REPLAY_CATALOGS)
 
 
 def get_supported_catalogs(
@@ -268,7 +280,7 @@ def get_supported_catalogs(
 
     caps = client_capabilities or current_client_ui_capabilities()
     if caps is None or caps.negotiated is None:
-        return [get_basic_catalog(), get_ara_catalog(extra_components, client_capabilities=caps)]
+        return [get_basic_catalog(), get_ara_catalog(extra_components, client_capabilities=caps), *_replay_catalogs()]
     return [
         get_ara_catalog(extra_components, client_capabilities=caps) if c.catalog_id == ARA_CATALOG_ID else c
         for c in caps.negotiated.catalogs
@@ -322,7 +334,6 @@ def resolve_catalog_id(
 # ── Progressive Component Discovery Registry ─────────────────────────────────
 # `_COMPONENT_DOCS` (static data) lives in `ara.core.a2ui_docs` and is re-exported here.
 
-_DOCS_BY_NAME: dict[str, _ComponentDoc] = {doc.name: doc for doc in _COMPONENT_DOCS}
 _DOCS_BY_LOWER: dict[str, _ComponentDoc] = {doc.name.lower(): doc for doc in _COMPONENT_DOCS}
 
 
@@ -383,18 +394,21 @@ def _custom_component_docs(
     client_capabilities: ClientUICapabilities | None = None,
 ) -> list[_ComponentDoc]:
     extras = _resolve_extra_components(extra_components, client_capabilities=client_capabilities)
-    if client_capabilities and client_capabilities.negotiated:
-        extras = {**client_capabilities.negotiated.inline_specs, **extras}
+    inline = client_capabilities.negotiated.inline_specs if client_capabilities and client_capabilities.negotiated else {}
     docs: list[_ComponentDoc] = []
-    for name in sorted(extras):
-        spec = extras[name]
+    for name in sorted(inline.keys() | extras.keys()):
+        if name in extras:
+            spec, label = extras[name], _custom_catalog_label(extras[name].extension_name)
+        else:
+            spec, label = inline[name], "client:inline"
+        category = spec.category or "data"
         docs.append(
             _ComponentDoc(
                 name=spec.name,
-                category=spec.category,
-                catalog=_custom_catalog_label(spec.extension_name),  # type: ignore[arg-type]
+                category=category,
+                catalog=label,
                 summary=spec.description or f"Registered `{spec.name}` component.",
-                keywords=spec.keywords or (spec.name.lower(), spec.category, "custom"),
+                keywords=spec.keywords or (spec.name.lower(), category, "custom"),
                 notes=spec.notes,
                 example=spec.example,
             )
@@ -406,6 +420,27 @@ def _merge_notes(base_notes: str, client_notes: str) -> str | None:
     if base_notes and client_notes and client_notes not in base_notes:
         return f"{base_notes} Client note: {client_notes}"
     return base_notes or client_notes or None
+
+
+def _discovery_docs(
+    extra_components: Mapping[str, CustomUIComponentSpec] | None,
+    caps: ClientUICapabilities | None,
+) -> dict[str, _ComponentDoc]:
+    """Use the active interface's descriptions, search terms and examples for this turn."""
+    docs = dict(_DOCS_BY_LOWER)
+    for doc in _custom_component_docs(extra_components, client_capabilities=caps):
+        docs[doc.name.lower()] = doc
+    for spec in caps.component_specs if caps else ():
+        key = spec.name.lower()
+        doc = docs.get(key)
+        if doc is None or doc.catalog not in ("basic", "ara") or spec.props is not None:
+            continue
+        docs[key] = replace(
+            doc, summary=spec.description or doc.summary, category=spec.category or doc.category,
+            keywords=spec.keywords or doc.keywords, example=spec.example or doc.example,
+            notes="" if spec.description else doc.notes,
+        )
+    return docs
 
 
 def search_ui_components(
@@ -427,10 +462,7 @@ def search_ui_components(
 
     cat_filter = category.strip().lower() if isinstance(category, str) and category.strip() else None
     tokens = [tok for tok in query.lower().replace(",", " ").replace("-", " ").split() if tok]
-    all_docs = [
-        *_COMPONENT_DOCS,
-        *_custom_component_docs(extra_components, client_capabilities=caps),
-    ]
+    all_docs = _discovery_docs(extra_components, caps).values()
 
     scored: list[tuple[int, int, int, _ComponentDoc, ComponentFidelity]] = []
     for idx, doc in enumerate(all_docs):
@@ -472,7 +504,7 @@ def search_ui_components(
         )
         for _score, _fid_rank, _idx, doc, fidelity in scored
     ]
-    categories = ["data", "charts", "geo", "diagrams", "layout", "content", "inputs"]
+    categories = sorted({d.category for d in all_docs if not has_filter or d.name.lower() in supported_lower})
     hint = (
         "Call `describe_ui_components(names=[...])` for exact props and a JSON example before rendering."
         if matches
@@ -505,9 +537,7 @@ def describe_ui_components(
     client_specs = caps.specs_by_lower() if caps is not None else {}
 
     catalog = get_ara_catalog(extra_components, client_capabilities=caps)
-    custom_docs = _custom_component_docs(extra_components, client_capabilities=caps)
-    docs_by_name = {**_DOCS_BY_NAME, **{d.name: d for d in custom_docs}}
-    docs_by_lower = {**_DOCS_BY_LOWER, **{d.name.lower(): d for d in custom_docs}}
+    docs_by_lower = _discovery_docs(extra_components, caps)
     details: list[UIComponentDetail] = []
     unknown: list[str] = []
     unsupported: list[str] = []
@@ -517,7 +547,7 @@ def describe_ui_components(
         key = raw_name.strip()
         if not key:
             continue
-        doc = docs_by_name.get(key) or docs_by_lower.get(key.lower())
+        doc = docs_by_lower.get(key.lower())
         if doc is None:
             unknown.append(key)
             continue

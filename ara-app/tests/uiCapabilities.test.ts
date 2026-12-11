@@ -10,6 +10,8 @@ describe('ara-app UI capability advertisement', () => {
     expect(caps.clientId).toBe('win-main');
     expect(caps.clientKind).toBe('app');
     expect(caps.a2uiRendererCapabilities['1.0'].supportedCatalogIds).toEqual([BASIC_CATALOG_ID, ARA_CATALOG_ID]);
+    expect(caps.a2uiRendererCapabilities['1.0'].inlineCatalogs![0].components.Chart.description).toContain('donut');
+    expect(caps.componentSpecs?.some((s) => s.name === 'Icon')).toBe(false);
     expect(caps.components).toContain('DataGrid');
     expect(caps.components).toContain('RecordView');
     expect(caps.components).toContain('ActionForm');

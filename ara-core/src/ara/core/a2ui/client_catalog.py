@@ -58,8 +58,8 @@ class ClientComponentSpec(BaseModel):
     """Self-describing component entry advertised by a connected UI client.
 
     For built-in Ara/A2UI components, `props` MUST be omitted (core schemas and
-    security-kernel controls are immutable); clients may only supply optional
-    `fidelity` and `notes` (e.g. TUI's ASCII degradation hint). For client-owned
+    security-kernel controls are immutable). Clients supply descriptions,
+    examples, search metadata and rendering fidelity. For client-owned
     custom components, `props` declares the JSON Schema for validation and LLM
     discovery.
     """
@@ -287,8 +287,12 @@ class ClientUICapabilities(BaseModel):
             available = {name.lower() for catalog in active.catalogs for name in catalog.components}
             if self.components is None:
                 names.update(available)
-            if ARA_CATALOG_ID not in active.ids:
-                names.intersection_update(available)
+            if ARA_CATALOG_ID in active.ids:
+                from ara.core.a2ui.custom_components import current_custom_ui_components
+
+                available.update(name.lower() for name in self.custom_component_specs())
+                available.update(name.lower() for name in current_custom_ui_components())
+            names.intersection_update(available)
             names.update(name.lower() for name in active.inline_specs)
         return frozenset(names)
 
@@ -499,8 +503,9 @@ def format_client_ui_manifest(
         header += f" ({', '.join(feature_bits)})"
 
     lines = [f"[{header}]"]
+    custom_names = capabilities.custom_names()
     if has_filter:
-        available = [name for name in builtin_names if name.lower() in supported_lower]
+        available = [name for name in builtin_names if name.lower() in supported_lower and name not in custom_names]
         lines.append(f"Available built-ins: {', '.join(available) or 'none'}.")
     if (offered := capabilities.available_functions()) is not None:
         from ara.core.a2ui_catalog import get_ara_catalog
@@ -520,7 +525,6 @@ def format_client_ui_manifest(
             f"Degraded on this client (check `describe_ui_components` for notes): {', '.join(degraded)}."
         )
 
-    custom_names = capabilities.custom_names()
     if plugin_components:
         for name in sorted(plugin_components):
             if name not in custom_names and (not has_filter or name.lower() in supported_lower):

@@ -1,0 +1,387 @@
+{
+  "Show": {
+    "description": "Conditionally renders `child` when `when` (DynamicBoolean: boolean, `@path`, or `@call` like `eq`/`neq`/`not`/`and`/`or`) is truthy, else optional `fallback`.",
+    "category": "layout",
+    "keywords": [
+      "show",
+      "if",
+      "conditional",
+      "visible",
+      "hide",
+      "toggle",
+      "reveal",
+      "wizard",
+      "step",
+      "results"
+    ],
+    "notes": "Use `Show` with `data_model` flags (e.g. `/scored`, `/step`) and client `functionCall` actions (`setData`, `toggleData`, `resetData`) or `handler_code` to reveal quiz results, step panels, or empty states cleanly.",
+    "example": {
+      "id": "results_gate",
+      "component": "Show",
+      "when": {
+        "@path": "/scored"
+      },
+      "child": "result_card",
+      "fallback": "unscored_hint"
+    }
+  },
+  "Column": {
+    "description": "Vertical flex container. Use as `root` for almost every surface.",
+    "category": "layout",
+    "keywords": [
+      "column",
+      "vertical",
+      "stack",
+      "root",
+      "layout",
+      "container"
+    ],
+    "example": {
+      "id": "root",
+      "component": "Column",
+      "children": [
+        "summary",
+        "chart"
+      ]
+    }
+  },
+  "Row": {
+    "description": "Horizontal flex container for side-by-side Metrics, Cards, or Buttons (`justify`, `align`).",
+    "category": "layout",
+    "keywords": [
+      "row",
+      "horizontal",
+      "grid",
+      "side-by-side",
+      "layout",
+      "buttons"
+    ],
+    "example": {
+      "id": "kpis",
+      "component": "Row",
+      "children": [
+        "m1",
+        "m2"
+      ]
+    }
+  },
+  "List": {
+    "description": "Semantic list container supporting static IDs or dynamic template `{componentId, path}` over a data_model array.",
+    "category": "layout",
+    "keywords": [
+      "list",
+      "repeat",
+      "template",
+      "items",
+      "loop",
+      "array"
+    ],
+    "example": {
+      "id": "items",
+      "component": "List",
+      "children": {
+        "componentId": "row_tpl",
+        "path": "/items"
+      }
+    }
+  },
+  "Card": {
+    "description": "Bordered sub-panel for distinct sibling panels inside a Row/Column (NEVER as `root` or nested inside a Card).",
+    "category": "layout",
+    "keywords": [
+      "card",
+      "panel",
+      "box",
+      "group"
+    ],
+    "example": {
+      "id": "panel_a",
+      "component": "Card",
+      "child": "panel_a_body"
+    }
+  },
+  "Tabs": {
+    "description": "Tabbed multi-view container (`tabs: [{title, child}]`) for organizing dense Canvas dashboards.",
+    "category": "layout",
+    "keywords": [
+      "tabs",
+      "views",
+      "sections",
+      "dashboard",
+      "switch"
+    ],
+    "example": {
+      "id": "tabs",
+      "component": "Tabs",
+      "tabs": [
+        {
+          "title": "Overview",
+          "child": "ov"
+        },
+        {
+          "title": "Details",
+          "child": "det"
+        }
+      ]
+    }
+  },
+  "Modal": {
+    "description": "On-demand dialog triggered by a `trigger` component ID (e.g. Button) showing `content` component ID.",
+    "category": "layout",
+    "keywords": [
+      "modal",
+      "dialog",
+      "popup",
+      "explainer",
+      "details"
+    ],
+    "example": {
+      "id": "help_modal",
+      "component": "Modal",
+      "trigger": "open_btn",
+      "content": "help_body"
+    }
+  },
+  "Divider": {
+    "description": "Hairline horizontal or vertical separator (`axis?: 'horizontal'|'vertical'`).",
+    "category": "layout",
+    "keywords": [
+      "divider",
+      "separator",
+      "hr",
+      "line"
+    ],
+    "example": {
+      "id": "div1",
+      "component": "Divider"
+    }
+  },
+  "Text": {
+    "description": "Markdown-capable text (`variant?: 'body'|'caption'`); supports bindings and `@call` formatting.",
+    "category": "content",
+    "keywords": [
+      "text",
+      "markdown",
+      "prose",
+      "heading",
+      "caption",
+      "label"
+    ],
+    "notes": "`variant` only accepts `'body'` or `'caption'` (never `'h1'`/`'h2'`/`'h3'`); put Markdown headings (`##`, `###`, `**bold**`) directly inside `text`.",
+    "example": {
+      "id": "t1",
+      "component": "Text",
+      "text": "### Key Takeaway\nSummary text goes here."
+    }
+  },
+  "Icon": {
+    "description": "Crisp Lucide SVG icon from the 59 A2UI Basic Catalog icon names (e.g. `check`, `warning`, `search`, `star`, `folder`).",
+    "category": "content",
+    "keywords": [
+      "icon",
+      "svg",
+      "badge",
+      "glyph"
+    ],
+    "example": {
+      "id": "ic1",
+      "component": "Icon",
+      "name": "check"
+    }
+  },
+  "Image": {
+    "description": "Image element (`url`, `description?`, `fit?`, `variant?`).",
+    "category": "content",
+    "keywords": [
+      "image",
+      "picture",
+      "photo",
+      "avatar",
+      "media"
+    ],
+    "notes": "`variant` controls framing: `'icon'` (24px), `'avatar'` (40px circle), `'smallFeature'` (120px portrait/thumb), `'mediumFeature'` (200px card image), `'largeFeature'` (320px), `'header'` (full-width banner). Use `fit: 'cover'` with matching `variant` on sibling portrait cards for uniform sizing.",
+    "example": {
+      "id": "portrait_a",
+      "component": "Image",
+      "url": "https://example.com/portrait.jpg",
+      "description": "Candidate portrait",
+      "variant": "smallFeature",
+      "fit": "cover"
+    }
+  },
+  "Video": {
+    "description": "HTML5 video player (`url`, `posterUrl?`).",
+    "category": "content",
+    "keywords": [
+      "video",
+      "media",
+      "player"
+    ]
+  },
+  "AudioPlayer": {
+    "description": "HTML5 audio player (`url`, `description?`).",
+    "category": "content",
+    "keywords": [
+      "audio",
+      "sound",
+      "media",
+      "player"
+    ]
+  },
+  "Button": {
+    "description": "Action button (`child`, `action`, `variant?: 'default'|'primary'|'borderless'`, `@checks?`).",
+    "category": "inputs",
+    "keywords": [
+      "button",
+      "action",
+      "submit",
+      "click",
+      "cta",
+      "link",
+      "reset",
+      "toggle",
+      "handler"
+    ],
+    "notes": "Choose the lightest action mode: (1) Client-side `functionCall` (`setData`, `mergeData`, `toggleData`, `resetData`, `batch`, `openUrl`) for 0ms local state changes; (2) `event` paired with surface `handler_code` (sandboxed Python) for deterministic code-only or code+prompt logic; (3) `event` without a handler for prompt-only agent turns.",
+    "example": {
+      "id": "btn_reset",
+      "component": "Button",
+      "child": "btn_reset_lbl",
+      "action": {
+        "functionCall": {
+          "@call": "resetData",
+          "args": {}
+        }
+      }
+    }
+  },
+  "TextField": {
+    "description": "Two-way bound text/number/password input (`label`, `value: {'@path': ...}`, `variant?`, `@checks?`).",
+    "category": "inputs",
+    "keywords": [
+      "input",
+      "text",
+      "form",
+      "field",
+      "number",
+      "edit"
+    ]
+  },
+  "CheckBox": {
+    "description": "Boolean checkbox bound to its own `@path` (`label`, `value`, `@checks?`).",
+    "category": "inputs",
+    "keywords": [
+      "checkbox",
+      "toggle",
+      "boolean",
+      "checklist",
+      "todo"
+    ]
+  },
+  "ChoicePicker": {
+    "description": "Single or multi-select options (`options: [{label, value}]`, `value`, `variant?: 'mutuallyExclusive'|'multipleSelection'`, `displayStyle?: 'checkbox'|'chips'`, `filterable?`).",
+    "category": "inputs",
+    "keywords": [
+      "select",
+      "picker",
+      "radio",
+      "chips",
+      "filter",
+      "options",
+      "choice"
+    ],
+    "notes": "`value` ALWAYS binds a list of selected option `value` strings (e.g. `[]` when empty, `['a']` even when `variant='mutuallyExclusive'`). Initialize `data_model` paths to `[]`.",
+    "example": {
+      "id": "q1_picker",
+      "component": "ChoicePicker",
+      "label": "Question 1",
+      "variant": "mutuallyExclusive",
+      "value": {
+        "@path": "/answers/q1"
+      },
+      "options": [
+        {
+          "label": "Option A",
+          "value": "a"
+        },
+        {
+          "label": "Option B",
+          "value": "b"
+        }
+      ]
+    }
+  },
+  "Slider": {
+    "description": "Numeric range slider (`value`, `min?`, `max`, `steps?`, `label?`) for interactive parameters.",
+    "category": "inputs",
+    "keywords": [
+      "slider",
+      "range",
+      "what-if",
+      "parameter",
+      "calculator"
+    ]
+  },
+  "DateTimeInput": {
+    "description": "ISO-8601 date/time picker (`value`, `label?`, `enableDate?`, `enableTime?`).",
+    "category": "inputs",
+    "keywords": [
+      "date",
+      "time",
+      "calendar",
+      "schedule",
+      "datetime"
+    ]
+  },
+  "DataGrid": {
+    "description": "Operational table with explicit `rowKey` selection checkboxes, keyboard navigation, and named formatters (`rowKey`, `columns`, `rows`, `selectionMode?`, `selectedIds?`, `activeRowId?`).",
+    "category": "data",
+    "keywords": [
+      "grid",
+      "datagrid",
+      "devices",
+      "selection",
+      "bulk",
+      "table",
+      "inventory"
+    ]
+  },
+  "RecordView": {
+    "description": "Structured detail panel composed of named field sections (`sections`, `record?`, `title?`, `status?`, `loading?`).",
+    "category": "data",
+    "keywords": [
+      "record",
+      "detail",
+      "inspector",
+      "entity",
+      "device",
+      "drawer"
+    ]
+  },
+  "ActionForm": {
+    "description": "Revision-scoped typed parameter form driven by a JSON Schema (`inputSchema`, `values`, `revision?`, `title?`, `description?`).",
+    "category": "inputs",
+    "keywords": [
+      "form",
+      "schema",
+      "workflow",
+      "action",
+      "job",
+      "inputs",
+      "parameters"
+    ]
+  },
+  "LogStream": {
+    "description": "Cursor-backed transient live log tail viewer (`streamId`, `lines?`, `gap?`, `follow?`, `title?`).",
+    "category": "data",
+    "keywords": [
+      "log",
+      "stream",
+      "tail",
+      "execution",
+      "job",
+      "console",
+      "ring"
+    ]
+  }
+}

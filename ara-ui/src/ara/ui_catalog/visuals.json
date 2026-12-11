@@ -1,0 +1,848 @@
+{
+  "catalogId": "https://ara.dev/specification/v1_0/catalogs/visuals/catalog.json",
+  "protocolVersion": "1.0",
+  "components": {
+    "Metric": {
+      "description": "KPI stat tile with large tabular value, optional delta pill, caption, tone, and inline sparkline.",
+      "x-ara-category": "data",
+      "x-ara-keywords": [
+        "kpi",
+        "stat",
+        "number",
+        "counter",
+        "score",
+        "delta",
+        "sparkline",
+        "summary"
+      ],
+      "x-ara-notes": "Great in a Row of 2-4 Metrics at the top of a Canvas dashboard or inside a Show-gated quiz result panel. `label`, `value`, `delta`, `caption`, and `sparkline` accept `{'@path': '/...'}` bindings so `handler_code` can update them live.",
+      "examples": [
+        {
+          "id": "m_ev",
+          "component": "Metric",
+          "label": "Electoral Votes",
+          "value": "312",
+          "delta": "+42 over 270",
+          "tone": "positive",
+          "sparkline": [
+            270,
+            286,
+            295,
+            312
+          ]
+        }
+      ],
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId"
+        },
+        "component": {
+          "const": "Metric"
+        },
+        "label": {
+          "$ref": "#/$defs/DynamicString"
+        },
+        "value": {
+          "$ref": "#/$defs/DynamicString"
+        },
+        "delta": {
+          "$ref": "#/$defs/DynamicString"
+        },
+        "caption": {
+          "$ref": "#/$defs/DynamicString"
+        },
+        "tone": {
+          "type": "string",
+          "enum": [
+            "neutral",
+            "positive",
+            "negative",
+            "warning",
+            "accent"
+          ]
+        },
+        "sparkline": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 200
+            },
+            {
+              "$ref": "#/$defs/DataBinding"
+            }
+          ]
+        },
+        "weight": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "component",
+        "label",
+        "value"
+      ],
+      "additionalProperties": false
+    },
+    "SegmentedBar": {
+      "description": "Horizontal proportional stacked bar with optional threshold/target marker (e.g. 270 to win, budgets, quotas).",
+      "x-ara-category": "data",
+      "x-ara-keywords": [
+        "progress",
+        "stacked",
+        "proportion",
+        "split",
+        "threshold",
+        "270",
+        "election",
+        "budget",
+        "quota",
+        "breakdown"
+      ],
+      "x-ara-notes": "`segments` accepts a list of `{label, value, color?, tone?}` or `{'@path': '/...'}` (great for live quiz match bars updated by `handler_code`). Pass `threshold` + `thresholdLabel` to draw a vertical target marker line. Colors can be hex or `tone`.",
+      "examples": [
+        {
+          "id": "ev_bar",
+          "component": "SegmentedBar",
+          "title": "Electoral College (538 total)",
+          "segments": [
+            {
+              "label": "Trump (R)",
+              "value": 312,
+              "color": "#d64545"
+            },
+            {
+              "label": "Harris (D)",
+              "value": 226,
+              "color": "#3b7ddd"
+            }
+          ],
+          "total": 538,
+          "threshold": 270,
+          "thresholdLabel": "270 to win",
+          "unit": "EV"
+        }
+      ],
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId"
+        },
+        "component": {
+          "const": "SegmentedBar"
+        },
+        "title": {
+          "$ref": "#/$defs/DynamicString"
+        },
+        "segments": {
+          "oneOf": [
+            {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 24,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "label": {
+                    "type": "string"
+                  },
+                  "value": {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "color": {
+                    "type": "string"
+                  },
+                  "tone": {
+                    "type": "string",
+                    "enum": [
+                      "neutral",
+                      "positive",
+                      "negative",
+                      "warning",
+                      "accent"
+                    ]
+                  }
+                },
+                "required": [
+                  "label",
+                  "value"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "$ref": "#/$defs/DataBinding"
+            }
+          ]
+        },
+        "total": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "unit": {
+          "type": "string"
+        },
+        "threshold": {
+          "type": "number",
+          "minimum": 0
+        },
+        "thresholdLabel": {
+          "$ref": "#/$defs/DynamicString"
+        },
+        "showLegend": {
+          "type": "boolean"
+        },
+        "weight": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "component",
+        "segments"
+      ],
+      "additionalProperties": false
+    },
+    "Table": {
+      "description": "Declarative sortable/searchable data table with numeric formatting and inline bar cells.",
+      "x-ara-category": "data",
+      "x-ara-keywords": [
+        "table",
+        "grid",
+        "rows",
+        "columns",
+        "sort",
+        "filter",
+        "comparison",
+        "ranking",
+        "breakdown",
+        "states"
+      ],
+      "x-ara-notes": "Column `format: 'percent'` appends `%` directly to the numeric value (pass `49.8` for `49.8%`, NOT `0.498`). Column `format: 'bar'` renders an inline horizontal proportion bar (optional `max`). `rows` accepts an array or `{'@path': '/rows'}`.",
+      "examples": [
+        {
+          "id": "states_tbl",
+          "component": "Table",
+          "title": "Key Battleground States",
+          "searchable": true,
+          "defaultSort": {
+            "key": "ev",
+            "dir": "desc"
+          },
+          "columns": [
+            {
+              "key": "state",
+              "label": "State"
+            },
+            {
+              "key": "ev",
+              "label": "EV",
+              "align": "right",
+              "format": "number"
+            },
+            {
+              "key": "margin",
+              "label": "Margin",
+              "align": "right",
+              "format": "percent"
+            },
+            {
+              "key": "share",
+              "label": "Vote Share",
+              "format": "bar",
+              "max": 100
+            }
+          ],
+          "rows": [
+            {
+              "state": "Pennsylvania",
+              "ev": 19,
+              "margin": 1.7,
+              "share": 50.4
+            },
+            {
+              "state": "Georgia",
+              "ev": 16,
+              "margin": 2.2,
+              "share": 50.7
+            }
+          ]
+        }
+      ],
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId"
+        },
+        "component": {
+          "const": "Table"
+        },
+        "title": {
+          "$ref": "#/$defs/DynamicString"
+        },
+        "columns": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "align": {
+                "type": "string",
+                "enum": [
+                  "left",
+                  "right",
+                  "center"
+                ]
+              },
+              "format": {
+                "type": "string",
+                "enum": [
+                  "text",
+                  "number",
+                  "percent",
+                  "currency",
+                  "compact",
+                  "bar"
+                ]
+              },
+              "max": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
+            },
+            "required": [
+              "key",
+              "label"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "rows": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "object"
+              },
+              "maxItems": 500
+            },
+            {
+              "$ref": "#/$defs/DataBinding"
+            }
+          ]
+        },
+        "sortable": {
+          "type": "boolean"
+        },
+        "defaultSort": {
+          "type": "object",
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "dir": {
+              "type": "string",
+              "enum": [
+                "asc",
+                "desc"
+              ]
+            }
+          },
+          "required": [
+            "key"
+          ],
+          "additionalProperties": false
+        },
+        "searchable": {
+          "type": "boolean"
+        },
+        "compact": {
+          "type": "boolean"
+        },
+        "maxHeight": {
+          "type": "number",
+          "minimum": 120,
+          "maximum": 1200
+        },
+        "weight": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "component",
+        "columns",
+        "rows"
+      ],
+      "additionalProperties": false
+    },
+    "CodeBlock": {
+      "description": "Syntax-highlighted code or unified diff block with optional filename header and copy button.",
+      "x-ara-category": "data",
+      "x-ara-keywords": [
+        "code",
+        "diff",
+        "snippet",
+        "json",
+        "python",
+        "sql",
+        "syntax",
+        "file"
+      ],
+      "examples": [
+        {
+          "id": "cfg",
+          "component": "CodeBlock",
+          "filename": "config.toml",
+          "language": "toml",
+          "code": "[server]\nport = 8000\n"
+        }
+      ],
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId"
+        },
+        "component": {
+          "const": "CodeBlock"
+        },
+        "code": {
+          "$ref": "#/$defs/DynamicString"
+        },
+        "language": {
+          "type": "string"
+        },
+        "filename": {
+          "$ref": "#/$defs/DynamicString"
+        },
+        "maxHeight": {
+          "type": "number",
+          "minimum": 80,
+          "maximum": 1200
+        },
+        "weight": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "component",
+        "code"
+      ],
+      "additionalProperties": false
+    },
+    "Chart": {
+      "description": "Interactive SVG chart via LayerChart v2: bar, horizontalBar, stackedBar, line, area, pie, donut, or scatter.",
+      "x-ara-category": "charts",
+      "x-ara-keywords": [
+        "chart",
+        "graph",
+        "plot",
+        "bar",
+        "line",
+        "area",
+        "pie",
+        "donut",
+        "scatter",
+        "timeseries",
+        "trend",
+        "visualization",
+        "compare",
+        "donut",
+        "pie",
+        "proportion",
+        "part-to-whole",
+        "comparison",
+        "trend"
+      ],
+      "x-ara-notes": "`data` is an array of row dicts (or `{'@path': '/...'}`). `xKey` names the category/x field; `series` lists 1+ `{key, label?, color?, tone?}` numeric fields. For `pie`/`donut`, each data row also accepts optional `color` or `tone` for per-slice colors. `valueFormat: 'percent'` appends `%` directly (pass `49.8` for `49.8%`, NOT `0.498`). Keep pie/donut to <=6 slices; prefer `horizontalBar` for long labels. Use line or area for a time series and donut for a small number of shares of a total.",
+      "examples": [
+        {
+          "id": "pop_chart",
+          "component": "Chart",
+          "chartType": "horizontalBar",
+          "title": "Popular Vote (millions)",
+          "xKey": "candidate",
+          "series": [
+            {
+              "key": "votes",
+              "label": "Votes (M)",
+              "color": "#3b7ddd"
+            }
+          ],
+          "valueFormat": "number",
+          "data": [
+            {
+              "candidate": "Donald Trump",
+              "votes": 77.3
+            },
+            {
+              "candidate": "Kamala Harris",
+              "votes": 75.0
+            }
+          ]
+        }
+      ],
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId"
+        },
+        "component": {
+          "const": "Chart"
+        },
+        "chartType": {
+          "type": "string",
+          "enum": [
+            "bar",
+            "horizontalBar",
+            "stackedBar",
+            "line",
+            "area",
+            "pie",
+            "donut",
+            "scatter"
+          ]
+        },
+        "title": {
+          "$ref": "#/$defs/DynamicString"
+        },
+        "data": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "object"
+              },
+              "maxItems": 500
+            },
+            {
+              "$ref": "#/$defs/DataBinding"
+            }
+          ]
+        },
+        "xKey": {
+          "type": "string"
+        },
+        "series": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "color": {
+                "type": "string"
+              },
+              "tone": {
+                "type": "string",
+                "enum": [
+                  "neutral",
+                  "positive",
+                  "negative",
+                  "warning",
+                  "accent"
+                ]
+              }
+            },
+            "required": [
+              "key"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "height": {
+          "type": "number",
+          "minimum": 140,
+          "maximum": 640
+        },
+        "showLegend": {
+          "type": "boolean"
+        },
+        "showGrid": {
+          "type": "boolean"
+        },
+        "valueFormat": {
+          "type": "string",
+          "enum": [
+            "number",
+            "percent",
+            "currency",
+            "compact"
+          ]
+        },
+        "xLabel": {
+          "type": "string"
+        },
+        "yLabel": {
+          "type": "string"
+        },
+        "weight": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "component",
+        "chartType",
+        "data",
+        "xKey",
+        "series"
+      ],
+      "additionalProperties": false
+    },
+    "GeoMap": {
+      "description": "Interactive SVG choropleth map of US states (`us-states`) or world countries (`world`) with hover tooltips and legend.",
+      "x-ara-category": "geo",
+      "x-ara-keywords": [
+        "map",
+        "geo",
+        "choropleth",
+        "us",
+        "states",
+        "election",
+        "world",
+        "country",
+        "countries",
+        "geography",
+        "regional"
+      ],
+      "x-ara-notes": "For `scope: 'us-states'`, set each row's `id` to the 2-letter USPS code (`'PA'`, `'CA'`, `'DC'`), full state name, or 2-digit FIPS. For `scope: 'world'`, use country name (e.g. `'United States of America'`, `'France'`, `'Japan'`) or ISO 3166-1 numeric ID. Use `mode: 'categorical'` with `categories: [{value, label?, color}]` for winner/group maps, or `'sequential'`/`'diverging'` with numeric `value`.",
+      "examples": [
+        {
+          "id": "us_map",
+          "component": "GeoMap",
+          "scope": "us-states",
+          "mode": "categorical",
+          "title": "2024 Electoral College by State",
+          "categories": [
+            {
+              "value": "R",
+              "label": "Trump (R)",
+              "color": "#d64545"
+            },
+            {
+              "value": "D",
+              "label": "Harris (D)",
+              "color": "#3b7ddd"
+            }
+          ],
+          "data": [
+            {
+              "id": "PA",
+              "category": "R",
+              "value": 19,
+              "detail": "19 EV · R+1.7%"
+            },
+            {
+              "id": "CA",
+              "category": "D",
+              "value": 54,
+              "detail": "54 EV · D+20.2%"
+            }
+          ]
+        }
+      ],
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId"
+        },
+        "component": {
+          "const": "GeoMap"
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "us-states",
+            "world"
+          ]
+        },
+        "title": {
+          "$ref": "#/$defs/DynamicString"
+        },
+        "data": {
+          "oneOf": [
+            {
+              "type": "array",
+              "maxItems": 300,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "value": {
+                    "type": "number"
+                  },
+                  "category": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "$ref": "#/$defs/DataBinding"
+            }
+          ]
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "sequential",
+            "diverging",
+            "categorical"
+          ]
+        },
+        "categories": {
+          "type": "array",
+          "maxItems": 12,
+          "items": {
+            "type": "object",
+            "properties": {
+              "value": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "color": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "value",
+              "color"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "colorRange": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 2,
+          "maxItems": 3
+        },
+        "valueLabel": {
+          "type": "string"
+        },
+        "valueFormat": {
+          "type": "string",
+          "enum": [
+            "number",
+            "percent",
+            "currency",
+            "compact"
+          ]
+        },
+        "height": {
+          "type": "number",
+          "minimum": 180,
+          "maximum": 640
+        },
+        "showLegend": {
+          "type": "boolean"
+        },
+        "weight": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "component",
+        "scope",
+        "data"
+      ],
+      "additionalProperties": false
+    },
+    "Diagram": {
+      "description": "Rendered SVG diagram via Mermaid: flowchart, sequenceDiagram, stateDiagram-v2, erDiagram, gantt, timeline, mindmap.",
+      "x-ara-category": "diagrams",
+      "x-ara-keywords": [
+        "diagram",
+        "mermaid",
+        "flowchart",
+        "sequence",
+        "architecture",
+        "state",
+        "er",
+        "gantt",
+        "timeline",
+        "mindmap",
+        "graph",
+        "workflow"
+      ],
+      "x-ara-notes": "Quote node labels containing parentheses or brackets (`A[\"Worker (async)\"]`) and avoid raw HTML tags in Mermaid labels.",
+      "examples": [
+        {
+          "id": "arch",
+          "component": "Diagram",
+          "title": "Request Lifecycle",
+          "source": "flowchart LR\n  Client[\"ara-web\"] --> Server[\"ara serve\"]\n  Server --> Runtime[\"AraRuntime\"]"
+        }
+      ],
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId"
+        },
+        "component": {
+          "const": "Diagram"
+        },
+        "source": {
+          "$ref": "#/$defs/DynamicString"
+        },
+        "title": {
+          "$ref": "#/$defs/DynamicString"
+        },
+        "caption": {
+          "$ref": "#/$defs/DynamicString"
+        },
+        "maxHeight": {
+          "type": "number",
+          "minimum": 140,
+          "maximum": 1200
+        },
+        "weight": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "component",
+        "source"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

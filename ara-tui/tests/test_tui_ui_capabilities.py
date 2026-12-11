@@ -56,7 +56,7 @@ def test_tui_capabilities_omit_operational_and_discover_tui_custom_specs(tmp_pat
     caps = build_tui_capabilities("tui-client-1", cust)
     assert caps.client_kind == "tui"
     assert caps.negotiated is not None
-    assert caps.negotiated.ids == (BASIC_CATALOG_ID, ARA_CATALOG_ID)
+    assert caps.negotiated.ids == (BASIC_CATALOG_ID, ARA_CATALOG_ID, "urn:ara:tui:visuals:1")
     supported = caps.supported_names_lower()
     assert "table" in supported
     assert "sparkmeter" in supported
@@ -69,6 +69,8 @@ def test_tui_capabilities_omit_operational_and_discover_tui_custom_specs(tmp_pat
         desc = describe_ui_components(["SparkMeter", "DataGrid", "Chart"])
         assert [c.name for c in desc.components] == ["SparkMeter", "Chart"]
         assert desc.components[1].fidelity == "degraded"
+        assert desc.components[1].props["chartType"]["enum"] == ["horizontalBar"]
+        assert not search_ui_components("donut").matches
         assert desc.unsupported == ["DataGrid"]
 
 

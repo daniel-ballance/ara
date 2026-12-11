@@ -55,7 +55,7 @@ The remaining registry entries need behavior checks before removal. These are fi
 ## Where can the renderer integration get simpler?
 
 - **Catalog selection** belongs to the [A2UI SDK resolver](../ara-core/src/ara/core/a2ui/negotiation.py). It orders registered and inline catalogs. Ara selects a default that covers the current surface and keeps its ID for subsequent edits. Discovery and validation use the same inline schema.
-- **Component discovery** uses one [built-in component list and category type](../ara-core/src/ara/core/a2ui_docs.py). This also reserves names against overrides. Catalog selection and renderer checks share one traversal for nested `@call` expressions.
+- **Component discovery** starts with the [interface catalogs](../ara-ui/src/ara/ui_catalog/). The client supplies descriptions, keywords, constraints and examples. [Core](../ara-core/src/ara/core/a2ui_catalog.py) searches those declarations and projects their schemas into tool results. The generic agent prompt contains no visualization menu.
 - **Client registration** still needs a bounded, expiring [client registry](../ara-core/src/ara/core/a2ui/client_catalog.py) because several interfaces can share a thread. The compact manifest also communicates renderer subsets and terminal fidelity. Retire the compact custom schema path once the [web extension](stock-ticker.mjs) and terminal extensions can publish inline catalogs with equivalent bindings, examples and search metadata.
 
 ## What should Ara own?

@@ -78,6 +78,20 @@ Run `uv run --extra all python examples/renderer.py`. The example uses Ara's rea
 
 The capability objects follow the [A2UI 1.0 schemas](https://a2ui.org/specification/v1.0/schemas/). Ara owns the HTTP registration route and binds the result to the turn. Ara accepts declarative visual components with object schemas, a constant `component` name, local schema references and optional examples. Inline catalogs cannot replace built-ins, supply functions or change approval policy. Register the catalog again after a server restart or lease expiry before editing a surface that uses it.
 
+## How an interface teaches the agent
+
+The agent prompt explains when to present a visual and how to search. Each interface supplies the descriptions, examples and limits for what it can display. Compare the following turns using the same backend.
+
+| Renderer | Search for `donut` | Source |
+|---|---|---|
+| Web or desktop | The agent finds `Chart`. Its `chartType` enum includes `donut`. | [Visual catalog](../ara-ui/src/ara/ui_catalog/visuals.json) sent in `inlineCatalogs` |
+| Terminal | The search returns no donut chart. The terminal offers horizontal bars for one series. | [Terminal variant](../ara-ui/src/ara/ui_catalog/__init__.py) |
+| Text-only interface | Only the advertised text component is available. | [Per-renderer tests](../ara-core/tests/test_a2ui_negotiation.py) |
+
+The [shared capability builder](../ara-ui/src/catalog.ts) and [terminal client](../ara-tui/src/ara/tui/widgets/a2ui/capabilities.py) filter the catalog to mounted renderers. They send [descriptions for shared components](../ara-ui/src/ara/ui_catalog/components.json) through `componentSpecs`. Basic schemas come from the SDK. The server protects action-bearing controls, checks the resulting surface against the selected schemas and retains authority over tool execution.
+
+`ara-core` can run without `ara-ui-catalog`. The full workspace installs that data package with the TUI so legacy clients, headless sessions and saved surfaces have defaults. Negotiated turns use the renderer’s inline schemas. A new visualizer needs a renderer and a declarative schema on the interface side.
+
 ## Add a client-owned component
 
 [StockTicker](stock-ticker.mjs) registers a renderer and its schema together. It formats supplied numbers locally. It has no market data connection, Python renderer or agent plugin.

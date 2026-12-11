@@ -5,13 +5,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from ara.core.a2ui.custom_components import CustomUIComponentSpec
+from ara.core.a2ui.custom_components import RESERVED_PROP_NAMES
 from ara.core.protocol import A2UI_PROTOCOL_VERSION, ARA_CATALOG_ID, BASIC_CATALOG_ID
 
 if TYPE_CHECKING:
     from a2ui.core import CatalogApi
 
-    from ara.core.a2ui.client_catalog import ClientUICapabilities
+    from ara.core.a2ui.client_catalog import ClientComponentSpec, ClientUICapabilities
 
 
 def agent_capabilities() -> dict[str, Any]:
@@ -29,7 +29,7 @@ def agent_capabilities() -> dict[str, Any]:
 @dataclass(frozen=True)
 class NegotiatedCatalogs:
     catalogs: tuple[CatalogApi, ...]
-    inline_specs: dict[str, CustomUIComponentSpec]
+    inline_specs: dict[str, ClientComponentSpec]
 
     @property
     def ids(self) -> tuple[str, ...]:
@@ -41,7 +41,7 @@ class NegotiatedCatalogs:
         return next(c for c in self.catalogs if name in c.components)
 
 
-def _inline_spec(catalog_id: str, name: str, schema: dict[str, Any]) -> CustomUIComponentSpec:
+def _inline_spec(catalog_id: str, name: str, schema: dict[str, Any]) -> ClientComponentSpec:
     """Project only discovery metadata. The SDK keeps and validates the full original schema."""
     from jsonschema import Draft202012Validator, SchemaError
 
@@ -59,16 +59,16 @@ def _inline_spec(catalog_id: str, name: str, schema: dict[str, Any]) -> CustomUI
     example = examples[0] if isinstance(examples, list) and examples else None
     if isinstance(example, dict):
         example = {**example, "component": name, "@catalogId": catalog_id}
-    spec = ClientComponentSpec(
+    props = properties.keys() - {"id", "component", "weight"}
+    if len(props) > 32 or props.intersection(RESERVED_PROP_NAMES) or "" in props:
+        raise ValueError("An inline component may declare up to 32 non-reserved properties.")
+    return ClientComponentSpec(
         name=name,
         description=schema.get("description", ""),
-        props={k: v for k, v in properties.items() if k not in ("id", "component", "weight")},
         example=example,
-        notes=f"Use @catalogId {catalog_id!r} on this component when mixing catalogs.",
-    )
-    return CustomUIComponentSpec(
-        name=spec.name, description=spec.description, props=spec.props or {},
-        example=spec.example, notes=spec.notes, extension_name="client:inline",
+        category=schema.get("x-ara-category", "data"),
+        keywords=schema.get("x-ara-keywords", ()),
+        notes=f"Use @catalogId {catalog_id!r} on this component when mixing catalogs. {schema.get('x-ara-notes', '')}",
     )
 
 
@@ -103,8 +103,9 @@ def negotiate(client: ClientUICapabilities) -> NegotiatedCatalogs:
         raise ValueError("An A2UI 1.0 renderer entry is required.")
     registered = (get_basic_catalog(), get_base_ara_catalog())
     reserved = {c.catalog_id for c in registered}
-    names = set(client.specs_by_lower())
-    specs: dict[str, CustomUIComponentSpec] = {}
+    protected = {name.lower() for catalog in registered for name in catalog.components} | {"action"}
+    names = {s.name.lower() for s in client.component_specs if s.props is not None}
+    specs: dict[str, ClientComponentSpec] = {}
     for inline in renderer.v1_0.inline_catalogs or ():
         if len(inline.catalog_id) > 256 or any(ch.isspace() for ch in inline.catalog_id):
             raise ValueError("Inline catalog IDs must be at most 256 characters without whitespace.")
@@ -117,7 +118,9 @@ def negotiate(client: ClientUICapabilities) -> NegotiatedCatalogs:
         if inline.protocol_version not in (None, A2UI_PROTOCOL_VERSION):
             raise ValueError("Inline catalogs must target A2UI 1.0.")
         for name, component in inline.components.items():
-            if name.lower() in names or len(names) >= MAX_CLIENT_COMPONENT_SPECS:
+            if name.strip().lower() in protected:
+                raise ValueError(f"An inline catalog cannot replace {name!r} in a registered catalog.")
+            if name.strip() != name or name.lower() in names or len(names) >= MAX_CLIENT_COMPONENT_SPECS:
                 raise ValueError("Duplicate component or too many renderer component schemas.")
             names.add(name.lower())
             specs[name] = _inline_spec(inline.catalog_id, name, component.model_dump(by_alias=True, exclude_none=True))
