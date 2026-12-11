@@ -1,3 +1,4 @@
+import { buildSurfaceAction, decodeSurfaceAction, type DirectSurfaceAction } from '@ara/ui/protocol/surfaceActions';
 import type { A2UIComponentDef, A2UISurfaceState } from '../a2ui';
 import type { ToolConfirmationPayload } from '../types';
 import { HttpStatusError, request, requireAuthorization, requireSuccess, type AGUIRequestOptions } from './http';
@@ -330,33 +331,15 @@ export async function dispatchBotBoardAction(
   botBaseUrl: string,
   boardId: string,
   scope: 'modules' | 'threads',
-  body: {
-    surfaceId: string;
-    instanceId: string;
-    actionId: string;
-    sourceComponentId?: string;
-    payload?: Record<string, unknown>;
-    dataModel?: Record<string, unknown>;
-  },
+  body: DirectSurfaceAction,
   approval?: ToolConfirmationPayload,
 ): Promise<ToolConfirmationPayload | null> {
   const base = botBaseUrl.replace(/\/+$/, '');
   const path = `${base}/${scope}/${encodeURIComponent(boardId)}/surface-action`;
-  // Only the server's frozen arguments may be used when redeeming a challenge.
-  const requestBody = approval ? {
-    surfaceId: body.surfaceId, instanceId: body.instanceId, actionId: body.actionId,
-    sourceComponentId: body.sourceComponentId, confirmed: true,
-    confirmationToken: approval.confirmationToken, planDigest: approval.planDigest,
-  } : body;
-  const result = await jsonRequest<{
-    ok: boolean; code?: string; confirmation?: ToolConfirmationPayload; detail?: string; error?: string;
-  }>(opts, path, {
-    method: 'POST',
-    body: JSON.stringify({ ...requestBody, startRun: false }),
-  });
-  if (result.ok === true) return null;
-  if (!approval && result.code === 'confirmation_required' && result.confirmation?.confirmationToken) {
-    return result.confirmation;
-  }
-  throw new Error(result.detail || result.error || result.code || 'Board action failed.');
+  const bodyToSend = buildSurfaceAction({ ...body, startRun: false }, approval);
+  const result = decodeSurfaceAction(await jsonRequest<unknown>(opts, path, {
+    method: 'POST', body: JSON.stringify(bodyToSend),
+  }), bodyToSend);
+  if (result.kind === 'failure') throw new Error(result.message);
+  return result.kind === 'confirmation' ? result.confirmation : null;
 }

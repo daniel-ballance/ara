@@ -108,7 +108,10 @@ describe('Bot Live Board API helpers and components', () => {
   });
 
   it('redeems the preview token without resending mutable form data', async () => {
-    const confirmation = { confirmationToken: 'one-shot', planDigest: 'sha256:pinned' };
+    const approval = { confirmationToken: 'one-shot', planDigest: 'sha256:pinned' };
+    const confirmation = {
+      ...approval, tool: 'delete_note', server: 'notes', args: { id: 'draft' }, destructive: true, trustedTemplate: true,
+    };
     const fetchMock = vi.fn().mockResolvedValueOnce(Response.json({
       ok: false, code: 'confirmation_required', confirmation,
     })).mockResolvedValueOnce(Response.json({ ok: true }));
@@ -121,7 +124,7 @@ describe('Bot Live Board API helpers and components', () => {
     expect(result).toBeNull();
     expect(JSON.parse(fetchMock.mock.calls[1]![1].body)).toEqual({
       surfaceId: 'note', instanceId: 'sf_1', actionId: 'delete_note',
-      confirmed: true, startRun: false, ...confirmation,
+      confirmed: true, startRun: false, ...approval,
     });
   });
 

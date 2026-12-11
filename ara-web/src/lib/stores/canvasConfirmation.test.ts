@@ -259,3 +259,24 @@ it('auto-applies defaultCanvas only if pristine and keeps the compact copilot cl
   await Promise.resolve();
   expect(toast).not.toHaveBeenCalled();
 });
+
+it('requires explicit success and refuses a replacement challenge after approval', async () => {
+  const { workbench } = seedTile();
+  const toast = vi.spyOn(workbench, 'showToast');
+  const responses = [
+    Response.json({ message: 'Unverified' }),
+    required(' '),
+    required('one'),
+    required('two'),
+  ];
+  routeFetch((path) => (path.endsWith('/surface-action') ? responses.shift() : undefined));
+  await workbench.triggerSurfaceAction('sf_1', actionMsg());
+  await workbench.triggerSurfaceAction('sf_1', actionMsg());
+  expect(workbench.pendingToolConfirmation).toBeNull();
+  await workbench.triggerSurfaceAction('sf_1', actionMsg());
+  expect(workbench.pendingToolConfirmation?.confirmation.confirmationToken).toBe('one');
+  await workbench.confirmPendingToolAction();
+  expect(workbench.pendingToolConfirmation).toBeNull();
+  expect(toast.mock.calls.filter(([, tone]) => tone === 'error')).toHaveLength(3);
+  expect(bodiesFor('/surface-action')).toHaveLength(4);
+});

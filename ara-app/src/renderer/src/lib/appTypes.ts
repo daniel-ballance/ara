@@ -1,7 +1,3 @@
-import type { A2UIActionMessage } from '@ara/ui/a2ui';
-import type { ToolConfirmationPayload } from '@ara/ui/protocol/canvas';
-import type { MountedTile } from './surfaces';
-
 export type LayoutMode = 'dashboard' | 'master-detail';
 export type AutonomyMode = 'observe' | 'assist';
 
@@ -37,12 +33,6 @@ export interface LogBufferState {
   latestSeq: number;
 }
 
-export interface PendingModuleConfirmation {
-  tile: MountedTile;
-  msg: A2UIActionMessage;
-  confirmation: ToolConfirmationPayload;
-}
-
 export interface StatusNotice {
   tone: 'info' | 'ok' | 'warn' | 'err';
   text: string;
@@ -63,12 +53,4 @@ export interface SaveModuleInput {
   includeData: boolean;
   operatorReviewed: boolean;
   overwrite?: boolean;
-}
-
-export interface SurfaceActionResponse {
-  ok?: boolean;
-  code?: string;
-  detail?: string;
-  message?: string;
-  confirmation?: ToolConfirmationPayload;
 }

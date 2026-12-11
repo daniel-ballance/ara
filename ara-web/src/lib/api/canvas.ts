@@ -1,4 +1,5 @@
-import type { CanvasCommitValue, CanvasPage, CanvasTemplateLoadError, CanvasTemplateSummary, PermissionMode, ReasoningEffort, SaveCanvasTemplateInput, TileSize } from '../types';
+import { buildSurfaceAction, decodeSurfaceAction, type ThreadSurfaceAction } from '@ara/ui/protocol/surfaceActions';
+import type { CanvasCommitValue, CanvasPage, CanvasTemplateLoadError, CanvasTemplateSummary, ToolConfirmationPayload, SaveCanvasTemplateInput, TileSize } from '../types';
 import { type AGUIRequestOptions, request, requireAuthorization, requireSuccess } from './http';
 
 // ── Dynamic Canvas APIs ───────────────────────────────────────────────────
@@ -309,50 +310,10 @@ export async function restoreThreadSurface(
 export async function triggerThreadSurfaceAction(
   opts: AGUIRequestOptions,
   threadId: string,
-  body: {
-    model?: string;
-    reasoningEffort?: ReasoningEffort;
-    permissionMode?: PermissionMode;
-    instanceId?: string;
-    surfaceId?: string;
-    actionId?: string;
-    sourceComponentId?: string;
-    label?: string;
-    payload?: Record<string, unknown>;
-    dataModel?: Record<string, unknown>;
-    confirmed?: boolean;
-    /** Server-issued token for the exact challenge the user confirmed (never re-derived client-side). */
-    confirmationToken?: string;
-    /** Explicit dry-run plan digest pinned by preview-first confirmation. */
-    planDigest?: string;
-    /** View / window identifier for per-view PageState scoping. */
-    viewId?: string;
-    action?: {
-      name: string;
-      surfaceId: string;
-      sourceComponentId: string;
-      timestamp: string;
-      context: Record<string, unknown>;
-      userMessage?: string;
-    };
-  },
-): Promise<{
-  ok: boolean;
-  code?: string;
-  mode: 'extension' | 'code' | 'code+prompt' | 'steer' | 'turn' | 'mcp_tool' | 'recipe';
-  instanceId: string;
-  tool?: string;
-  recipe?: string;
-  asOf?: string;
-  degraded?: boolean;
-  runId?: string | null;
-  entryId?: string | null;
-  message?: string | null;
-  detail?: string | null;
-  error?: string | null;
-  dataModel?: Record<string, unknown> | null;
-  confirmation?: import('../types').ToolConfirmationPayload;
-}> {
+  input: ThreadSurfaceAction,
+  approval?: ToolConfirmationPayload,
+) {
+  const body = buildSurfaceAction(input, approval);
   const resp = await request(opts, `/threads/${encodeURIComponent(threadId)}/surface-action`, {
     method: 'POST',
     headers: {
@@ -363,23 +324,7 @@ export async function triggerThreadSurfaceAction(
   });
   requireAuthorization(resp);
   await requireSuccess(resp, true);
-  return (await resp.json()) as {
-    ok: boolean;
-    code?: string;
-    mode: 'extension' | 'code' | 'code+prompt' | 'steer' | 'turn' | 'mcp_tool' | 'recipe';
-    instanceId: string;
-    tool?: string;
-    recipe?: string;
-    asOf?: string;
-    degraded?: boolean;
-    runId?: string | null;
-    entryId?: string | null;
-    message?: string | null;
-    detail?: string | null;
-    error?: string | null;
-    dataModel?: Record<string, unknown> | null;
-    confirmation?: import('../types').ToolConfirmationPayload;
-  };
+  return decodeSurfaceAction(await resp.json(), body);
 }
 
 export async function patchThreadSurfaceData(

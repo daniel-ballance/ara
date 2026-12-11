@@ -1,3 +1,4 @@
+import type { ToolConfirmationPayload } from '../types';
 import { workbenchInternals } from './workbenchInternals';
 import { startMultiplexedStream } from './projectStream';
 import { reqOptsFor } from './connection.svelte';
@@ -11,23 +12,13 @@ import { triggerThreadSurfaceAction } from '../api/canvas';
 import { markCanvasDraftSubmitted, rebaseCanvasDraft } from './reducer';
 import { loadedCanvasRuntime } from './canvasRuntimeHandle';
 
-/**
- * Submit ONLY action identity + the captured server challenge token, with an empty event context and
- * payload and no data model, so core redeems the exact pinned challenge arguments instead of
- * recomputing them from (possibly mutated) local form state or stale persisted state.
- */
 export async function confirmPendingToolAction(this: WorkbenchStore) {
   const confirmations = this[workbenchInternals].stage.confirmations;
   const pending = confirmations.take();
   if (!pending) return;
-  const thread = this.ensureThread(pending.projectId, pending.threadId);
-  const requestGen = confirmations.begin();
-  const action = { ...pending.action, context: {} };
-  await sendSurfaceAction(this, thread, pending.instanceId, { action }, requestGen, {
-    confirmed: true,
-    confirmationToken: pending.confirmation.confirmationToken,
-    ...(pending.confirmation.planDigest ? { planDigest: pending.confirmation.planDigest } : {}),
-  });
+  const thread = this.activeThread;
+  if (thread.projectId !== pending.projectId || thread.id !== pending.threadId) return;
+  await sendSurfaceAction(this, thread, pending.instanceId, { action: pending.action }, confirmations.begin(), pending.confirmation);
 }
 
 export async function triggerSurfaceAction(this: WorkbenchStore,
@@ -55,7 +46,7 @@ async function sendSurfaceAction(
   instanceId: string,
   payload: { action: A2UIActionMessage['action']; dataModel?: Record<string, unknown> },
   requestGen: number,
-  confirm?: { confirmed: true; confirmationToken: string; planDigest?: string },
+  approval?: ToolConfirmationPayload,
 ) {
   const target = loadedCanvasRuntime(store).commands.capture(thread);
   const { action, dataModel } = payload;
@@ -67,12 +58,11 @@ async function sendSurfaceAction(
       surfaceId: action.surfaceId,
       action,
       ...(dataModel ? { dataModel } : {}),
-      ...(confirm ? { ...confirm, payload: {} } : {}),
       model: thread.modelLabel ?? undefined,
       reasoningEffort: thread.reasoningEffort ?? undefined,
       permissionMode: thread.permissionMode ?? undefined,
-    });
-    if (!res.ok && res.code === 'confirmation_required' && res.confirmation) {
+    }, approval);
+    if (res.kind === 'confirmation') {
       if (!target.isForeground()) return;
       store[workbenchInternals].stage.confirmations.offer(requestGen, {
         confirmation: res.confirmation,
@@ -86,11 +76,11 @@ async function sendSurfaceAction(
       });
       return;
     }
-    if (!res.ok && (res.detail || res.error)) {
-      store.showToast(res.detail ?? res.error ?? 'Surface action failed.', 'error');
+    if (res.kind === 'failure') {
+      store.showToast(res.message, 'error');
       return;
     }
-    if (res.dataModel && typeof res.dataModel === 'object') {
+    if (res.dataModel) {
       rebaseCanvasDraft(thread, instanceId, res.dataModel);
     }
     if (res.message) {

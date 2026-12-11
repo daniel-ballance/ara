@@ -6,9 +6,9 @@ import type { AraAppBridge, AraBridgeStatus, AraStreamEvent, DeepLinkTarget } fr
 import { ActivityStore } from './activityStore.svelte';
 import type {
   AuditEntryRecord, AutonomyMode, LayoutMode, LogBufferState, ModuleTemplateSummary,
-  PendingModuleConfirmation, RecentChat, SaveModuleInput, StatusNotice, SurfaceActionResponse,
+  RecentChat, SaveModuleInput, StatusNotice,
 } from './appTypes';
-import { getAraBridge, toIpcPlain } from './bridge';
+import { getAraBridge } from './bridge';
 import { ChatSession } from './chatSession.svelte';
 import { buildCodriverContext } from './codriverContext';
 import { codriverThreadId } from './copilotClient';
@@ -16,6 +16,7 @@ import { McpConnectionsStore } from './mcpConnections.svelte';
 import { fetchAuditEntries, fetchLogStreamBatch } from './opsApi';
 import { PageState } from './pageState.svelte';
 import { scopeRoutes, type Workspace } from './scopeRoutes';
+import { DesktopSurfaceActions } from './surfaceActions.svelte';
 import { extractLogStreamIds, normalizeMountedTiles, type MountedTile } from './surfaces';
 import { syncAppCapabilities } from './uiCapabilities';
 
@@ -72,7 +73,9 @@ export class AraAppStore {
   connectionsOpen = $state(false);
   auditEntries = $state<AuditEntryRecord[]>([]);
   logBuffers = $state<Record<string, LogBufferState>>({});
-  pendingConfirmation = $state<PendingModuleConfirmation | null>(null);
+  private readonly actions: DesktopSurfaceActions;
+  get pendingConfirmation() { return this.actions.pending; }
+  get actionBusy() { return this.actions.busy; }
   private statusNotice = $state<StatusNotice | null>(null);
   private dismissedMcpWarning = $state('');
   get notice(): StatusNotice | null {
@@ -80,7 +83,6 @@ export class AraAppStore {
     return this.statusNotice ?? (warning && warning !== this.dismissedMcpWarning ? { tone: 'warn', text: warning } : null);
   }
   set notice(value: StatusNotice | null) { this.statusNotice = value; }
-  actionBusy = $state(false);
 
   readonly codriverSession: ChatSession;
   readonly chatWorkspaceSession: ChatSession;
@@ -104,6 +106,7 @@ export class AraAppStore {
 
   constructor(bridge?: AraAppBridge, private fixedViewId?: string) {
     this.bridge = bridge ?? getAraBridge();
+    this.actions = new DesktopSurfaceActions(this.bridge, this);
     this.viewId = fixedViewId ?? `win-${Math.random().toString(36).slice(2, 10)}`;
     this.page = new PageState(this.bridge, (text) => { this.notice = { tone: 'err', text }; });
     this.mcp = new McpConnectionsStore(this.bridge.mcp);
@@ -132,6 +135,7 @@ export class AraAppStore {
       ...canvasCallbacks,
       onThread: (threadId) => {
         if (this.workspace?.kind !== 'chat') return;
+        if (this.workspace.threadId !== threadId) this.actions.reset();
         this.workspace = { kind: 'chat', threadId };
         this.subscribeWorkspace();
         void this.refreshRecentChats();
@@ -142,6 +146,7 @@ export class AraAppStore {
 
   destroy(): void {
     this.disposed = true;
+    this.actions.reset();
     this.navigation++;
     this.connection++;
     this.mcpSync = null;
@@ -190,6 +195,7 @@ export class AraAppStore {
   private async changeConnection(change: () => Promise<AraBridgeStatus>): Promise<boolean> {
     if (this.changingConnection) return false;
     this.changingConnection = true;
+    this.actions.reset();
     this.loading = true;
     this.notice = null;
     try {
@@ -329,9 +335,8 @@ export class AraAppStore {
     this.logBuffers = {};
     this.page.reset();
     this.activeRecordId = null;
-    this.pendingConfirmation = null;
+    this.actions.reset();
     this.saveModuleOpen = false;
-    this.actionBusy = false;
     this.copilotOpen = false;
     this.codriverSession.reset();
     this.chatWorkspaceSession.reset();
@@ -456,6 +461,7 @@ export class AraAppStore {
       this.workspace?.kind === 'chat' ? records.filter((record) => record.placement === 'canvas') : records,
       projection.layout?.order,
     );
+    this.actions.clearIfTileGone();
     for (const id of extractLogStreamIds(this.tiles)) void this.loadLogStream(id);
   }
 
@@ -478,53 +484,16 @@ export class AraAppStore {
       ? { ...tile, surface: { ...tile.surface, dataModel } } : tile);
   }
 
-  async dispatchSurfaceAction(tile: MountedTile, msg: A2UIActionMessage, confirmed?: PendingModuleConfirmation['confirmation']): Promise<void> {
-    const path = scopeRoutes(this.workspace)?.surfaceAction;
-    if (!path || !tile.surface || this.actionBusy) return;
-    const navigation = this.navigation;
-    this.actionBusy = true;
-    this.notice = null;
-    try {
-      const result = await this.bridge.request<SurfaceActionResponse>({
-        method: 'POST', path,
-        body: toIpcPlain({
-          instanceId: tile.instanceId, surfaceId: tile.surfaceId, actionId: msg.action.name,
-          sourceComponentId: msg.action.sourceComponentId, payload: msg.action.context ?? {},
-          dataModel: tile.surface.dataModel, viewId: this.viewId,
-          ...(confirmed ? { confirmed: true, confirmationToken: confirmed.confirmationToken, planDigest: confirmed.planDigest ?? undefined } : {}),
-        }),
-      });
-      if (navigation !== this.navigation) return;
-      const data = result.data;
-      if (data?.code === 'confirmation_required' && data.confirmation) {
-        this.pendingConfirmation = { tile, msg, confirmation: data.confirmation };
-        return;
-      }
-      const ok = result.ok && data?.ok !== false;
-      const blocked = result.status === 403 || data?.code === 'observe_mode_blocked';
-      this.notice = {
-        tone: ok ? 'ok' : blocked ? 'warn' : 'err',
-        text: data?.detail || data?.message || result.error || `Action "${msg.action.name}" ${ok ? 'completed' : 'failed'}.`,
-      };
-      if (ok) void this.refreshSurfaces();
-      if (this.auditOpen) void this.refreshAudit();
-    } catch (error) {
-      if (navigation === this.navigation) this.notice = { tone: 'err', text: String(error) };
-    } finally {
-      if (navigation === this.navigation) this.actionBusy = false;
-    }
+  async dispatchSurfaceAction(tile: MountedTile, msg: A2UIActionMessage): Promise<void> {
+    if (!this.changingConnection && !this.disposed) await this.actions.send(tile, msg.action);
   }
 
   async confirmPendingAction(): Promise<void> {
-    const pending = this.pendingConfirmation;
-    if (!pending) return;
-    this.pendingConfirmation = null;
-    await this.dispatchSurfaceAction(pending.tile, pending.msg, pending.confirmation);
+    if (!this.changingConnection && !this.disposed) await this.actions.confirm();
   }
 
   cancelPendingAction(): void {
-    this.pendingConfirmation = null;
-    this.notice = { tone: 'info', text: 'Action cancelled before execution.' };
+    this.actions.cancel();
   }
 
   async setAutonomyMode(mode: AutonomyMode): Promise<void> {
