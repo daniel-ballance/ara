@@ -31,6 +31,7 @@ Install its optional dependencies with `uv sync --extra mcp` (or `--extra all`).
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -43,6 +44,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from ara.mcp.store import (
     DeleteConfirmation,
     DeleteNoteResult,
+    DeletePreview,
     JobList,
     JobRecord,
     Note,
@@ -132,7 +134,7 @@ _SERVER_INSTRUCTIONS = (
     "Ara Workbench manages structured SQLite workspace notes and durable background jobs. "
     "Read tools (`list_notes`, `get_note`, `list_jobs`, `get_job`) are side-effect-free and "
     "return typed Pydantic schemas. `run_job` runs as a durable MCP Task and emits a "
-    "`job.completed` MCP Event upon completion or failure."
+    "`job.completed` MCP Event on completion, failure or cancellation."
 )
 
 
@@ -141,7 +143,7 @@ class JobCompletedEvent(BaseModel):
 
     job_id: str = Field(description="Identifier of the completed job.")
     name: str = Field(description="Job label.")
-    status: Literal["completed", "failed"] = Field(description="Terminal status.")
+    status: Literal["completed", "failed", "cancelled"] = Field(description="Terminal status.")
     steps_completed: int = Field(description="Steps completed before termination.")
     total_steps: int = Field(description="Total steps requested.")
     summary: str = Field(description="Summary of the job output or error.")
@@ -151,7 +153,7 @@ class JobCompletedEvent(BaseModel):
         self,
         *,
         job_id: str | None = None,
-        status: Literal["completed", "failed"] | None = None,
+        status: Literal["completed", "failed", "cancelled"] | None = None,
     ) -> JobCompletedEvent | None:
         """Allow subscribers to filter push/poll streams by `job_id` and/or `status`."""
         if job_id is not None and self.job_id != job_id:
@@ -202,7 +204,7 @@ def build_workbench_server(
 
     events_ext.event(
         "job.completed",
-        description="Emitted the moment a `run_job` background task finishes or fails.",
+        description="Emitted the moment a `run_job` background task finishes, fails or is cancelled.",
     )(JobCompletedEvent)
     _register_read_tools(mcp, store, cfg)
     _register_note_write_tools(mcp, store)
@@ -315,6 +317,16 @@ def _register_note_write_tools(mcp: FastMCP, store: WorkbenchStore) -> None:
             tags=list(tags or ()),
         )
 
+    @mcp.tool(annotations={"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False})
+    async def preview_note_delete(
+        note_id: Annotated[str, Field(min_length=1)], confirm: bool | None = None,
+    ) -> DeletePreview:
+        """Inspect the saved revision. Accept the same inputs as delete_note without acting on confirm."""
+        note = store.get_note(note_id)
+        if note is None:
+            raise ToolError(f"Cannot preview {note_id!r}: note does not exist.")
+        return DeletePreview.for_note(note)
+
     @mcp.tool(
         annotations={
             "title": "Delete Workspace Note",
@@ -336,14 +348,19 @@ def _register_note_write_tools(mcp: FastMCP, store: WorkbenchStore) -> None:
                 )
             ),
         ] = None,
+        plan_digest: Annotated[str | None, Field(pattern=r"^sha256:[0-9a-f]{64}$")] = None,
+        idempotency_key: Annotated[str | None, Field(min_length=1, max_length=128)] = None,
     ) -> DeleteNoteResult:
-        """Delete a workspace note, eliciting user confirmation when `confirm` is omitted."""
+        """Delete after confirmation. Pass the preview digest and a stable key for retryable requests."""
+        if idempotency_key and not plan_digest:
+            raise ToolError("An idempotency key requires a preview digest.")
         existing = store.get_note(note_id)
-        if existing is None:
+        if existing is None and not (confirm and plan_digest and idempotency_key):
             raise ToolError(f"Cannot delete {note_id!r}: note does not exist.")
 
         approved = confirm
         if approved is None:
+            assert existing is not None
             try:
                 elicitation = await ctx.elicit(
                     f"Permanently delete note {existing.id!r} ({existing.title!r})?",
@@ -372,16 +389,18 @@ def _register_note_write_tools(mcp: FastMCP, store: WorkbenchStore) -> None:
                 reason="Deletion not confirmed.",
             )
 
-        removed = store.delete_note(note_id)
-        return DeleteNoteResult(
-            id=note_id,
-            deleted=removed,
-            reason="Note deleted." if removed else "Note was already removed.",
-        )
+        if plan_digest is None:
+            assert existing is not None
+            plan_digest = DeletePreview.for_note(existing).plan_digest
+        try:
+            store.delete_note(note_id, plan_digest, idempotency_key)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from None
+        return DeleteNoteResult(id=note_id, deleted=True, reason="Note deleted.")
 
 
 async def _emit_job_completed(
-    events: EventsExtension, job: JobRecord, *, status: Literal["completed", "failed"]
+    events: EventsExtension, job: JobRecord, *, status: Literal["completed", "failed", "cancelled"]
 ) -> None:
     await events.emit(
         JobCompletedEvent(
@@ -433,65 +452,37 @@ def _register_job_tool(mcp: FastMCP, store: WorkbenchStore, events_ext: EventsEx
         without polling `tasks/get`.
         """
         resolved_id = (job_id or f"job-{uuid.uuid4().hex[:10]}").strip()
-        store.save_job(
-            JobRecord(
-                job_id=resolved_id,
-                name=name,
-                status="running",
-                steps_completed=0,
-                total_steps=steps,
-                summary=f"Started {name!r} ({steps} steps).",
-                updated_at=utc_now(),
-            )
-        )
+        def record(status: Literal["running", "completed", "failed", "cancelled"], count: int, summary: str) -> JobRecord:
+            return store.save_job(JobRecord(
+                job_id=resolved_id, name=name, status=status, steps_completed=count,
+                total_steps=steps, summary=summary, updated_at=utc_now(),
+            ))
 
-        for step in range(1, steps + 1):
-            if step_delay_seconds > 0:
-                await asyncio.sleep(step_delay_seconds)
-            if fail_at_step is not None and step == fail_at_step:
-                failed = store.save_job(
-                    JobRecord(
-                        job_id=resolved_id,
-                        name=name,
-                        status="failed",
-                        steps_completed=step - 1,
-                        total_steps=steps,
-                        summary=f"Job {name!r} failed at step {step}/{steps}.",
-                        updated_at=utc_now(),
-                    )
+        progress = record("running", 0, f"Started {name!r} ({steps} steps).")
+        try:
+            for step in range(1, steps + 1):
+                if step_delay_seconds > 0:
+                    await asyncio.sleep(step_delay_seconds)
+                if fail_at_step == step:
+                    break
+                await ctx.report_progress(
+                    progress=float(step), total=float(steps), message=f"{name}: step {step}/{steps}",
                 )
-                await _emit_job_completed(events_ext, failed, status="failed")
-                return failed
+                progress = record("running", step, f"Completed step {step}/{steps}.")
+        except asyncio.CancelledError:
+            # Commit before the next await. The client may already have disconnected.
+            cancelled = record("cancelled", progress.steps_completed, f"Cancelled {name!r}.")
+            try:
+                await _emit_job_completed(events_ext, cancelled, status="cancelled")
+            except Exception:
+                logging.getLogger(__name__).exception("Could not publish cancellation for %s", resolved_id)
+            raise
 
-            await ctx.report_progress(
-                progress=float(step),
-                total=float(steps),
-                message=f"{name}: step {step}/{steps}",
-            )
-            store.save_job(
-                JobRecord(
-                    job_id=resolved_id,
-                    name=name,
-                    status="running",
-                    steps_completed=step,
-                    total_steps=steps,
-                    summary=f"Completed step {step}/{steps}.",
-                    updated_at=utc_now(),
-                )
-            )
-
-        completed = store.save_job(
-            JobRecord(
-                job_id=resolved_id,
-                name=name,
-                status="completed",
-                steps_completed=steps,
-                total_steps=steps,
-                summary=f"Finished {name!r} cleanly in {steps} steps.",
-                updated_at=utc_now(),
-            )
-        )
-        # Emit the SEP-3415 event so push subscribers wake up immediately (zero polling).
+        if progress.steps_completed < steps:
+            failed = record("failed", progress.steps_completed, f"Job {name!r} failed at step {step}/{steps}.")
+            await _emit_job_completed(events_ext, failed, status="failed")
+            return failed
+        completed = record("completed", steps, f"Finished {name!r} cleanly in {steps} steps.")
         await _emit_job_completed(events_ext, completed, status="completed")
         return completed
 

@@ -34,6 +34,7 @@ class PendingConfirmation:
     card: CanvasConfirmCard
     token: str
     previous_focus: Widget | None
+    plan_digest: str | None
 
 
 class CanvasActions:
@@ -62,6 +63,7 @@ class CanvasActions:
 
     def _spawn(
         self, action: ManagedAction, *, message: A2UIActionTriggered | None = None, token: str | None = None,
+        plan_digest: str | None = None,
     ) -> None:
         app = self._canvas.app
 
@@ -80,7 +82,7 @@ class CanvasActions:
                     timestamp=action.timestamp, user_message=action.user_message,
                     payload=message.context if message else None,
                     data_model=data_model,
-                    confirmed=token is not None, confirmation_token=token,
+                    confirmed=token is not None, confirmation_token=token, plan_digest=plan_digest,
                 )
                 if action.thread_id == app.transport.thread_id:
                     await self._handle_result(action, result, already_confirmed=token is not None)
@@ -116,7 +118,10 @@ class CanvasActions:
                 await self._canvas.notice("Finish the pending interaction, then select the tool again.", level="warning")
             else:
                 card = CanvasConfirmCard(details)
-                self.confirmation = PendingConfirmation(action, card, token, app.focused)
+                digest = details.get("planDigest")
+                self.confirmation = PendingConfirmation(
+                    action, card, token, app.focused, digest if isinstance(digest, str) else None,
+                )
                 await app._mount_interrupt_card(card)
             return
         if result.get("ok") is False or result.get("detail"):
@@ -153,7 +158,7 @@ class CanvasActions:
         await self.dismiss()
         if message.approved:
             if self._is_live(pending.action):
-                self._spawn(pending.action, token=pending.token)
+                self._spawn(pending.action, token=pending.token, plan_digest=pending.plan_digest)
             else:
                 await self._canvas.notice("This surface is no longer active.")
         else:

@@ -14,15 +14,9 @@ live strictly quarantined under `ara-core/src/ara/_shims/mcp/`.
 
 from __future__ import annotations
 
-lazy from ara.mcp.kestra import KestraSettings, build_kestra_server
-lazy from ara.mcp.netbox import NetBoxSettings, build_netbox_server
 lazy from ara.mcp.workbench import WorkbenchSettings, build_workbench_server
 
 __all__ = [
-    "KestraSettings",
-    "NetBoxSettings",
     "WorkbenchSettings",
-    "build_kestra_server",
-    "build_netbox_server",
     "build_workbench_server",
 ]

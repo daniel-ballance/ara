@@ -34,10 +34,11 @@ def test_workbench_tools_schemas_annotations_and_crud() -> None:
                 "list_jobs",
                 "get_job",
                 "upsert_note",
+                "preview_note_delete",
                 "delete_note",
                 "run_job",
             }
-            for read_tool in ("list_notes", "get_note", "list_jobs", "get_job"):
+            for read_tool in ("list_notes", "get_note", "list_jobs", "get_job", "preview_note_delete"):
                 assert tools[read_tool].output_schema is not None
                 assert tools[read_tool].annotations is not None
                 assert tools[read_tool].annotations.read_only_hint is True
@@ -118,3 +119,26 @@ def test_delete_note_without_elicitation_support_requires_explicit_confirm() -> 
             assert done.structured_content["deleted"] is True
 
     asyncio.run(_run())
+
+
+@pytest.mark.anyio
+async def test_cancel_running_task_records_terminal_status() -> None:
+    from fastmcp_tasks import call_tool_task
+
+    async with Client(_fresh_server()) as client:
+        task = await call_tool_task(client, "run_job", {
+            "job_id": "cancel-demo", "name": "Import", "steps": 50, "step_delay_seconds": 0.1,
+        })
+
+        async def wait_for_status(expected: str) -> dict[str, Any]:
+            async with asyncio.timeout(5):
+                while True:
+                    jobs = (await client.call_tool("list_jobs", {})).structured_content["items"]
+                    if jobs and jobs[0]["status"] == expected:
+                        return jobs[0]
+                    await asyncio.sleep(0.02)
+
+        await wait_for_status("running")
+        await task.cancel()
+        job = await wait_for_status("cancelled")
+        assert job["steps_completed"] < job["total_steps"]

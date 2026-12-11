@@ -1,7 +1,7 @@
 """Bounded transient `LogStream` in-memory ring with explicit overflow gap markers.
 
 Strictly outside `CanvasCommit`, disk persistence, and the shared 4,000-record journal so high-rate
-execution logs (e.g., Kestra SSE log batches) never cause journal eviction storms.
+execution logs (e.g., background job log batches) never cause journal eviction storms.
 """
 
 from __future__ import annotations

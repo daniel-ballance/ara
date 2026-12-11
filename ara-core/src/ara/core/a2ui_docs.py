@@ -408,13 +408,13 @@ _COMPONENT_DOCS: tuple[_ComponentDoc, ...] = (
         category="inputs",
         catalog="ara",
         summary="Revision-scoped typed parameter form driven by a JSON Schema (`inputSchema`, `values`, `revision?`, `title?`, `description?`).",
-        keywords=("form", "schema", "workflow", "action", "kestra", "inputs", "parameters"),
+        keywords=("form", "schema", "workflow", "action", "job", "inputs", "parameters"),
     ),
     _ComponentDoc(
         name="LogStream",
         category="data",
         catalog="ara",
         summary="Cursor-backed transient live log tail viewer (`streamId`, `lines?`, `gap?`, `follow?`, `title?`).",
-        keywords=("log", "stream", "tail", "execution", "kestra", "console", "ring"),
+        keywords=("log", "stream", "tail", "execution", "job", "console", "ring"),
     ),
 )

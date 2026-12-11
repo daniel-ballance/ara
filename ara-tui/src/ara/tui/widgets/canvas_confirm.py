@@ -45,8 +45,11 @@ class CanvasConfirmCard(Vertical):
             title.append("  model-authored", style="yellow")
         yield Static(title, classes="interrupt-title")
         yield Static(Text(sanitize_terminal(str(info.get("reason") or "Run this MCP tool?"))))
-        args = to_json(info.get("args", {}), indent=2, ensure_ascii=True).decode()
-        yield VerticalScroll(Static(Text(args)), classes="approval-details")
+        details = info.get("args", {})
+        if info.get("preview") or info.get("planDigest"):
+            details = {"preview": info.get("preview"), "planDigest": info.get("planDigest"), "args": details}
+        rendered = to_json(details, indent=2, ensure_ascii=True).decode()
+        yield VerticalScroll(Static(Text(rendered)), classes="approval-details")
         yield Horizontal(
             Button("Cancel (n)", id="canvas-confirm-cancel", classes="chip-btn chip-deny", compact=True),
             Button("Run (y)", id="canvas-confirm-run", classes="chip-btn chip-approve", compact=True),

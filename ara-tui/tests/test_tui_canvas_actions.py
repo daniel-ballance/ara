@@ -23,6 +23,7 @@ CHALLENGE = {
         "trustedTemplate": False, "reason": "The note will be replaced.",
         "args": {"name": "captured", "entries": list(range(42)), "tail": "last argument"},
         "confirmationToken": "captured-token",
+        "preview": {"summary": "Overwrite Draft"}, "planDigest": "sha256:pinned",
     },
 }
 
@@ -65,7 +66,7 @@ def test_confirmation_is_visible_and_pinned(tmp_path: Path, key: str) -> None:
             assert transport.requests[0][1]["confirmation_token"] is None
             content = " ".join(str(widget.render()) for widget in card.query(Static))
             assert all(text in content for text in (
-                "workbench:create_note", "DESTRUCTIVE", "model-authored", "last argument", "41",
+                "workbench:create_note", "DESTRUCTIVE", "model-authored", "last argument", "41", "Overwrite Draft", "sha256:pinned",
             ))
             if key == "y":
                 details = card.query_one(VerticalScroll)
@@ -91,6 +92,7 @@ def test_confirmation_is_visible_and_pinned(tmp_path: Path, key: str) -> None:
             if key in ("y", "run"):
                 assert len(approved) == 1
                 assert approved[0]["confirmation_token"] == "captured-token"
+                assert approved[0]["plan_digest"] == "sha256:pinned"
                 assert approved[0]["payload"] is None and approved[0]["data_model"] is None
                 assert "Note created." in str(app.query_one(".canvas-notice", Static).render())
             else:

@@ -32,27 +32,27 @@ def test_audit_ledger_outside_workspace_0600_and_intent_before_exec(tmp_path: Pa
     intent = ledger.record(
         call_id="c-1",
         phase="intent",
-        scope_id="mod:fleet-ops",
+        scope_id="mod:note-review",
         view_id="win-1",
-        server="kestra",
-        tool="kestra:trigger_flow_execution",
+        server="workbench",
+        tool="workbench:delete_note",
         destructive=True,
         confirmed=True,
         plan_digest="sha256:abc123",
-        args={"device_ids": [1, 2]},
+        args={"note_id": "draft"},
     )
     done = ledger.record(
         call_id="c-1",
         phase="completed",
-        scope_id="mod:fleet-ops",
+        scope_id="mod:note-review",
         view_id="win-1",
-        server="kestra",
-        tool="kestra:trigger_flow_execution",
+        server="workbench",
+        tool="workbench:delete_note",
         destructive=True,
         confirmed=True,
         plan_digest="sha256:abc123",
-        args={"device_ids": [1, 2]},
-        summary="execution created",
+        args={"note_id": "draft"},
+        summary="draft removed",
         duration_ms=42.5,
     )
     assert intent.seq == 1 and done.seq == 2
@@ -68,8 +68,8 @@ def test_audit_ledger_outside_workspace_0600_and_intent_before_exec(tmp_path: Pa
     third = reloaded.record(
         call_id="c-2",
         phase="blocked",
-        scope_id="mod:fleet-ops",
-        tool="netbox:apply_device_status_change",
+        scope_id="mod:note-review",
+        tool="workbench:upsert_note",
         autonomy_mode="observe",
         args={},
         error="Observe mode blocks mutations",
@@ -127,12 +127,12 @@ def test_durable_triage_dedupe_rate_limit_and_causality_loop_guard() -> None:
     )
     coord.register_rule(
         TriageRule(
-            name="site-drift",
-            server="netbox",
-            event="netbox.record.changed",
-            match={"object_type": "dcim.device", "site_slug": "nyc-*"},
-            caseKeyTemplate="drift:{server}:{site_slug}:{object_id}",
-            moduleId="fleet-ops",
+            name="note-drift",
+            server="workbench",
+            event="workbench.record.changed",
+            match={"object_type": "note", "notebook": "drafts-*"},
+            caseKeyTemplate="drift:{server}:{notebook}:{object_id}",
+            moduleId="note-review",
             cooldownSeconds=120.0,
             maxPerMinute=2,
         )
@@ -140,23 +140,23 @@ def test_durable_triage_dedupe_rate_limit_and_causality_loop_guard() -> None:
 
     # Non-matching event ignored cleanly.
     assert coord.ingest_event(
-        server="netbox", event="netbox.record.changed",
-        payload={"object_type": "dcim.device", "site_slug": "fra-edge", "object_id": 1},
+        server="workbench", event="workbench.record.changed",
+        payload={"object_type": "note", "notebook": "archive", "object_id": 1},
     ) == []
 
     # First match spawns case.
     d1 = coord.ingest_event(
-        server="netbox", event="netbox.record.changed",
-        payload={"object_type": "dcim.device", "site_slug": "nyc-core", "object_id": 10},
+        server="workbench", event="workbench.record.changed",
+        payload={"object_type": "note", "notebook": "drafts-core", "object_id": 10},
     )
     assert len(d1) == 1 and d1[0].action == "spawned"
-    assert d1[0].case_key == "drift:netbox:nyc-core:10"
+    assert d1[0].case_key == "drift:workbench:drafts-core:10"
 
     # Duplicate within cooldown deduplicates rather than spawning a storm.
     now[0] += 30.0
     d2 = coord.ingest_event(
-        server="netbox", event="netbox.record.changed",
-        payload={"object_type": "dcim.device", "site_slug": "nyc-core", "object_id": 10},
+        server="workbench", event="workbench.record.changed",
+        payload={"object_type": "note", "notebook": "drafts-core", "object_id": 10},
     )
     assert d2[0].action == "deduplicated"
     assert d2[0].case_id == d1[0].case_id
@@ -164,40 +164,40 @@ def test_durable_triage_dedupe_rate_limit_and_causality_loop_guard() -> None:
 
     # Causality loop guard blocks triage-originated events immediately.
     loop_res = coord.ingest_event(
-        server="netbox", event="netbox.record.changed",
-        payload={"object_type": "dcim.device", "site_slug": "nyc-core", "object_id": 99},
+        server="workbench", event="workbench.record.changed",
+        payload={"object_type": "note", "notebook": "drafts-core", "object_id": 99},
         origin_case_id=d1[0].case_id,
     )
     assert loop_res[0].action == "loop_blocked"
 
     # Rate limit caps new spawns per minute (maxPerMinute=2 -> 2nd distinct key spawns, 3rd rate-limited).
     d3 = coord.ingest_event(
-        server="netbox", event="netbox.record.changed",
-        payload={"object_type": "dcim.device", "site_slug": "nyc-core", "object_id": 11},
+        server="workbench", event="workbench.record.changed",
+        payload={"object_type": "note", "notebook": "drafts-core", "object_id": 11},
     )
     d4 = coord.ingest_event(
-        server="netbox", event="netbox.record.changed",
-        payload={"object_type": "dcim.device", "site_slug": "nyc-core", "object_id": 12},
+        server="workbench", event="workbench.record.changed",
+        payload={"object_type": "note", "notebook": "drafts-core", "object_id": 12},
     )
     assert d3[0].action == "spawned"
     assert d4[0].action == "rate_limited"
-    assert spawned == ["drift:netbox:nyc-core:10", "drift:netbox:nyc-core:11"]
+    assert spawned == ["drift:workbench:drafts-core:10", "drift:workbench:drafts-core:11"]
 
 
 def test_discover_apps_manifests(tmp_path: Path) -> None:
     apps_dir = tmp_path / ".ara" / "apps"
     apps_dir.mkdir(parents=True)
-    (apps_dir / "infra-ops.yaml").write_text(
+    (apps_dir / "workbench-demo.yaml").write_text(
         yaml.safe_dump(
             {
                 "version": 1,
-                "name": "infra-ops",
-                "title": "Infra Ops Desk",
-                "defaultModule": "fleet-ops",
+                "name": "workbench-demo",
+                "title": "Workbench Demo",
+                "defaultModule": "note-review",
                 "defaultLayout": "master-detail",
                 "autonomyCeiling": "assist",
-                "modules": ["fleet-ops", "site-ops-brief", "fleet-osquery"],
-                "mcpServers": [{"name": "fleet", "command": "ara-mcp-fleet"}],
+                "modules": ["note-review", "job-report", "drafts"],
+                "mcpServers": [{"name": "workbench", "command": "ara-mcp-workbench"}],
                 "environments": [
                     {"name": "lab", "label": "Local Lab", "serverUrl": "http://127.0.0.1:8000"},
                     {"name": "prod", "label": "Production", "autonomyCeiling": "observe"},
@@ -209,8 +209,8 @@ def test_discover_apps_manifests(tmp_path: Path) -> None:
     (apps_dir / "broken.yaml").write_text("name: 'BAD NAME!'\n", encoding="utf-8")
 
     manifests, errors = discover_apps(tmp_path, include_user=False, include_entry_points=False)
-    assert [m.name for m in manifests] == ["infra-ops"]
-    assert manifests[0].modules == ["fleet-ops", "site-ops-brief", "fleet-osquery"]
+    assert [m.name for m in manifests] == ["workbench-demo"]
+    assert manifests[0].modules == ["note-review", "job-report", "drafts"]
     assert len(manifests[0].environments) == 2
     assert len(errors) == 1
 
@@ -247,17 +247,17 @@ async def test_phase4_ops_http_endpoints(tmp_path: Path) -> None:
             r_rule = await client.post(
                 "/runtime/triage/rules",
                 json={
-                    "name": "kestra-fail",
-                    "server": "kestra",
-                    "event": "kestra.execution.failed",
-                    "match": {"namespace": "ops"},
-                    "caseKeyTemplate": "fail:{namespace}:{flow_id}",
+                    "name": "workbench-fail",
+                    "server": "workbench",
+                    "event": "job.completed",
+                    "match": {"status": "failed"},
+                    "caseKeyTemplate": "fail:{status}:{job_id}",
                 },
             )
             assert r_rule.status_code == 200
             r_ing = await client.post(
                 "/runtime/triage/ingest",
-                json={"server": "kestra", "event": "kestra.execution.failed", "payload": {"namespace": "ops", "flow_id": "audit"}},
+                json={"server": "workbench", "event": "job.completed", "payload": {"status": "failed", "job_id": "audit"}},
             )
             assert r_ing.status_code == 200
             case_id = r_ing.json()["decisions"][0]["caseId"]

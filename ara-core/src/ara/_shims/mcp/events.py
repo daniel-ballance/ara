@@ -65,7 +65,7 @@ class PendingMCPTask(BaseModel):
     correlation_id: str
     tool_name: str
     event_name: str
-    status: Literal["running", "completed", "failed"] = "running"
+    status: Literal["running", "completed", "failed", "cancelled"] = "running"
 
 
 class SubmittedTaskHandle(BaseModel):
@@ -226,7 +226,7 @@ class MCPTaskEventBridge(WrapperToolset[Any]):
         pending = self._pending.get(corr_raw)
         if pending is not None:
             status = str(occ.data.get("status", "completed"))
-            pending.status = "failed" if status == "failed" else "completed"
+            pending.status = status if status in ("failed", "cancelled") else "completed"
 
         # Case 1: a `mode="wait"` call is suspended on `wait_for_external_event`.
         token = self._wait_tokens.pop(corr_raw, None)

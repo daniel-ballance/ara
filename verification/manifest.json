@@ -150,9 +150,10 @@
       "tla_dir": "module_ops",
       "commands": [
         "./verification/run-tla.sh module_ops",
-        "uv run pytest -q ara-core/tests/test_phase2_guarded_ops.py ara-core/tests/test_phase2_properties.py ara-core/tests/test_phase4_ops.py ara-core/tests/test_mvp_hardening.py ara-mcp/tests/test_mcp_guarded_writes.py ara-mcp/tests/test_mcp_fleet.py ara-core/tests/test_canvas_console_contracts.py"
+        "uv run pytest -q ara-core/tests/test_phase2_guarded_ops.py ara-core/tests/test_phase2_properties.py ara-core/tests/test_phase4_ops.py ara-core/tests/test_mvp_hardening.py ara-mcp/tests/test_mcp_guarded_writes.py ara-mcp/tests/test_mcp_workbench.py ara-core/tests/test_workbench_reference.py ara-core/tests/test_query_recipes.py ara-core/tests/test_canvas_console_contracts.py"
       ],
       "covered": [
+        "ara-mcp/src/ara/mcp/store.py",
         "ara-core/src/ara/core/modules/state.py",
         "ara-core/src/ara/core/modules/page_state.py",
         "ara-core/src/ara/core/modules/policy.py",

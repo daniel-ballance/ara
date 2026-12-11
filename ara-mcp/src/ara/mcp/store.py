@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 import threading
 from datetime import UTC, datetime
@@ -19,6 +20,24 @@ class Note(BaseModel):
     body: str = Field(description="Markdown or plain-text note contents.")
     tags: list[str] = Field(default_factory=list, description="Normalized lowercase tags.")
     updated_at: str = Field(description="ISO-8601 UTC timestamp of the latest update.")
+
+
+class DeletePreview(BaseModel):
+    """Displayable metadata and a fingerprint of the entire persisted note."""
+
+    note_id: str
+    title: str
+    updated_at: str
+    plan_digest: str
+    summary: str
+
+    @classmethod
+    def for_note(cls, note: Note) -> DeletePreview:
+        digest = hashlib.sha256(note.model_dump_json().encode()).hexdigest()
+        return cls(
+            note_id=note.id, title=note.title, updated_at=note.updated_at, plan_digest=f"sha256:{digest}",
+            summary=f"Delete {note.title!r} (saved {note.updated_at}) permanently.",
+        )
 
 
 class NoteList(BaseModel):
@@ -45,7 +64,7 @@ class JobRecord(BaseModel):
 
     job_id: str = Field(description="Unique identifier for the job.")
     name: str = Field(description="Short job label.")
-    status: Literal["running", "completed", "failed"] = Field(
+    status: Literal["running", "completed", "failed", "cancelled"] = Field(
         description="Current lifecycle status of the job."
     )
     steps_completed: int = Field(description="Number of work units completed so far.")
@@ -121,6 +140,11 @@ class WorkbenchStore:
                     tags TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS delete_receipts (
+                    request_key TEXT PRIMARY KEY,
+                    note_id TEXT NOT NULL,
+                    plan_digest TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS jobs (
                     job_id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
@@ -162,7 +186,7 @@ class WorkbenchStore:
     @staticmethod
     def _row_to_job(row: sqlite3.Row) -> JobRecord:
         status = str(row["status"])
-        assert status in ("running", "completed", "failed")
+        assert status in ("running", "completed", "failed", "cancelled")
         return JobRecord(
             job_id=str(row["job_id"]),
             name=str(row["name"]),
@@ -219,12 +243,26 @@ class WorkbenchStore:
         next_offset = offset + len(page) if offset + len(page) < total else None
         return NoteList(items=page, total=total, next_offset=next_offset)
 
-    def delete_note(self, note_id: str) -> bool:
+    def delete_note(self, note_id: str, plan_digest: str, request_key: str | None = None) -> None:
+        """Verify and commit under one SQLite write lock, including across server processes."""
         with self._lock:
             conn = self._ensure_conn()
-            cur = conn.execute("DELETE FROM notes WHERE id = ?", (note_id,))
-            conn.commit()
-            return cur.rowcount > 0
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if request_key:
+                    receipt = conn.execute(
+                        "SELECT * FROM delete_receipts WHERE request_key = ?", (request_key,)
+                    ).fetchone()
+                    if receipt:
+                        if receipt["note_id"] != note_id or receipt["plan_digest"] != plan_digest:
+                            raise ValueError("Idempotency key already used for a different plan.")
+                        return
+                current = self.get_note(note_id)
+                if current is None or DeletePreview.for_note(current).plan_digest != plan_digest:
+                    raise ValueError("plan_digest_mismatch: note changed or disappeared. Preview it again.")
+                conn.execute("DELETE FROM notes WHERE id = ?", (note_id,))
+                if request_key:
+                    conn.execute("INSERT INTO delete_receipts VALUES (?, ?, ?)", (request_key, note_id, plan_digest))
 
     def save_job(self, record: JobRecord) -> JobRecord:
         with self._lock:

@@ -459,7 +459,7 @@ class SubscriptionCoalescer:
 
 
 class ChangeLogCursorPoller:
-    """Authenticated read-only cursor poller (e.g., `netbox:list_changelog`) feeding `SubscriptionCoalescer`."""
+    """Authenticated read-only cursor poller feeding `SubscriptionCoalescer`."""
 
     def __init__(
         self,

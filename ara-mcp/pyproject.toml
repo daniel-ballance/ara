@@ -5,7 +5,6 @@ description = "Pure, portable FastMCP 4 (MCP 2.0) reference servers with zero Ar
 requires-python = ">=3.15"
 dependencies = [
     "fastmcp[tasks,events]>=4.0.0",
-    "httpx2>=2.0.0",
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.4",
     "typer>=0.29.3",
@@ -13,9 +12,6 @@ dependencies = [
 
 [project.scripts]
 ara-mcp-workbench = "ara.mcp.workbench:main"
-ara-mcp-netbox = "ara.mcp.netbox:main"
-ara-mcp-kestra = "ara.mcp.kestra:main"
-ara-mcp-fleet = "ara.mcp.fleet:main"
 
 [build-system]
 requires = ["uv_build>=0.11.0,<0.14.0"]

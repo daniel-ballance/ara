@@ -49,7 +49,7 @@ describe('CanvasTemplatePicker live module badge', () => {
             name: 'capacity-health',
             title: 'Capacity & Workflow Health',
             kind: 'live_module',
-            description: 'Live NetBox + Kestra module',
+            description: 'Live Notes and Jobs module',
             tags: ['ops'],
             source: 'workspace',
             defaultMode: 'replace',

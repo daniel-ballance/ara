@@ -49,7 +49,7 @@ _SAFE_SCALAR = st.one_of(
 )
 def test_page_state_monotonic_rev_single_writer_and_taint_invariants(ops: list[tuple[Any, ...]]) -> None:
     store = PageStateStore()
-    scope_id = "mod:fleet"
+    scope_id = "mod:notes"
     view_a = "win-1"
     view_b = "win-2"
 
@@ -161,14 +161,14 @@ def test_page_state_strict_size_depth_scalar_and_selection_bounds() -> None:
     rules=st.lists(
         st.builds(
             lambda tp, act, spec: ToolPolicyRule(tool_pattern=tp, action=act, speculate=spec),
-            tp=st.sampled_from(["*", "netbox:*", "kestra:*", "kestra:trigger_flow_execution", "other:*"]),
+            tp=st.sampled_from(["*", "workbench:*", "jobs:*", "jobs:run_job", "other:*"]),
             act=st.sampled_from(["allow", "confirm", "deny"]),
             spec=st.sampled_from([None, True, False]),
         ),
         max_size=5,
     ),
-    server=st.sampled_from(["netbox", "kestra"]),
-    raw_tool=st.sampled_from(["list_devices", "trigger_flow_execution", "apply_device_status_change"]),
+    server=st.sampled_from(["workbench", "jobs"]),
+    raw_tool=st.sampled_from(["list_notes", "run_job", "delete_note"]),
 )
 def test_autonomy_policy_invariants(
     mode: Any,
@@ -290,9 +290,9 @@ def test_subscription_coalescer_visibility_boundedness_and_zero_orphans(events: 
                     data_model={},
                     tool_bindings={
                         "load": ToolBinding(
-                            tool="netbox:list_devices",
+                            tool="workbench:list_notes",
                             on_load=True,
-                            subscribe_on=[EventSubscriptionSpec(server="netbox", event="changelog", match={"object": "device"})],
+                            subscribe_on=[EventSubscriptionSpec(server="workbench", event="changelog", match={"object": "note"})],
                         )
                     },
                 )
@@ -312,7 +312,7 @@ def test_subscription_coalescer_visibility_boundedness_and_zero_orphans(events: 
                 visible["main"] = False
             elif step == "match_event":
                 before = run_count
-                matched = coalescer.on_event("netbox", "changelog", {"object": "device"})
+                matched = coalescer.on_event("workbench", "changelog", {"object": "note"})
                 if not mounted:
                     assert matched == 0
                 elif not visible["main"]:
@@ -324,7 +324,7 @@ def test_subscription_coalescer_visibility_boundedness_and_zero_orphans(events: 
                     assert run_count >= before + 1
             elif step == "other_event":
                 before = run_count
-                assert coalescer.on_event("netbox", "changelog", {"object": "site"}) == 0
+                assert coalescer.on_event("workbench", "changelog", {"object": "job"}) == 0
                 await coalescer.flush_pending()
                 assert run_count == before
             elif step == "unmount":

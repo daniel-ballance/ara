@@ -1,5 +1,6 @@
 import type { A2UIComponentDef, A2UISurfaceState } from '../a2ui';
-import { request, requireAuthorization, requireSuccess, type AGUIRequestOptions } from './http';
+import type { ToolConfirmationPayload } from '../types';
+import { HttpStatusError, request, requireAuthorization, requireSuccess, type AGUIRequestOptions } from './http';
 
 export interface ResolvedIdentity {
   userId: string;
@@ -168,10 +169,10 @@ export function projectionToSurfaces(raw: unknown): NormalizedBoardTile[] {
       if (firstId) components.root = components[firstId];
     }
     const surfaceId = String(surfaceObj.surfaceId ?? entry.surfaceId ?? entry.id ?? `surface-${idx}`);
-    const title = String(entry.title ?? surfaceObj.title ?? surfaceId);
+    const title = String(entry.title ?? payload.title ?? surfaceObj.title ?? surfaceId);
     const dataModel = asRecord(surfaceObj.dataModel) ?? {};
     tiles.push({
-      id: String(entry.id ?? surfaceId),
+      id: String(entry.instanceId ?? entry.id ?? surfaceId),
       title,
       surface: {
         surfaceId,
@@ -310,44 +311,52 @@ export async function fetchBotBoardSurfaces(
   opts: AGUIRequestOptions,
   botBaseUrl: string,
   boardId: string,
-): Promise<NormalizedBoardTile[]> {
+): Promise<{ scope: 'modules' | 'threads'; tiles: NormalizedBoardTile[] }> {
   const cleanBase = botBaseUrl.replace(/\/+$/, '');
   const enc = encodeURIComponent(boardId);
   try {
     const data = await jsonRequest<unknown>(opts, `${cleanBase}/modules/${enc}/surfaces`);
     const tiles = projectionToSurfaces(data);
-    if (tiles.length > 0) return tiles;
-  } catch {
-    // Fall through to thread-scoped surfaces when the Slack link points to a thread id.
+    if (tiles.length > 0) return { scope: 'modules', tiles };
+  } catch (err) {
+    if (!(err instanceof HttpStatusError && err.status === 404)) throw err;
   }
-  const threadData = await jsonRequest<unknown>(opts, `${cleanBase}/threads/${enc}/surfaces`);
-  return projectionToSurfaces(threadData);
+  const data = await jsonRequest<unknown>(opts, `${cleanBase}/threads/${enc}/surfaces`);
+  return { scope: 'threads', tiles: projectionToSurfaces(data) };
 }
 
 export async function dispatchBotBoardAction(
   opts: AGUIRequestOptions,
   botBaseUrl: string,
   boardId: string,
+  scope: 'modules' | 'threads',
   body: {
     surfaceId: string;
-    instanceId?: string;
+    instanceId: string;
     actionId: string;
     sourceComponentId?: string;
     payload?: Record<string, unknown>;
     dataModel?: Record<string, unknown>;
   },
-): Promise<void> {
-  const cleanBase = botBaseUrl.replace(/\/+$/, '');
-  const enc = encodeURIComponent(boardId);
-  try {
-    await jsonRequest(opts, `${cleanBase}/modules/${enc}/surface-action`, {
-      method: 'POST',
-      body: JSON.stringify({ ...body, startRun: false }),
-    });
-  } catch {
-    await jsonRequest(opts, `${cleanBase}/threads/${enc}/surface-action`, {
-      method: 'POST',
-      body: JSON.stringify({ ...body, startRun: false }),
-    });
+  approval?: ToolConfirmationPayload,
+): Promise<ToolConfirmationPayload | null> {
+  const base = botBaseUrl.replace(/\/+$/, '');
+  const path = `${base}/${scope}/${encodeURIComponent(boardId)}/surface-action`;
+  // Only the server's frozen arguments may be used when redeeming a challenge.
+  const requestBody = approval ? {
+    surfaceId: body.surfaceId, instanceId: body.instanceId, actionId: body.actionId,
+    sourceComponentId: body.sourceComponentId, confirmed: true,
+    confirmationToken: approval.confirmationToken, planDigest: approval.planDigest,
+  } : body;
+  const result = await jsonRequest<{
+    ok: boolean; code?: string; confirmation?: ToolConfirmationPayload; detail?: string; error?: string;
+  }>(opts, path, {
+    method: 'POST',
+    body: JSON.stringify({ ...requestBody, startRun: false }),
+  });
+  if (result.ok === true) return null;
+  if (!approval && result.code === 'confirmation_required' && result.confirmation?.confirmationToken) {
+    return result.confirmation;
   }
+  throw new Error(result.detail || result.error || result.code || 'Board action failed.');
 }

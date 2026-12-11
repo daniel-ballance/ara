@@ -1,6 +1,6 @@
 """Plugin-registered custom A2UI v1.0 component schemas and active-generation context binding.
 
-Allows extensions and app packs to declare domain-specific visualizers (e.g. a Kestra DAG
+Allows extensions and app packs to declare domain-specific visualizers (e.g. a job DAG
 graph or rack elevation viewer) with server-validated JSON Schemas and agent discovery via
 `search_ui_components` / `describe_ui_components`, while forbidding overrides of built-in
 or action-bearing core primitives.

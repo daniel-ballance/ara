@@ -27,7 +27,7 @@ ARA_SERVE_FLAGS := \
 	--port "$(PORT)" \
 	$(if $(TOKEN),--token "$(TOKEN)")
 
-.PHONY: help setup sync web-install web-build web-check web-test app-check app-test app-build web serve dev tui providers list test check hygiene shims clean laminar-up laminar-down laminar-status infra-ops-up infra-ops-seed infra-ops-down infra-ops-status
+.PHONY: help setup sync web-install web-build web-check web-test app-check app-test app-build web serve dev tui providers list test check hygiene shims clean laminar-up laminar-down laminar-status reference
 
 ##@ General
 help: ## Show this help message
@@ -127,18 +127,10 @@ laminar-down: ## Stop self-hosted Laminar containers (preserves volumes)
 laminar-status: ## Show self-hosted Laminar container and endpoint status
 	./scripts/laminar-docker.sh status
 
-##@ Battle-Test Lab (NetBox + Kestra in Docker)
-infra-ops-up: ## Start NetBox (:8080) + Kestra (:8081) battle-test lab in Docker/Podman
-	./scripts/infra-ops-docker.sh up
-
-infra-ops-seed: ## Idempotently seed NetBox + Kestra Phase 0 correlation fixtures
-	./scripts/infra-ops-docker.sh seed
-
-infra-ops-down: ## Stop NetBox + Kestra lab containers (preserves volumes)
-	./scripts/infra-ops-docker.sh down
-
-infra-ops-status: ## Show NetBox + Kestra lab container and endpoint status
-	./scripts/infra-ops-docker.sh status
+##@ Reference
+reference: ## Exercise the local Workbench example without a provider or network service
+	$(UV) run --extra $(EXTRAS) python examples/workbench.py
+	$(UV) run --extra $(EXTRAS) pytest -q ara-mcp/tests/test_mcp_workbench.py ara-mcp/tests/test_mcp_guarded_writes.py ara-core/tests/test_workbench_reference.py ara-core/tests/test_mcp_shims.py
 
 clean: ## Remove generated web build and cache artifacts
 	rm -rf ara-web/dist .pytest_cache

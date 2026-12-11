@@ -36,6 +36,7 @@ const MOCK_PROJECTION = {
 
 describe('Bot Live Board API helpers and components', () => {
   afterEach(() => {
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
@@ -62,27 +63,66 @@ describe('Bot Live Board API helpers and components', () => {
       if (url.includes('/threads/thread-1/surfaces')) {
         return new Response(JSON.stringify(MOCK_PROJECTION), { status: 200 });
       }
-      if (url.includes('/modules/groceries/surface-action') && init?.method === 'POST') {
+      if (url.includes('/threads/thread-1/surface-action') && init?.method === 'POST') {
         return new Response(JSON.stringify({ ok: true }), { status: 200 });
       }
       return new Response('{}', { status: 404 });
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    const tiles = await fetchBotBoardSurfaces({ token: null }, '/p/bot-meals', 'thread-1');
+    const { tiles, scope } = await fetchBotBoardSurfaces({ token: null }, '/p/bot-meals', 'thread-1');
     expect(tiles).toHaveLength(1);
     expect(tiles[0]?.surface.surfaceId).toBe('grocery-list');
 
-    await dispatchBotBoardAction({ token: null }, '/p/bot-meals', 'groceries', {
+    await dispatchBotBoardAction({ token: null }, '/p/bot-meals', 'thread-1', scope, {
       surfaceId: 'grocery-list',
       instanceId: 'tile-1',
       actionId: 'sync_cart',
       payload: { item: 'cilantro' },
     });
     expect(fetchMock).toHaveBeenCalledWith(
-      '/p/bot-meals/modules/groceries/surface-action',
+      '/p/bot-meals/threads/thread-1/surface-action',
       expect.objectContaining({ method: 'POST' }),
     );
+  });
+
+  it('preserves the actual instance id from a thread projection', () => {
+    const [tile] = projectionToSurfaces({ surfaces: [{
+      instanceId: 'sf_2', surfaceId: 'notes', payload: { components: [{ id: 'root', component: 'Text' }] },
+    }] });
+    expect(tile?.id).toBe('sf_2');
+    expect(tile?.surface.surfaceId).toBe('notes');
+  });
+
+  it('sends a single POST and never retries a failed write against another scope', async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(Response.json({ detail: 'Denied' }, { status: 403 }))
+      .mockResolvedValueOnce(Response.json({ ok: false, code: 'stale_confirmation' }));
+    vi.stubGlobal('fetch', fetchMock);
+    const submit = () => dispatchBotBoardAction({}, '/p/demo', 'notes', 'modules', {
+      surfaceId: 'note', instanceId: 'sf_1', actionId: 'delete_note',
+    });
+    await expect(submit()).rejects.toThrow('Authentication required');
+    await expect(submit()).rejects.toThrow('stale_confirmation');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls.every(([url]) => url === '/p/demo/modules/notes/surface-action')).toBe(true);
+  });
+
+  it('redeems the preview token without resending mutable form data', async () => {
+    const confirmation = { confirmationToken: 'one-shot', planDigest: 'sha256:pinned' };
+    const fetchMock = vi.fn().mockResolvedValueOnce(Response.json({
+      ok: false, code: 'confirmation_required', confirmation,
+    })).mockResolvedValueOnce(Response.json({ ok: true }));
+    vi.stubGlobal('fetch', fetchMock);
+    const action = { surfaceId: 'note', instanceId: 'sf_1', actionId: 'delete_note', dataModel: { id: 'draft' } };
+    const pending = await dispatchBotBoardAction({}, '/p/demo', 'notes', 'modules', action);
+    expect(pending).toEqual(confirmation);
+    action.dataModel.id = 'other';
+    const result = await dispatchBotBoardAction({}, '/p/demo', 'notes', 'modules', action, pending!);
+    expect(result).toBeNull();
+    expect(JSON.parse(fetchMock.mock.calls[1]![1].body)).toEqual({
+      surfaceId: 'note', instanceId: 'sf_1', actionId: 'delete_note',
+      confirmed: true, startRun: false, ...confirmation,
+    });
   });
 
   it('renders BotBoardView and BotsDialog semantic markup cleanly', () => {

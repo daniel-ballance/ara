@@ -6,11 +6,11 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs
 
-import httpx2
 import pytest
 import yaml
+from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
 from hypothesis import given, settings, strategies as st
 from pydantic_ai import Agent
 from pydantic_ai.models import Model
@@ -29,10 +29,6 @@ from ara.core.recipes import (
 )
 from ara.core.server import create_agui_app
 from ara.core.session import AraRuntime
-from ara.mcp.kestra import build_kestra_server
-from ara.mcp.kestra_client import KestraClient, KestraSettings
-from ara.mcp.netbox import build_netbox_server
-from ara.mcp.netbox_client import NetBoxClient, NetBoxSettings
 from ara.mcp.workbench import WorkbenchSettings, build_workbench_server
 
 
@@ -58,201 +54,114 @@ class _ForbiddenModel(Model):
 
 @dataclass
 class _LabState:
-    """Mutable in-memory NetBox + Kestra fixture backing real FastMCP 4 BFF servers."""
+    """Independent read sources for notebook owners and paginated background jobs."""
 
-    nyc_email: str = "alice@acme.test"
-    kestra_fail_500: bool = False
-    executions: list[dict[str, Any]] = field(
-        default_factory=lambda: [
-            {
-                "id": "exec-old-1",
-                "namespace": "ops",
-                "flowId": "site-health-audit",
-                "flowRevision": 1,
-                "state": {"current": "FAILED", "startDate": "2026-06-01T10:00:00Z", "duration": "PT4S"},
-                "inputs": {"site_id": 1},
-                "labels": [{"key": "site_id", "value": "1"}],
-            },
-            {
-                "id": "exec-ok-2",
-                "namespace": "ops",
-                "flowId": "site-health-audit",
-                "flowRevision": 1,
-                "state": {"current": "SUCCESS", "startDate": "2026-06-01T11:00:00Z", "duration": "PT2S"},
-                "inputs": {"site_id": 2},
-                "labels": [{"key": "site_id", "value": "2"}],
-            },
-        ]
-    )
+    owner_email: str = "alice@acme.test"
+    jobs_unavailable: bool = False
+    jobs: list[dict[str, Any]] = field(default_factory=lambda: [
+        {"job_id": "job-old-1", "book_id": 1, "status": "FAILED", "at": "2026-06-01T10:00:00Z"},
+        {"job_id": "job-ok-2", "book_id": 2, "status": "SUCCESS", "at": "2026-06-01T11:00:00Z"},
+    ])
 
 
-def _netbox_handler(lab: _LabState):
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        path = request.url.path
-        if path == "/api/dcim/sites/":
-            return httpx2.Response(
-                200,
-                json={
-                    "count": 2,
-                    "next": None,
-                    "results": [
-                        {"id": 1, "name": "NYC Core", "slug": "nyc-core", "status": {"value": "active"}, "region": {"slug": "us-east"}, "tenant": {"id": 10, "name": "Core Ops"}},
-                        {"id": 2, "name": "FRA Edge", "slug": "fra-edge", "status": {"value": "active"}, "region": {"slug": "eu-central"}, "tenant": {"id": 20, "name": "EU Ops"}},
-                    ],
-                },
-            )
-        if path == "/api/ipam/prefixes/":
-            return httpx2.Response(
-                200,
-                json={
-                    "count": 2,
-                    "next": None,
-                    "results": [
-                        {"id": 100, "prefix": "10.10.0.0/24", "family": {"value": 4}, "status": {"value": "active"}, "scope_type": "dcim.site", "scope_id": 1, "scope": {"id": 1, "name": "NYC Core"}, "_depth": 0},
-                        {"id": 101, "prefix": "10.20.0.0/24", "family": {"value": 4}, "status": {"value": "active"}, "scope_type": "dcim.site", "scope_id": 2, "scope": {"id": 2, "name": "FRA Edge"}, "_depth": 0},
-                    ],
-                },
-            )
-        if path == "/api/ipam/ip-addresses/":
-            return httpx2.Response(200, json={"count": 1, "next": None, "results": [{"id": 1, "address": "10.10.0.10/24"}]})
-        if path == "/api/tenancy/contact-assignments/":
-            qs = parse_qs(request.url.query.decode("utf-8"))
-            obj_filter = (qs.get("object_id") or [None])[0]
-            all_assignments = [
-                {
-                    "id": 1,
-                    "object_type": "dcim.site",
-                    "object_id": 1,
-                    "role": {"name": "Site Owner"},
-                    "contact": {"id": 101, "name": "Alice Chen", "email": lab.nyc_email, "phone": "+1-555-0100"},
-                },
-                {
-                    "id": 2,
-                    "object_type": "dcim.site",
-                    "object_id": 2,
-                    "role": {"name": "Site Owner"},
-                    "contact": {"id": 102, "name": "Bob Meyer", "email": "bob@acme.test", "phone": "+49-555-0200"},
-                },
-            ]
-            if obj_filter is not None:
-                all_assignments = [a for a in all_assignments if str(a["object_id"]) == str(obj_filter)]
-            return httpx2.Response(
-                200,
-                json={"count": len(all_assignments), "next": None, "results": all_assignments},
-            )
-        if path == "/api/tenancy/contacts/101/":
-            return httpx2.Response(
-                200,
-                json={"id": 101, "name": "Alice Chen", "email": lab.nyc_email, "phone": "+1-555-0100"},
-            )
-        if path == "/api/tenancy/contacts/102/":
-            return httpx2.Response(
-                200,
-                json={"id": 102, "name": "Bob Meyer", "email": "bob@acme.test", "phone": "+49-555-0200"},
-            )
-        return httpx2.Response(404, json={"detail": f"Unhandled path {path}"})
+def _recipe_servers(lab: _LabState) -> list[MCPServerConfig]:
+    notebooks = FastMCP("notebooks")
+    jobs = FastMCP("jobs")
+    read = {"readOnlyHint": True, "destructiveHint": False}
 
-    return handler
+    @notebooks.tool(annotations=read)
+    async def list_books() -> dict[str, Any]:
+        return {"items": [{"book_id": 1, "slug": "drafts"}, {"book_id": 2, "slug": "published"}]}
+
+    @notebooks.tool(annotations=read)
+    async def list_contacts() -> dict[str, Any]:
+        return {"items": [{"assigned_object_id": 1, "email": lab.owner_email}]}
+
+    @jobs.tool(annotations=read)
+    async def list_jobs(state: str, since: str, limit: int, offset: int) -> dict[str, Any]:
+        if lab.jobs_unavailable:
+            raise ToolError("Jobs temporarily unavailable")
+        rows = [j for j in lab.jobs if j["status"] == state and j["at"] >= since]
+        end = offset + limit
+        return {"items": rows[offset:end], "next_offset": end if end < len(rows) else None}
+
+    return [
+        MCPServerConfig(name=name, server=server, enable_skills=False,
+                        enable_resources_prompts=False, enable_elicitation=False)
+        for name, server in [("notebooks", notebooks), ("jobs", jobs)]
+    ]
 
 
-def _kestra_handler(lab: _LabState):
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        if lab.kestra_fail_500:
-            return httpx2.Response(500, json={"message": "Kestra backend temporarily unavailable"})
-        if request.url.path == "/api/v1/main/flows/search":
-            return httpx2.Response(200, json={"total": 1, "results": []})
-        if request.url.path == "/api/v1/main/executions/search":
-            qs = parse_qs(request.url.query.decode("utf-8"))
-            state_filter = (qs.get("state") or [None])[0]
-            start_filter = (qs.get("startDate") or [None])[0]
-            page = int((qs.get("page") or ["1"])[0])
-            size = int((qs.get("size") or ["25"])[0])
-            rows = list(lab.executions)
-            if state_filter:
-                rows = [r for r in rows if r["state"]["current"] == state_filter]
-            if start_filter:
-                cutoff = datetime.fromisoformat(start_filter.replace("Z", "+00:00"))
-                rows = [
-                    r for r in rows
-                    if datetime.fromisoformat(r["state"]["startDate"].replace("Z", "+00:00")) >= cutoff
-                ]
-            start_idx = (page - 1) * size
-            return httpx2.Response(200, json={"total": len(rows), "results": rows[start_idx : start_idx + size]})
-        return httpx2.Response(404, json={"message": f"Unhandled {request.url.path}"})
-
-    return handler
-
-
-_CAPACITY_RECIPE_TRANSFORM = """
+_NOTEBOOK_RECIPE_TRANSFORM = """
 def transform(sources, params, context):
-    sites = sources["sites"]["items"]
+    books = sources["books"]["items"]
     contacts = sources["contacts"]["items"]
-    execs = sources["executions"]["items"]
+    execs = sources["jobs"]["items"]
 
-    owner_by_site = {}
+    owner_by_book = {}
     for c in contacts:
         sid = c.get("assigned_object_id")
-        if sid is not None and sid not in owner_by_site:
-            owner_by_site[sid] = c.get("email") or c.get("name") or ""
+        if sid is not None and sid not in owner_by_book:
+            owner_by_book[sid] = c.get("email") or c.get("name") or ""
 
-    failed_by_site = {}
+    failed_by_book = {}
     for ex in execs:
-        sid = ex.get("site_id")
+        sid = ex.get("book_id")
         if sid is not None:
-            failed_by_site.setdefault(sid, []).append(ex["execution_id"])
+            failed_by_book.setdefault(sid, []).append(ex["job_id"])
 
     rows = []
-    for s in sites:
-        sid = s["site_id"]
-        failed_ids = failed_by_site.get(sid, [])
+    for s in books:
+        sid = s["book_id"]
+        failed_ids = failed_by_book.get(sid, [])
         rows.append({
-            "site_id": sid,
+            "book_id": sid,
             "slug": s["slug"],
-            "owner_email": owner_by_site.get(sid, ""),
+            "owner_email": owner_by_book.get(sid, ""),
             "failed_count": len(failed_ids),
             "failed_ids": failed_ids,
         })
     return {
         "summary": {
-            "sitesTotal": len(rows),
+            "booksTotal": len(rows),
             "failedTotal": sum(r["failed_count"] for r in rows),
             "asOf": context["as_of"],
-            "executionPages": sources["executions"]["pages_fetched"],
+            "jobPages": sources["jobs"]["pages_fetched"],
         },
         "rows": rows,
     }
 """
 
 
-def _build_capacity_recipe() -> QueryRecipe:
+def _build_notebook_recipe() -> QueryRecipe:
     return QueryRecipe(
-        title="Capacity & Workflow Health",
+        title="Notebook Jobs",
         authored_by="model",
         defaults={"window_hours": 24},
         sources={
-            "sites": RecipeSource(tool="netbox:list_sites"),
-            "contacts": RecipeSource(tool="netbox:list_contacts"),
-            "executions": RecipeSource(
-                tool="kestra:list_executions",
+            "books": RecipeSource(tool="notebooks:list_books"),
+            "contacts": RecipeSource(tool="notebooks:list_contacts"),
+            "jobs": RecipeSource(
+                tool="jobs:list_jobs",
                 args={"state": "FAILED", "since": {"$as_of_minus_hours": "$window_hours"}},
                 paginate=True,
                 page_size=1,
                 max_pages=10,
             ),
         },
-        transform_code=_CAPACITY_RECIPE_TRANSFORM,
+        transform_code=_NOTEBOOK_RECIPE_TRANSFORM,
     )
 
 
 def _kpi_components() -> list[dict[str, Any]]:
     return [
         {"id": "root", "component": "Column", "children": ["headline", "refresh_btn"]},
-        {"id": "headline", "component": "Text", "text": "Capacity Health"},
+        {"id": "headline", "component": "Text", "text": "Notebook Jobs"},
         {
             "id": "refresh_btn",
             "component": "Button",
             "child": "refresh_lbl",
-            "action": {"event": {"name": "refresh_capacity"}},
+            "action": {"event": {"name": "refresh_notebook"}},
         },
         {"id": "refresh_lbl", "component": "Text", "text": "Refresh"},
     ]
@@ -261,7 +170,7 @@ def _kpi_components() -> list[dict[str, Any]]:
 def _table_components() -> list[dict[str, Any]]:
     return [
         {"id": "root", "component": "Column", "children": ["tbl_title"]},
-        {"id": "tbl_title", "component": "Text", "text": "Correlated Sites"},
+        {"id": "tbl_title", "component": "Text", "text": "Correlated Notebooks"},
     ]
 
 
@@ -273,27 +182,7 @@ def _make_lab_runtime(
     clock_box: list[datetime] | None = None,
     include_workbench: bool = False,
 ) -> AraRuntime:
-    nb_cfg = NetBoxSettings(url="https://netbox.local", token="nb-secret-token")
-    nb_client = NetBoxClient(nb_cfg, transport=httpx2.MockTransport(_netbox_handler(lab)))
-    k_cfg = KestraSettings(url="https://kestra.local", username="ops", password="k-secret-password")
-    k_client = KestraClient(k_cfg, transport=httpx2.MockTransport(_kestra_handler(lab)))
-
-    servers = [
-        MCPServerConfig(
-            name="netbox",
-            server=build_netbox_server(nb_cfg, client=nb_client),
-            enable_skills=False,
-            enable_resources_prompts=False,
-            enable_elicitation=False,
-        ),
-        MCPServerConfig(
-            name="kestra",
-            server=build_kestra_server(k_cfg, client=k_client),
-            enable_skills=False,
-            enable_resources_prompts=False,
-            enable_elicitation=False,
-        ),
-    ]
+    servers = _recipe_servers(lab)
     if include_workbench:
         servers.append(
             MCPServerConfig(
@@ -321,7 +210,7 @@ def _make_lab_runtime(
     return runtime
 
 
-async def _mount_initial_capacity_tiles(rt: AraRuntime, tid: str) -> None:
+async def _mount_initial_notebook_tiles(rt: AraRuntime, tid: str) -> None:
     async with rt._canvas.surface_lock(tid):
         state = rt.get_surface_state(tid)
         state, commit1, _r1, _ = state.render_surface(
@@ -333,21 +222,21 @@ async def _mount_initial_capacity_tiles(rt: AraRuntime, tid: str) -> None:
             components=_kpi_components(),
             data_model={"summary": {}, "uiBanner": "Static header"},
             recipe_binding=RecipeTileBinding(
-                recipe="capacity_health",
+                recipe="notebook_health",
                 projections={"/summary": "/summary"},
-                refresh_action="refresh_capacity",
+                refresh_action="refresh_notebook",
             ),
         )
         state, commit2, _r2, _ = state.render_surface(
-            surface_id="correlated_sites",
+            surface_id="correlated_books",
             target="canvas",
             owner_kind="model",
             actor="model",
-            title="Correlated Sites",
+            title="Correlated Notebooks",
             components=_table_components(),
             data_model={"rows": [], "error": ""},
             recipe_binding=RecipeTileBinding(
-                recipe="capacity_health",
+                recipe="notebook_health",
                 projections={"/rows": "/rows"},
                 error_path="/error",
             ),
@@ -356,31 +245,13 @@ async def _mount_initial_capacity_tiles(rt: AraRuntime, tid: str) -> None:
 
 
 def _mutate_upstream_three_axes(lab: _LabState, clock_box: list[datetime]) -> None:
-    """Mutate NetBox contact email, advance clock +25h to expire exec-old-1, and add page-2 failure."""
-    lab.nyc_email = "oncall-nyc@acme.test"
+    """Change ownership, expire old jobs, and add a second page of failures."""
+    lab.owner_email = "editor@acme.test"
     clock_box[0] = datetime(2026, 6, 2, 13, 0, tzinfo=UTC)
-    lab.executions.extend(
-        [
-            {
-                "id": "exec-fra-p1",
-                "namespace": "ops",
-                "flowId": "site-health-audit",
-                "flowRevision": 1,
-                "state": {"current": "FAILED", "startDate": "2026-06-02T12:00:00Z", "duration": "PT3S"},
-                "inputs": {"site_id": 2},
-                "labels": [{"key": "site_id", "value": "2"}],
-            },
-            {
-                "id": "exec-new-p2",
-                "namespace": "ops",
-                "flowId": "site-health-audit",
-                "flowRevision": 1,
-                "state": {"current": "FAILED", "startDate": "2026-06-02T12:30:00Z", "duration": "PT5S"},
-                "inputs": {"site_id": 1},
-                "labels": [{"key": "site_id", "value": "1"}],
-            },
-        ]
-    )
+    lab.jobs.extend([
+        {"job_id": "job-p1", "book_id": 2, "status": "FAILED", "at": "2026-06-02T12:00:00Z"},
+        {"job_id": "job-p2", "book_id": 1, "status": "FAILED", "at": "2026-06-02T12:30:00Z"},
+    ])
 
 
 @pytest.mark.anyio
@@ -396,23 +267,23 @@ async def test_flow_b_save_live_module_and_cold_reopen_zero_llm_calls(
     await rt1.start()
     try:
         tid1 = "thread-investigate-1"
-        await _mount_initial_capacity_tiles(rt1, tid1)
-        res1 = await rt1.run_query_recipe(tid1, "capacity_health", recipe=_build_capacity_recipe(), actor="model")
+        await _mount_initial_notebook_tiles(rt1, tid1)
+        res1 = await rt1.run_query_recipe(tid1, "notebook_health", recipe=_build_notebook_recipe(), actor="model")
         assert res1.ok is True
         assert res1.degraded is False
 
         st1 = rt1.get_surface_state(tid1)
-        sites_rec1 = st1.get_active("correlated_sites")
-        assert sites_rec1 is not None and isinstance(sites_rec1.payload, A2UIPayload)
-        rows1 = {r["slug"]: r for r in sites_rec1.payload.data_model["rows"]}
-        assert rows1["nyc-core"]["owner_email"] == "alice@acme.test"
-        assert rows1["nyc-core"]["failed_ids"] == ["exec-old-1"]
+        books_rec1 = st1.get_active("correlated_books")
+        assert books_rec1 is not None and isinstance(books_rec1.payload, A2UIPayload)
+        rows1 = {r["slug"]: r for r in books_rec1.payload.data_model["rows"]}
+        assert rows1["drafts"]["owner_email"] == "alice@acme.test"
+        assert rows1["drafts"]["failed_ids"] == ["job-old-1"]
 
         saved = await rt1.save_canvas_template(
             tid1,
-            name="capacity-health",
-            title="Capacity & Workflow Health",
-            description="Live NetBox + Kestra correlation module",
+            name="notebook-health",
+            title="Notebook Jobs",
+            description="Live Notes and Jobs correlation module",
             live_module=True,
             authored_by="user",
             operator_reviewed=False,
@@ -426,11 +297,11 @@ async def test_flow_b_save_live_module_and_cold_reopen_zero_llm_calls(
         assert parsed["kind"] == "live_module"
         # Provenance preserved because tiles & recipe were model-authored and unreviewed
         assert parsed["authored_by"] == "model"
-        assert "capacity_health" in parsed["recipes"]
+        assert "notebook_health" in parsed["recipes"]
         # Zero leaked live tenant data in saved YAML
         assert "alice@acme.test" not in yaml_text
-        assert "exec-old-1" not in yaml_text
-        assert "nyc-core" not in yaml_text
+        assert "job-old-1" not in yaml_text
+        assert "drafts" not in yaml_text
         # Unrelated static UI defaults preserved
         assert "Static header" in yaml_text
     finally:
@@ -447,7 +318,7 @@ async def test_flow_b_save_live_module_and_cold_reopen_zero_llm_calls(
         tid2 = "thread-reopen-2"
         commit, created, loaded = await rt2.apply_canvas_template(
             tid2,
-            name="capacity-health",
+            name="notebook-health",
             actor="user",
             wait_for_hydration=True,
         )
@@ -457,41 +328,41 @@ async def test_flow_b_save_live_module_and_cold_reopen_zero_llm_calls(
 
         st2 = rt2.get_surface_state(tid2)
         kpi_rec = st2.get_active("summary_kpis")
-        sites_rec = st2.get_active("correlated_sites")
+        books_rec = st2.get_active("correlated_books")
         assert kpi_rec is not None and isinstance(kpi_rec.payload, A2UIPayload)
-        assert sites_rec is not None and isinstance(sites_rec.payload, A2UIPayload)
+        assert books_rec is not None and isinstance(books_rec.payload, A2UIPayload)
 
         summary = kpi_rec.payload.data_model["summary"]
-        assert summary["sitesTotal"] == 2
+        assert summary["booksTotal"] == 2
         assert summary["failedTotal"] == 2
         assert summary["asOf"] == "2026-06-02T13:00:00Z"
-        assert summary["executionPages"] >= 2
+        assert summary["jobPages"] >= 2
         assert kpi_rec.payload.data_model["uiBanner"] == "Static header"
         assert kpi_rec.payload.data_model["recipeStatus"]["degraded"] is False
 
-        rows2 = {r["slug"]: r for r in sites_rec.payload.data_model["rows"]}
-        assert rows2["nyc-core"]["owner_email"] == "oncall-nyc@acme.test"
-        assert rows2["nyc-core"]["failed_ids"] == ["exec-new-p2"]
-        assert rows2["fra-edge"]["failed_ids"] == ["exec-fra-p1"]
+        rows2 = {r["slug"]: r for r in books_rec.payload.data_model["rows"]}
+        assert rows2["drafts"]["owner_email"] == "editor@acme.test"
+        assert rows2["drafts"]["failed_ids"] == ["job-p2"]
+        assert rows2["published"]["failed_ids"] == ["job-p1"]
         assert forbidden.calls == 0
 
         # 4. Also prove 0-token manual Refresh button via dispatch_model_surface_action.
-        lab.nyc_email = "pager-nyc@acme.test"
+        lab.owner_email = "publisher@acme.test"
         action_res = await rt2.dispatch_model_surface_action(
             tid2,
             kpi_rec.instance_id,
-            "refresh_capacity",
+            "refresh_notebook",
             source_component_id="refresh_btn",
         )
         assert action_res["ok"] is True
         assert action_res["mode"] == "recipe"
-        assert action_res["recipe"] == "capacity_health"
+        assert action_res["recipe"] == "notebook_health"
 
         st2_after = rt2.get_surface_state(tid2)
-        sites_after = st2_after.get_active("correlated_sites")
-        assert sites_after is not None and isinstance(sites_after.payload, A2UIPayload)
-        rows_after = {r["slug"]: r for r in sites_after.payload.data_model["rows"]}
-        assert rows_after["nyc-core"]["owner_email"] == "pager-nyc@acme.test"
+        books_after = st2_after.get_active("correlated_books")
+        assert books_after is not None and isinstance(books_after.payload, A2UIPayload)
+        rows_after = {r["slug"]: r for r in books_after.payload.data_model["rows"]}
+        assert rows_after["drafts"]["owner_email"] == "publisher@acme.test"
         assert forbidden.calls == 0
     finally:
         await rt2.aclose()
@@ -508,29 +379,29 @@ async def test_partial_source_failure_preserves_prior_rows_and_sets_degraded(
     await rt.start()
     try:
         tid = "thread-partial-fail"
-        await _mount_initial_capacity_tiles(rt, tid)
-        ok_res = await rt.run_query_recipe(tid, "capacity_health", recipe=_build_capacity_recipe())
+        await _mount_initial_notebook_tiles(rt, tid)
+        ok_res = await rt.run_query_recipe(tid, "notebook_health", recipe=_build_notebook_recipe())
         assert ok_res.ok is True
         assert ok_res.last_complete_as_of == "2026-06-01T12:00:00Z"
 
-        # Break Kestra upstream and advance clock
-        lab.kestra_fail_500 = True
+        # Disconnect Jobs and advance clock
+        lab.jobs_unavailable = True
         clock_box[0] = datetime(2026, 6, 1, 12, 5, tzinfo=UTC)
-        fail_res = await rt.run_query_recipe(tid, "capacity_health")
+        fail_res = await rt.run_query_recipe(tid, "notebook_health")
         assert fail_res.ok is False
         assert fail_res.degraded is True
         assert fail_res.last_complete_as_of == "2026-06-01T12:00:00Z"
-        assert fail_res.error and "executions" in fail_res.error
+        assert fail_res.error and "jobs" in fail_res.error
 
         st = rt.get_surface_state(tid)
-        sites_rec = st.get_active("correlated_sites")
-        assert sites_rec is not None and isinstance(sites_rec.payload, A2UIPayload)
-        rows = {r["slug"]: r for r in sites_rec.payload.data_model["rows"]}
+        books_rec = st.get_active("correlated_books")
+        assert books_rec is not None and isinstance(books_rec.payload, A2UIPayload)
+        rows = {r["slug"]: r for r in books_rec.payload.data_model["rows"]}
         # Prior rows MUST remain intact (never overwritten with empty / 0 failures)
-        assert rows["nyc-core"]["failed_ids"] == ["exec-old-1"]
-        assert sites_rec.payload.data_model["recipeStatus"]["degraded"] is True
-        assert sites_rec.payload.data_model["recipeStatus"]["lastCompleteAsOf"] == "2026-06-01T12:00:00Z"
-        assert "executions" in sites_rec.payload.data_model["error"]
+        assert rows["drafts"]["failed_ids"] == ["job-old-1"]
+        assert books_rec.payload.data_model["recipeStatus"]["degraded"] is True
+        assert books_rec.payload.data_model["recipeStatus"]["lastCompleteAsOf"] == "2026-06-01T12:00:00Z"
+        assert "jobs" in books_rec.payload.data_model["error"]
     finally:
         await rt.aclose()
 
@@ -539,7 +410,7 @@ async def test_partial_source_failure_preserves_prior_rows_and_sets_degraded(
 async def test_recipe_rejects_mutating_or_destructive_mcp_tools(
     tmp_path: Path, ara_config_dir: Path
 ) -> None:
-    """Recipes must strictly refuse non-read-only or destructive MCP tools before execution."""
+    """Recipes must strictly refuse non-read-only or destructive MCP tools before job."""
     lab = _LabState()
     rt = _make_lab_runtime(tmp_path, lab, include_workbench=True)
     await rt.start()
@@ -603,7 +474,7 @@ def test_http_save_live_module_rejects_static_and_exposes_recipe_endpoints(
         assert resp_bad.json()["code"] == "not_live_replayable"
 
         # Now add a recipe + recipe-bound tile and test HTTP save + detail + recipe run
-        st = st.register_recipe("capacity_health", _build_capacity_recipe())
+        st = st.register_recipe("notebook_health", _build_notebook_recipe())
         st, _c2, _r2, _ = st.render_surface(
             surface_id="kpi_tile",
             target="canvas",
@@ -612,15 +483,15 @@ def test_http_save_live_module_rejects_static_and_exposes_recipe_endpoints(
             title="Live KPIs",
             components=_kpi_components(),
             data_model={"summary": {}},
-            recipe_binding=RecipeTileBinding(recipe="capacity_health", projections={"/summary": "/summary"}),
+            recipe_binding=RecipeTileBinding(recipe="notebook_health", projections={"/summary": "/summary"}),
         )
         rt._thread_surfaces[tid] = st
 
-        run_resp = client.post(f"/threads/{tid}/recipes/capacity_health/run", json={})
+        run_resp = client.post(f"/threads/{tid}/recipes/notebook_health/run", json={})
         assert run_resp.status_code == 200
         run_body = run_resp.json()
         assert run_body["ok"] is True
-        assert run_body["output"]["summary"]["sitesTotal"] == 2
+        assert run_body["output"]["summary"]["booksTotal"] == 2
 
         save_resp = client.post(
             f"/threads/{tid}/surfaces/save-template",
@@ -639,32 +510,32 @@ def test_http_save_live_module_rejects_static_and_exposes_recipe_endpoints(
         detail_resp = client.get("/canvases/templates/http-live-mod")
         assert detail_resp.status_code == 200
         detail = detail_resp.json()["template"]
-        assert "capacity_health" in detail["recipes"]
-        assert detail["tiles"][0]["recipeBinding"]["recipe"] == "capacity_health"
+        assert "notebook_health" in detail["recipes"]
+        assert detail["tiles"][0]["recipeBinding"]["recipe"] == "notebook_health"
 
 
 @settings(max_examples=40, deadline=None)
 @given(
     window_hours=st.integers(min_value=1, max_value=720),
     offset_minutes=st.integers(min_value=0, max_value=100_000),
-    site_slug=st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789-", min_size=1, max_size=20),
+    book_slug=st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789-", min_size=1, max_size=20),
 )
 def test_resolve_source_args_clock_and_param_determinism(
-    window_hours: int, offset_minutes: int, site_slug: str
+    window_hours: int, offset_minutes: int, book_slug: str
 ) -> None:
     as_of = datetime(2026, 1, 1, tzinfo=UTC) + timedelta(minutes=offset_minutes)
     template = {
-        "site": "$site_slug",
+        "book": "$book_slug",
         "since": {"$as_of_minus_hours": "$window_hours"},
         "nested": [{"now": "$as_of"}],
     }
     resolved = resolve_source_args(
         template,
-        params={"window_hours": window_hours, "site_slug": site_slug},
+        params={"window_hours": window_hours, "book_slug": book_slug},
         as_of=as_of,
     )
     expected_since = (as_of - timedelta(hours=window_hours)).isoformat().replace("+00:00", "Z")
-    assert resolved["site"] == site_slug
+    assert resolved["book"] == book_slug
     assert resolved["since"] == expected_since
     assert resolved["nested"][0]["now"] == as_of.isoformat().replace("+00:00", "Z")
 

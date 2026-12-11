@@ -95,3 +95,4 @@ jobs:
           uv run ara providers
           uv run ara serve --help >/dev/null
           uv run ara-mcp-workbench --help >/dev/null
+          uv run python examples/workbench.py

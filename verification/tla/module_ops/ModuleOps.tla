@@ -17,7 +17,7 @@ VARIABLES
     pageSel,        \* [Views -> Selections]: human-owned /selection per view
     pageRev,        \* [Views -> 0..MaxPageRev]: monotonic per-view PageState rev
     agentTainted,   \* [Views -> BOOLEAN]: whether model wrote /agent/* in view
-    upstreamRev,    \* 1..2: live upstream Kestra flow revision / NetBox pre-state
+    upstreamRev,    \* 1..2: revision of the selected notes at the tool boundary
     challenges,     \* [Views -> {none} \cup challenge record]: pending preview/confirm token per view
     execCount,      \* Number of executed mutations (bounded by MaxExecs)
     executed,       \* Set of executed mutation records
@@ -158,7 +158,7 @@ AgentApproveRejected ==
                    execCount, executed, tileMounted, subRefCount, pageVisible,
                    pageDirty, refreshRunning, refreshPending, autoCascade>>
 
-\* Upstream NetBox device state or Kestra flow revision drifts (1 -> 2).
+\* A selected note changes after preview (1 -> 2).
 UpstreamDrift ==
     /\ open
     /\ upstreamRev = 1
@@ -230,7 +230,7 @@ RedeemRejected(v) ==
 
 \* --- Visibility-gated subscription & reactive lifecycle ---
 
-\* NetBox changelog / push event arrives while tile is mounted.
+\* Workbench changelog / push event arrives while tile is mounted.
 EventArrives ==
     /\ open
     /\ tileMounted

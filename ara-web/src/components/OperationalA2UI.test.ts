@@ -181,20 +181,20 @@ describe('CanvasToolConfirmDialog dry-run preview', () => {
             context: {},
           },
           confirmation: {
-            tool: 'trigger_flow_execution',
-            server: 'kestra',
-            title: 'Schedule Maintenance Window',
-            args: { namespace: 'ops', flow_id: 'device-maintenance-window' },
+            tool: 'start_review',
+            server: 'review',
+            title: 'Review selected drafts',
+            args: { note_ids: [1, 2] },
             destructive: true,
             trustedTemplate: true,
             confirmationToken: 'tok-preview-1',
             planDigest: 'sha256:abcdef0123456789',
             preview: {
-              summary: 'Will pause before modifying 6 devices.',
+              summary: 'Will pause before publishing two drafts.',
               will_pause: true,
               targets: [
-                { id: 1, name: 'nyc-sw-01', current_status: 'active' },
-                { id: 2, name: 'nyc-sw-02', current_status: 'active' },
+                { id: 1, name: 'Draft 1', current_status: 'active' },
+                { id: 2, name: 'Draft 2', current_status: 'active' },
               ],
             },
           },
@@ -206,9 +206,9 @@ describe('CanvasToolConfirmDialog dry-run preview', () => {
 
     expect(body).toContain('Dry-Run Preview');
     expect(body).toContain('Pauses for approval');
-    expect(body).toContain('Will pause before modifying 6 devices.');
-    expect(body).toContain('nyc-sw-01');
-    expect(body).toContain('nyc-sw-02');
+    expect(body).toContain('Will pause before publishing two drafts.');
+    expect(body).toContain('Draft 1');
+    expect(body).toContain('Draft 2');
     expect(body).toContain('Plan Digest');
     expect(body).toContain('sha256:abcdef0123456789');
   });

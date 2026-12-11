@@ -156,7 +156,7 @@ describe('AppShell & AraAppStore',  () => {
                   phase: 'completed',
                   scopeId: 'mod:fleet-ops',
                   viewId: 'win-1',
-                  tool: 'kestra:trigger_flow_execution',
+                  tool: 'workbench:run_job',
                   summary: 'Execution triggered',
                 },
               ],
@@ -240,7 +240,7 @@ describe('AppShell & AraAppStore',  () => {
                     payload: {
                       kind: 'a2ui',
                       title: 'Execution Logs',
-                      components: [{ id: 'root', component: 'LogStream', title: 'Kestra Logs', streamId: 'exec-1' }],
+                      components: [{ id: 'root', component: 'LogStream', title: 'Job Logs', streamId: 'exec-1' }],
                       dataModel: {},
                     },
                   },
@@ -257,7 +257,7 @@ describe('AppShell & AraAppStore',  () => {
                     payload: {
                       kind: 'mcp-app',
                       title: 'Embedded Telemetry',
-                      server_name: 'kestra',
+                      server_name: 'workbench',
                       resource_uri: 'http://127.0.0.1:8081/ui',
                     },
                   },
@@ -331,7 +331,7 @@ describe('AppShell & AraAppStore',  () => {
     flushSync();
     const auditHtml = root.innerHTML;
     expect(auditHtml).toContain('aria-label="Audit Ledger"');
-    expect(auditHtml).toContain('kestra:trigger_flow_execution');
+    expect(auditHtml).toContain('workbench:run_job');
 
     // Reconnect reconciliation after runtime restart preserves view state!
     expect(emitSse).not.toBeNull();

@@ -179,6 +179,7 @@ class AGUITransport(Protocol):
         user_message: str | None = None,
         confirmed: bool = False,
         confirmation_token: str | None = None,
+        plan_digest: str | None = None,
     ) -> dict[str, Any] | None: ...
 
     async def patch_surface_data(

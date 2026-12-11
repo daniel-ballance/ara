@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatToolPreview } from '@ara/ui/a2ui/toolPreview';
   import {
     COARSE_POINTER_MEDIA_QUERY,
     attachBackdropLightDismiss,
@@ -58,31 +59,7 @@
     pending ? JSON.stringify(pending.confirmation.args ?? {}, null, 2) : '{}',
   );
 
-  const previewData = $derived.by(() => {
-    const raw = pending?.confirmation.preview;
-    if (!raw || typeof raw !== 'object') return null;
-    const summary = typeof raw.summary === 'string' ? raw.summary : null;
-    const willPause = raw.will_pause === true;
-    const rawTargets = Array.isArray(raw.targets)
-      ? raw.targets
-      : Array.isArray(raw.devices)
-        ? raw.devices
-        : [];
-    const targets = rawTargets
-      .filter((t): t is Record<string, unknown> => Boolean(t && typeof t === 'object'))
-      .slice(0, 12)
-      .map((t) => ({
-        id: String(t.id ?? t.device_id ?? ''),
-        name: String(t.name ?? t.label ?? t.id ?? ''),
-        status: typeof t.current_status === 'string'
-          ? t.current_status
-          : typeof t.status === 'string'
-            ? t.status
-            : null,
-      }));
-    const totalTargetCount = rawTargets.length;
-    return { summary, willPause, targets, totalTargetCount };
-  });
+  const previewData = $derived(formatToolPreview(pending?.confirmation?.preview));
 
   const planDigest = $derived(
     pending?.confirmation.planDigest && typeof pending.confirmation.planDigest === 'string'

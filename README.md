@@ -35,6 +35,6 @@ make check                               # full verification suite
 | `ara-ui/` | Shared Svelte 5 A2UI visualizers, operational controls, and canonical TS protocol |
 | `ara-web/` | Svelte 5 + Vite Web UI built to `ara-web/dist/` |
 | `ara-app/` | Electron operational desktop console |
-| `ara-mcp/` | Standalone FastMCP 4 servers (`workbench`, `netbox`, `kestra`, `fleet`) |
+| `ara-mcp/` | Standalone FastMCP 4 Workbench server with Notes and Jobs |
 
 See [AGENTS.md](AGENTS.md).

@@ -288,7 +288,7 @@ autonomy_ceiling = "observe"
 default_write_action = "deny"
 
 [[modules.rules]]
-tool_pattern = "netbox:list_devices"
+tool_pattern = "workbench:list_notes"
 action = "allow"
 speculate = false
 reason = "Expensive inventory fan-out"
@@ -313,7 +313,7 @@ reason = "Expensive inventory fan-out"
     assert mode == "observe"  # clamped to ceiling
     assert policy.default_write_action == "deny"
     assert policy.allows_speculation(
-        server_name="netbox", raw_tool_name="list_devices", exposed_name="netbox_list_devices"
+        server_name="workbench", raw_tool_name="list_notes", exposed_name="workbench_list_notes"
     ) is False
 
     runtime = AraRuntime(Agent(TestModel()), workspace_dir=ws, allow_extensions=False)

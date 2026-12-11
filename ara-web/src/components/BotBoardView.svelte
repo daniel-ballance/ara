@@ -8,6 +8,9 @@
     type NormalizedBoardTile,
     type ResolvedIdentity,
   } from '../lib/api/bots';
+  import { CanvasConfirmationState } from '../lib/stores/canvasConfirmation.svelte';
+  import type { ToolConfirmationPayload } from '../lib/types';
+  import CanvasToolConfirmDialog from './CanvasToolConfirmDialog.svelte';
   import A2UISurface from './A2UISurface.svelte';
   import Icon from './Icon.svelte';
 
@@ -30,19 +33,32 @@
   let error = $state<string | null>(null);
   let statusMessage = $state<string | null>(null);
 
+  let scope = $state<'modules' | 'threads'>('modules');
+  let generation = 0;
+  let submitting = $state(false);
+  const approvals = new CanvasConfirmationState(() => {
+    error = 'Confirmation expired. Select the action again.';
+  });
+
   const activeBot = $derived(bots.find((b) => b.id === botId || b.handle === botId) ?? null);
   const resolvedBoardId = $derived(boardId || activeBot?.defaultBoardId || 'overview');
   const reqOpts = $derived({ token: authToken });
 
   async function loadBoard(silent = false): Promise<void> {
+    const current = ++generation;
+    approvals.clear();
     if (silent) {
       refreshing = true;
     } else {
+      tiles = [];
+      statusMessage = null;
+      submitting = false;
       loading = true;
     }
     error = null;
     try {
       const list = await fetchBotsList(reqOpts);
+      if (current !== generation) return;
       identity = list.identity;
       bots = list.bots;
       const target = list.bots.find((b) => b.id === botId || b.handle === botId);
@@ -51,13 +67,18 @@
         error = `Bot "${botId}" was not found or is not accessible to your account.`;
         return;
       }
-      const scope = boardId || target.defaultBoardId || 'overview';
-      tiles = await fetchBotBoardSurfaces(reqOpts, target.baseUrl, scope);
+      const board = await fetchBotBoardSurfaces(reqOpts, target.baseUrl, boardId || target.defaultBoardId || 'overview');
+      if (current !== generation) return;
+      scope = board.scope;
+      tiles = board.tiles;
     } catch (err) {
+      if (current !== generation) return;
       error = err instanceof Error ? err.message : 'Unable to load Live Board.';
     } finally {
-      loading = false;
-      refreshing = false;
+      if (current === generation) {
+        loading = false;
+        refreshing = false;
+      }
     }
   }
 
@@ -65,33 +86,63 @@
     void botId;
     void boardId;
     void loadBoard();
+    return () => {
+      generation++;
+      approvals.clear();
+    };
   });
 
-  function handleDataChange(surfaceId: string, nextDataModel: Record<string, unknown>): void {
+  function handleDataChange(instanceId: string, nextDataModel: Record<string, unknown>): void {
     tiles = tiles.map((tile) =>
-      tile.surface.surfaceId === surfaceId
+      tile.id === instanceId
         ? { ...tile, surface: { ...tile.surface, dataModel: nextDataModel } }
         : tile,
     );
   }
 
-  async function handleAction(tile: NormalizedBoardTile, msg: A2UIActionMessage): Promise<void> {
-    if (!activeBot) return;
+  async function handleAction(
+    tile: NormalizedBoardTile, action: A2UIActionMessage['action'], approval?: ToolConfirmationPayload,
+  ): Promise<void> {
+    if (!activeBot || submitting || refreshing || approvals.pending) return;
+    const current = generation;
+    const requestGen = approvals.begin();
+    const projectId = activeBot.id;
+    const threadId = resolvedBoardId;
+    submitting = true;
     statusMessage = null;
+    error = null;
     try {
-      await dispatchBotBoardAction(reqOpts, activeBot.baseUrl, resolvedBoardId, {
+      const confirmation = await dispatchBotBoardAction(reqOpts, activeBot.baseUrl, threadId, scope, {
         surfaceId: tile.surface.surfaceId,
         instanceId: tile.id,
-        actionId: msg.action.name,
-        sourceComponentId: msg.action.sourceComponentId,
-        payload: msg.action.context ?? {},
+        actionId: action.name,
+        sourceComponentId: action.sourceComponentId,
+        payload: action.context ?? {},
         dataModel: tile.surface.dataModel,
-      });
+      }, approval);
+      if (current !== generation) return;
+      if (confirmation) {
+        approvals.offer(requestGen, {
+          projectId, threadId, confirmation, instanceId: tile.id, surfaceId: tile.surface.surfaceId,
+          actionId: action.name, sourceComponentId: action.sourceComponentId, action,
+        });
+        return;
+      }
       statusMessage = 'Updated board.';
+      submitting = false;
       await loadBoard(true);
     } catch (err) {
-      error = err instanceof Error ? err.message : 'Action failed.';
+      if (current === generation) error = err instanceof Error ? err.message : 'Action failed.';
+    } finally {
+      if (current === generation) submitting = false;
     }
+  }
+
+  function confirmAction() {
+    const pending = approvals.take();
+    if (!pending || pending.projectId !== activeBot?.id || pending.threadId !== resolvedBoardId) return;
+    const tile = tiles.find((t) => t.id === pending.instanceId && t.surface.surfaceId === pending.surfaceId);
+    if (tile) void handleAction(tile, pending.action, pending.confirmation);
   }
 </script>
 
@@ -125,7 +176,7 @@
         type="button"
         class="board-btn"
         onclick={() => void loadBoard(true)}
-        disabled={refreshing}
+        disabled={refreshing || submitting || loading}
         aria-label="Refresh Live Board"
       >
         <Icon name="refresh-cw" size={15} />
@@ -185,8 +236,8 @@
               surface={tile.surface}
               instanceId={tile.id}
               title={tile.title}
-              onAction={(msg) => void handleAction(tile, msg)}
-              onDataChange={handleDataChange}
+              onAction={(msg) => void handleAction(tile, msg.action)}
+              onDataChange={(_, data) => handleDataChange(tile.id, data)}
             />
           </div>
         {/each}
@@ -194,6 +245,12 @@
     {/if}
   </main>
 </section>
+
+<CanvasToolConfirmDialog
+  pending={approvals.pending}
+  onConfirm={confirmAction}
+  onCancel={() => approvals.clear()}
+/>
 
 <style>
   .bot-board-shell {

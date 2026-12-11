@@ -156,6 +156,7 @@ pages:
             on_result_action: on_saved
           delete_note:
             tool: workbench:delete_note
+            preview_tool: workbench:preview_note_delete
             input_map:
               note_id: /form/note_id
             static_args:
@@ -222,8 +223,7 @@ pages:
             tool: workbench:run_job
             input_map:
               name: /form/name
-            static_args:
-              steps: 3
+              steps: /form/steps
             result_path: /lastJob
             loading_path: /running
             error_path: /error

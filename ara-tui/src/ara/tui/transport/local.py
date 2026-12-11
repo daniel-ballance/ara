@@ -341,6 +341,7 @@ class InProcessAGUITransport:
         user_message: str | None = None,
         confirmed: bool = False,
         confirmation_token: str | None = None,
+        plan_digest: str | None = None,
     ) -> dict[str, Any]:
         return await self.runtime.dispatch_model_surface_action(
             self.runtime.thread_id,
@@ -355,6 +356,7 @@ class InProcessAGUITransport:
             timestamp=timestamp,
             confirmed=confirmed,
             confirmation_token=confirmation_token,
+            plan_digest=plan_digest,
         )
 
     async def patch_surface_data(

@@ -35,20 +35,20 @@ from ara.trust import trust_workspace
 def _make_ops_widgets_extension() -> Extension[Any]:
     ext: Extension[Any] = Extension("Domain ops visualizers", name="ops-widgets")
     ext.ui_component(
-        "KestraDagView",
+        "JobDagView",
         props={
             "nodes": {"type": "array", "items": {"type": "object"}},
             "edges": {"type": "array", "items": {"type": "object"}},
             "activeTaskId": {"type": "string"},
         },
         required=("nodes",),
-        description="Interactive Kestra execution task DAG visualizer.",
+        description="Interactive Job execution task DAG visualizer.",
         category="diagrams",
-        keywords=("kestra", "dag", "workflow", "graph"),
-        notes="Pair with kestra:get_execution_detail data bindings.",
+        keywords=("workbench", "dag", "workflow", "graph"),
+        notes="Pair with workbench:get_job data bindings.",
         example={
             "id": "dag",
-            "component": "KestraDagView",
+            "component": "JobDagView",
             "nodes": {"@path": "/execution/tasks"},
             "edges": {"@path": "/execution/edges"},
         },
@@ -69,28 +69,28 @@ def test_custom_ui_component_rejects_builtin_overrides_and_invalid_names() -> No
 
 def test_custom_ui_component_discovery_and_validation() -> None:
     ext = _make_ops_widgets_extension()
-    spec = ext._ui_components["KestraDagView"]
+    spec = ext._ui_components["JobDagView"]
     assert isinstance(spec, CustomUIComponentSpec)
 
-    # Without active plugin context, KestraDagView is unknown and rejected.
-    assert not any(m.name == "KestraDagView" for m in search_ui_components("kestra dag").matches)
+    # Without active plugin context, JobDagView is unknown and rejected.
+    assert not any(m.name == "JobDagView" for m in search_ui_components("job dag").matches)
     with pytest.raises(A2uiValidationError):
         bad_msgs = [
             build_create_surface("dag_tile", catalog_id=ARA_CATALOG_ID),
             build_update_components(
                 "dag_tile",
-                components=[{"id": "root", "component": "KestraDagView", "nodes": []}],
+                components=[{"id": "root", "component": "JobDagView", "nodes": []}],
                 catalog_id=ARA_CATALOG_ID,
             ),
         ]
         validate_a2ui_messages(bad_msgs)
 
     # With active plugin context, discovery + validation + @path bindings succeed and bad props fail!
-    with active_custom_ui_components({"KestraDagView": spec}):
-        found = search_ui_components("kestra dag")
-        assert any(m.name == "KestraDagView" and m.catalog == "plugin:ops-widgets" for m in found.matches)
+    with active_custom_ui_components({"JobDagView": spec}):
+        found = search_ui_components("job dag")
+        assert any(m.name == "JobDagView" and m.catalog == "plugin:ops-widgets" for m in found.matches)
 
-        desc = describe_ui_components(["KestraDagView"])
+        desc = describe_ui_components(["JobDagView"])
         assert len(desc.components) == 1
         comp_detail = desc.components[0]
         assert comp_detail.catalog == "plugin:ops-widgets"
@@ -100,7 +100,7 @@ def test_custom_ui_component_discovery_and_validation() -> None:
         comps = [
             {
                 "id": "root",
-                "component": "KestraDagView",
+                "component": "JobDagView",
                 "nodes": {"@path": "/tasks"},
                 "activeTaskId": "approval_gate",
             }
@@ -119,7 +119,7 @@ def test_custom_ui_component_discovery_and_validation() -> None:
                 build_create_surface("dag_tile", catalog_id=ARA_CATALOG_ID),
                 build_update_components(
                     "dag_tile",
-                    components=[{"id": "root", "component": "KestraDagView", "activeTaskId": "t1"}],
+                    components=[{"id": "root", "component": "JobDagView", "activeTaskId": "t1"}],
                     catalog_id=ARA_CATALOG_ID,
                 ),
             ]
@@ -131,7 +131,7 @@ def test_custom_ui_component_discovery_and_validation() -> None:
                 build_create_surface("dag_tile", catalog_id=ARA_CATALOG_ID),
                 build_update_components(
                     "dag_tile",
-                    components=[{"id": "root", "component": "KestraDagView", "nodes": [], "bogus": 123}],
+                    components=[{"id": "root", "component": "JobDagView", "nodes": [], "bogus": 123}],
                     catalog_id=ARA_CATALOG_ID,
                 ),
             ]
@@ -161,7 +161,7 @@ async def _run_plugin_ui_runtime_test(workspace: Path) -> None:
                 "components": [
                     {
                         "id": "root",
-                        "component": "KestraDagView",
+                        "component": "JobDagView",
                         "nodes": {"@path": "/nodes"},
                         "edges": {"@path": "/edges"},
                         "activeTaskId": "pause_gate",
@@ -190,7 +190,7 @@ async def _run_plugin_ui_runtime_test(workspace: Path) -> None:
             manifest = (await client.get("/customizations")).json()
             ui_comps = manifest.get("uiComponents") or []
             assert any(
-                c["name"] == "KestraDagView" and c["extensionName"] == "ops-widgets"
+                c["name"] == "JobDagView" and c["extensionName"] == "ops-widgets"
                 for c in ui_comps
             )
 
@@ -200,6 +200,6 @@ async def _run_plugin_ui_runtime_test(workspace: Path) -> None:
             assert mounted["ok"] is True
             surfaces = mounted["surfaces"]["surfaces"]
             assert len(surfaces) == 1
-            assert surfaces[0]["payload"]["components"][0]["component"] == "KestraDagView"
+            assert surfaces[0]["payload"]["components"][0]["component"] == "JobDagView"
     finally:
         await runtime.aclose()

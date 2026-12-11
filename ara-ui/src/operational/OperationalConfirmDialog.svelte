@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatToolPreview } from '../a2ui/toolPreview';
   import type { ToolConfirmationPayload } from '../protocol/canvas';
 
   interface Props {
@@ -31,30 +32,7 @@
     }
   }
 
-  const previewData = $derived.by(() => {
-    const raw = confirmation?.preview;
-    if (!raw || typeof raw !== 'object') return null;
-    const summary = typeof raw.summary === 'string' ? raw.summary : null;
-    const willPause = raw.will_pause === true;
-    const rawTargets = Array.isArray(raw.targets)
-      ? raw.targets
-      : Array.isArray(raw.devices)
-        ? raw.devices
-        : [];
-    const targets = rawTargets
-      .filter((t): t is Record<string, unknown> => Boolean(t && typeof t === 'object'))
-      .slice(0, 12)
-      .map((t) => ({
-        id: String(t.id ?? t.device_id ?? ''),
-        name: String(t.name ?? t.label ?? t.id ?? ''),
-        status: typeof t.current_status === 'string'
-          ? t.current_status
-          : typeof t.status === 'string'
-            ? t.status
-            : null,
-      }));
-    return { summary, willPause, targets, totalTargetCount: rawTargets.length };
-  });
+  const previewData = $derived(formatToolPreview(confirmation?.preview));
 
   const formattedArgs = $derived(
     confirmation ? JSON.stringify(confirmation.args ?? {}, null, 2) : '{}',

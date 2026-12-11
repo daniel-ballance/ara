@@ -63,6 +63,7 @@ class CanvasHttpRoutes:
         payload: dict[str, Any] | None = None, data_model: dict[str, Any] | None = None,
         source_component_id: str = "root", timestamp: str | None = None, user_message: str | None = None,
         confirmed: bool = False, confirmation_token: str | None = None,
+        plan_digest: str | None = None,
     ) -> dict[str, Any]:
         action_obj: dict[str, Any] = {
             "name": action_id, "surfaceId": surface_id, "sourceComponentId": source_component_id,
@@ -73,6 +74,7 @@ class CanvasHttpRoutes:
             "instanceId": instance_id, "surfaceId": surface_id, "action": action_obj,
             "actionId": action_id, "label": label or user_message or action_id,
             "payload": payload or {}, "startRun": False, "confirmed": confirmed,
+            **({"planDigest": plan_digest} if plan_digest is not None else {}),
             **({"confirmationToken": confirmation_token} if confirmation_token is not None else {}),
             **({"dataModel": data_model} if data_model is not None else {}),
         }
