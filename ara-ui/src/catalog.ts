@@ -7,6 +7,8 @@
  * `describe_ui_components`) to the active interface.
  */
 
+import { A2UI_PROTOCOL_VERSION, ARA_CATALOG_ID, BASIC_CATALOG_ID } from './protocol';
+
 export type UIComponentCategory =
   | 'data'
   | 'charts'
@@ -38,6 +40,15 @@ export interface ClientUICapabilitiesPayload {
   clientId: string;
   clientKind: ClientKind;
   catalogHash: string;
+  a2uiRendererCapabilities: Record<typeof A2UI_PROTOCOL_VERSION, {
+    supportedCatalogIds: string[];
+    inlineCatalogs?: Array<{
+      catalogId: string;
+      protocolVersion?: typeof A2UI_PROTOCOL_VERSION;
+      components: Record<string, Record<string, unknown>>;
+      $defs?: Record<string, unknown>;
+    }>;
+  }>;
   components: string[];
   componentSpecs?: ClientComponentSpec[];
   functions?: string[];
@@ -152,6 +163,7 @@ function stableJson(value: unknown): string {
 export function computeCatalogHash(input: Omit<ClientUICapabilitiesPayload, 'clientId' | 'catalogHash'>): string {
   const canonical = stableJson({
     clientKind: input.clientKind,
+    a2uiRendererCapabilities: input.a2uiRendererCapabilities,
     components: [...input.components].sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase())),
     componentSpecs: [...(input.componentSpecs ?? [])].sort((a, b) =>
       a.name.toLowerCase().localeCompare(b.name.toLowerCase()),
@@ -174,6 +186,7 @@ export function computeCatalogHash(input: Omit<ClientUICapabilitiesPayload, 'cli
 export function buildClientCapabilities(input: {
   clientId: string;
   clientKind: ClientKind;
+  a2uiRendererCapabilities?: ClientUICapabilitiesPayload['a2uiRendererCapabilities'];
   components: Iterable<string>;
   componentSpecs?: readonly ClientComponentSpec[];
   functions?: readonly string[];
@@ -198,20 +211,15 @@ export function buildClientCapabilities(input: {
   const componentSpecs = Array.from(specsByLower.values());
   const functions = input.functions ? Array.from(new Set(input.functions)) : undefined;
   const features = input.features && Object.keys(input.features).length ? { ...input.features } : undefined;
-  const catalogHash = computeCatalogHash({
+  const manifest = {
     clientKind: input.clientKind,
-    components,
-    componentSpecs,
-    functions,
-    features,
-  });
-  return {
-    clientId: input.clientId,
-    clientKind: input.clientKind,
-    catalogHash,
+    a2uiRendererCapabilities: input.a2uiRendererCapabilities ?? {
+      [A2UI_PROTOCOL_VERSION]: { supportedCatalogIds: [BASIC_CATALOG_ID, ARA_CATALOG_ID] },
+    },
     components,
     ...(componentSpecs.length ? { componentSpecs } : {}),
     ...(functions ? { functions } : {}),
     ...(features ? { features } : {}),
   };
+  return { clientId: input.clientId, catalogHash: computeCatalogHash(manifest), ...manifest };
 }

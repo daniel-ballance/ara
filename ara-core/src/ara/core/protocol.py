@@ -35,6 +35,7 @@ A2UI_OPERATIONS_KEY = "a2ui_operations"
 STATUS_ACTIVITY_TYPE = "ara.status"
 STATUS_MESSAGE_ID = "ara-status"
 BASIC_CATALOG_ID = "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"
+ARA_CATALOG_ID = "https://ara.dev/specification/v1_0/catalogs/ara/catalog.json"
 
 MAX_SURFACE_NODES = 1024
 MAX_SURFACE_DEPTH = 32

@@ -140,6 +140,14 @@ def summarize_schema_props(schema: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(raw_spec, Mapping):
             continue
         spec = _summarize_prop_spec(raw_spec, defs)
+        # Keep authoring constraints alongside the type so a renderer can teach
+        # a model the valid range and the meaning of an unfamiliar property.
+        for key in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+                    "minLength", "maxLength", "minItems", "maxItems", "format"):
+            if key in raw_spec:
+                spec[key] = raw_spec[key]
+        if isinstance(description := raw_spec.get("description"), str) and description.strip():
+            spec["description"] = " ".join(description.split())[:300]
         if prop_name in required:
             spec = {"required": True, **spec}
         out[prop_name] = spec

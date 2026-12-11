@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 lazy from ara.core.a2ui.client_catalog import (
     ClientUICapabilities,
     current_client_ui_capabilities,
+    iter_function_calls,
 )
 lazy from ara.core.a2ui.custom_components import (
     CustomUIComponentSpec,
@@ -25,8 +26,8 @@ lazy from ara.core.a2ui.custom_components import (
 lazy from ara.core.a2ui.extended_components import build_extended_component_apis
 lazy from ara.core.a2ui.operational_components import build_operational_component_apis
 lazy from ara.core.a2ui.schema_summary import summarize_schema_props
-from ara.core.a2ui_docs import _COMPONENT_DOCS, ComponentFidelity, UIComponentCategory, _ComponentDoc
-from ara.core.protocol import BASIC_CATALOG_ID
+from ara.core.a2ui_docs import BUILTIN_COMPONENT_NAMES, _COMPONENT_DOCS, ComponentFidelity, UIComponentCategory, _ComponentDoc
+from ara.core.protocol import ARA_CATALOG_ID, BASIC_CATALOG_ID
 
 __all__ = [
     "ARA_CATALOG_ID",
@@ -41,15 +42,12 @@ __all__ = [
     "_COMPONENT_DOCS",
     "describe_ui_components",
     "get_ara_catalog",
+    "get_base_ara_catalog",
     "get_supported_catalogs",
     "resolve_catalog_id",
     "search_ui_components",
     "uses_extended_components",
 ]
-
-ARA_CATALOG_ID = "https://ara.dev/specification/v1_0/catalogs/ara/catalog.json"
-BUILTIN_COMPONENT_NAMES: tuple[str, ...] = tuple(doc.name for doc in _COMPONENT_DOCS)
-
 
 EXTENDED_COMPONENT_NAMES: frozenset[str] = frozenset(doc.name for doc in _COMPONENT_DOCS if doc.catalog == "ara")
 
@@ -179,7 +177,7 @@ def _build_extended_function_apis() -> tuple[Any, ...]:
 
 
 @lru_cache(maxsize=1)
-def _get_base_ara_catalog() -> Any:
+def get_base_ara_catalog() -> Any:
     """Return the singleton Ara Extended A2UI v1.0 Catalog (`BasicCatalog` + viz/operational extensions)."""
     from ara.core.a2ui import get_basic_catalog
 
@@ -205,7 +203,7 @@ def _derive_catalog_with_custom(
     cached = _CUSTOM_CATALOG_CACHE.get(key)
     if cached is not None:
         return cached
-    base = _get_base_ara_catalog()
+    base = get_base_ara_catalog()
     derived = base.derive(
         catalog_id=ARA_CATALOG_ID,
         components=[
@@ -254,7 +252,7 @@ def get_ara_catalog(
     """Return the Ara Extended A2UI v1.0 Catalog merged with active plugin and client components."""
     extras = _resolve_extra_components(extra_components, client_capabilities=client_capabilities)
     if not extras:
-        return _get_base_ara_catalog()
+        return get_base_ara_catalog()
     ordered = tuple(extras[name] for name in sorted(extras))
     cache_key = tuple((spec.name, spec.fingerprint()) for spec in ordered)
     return _derive_catalog_with_custom(cache_key, ordered)
@@ -268,21 +266,13 @@ def get_supported_catalogs(
     """Return all A2UI v1.0 catalogs accepted by Ara validators and renderers."""
     from ara.core.a2ui import get_basic_catalog
 
+    caps = client_capabilities or current_client_ui_capabilities()
+    if caps is None or caps.negotiated is None:
+        return [get_basic_catalog(), get_ara_catalog(extra_components, client_capabilities=caps)]
     return [
-        get_basic_catalog(),
-        get_ara_catalog(extra_components, client_capabilities=client_capabilities),
+        get_ara_catalog(extra_components, client_capabilities=caps) if c.catalog_id == ARA_CATALOG_ID else c
+        for c in caps.negotiated.catalogs
     ]
-
-
-def _value_uses_extended_function(value: Any) -> bool:
-    if isinstance(value, Mapping):
-        call_name = value.get("@call")
-        if isinstance(call_name, str) and call_name in EXTENDED_FUNCTION_NAMES:
-            return True
-        return any(_value_uses_extended_function(v) for v in value.values())
-    if isinstance(value, list):
-        return any(_value_uses_extended_function(item) for item in value)
-    return False
 
 
 def uses_extended_components(
@@ -299,7 +289,7 @@ def uses_extended_components(
         and (
             comp.get("component") in EXTENDED_COMPONENT_NAMES
             or comp.get("component") in extras
-            or _value_uses_extended_function(comp)
+            or any(name in EXTENDED_FUNCTION_NAMES for name in iter_function_calls(comp))
         )
         for comp in components
     )
@@ -310,9 +300,20 @@ def resolve_catalog_id(
     *,
     requested: str | None = None,
 ) -> str:
-    """Pick `ARA_CATALOG_ID` automatically when extended components are present."""
+    """Choose a compatible catalog in renderer order, defaulting to Basic for headless turns."""
     if requested and requested != BASIC_CATALOG_ID:
         return requested
+    caps = current_client_ui_capabilities()
+    if caps is not None and caps.negotiated is not None:
+        # Explicit @catalogId overrides select their own schemas. Respect renderer
+        # order among the remaining catalogs that can cover the surface.
+        unqualified = [c for c in components or () if isinstance(c, Mapping) and "@catalogId" not in c]
+        names = {c["component"] for c in unqualified if isinstance(c.get("component"), str)}
+        calls = set(iter_function_calls(unqualified))
+        for catalog in get_supported_catalogs(client_capabilities=caps):
+            if names.issubset(catalog.components) and calls.issubset(catalog.functions):
+                return catalog.catalog_id
+        raise ValueError("No active catalog covers these components and functions. Set @catalogId on mixed components.")
     if uses_extended_components(components):
         return ARA_CATALOG_ID
     return requested or BASIC_CATALOG_ID
@@ -382,6 +383,8 @@ def _custom_component_docs(
     client_capabilities: ClientUICapabilities | None = None,
 ) -> list[_ComponentDoc]:
     extras = _resolve_extra_components(extra_components, client_capabilities=client_capabilities)
+    if client_capabilities and client_capabilities.negotiated:
+        extras = {**client_capabilities.negotiated.inline_specs, **extras}
     docs: list[_ComponentDoc] = []
     for name in sorted(extras):
         spec = extras[name]
@@ -525,7 +528,8 @@ def describe_ui_components(
         if has_filter and lower not in supported_lower:
             unsupported.append(doc.name)
             continue
-        api = catalog.get_component(doc.name)
+        owner = caps.negotiated.inline_owner(doc.name) if caps and caps.negotiated and doc.catalog == "client:inline" else None
+        api = (owner or catalog).get_component(doc.name)
         schema = api.schema if api is not None and isinstance(api.schema, Mapping) else {}
         c_spec = client_specs.get(lower)
         fidelity: ComponentFidelity = c_spec.fidelity if c_spec is not None else "full"

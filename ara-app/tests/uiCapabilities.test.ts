@@ -1,3 +1,4 @@
+import { ARA_CATALOG_ID, BASIC_CATALOG_ID } from '@ara/ui/protocol';
 import { describe, expect, it, vi } from 'vitest';
 import { validateApiPath } from '../src/main/transport';
 import { buildAppCapabilities, syncAppCapabilities } from '../src/renderer/src/lib/uiCapabilities';
@@ -8,6 +9,7 @@ describe('ara-app UI capability advertisement', () => {
     const caps = buildAppCapabilities('win-main');
     expect(caps.clientId).toBe('win-main');
     expect(caps.clientKind).toBe('app');
+    expect(caps.a2uiRendererCapabilities['1.0'].supportedCatalogIds).toEqual([BASIC_CATALOG_ID, ARA_CATALOG_ID]);
     expect(caps.components).toContain('DataGrid');
     expect(caps.components).toContain('RecordView');
     expect(caps.components).toContain('ActionForm');

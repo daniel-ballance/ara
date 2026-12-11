@@ -154,7 +154,7 @@ class ThreadSurfaceStore:
         dm = deepcopy(cs.get("dataModel") or {})
         self._surfaces[surface_id] = _LiveSurface(
             surface_id=surface_id,
-            catalog_id=catalog_id,
+            catalog_id=cs["catalogId"],
             components=comp_map,
             data_model=dm,
             send_data_model=send_data_model,

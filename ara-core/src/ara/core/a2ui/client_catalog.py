@@ -18,6 +18,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -29,6 +30,7 @@ from ara.core.a2ui.custom_components import (
     CustomUIComponentSpec,
     UIComponentCategory,
 )
+from ara.core.a2ui.negotiation import NegotiatedCatalogs, negotiate
 from ara.core.a2ui_docs import ComponentFidelity
 
 ClientKind = Literal["web", "app", "tui", "other"]
@@ -170,7 +172,8 @@ class ClientUICapabilities(BaseModel):
     client_id: str = Field(alias="clientId", min_length=1, max_length=80)
     client_kind: ClientKind = Field(default="other", alias="clientKind")
     catalog_hash: str | None = Field(default=None, alias="catalogHash", max_length=64)
-    # Omitted lists leave the catalog unrestricted. An explicit empty list advertises no support.
+    renderer_capabilities: dict[str, Any] | None = Field(default=None, alias="a2uiRendererCapabilities")
+    # Optional renderer-specific subsets of the active catalogs.
     components: tuple[str, ...] | None = None
     component_specs: tuple[ClientComponentSpec, ...] = Field(default=(), alias="componentSpecs")
     functions: tuple[str, ...] | None = None
@@ -247,9 +250,20 @@ class ClientUICapabilities(BaseModel):
                 raise ValueError(f"Feature {key!r} must be a bool, int, or string.")
         return out
 
+    @cached_property
+    def negotiated(self) -> NegotiatedCatalogs | None:
+        return negotiate(self) if self.renderer_capabilities is not None else None
+
+    @model_validator(mode="after")
+    def _resolve_catalogs(self) -> ClientUICapabilities:
+        # Fail registration before replacing a working lease. Reuse the result across turns.
+        _ = self.negotiated
+        return self
+
     def fingerprint(self) -> str:
         payload = {
             "clientKind": self.client_kind,
+            "a2uiRendererCapabilities": self.renderer_capabilities,
             "components": sorted(self.components, key=str.lower) if self.components is not None else None,
             "componentSpecs": [
                 s.model_dump(mode="json", exclude_none=True)
@@ -262,12 +276,33 @@ class ClientUICapabilities(BaseModel):
         return hashlib.sha256(encoded).hexdigest()[:16]
 
     def has_component_filter(self) -> bool:
-        return self.components is not None or bool(self.component_specs)
+        return self.negotiated is not None or self.components is not None or bool(self.component_specs)
 
     def supported_names_lower(self) -> frozenset[str]:
-        return frozenset(
-            {c.lower() for c in self.components or ()} | {s.name.lower() for s in self.component_specs}
-        )
+        names = {c.lower() for c in self.components or ()} | set(self.specs_by_lower())
+        active = self.negotiated
+        if active is not None:
+            from ara.core.protocol import ARA_CATALOG_ID
+
+            available = {name.lower() for catalog in active.catalogs for name in catalog.components}
+            if self.components is None:
+                names.update(available)
+            if ARA_CATALOG_ID not in active.ids:
+                names.intersection_update(available)
+            names.update(name.lower() for name in active.inline_specs)
+        return frozenset(names)
+
+    def available_functions(self) -> tuple[str, ...] | None:
+        if self.negotiated is None:
+            return self.functions
+        supported = dict.fromkeys(name for c in self.negotiated.catalogs for name in c.functions)
+        return tuple(name for name in supported if self.functions is None or name in self.functions)
+
+    def custom_names(self) -> list[str]:
+        names = set(self.custom_component_specs())
+        if self.negotiated:
+            names.update(self.negotiated.inline_specs)
+        return sorted(names)
 
     def specs_by_lower(self) -> dict[str, ClientComponentSpec]:
         return {spec.name.lower(): spec for spec in self.component_specs}
@@ -281,12 +316,13 @@ class ClientUICapabilities(BaseModel):
         return out
 
     def summary_wire(self) -> dict[str, Any]:
-        custom_names = sorted(self.custom_component_specs())
+        custom_names = self.custom_names()
         degraded = sorted(s.name for s in self.component_specs if s.fidelity == "degraded")
         return {
             "clientId": self.client_id,
             "clientKind": self.client_kind,
             "catalogHash": self.catalog_hash or self.fingerprint(),
+            **({"activeCatalogIds": list(self.negotiated.ids)} if self.negotiated else {}),
             "componentCount": len(self.supported_names_lower()),
             "customComponents": custom_names,
             "degradedComponents": degraded,
@@ -407,15 +443,15 @@ def active_client_ui_capabilities(
         _ACTIVE_CLIENT_UI_CAPABILITIES.reset(token)
 
 
-def _function_calls(value: Any) -> Iterator[str]:
+def iter_function_calls(value: Any) -> Iterator[str]:
     if isinstance(value, Mapping):
         if isinstance(name := value.get("@call"), str):
             yield name
         for child in value.values():
-            yield from _function_calls(child)
+            yield from iter_function_calls(child)
     elif isinstance(value, (list, tuple)):
         for item in value:
-            yield from _function_calls(item)
+            yield from iter_function_calls(item)
 
 
 def unsupported_client_features(components: Sequence[Mapping[str, Any]] | None) -> str | None:
@@ -432,8 +468,8 @@ def unsupported_client_features(components: Sequence[Mapping[str, Any]] | None) 
         }
         if unknown:
             missing.append(f"components {', '.join(sorted(unknown))}")
-    if caps.functions is not None:
-        calls = set(_function_calls(components)) - set(caps.functions)
+    if (functions := caps.available_functions()) is not None:
+        calls = set(iter_function_calls(components)) - set(functions)
         if calls:
             missing.append(f"functions {', '.join(sorted(calls))}")
     if not missing:
@@ -466,12 +502,12 @@ def format_client_ui_manifest(
     if has_filter:
         available = [name for name in builtin_names if name.lower() in supported_lower]
         lines.append(f"Available built-ins: {', '.join(available) or 'none'}.")
-    if capabilities.functions is not None:
+    if (offered := capabilities.available_functions()) is not None:
         from ara.core.a2ui_catalog import get_ara_catalog
 
         # A renderer can advertise a subset. Only offer calls the catalog can validate.
         functions = get_ara_catalog(client_capabilities=capabilities).functions
-        available_calls = [name for name in functions if name in capabilities.functions]
+        available_calls = [name for name in functions if name in offered]
         lines.append(f"Available @call functions: {', '.join(available_calls) or 'none'}.")
 
     degraded = sorted(
@@ -484,7 +520,7 @@ def format_client_ui_manifest(
             f"Degraded on this client (check `describe_ui_components` for notes): {', '.join(degraded)}."
         )
 
-    custom_names: list[str] = sorted(capabilities.custom_component_specs())
+    custom_names = capabilities.custom_names()
     if plugin_components:
         for name in sorted(plugin_components):
             if name not in custom_names and (not has_filter or name.lower() in supported_lower):

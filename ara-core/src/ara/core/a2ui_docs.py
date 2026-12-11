@@ -419,3 +419,5 @@ _COMPONENT_DOCS: tuple[_ComponentDoc, ...] = (
         keywords=("log", "stream", "tail", "execution", "job", "console", "ring"),
     ),
 )
+
+BUILTIN_COMPONENT_NAMES = tuple(doc.name for doc in _COMPONENT_DOCS)

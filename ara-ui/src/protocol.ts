@@ -28,6 +28,7 @@ export const A2UI_OPERATIONS_KEY = 'a2ui_operations';
 export const STATUS_ACTIVITY_TYPE = 'ara.status';
 export const STATUS_MESSAGE_ID = 'ara-status';
 export const BASIC_CATALOG_ID = 'https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json';
+export const ARA_CATALOG_ID = 'https://ara.dev/specification/v1_0/catalogs/ara/catalog.json';
 
 export const MAX_SURFACE_NODES = 1024;
 export const MAX_SURFACE_DEPTH = 32;

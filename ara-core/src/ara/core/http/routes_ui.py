@@ -7,6 +7,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from ara.core.a2ui.client_catalog import ClientUICapabilities
+from ara.core.a2ui.negotiation import agent_capabilities
 from ara.core.http.common import NO_STORE, ServerContext, api_endpoint, map_errors, parse_json_body
 
 
@@ -17,7 +18,7 @@ def build_ui_capability_routes(ctx: ServerContext) -> list[Route]:
     @api_endpoint
     async def list_ui_capabilities(_request: Request) -> JSONResponse:
         clients = [caps.summary_wire() for caps in runtime.ui_capabilities.list_clients()]
-        return JSONResponse({"ok": True, "clients": clients}, headers=NO_STORE)
+        return JSONResponse({"ok": True, "clients": clients, "a2uiAgentCapabilities": agent_capabilities()}, headers=NO_STORE)
 
     @api_endpoint
     async def register_ui_capabilities(request: Request) -> JSONResponse:

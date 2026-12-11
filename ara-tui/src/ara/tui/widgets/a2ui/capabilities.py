@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from ara.core.a2ui.client_catalog import ClientComponentSpec, ClientUICapabilities
 from ara.core.a2ui.custom_components import CustomUIComponentSpec
+from ara.core.protocol import A2UI_PROTOCOL_VERSION, ARA_CATALOG_ID, BASIC_CATALOG_ID
 from ara.tui.widgets.a2ui.client_actions import CLIENT_ACTION_CALLS
 from ara.tui.widgets.a2ui.renderers import COMPONENT_RENDERERS
 
@@ -107,6 +108,9 @@ def build_tui_capabilities(
     return ClientUICapabilities(
         clientId=client_id,
         clientKind="tui",
+        a2uiRendererCapabilities={
+            A2UI_PROTOCOL_VERSION: {"supportedCatalogIds": [BASIC_CATALOG_ID, ARA_CATALOG_ID]},
+        },
         components=tuple(components),
         componentSpecs=(*_TUI_DEGRADED_SPECS, *custom_specs),
         functions=_TUI_STANDARD_FUNCTIONS,

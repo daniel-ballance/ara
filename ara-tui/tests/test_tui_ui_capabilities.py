@@ -20,6 +20,7 @@ from ara.core.a2ui import (
     build_update_data_model,
 )
 from ara.core.a2ui_catalog import describe_ui_components, search_ui_components
+from ara.core.protocol import BASIC_CATALOG_ID
 from ara.core.server import create_agui_app
 from ara.core.session import AraRuntime
 from ara.tui.customizations import TuiCustomizations
@@ -54,6 +55,8 @@ def test_tui_capabilities_omit_operational_and_discover_tui_custom_specs(tmp_pat
 
     caps = build_tui_capabilities("tui-client-1", cust)
     assert caps.client_kind == "tui"
+    assert caps.negotiated is not None
+    assert caps.negotiated.ids == (BASIC_CATALOG_ID, ARA_CATALOG_ID)
     supported = caps.supported_names_lower()
     assert "table" in supported
     assert "sparkmeter" in supported

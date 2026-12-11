@@ -258,8 +258,8 @@ def merge_v1_components(
     merged = list(comp_map.values())
     from ara.core.a2ui import resolve_catalog_id
 
-    resolved_catalog_id = resolve_catalog_id(merged, requested=catalog_id)
     try:
+        resolved_catalog_id = resolve_catalog_id(merged, requested=catalog_id)
         validate_a2ui_messages(
             [
                 build_create_surface(

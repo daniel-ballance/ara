@@ -14,60 +14,20 @@ import json
 import re
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from typing import Any, Literal
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 lazy from a2ui.core.catalog.components import ComponentApi
 
-UIComponentCategory = Literal["data", "charts", "geo", "diagrams", "layout", "content", "inputs"]
+from ara.core.a2ui_docs import BUILTIN_COMPONENT_NAMES, UIComponentCategory
 
 COMPONENT_NAME_RE = re.compile(r"^[A-Z][A-Za-z0-9_]{1,63}$")
-_COMPONENT_NAME_RE = COMPONENT_NAME_RE
-
-RESERVED_BUILTIN_LOWER: frozenset[str] = frozenset(
-    {
-        # Basic catalog
-        "text",
-        "image",
-        "icon",
-        "video",
-        "audioplayer",
-        "row",
-        "column",
-        "list",
-        "card",
-        "tabs",
-        "divider",
-        "modal",
-        "button",
-        "action",
-        "textfield",
-        "checkbox",
-        "choicepicker",
-        "slider",
-        "datetimeinput",
-        # Ara extended + operational catalog
-        "show",
-        "metric",
-        "segmentedbar",
-        "table",
-        "codeblock",
-        "chart",
-        "geomap",
-        "diagram",
-        "datagrid",
-        "recordview",
-        "actionform",
-        "logstream",
-    }
-)
-_RESERVED_BUILTIN_LOWER = RESERVED_BUILTIN_LOWER
-
+# Action is a reserved protocol primitive outside the component catalog.
+RESERVED_BUILTIN_LOWER = frozenset(name.lower() for name in BUILTIN_COMPONENT_NAMES) | {"action"}
 RESERVED_PROP_NAMES: frozenset[str] = frozenset(
     {"id", "component", "weight", "@catalogId", "@accessibility", "@metadata", "@checks"}
 )
-_RESERVED_PROP_NAMES = RESERVED_PROP_NAMES
 
 _ACTIVE_CUSTOM_UI_COMPONENTS: contextvars.ContextVar[Mapping[str, CustomUIComponentSpec] | None] = (
     contextvars.ContextVar("ara_active_custom_ui_components", default=None)
@@ -93,11 +53,11 @@ class CustomUIComponentSpec(BaseModel):
     @classmethod
     def _validate_name(cls, value: str) -> str:
         cleaned = value.strip()
-        if not _COMPONENT_NAME_RE.fullmatch(cleaned):
+        if not COMPONENT_NAME_RE.fullmatch(cleaned):
             raise ValueError(
                 f"Custom A2UI component name {value!r} must be PascalCase (2-64 chars, [A-Z][A-Za-z0-9_]*)."
             )
-        if cleaned.lower() in _RESERVED_BUILTIN_LOWER:
+        if cleaned.lower() in RESERVED_BUILTIN_LOWER:
             raise ValueError(
                 f"Custom A2UI component {cleaned!r} cannot override built-in Ara component."
             )
@@ -109,7 +69,7 @@ class CustomUIComponentSpec(BaseModel):
         if len(value) > 32:
             raise ValueError("Custom A2UI component may declare at most 32 props.")
         for key, schema in value.items():
-            if not key or key in _RESERVED_PROP_NAMES:
+            if not key or key in RESERVED_PROP_NAMES:
                 raise ValueError(f"Custom A2UI component prop name {key!r} is reserved or invalid.")
             if not isinstance(schema, Mapping):
                 raise ValueError(f"Prop schema for {key!r} must be a JSON Schema mapping.")

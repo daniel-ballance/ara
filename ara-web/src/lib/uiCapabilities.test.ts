@@ -1,3 +1,4 @@
+import { ARA_CATALOG_ID, BASIC_CATALOG_ID } from '@ara/ui/protocol';
 import { buildClientCapabilities } from '@ara/ui/catalog';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { activate as registerTicker } from '../../../examples/stock-ticker.mjs';
@@ -54,6 +55,7 @@ describe('ara-web UI capability discovery', () => {
 
     const caps = buildWebCapabilities('web-tab-1', mgr);
     expect(caps.clientKind).toBe('web');
+    expect(caps.a2uiRendererCapabilities['1.0'].supportedCatalogIds).toEqual([BASIC_CATALOG_ID, ARA_CATALOG_ID]);
     expect(caps.functions).toContain('@index');
     expect(caps.components).toContain('Icon');
     expect(caps.components).toContain('DataGrid');
@@ -87,6 +89,29 @@ describe('ara-web UI capability discovery', () => {
     expect(after.components).not.toContain('StockTicker');
     expect(after.componentSpecs).toBeUndefined();
     expect(after.catalogHash).not.toBe(caps.catalogHash);
+  });
+
+  it('includes renderer preference and inline schema changes in the registration hash', () => {
+    const build = (supportedCatalogIds: string[], minimum: number) => buildClientCapabilities({
+      clientId: 'tab', clientKind: 'web', components: ['Reading'],
+      a2uiRendererCapabilities: {
+        '1.0': {
+          supportedCatalogIds,
+          inlineCatalogs: [{
+            catalogId: 'urn:example:readings',
+            components: {
+              Reading: {
+                type: 'object',
+                properties: { component: { const: 'Reading' }, value: { type: 'number', minimum } },
+              },
+            },
+          }],
+        },
+      },
+    });
+    const ids = [BASIC_CATALOG_ID, ARA_CATALOG_ID];
+    expect(build(ids, 0).catalogHash).not.toBe(build(ids, 1).catalogHash);
+    expect(build(ids, 0).catalogHash).not.toBe(build([...ids].reverse(), 0).catalogHash);
   });
 
   it('preserves an explicit empty function list across advertisement and deduplication', () => {

@@ -39,6 +39,7 @@ from ara.core.a2ui_catalog import (
     search_ui_components,
 )
 from ara.core.plugins import PluginRegistry
+from ara.core.protocol import BASIC_CATALOG_ID
 from ara.core.server import create_agui_app
 from ara.core.session import AraRuntime
 
@@ -331,7 +332,10 @@ async def _run_http_e2e(workspace: Path) -> None:
             # 1. Client advertises its manifest via PUT /ui/capabilities.
             put_resp = await client.put(
                 "/ui/capabilities",
-                json=_web_caps("web-tab-1").model_dump(mode="json", by_alias=True, exclude_none=True),
+                json={
+                    **_web_caps("web-tab-1").model_dump(mode="json", by_alias=True, exclude_none=True),
+                    "a2uiRendererCapabilities": {"1.0": {"supportedCatalogIds": [BASIC_CATALOG_ID, ARA_CATALOG_ID]}},
+                },
             )
             assert put_resp.status_code == 200
             body = put_resp.json()
