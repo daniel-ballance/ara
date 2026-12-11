@@ -1,4 +1,6 @@
+import { buildClientCapabilities } from '@ara/ui/catalog';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { activate as registerTicker } from '../../../examples/stock-ticker.mjs';
 import { CustomizationManager, type AraWebAPI } from './customizations.svelte';
 import { UnauthorizedError } from './agui';
 import {
@@ -23,19 +25,7 @@ describe('ara-web UI capability discovery', () => {
       onComponentsChanged,
       loadModule: async () => ({
         activate(api: AraWebAPI) {
-          disposeTicker = api.registerComponent(
-            'StockTicker',
-            (el: HTMLElement) => {
-              el.textContent = 'NVDA';
-            },
-            {
-              description: 'Live ticker pill',
-              category: 'data',
-              props: { symbol: { type: 'string' }, price: { type: 'number' } },
-              required: ['symbol', 'price'],
-              keywords: ['stock', 'ticker'],
-            },
-          );
+          disposeTicker = registerTicker(api);
           api.registerComponent('LegacyBadge', (el: HTMLElement) => {
             el.textContent = 'badge';
           });
@@ -64,6 +54,7 @@ describe('ara-web UI capability discovery', () => {
 
     const caps = buildWebCapabilities('web-tab-1', mgr);
     expect(caps.clientKind).toBe('web');
+    expect(caps.functions).toContain('@index');
     expect(caps.components).toContain('Icon');
     expect(caps.components).toContain('DataGrid');
     expect(caps.components).toContain('ActionForm');
@@ -73,10 +64,21 @@ describe('ara-web UI capability discovery', () => {
     expect(caps.componentSpecs).toEqual([
       expect.objectContaining({
         name: 'StockTicker',
-        description: 'Live ticker pill',
+        example: expect.objectContaining({ component: 'StockTicker', symbol: 'NVDA', price: 142.5 }),
         required: ['symbol', 'price'],
       }),
     ]);
+
+    const render = mgr.getRenderer('StockTicker')!;
+    const el = { textContent: '' } as HTMLElement;
+    const example = caps.componentSpecs![0].example!;
+    const component = { id: 'tick', component: 'StockTicker' };
+    const context = { surfaceId: 'quote', disabled: false, resolvedProps: example, onAction: vi.fn() };
+    const handle = render(el, component, context);
+    expect(el.textContent).toBe('NVDA  $142.50 (+1.2%)');
+    if (!handle || typeof handle !== 'object') throw new Error('Missing ticker update handler');
+    handle.update?.(component, { ...context, resolvedProps: { symbol: 'TEST', price: 123 } });
+    expect(el.textContent).toBe('TEST  $123.00');
 
     // Disposing a component after activation notifies listeners and removes it from the manifest.
     disposeTicker?.();
@@ -85,6 +87,13 @@ describe('ara-web UI capability discovery', () => {
     expect(after.components).not.toContain('StockTicker');
     expect(after.componentSpecs).toBeUndefined();
     expect(after.catalogHash).not.toBe(caps.catalogHash);
+  });
+
+  it('preserves an explicit empty function list across advertisement and deduplication', () => {
+    const client = { clientKind: 'web' as const, clientId: 'tab', components: ['Text'] };
+    const minimal = buildClientCapabilities({ ...client, functions: [] });
+    expect(minimal.functions).toEqual([]);
+    expect(minimal.catalogHash).not.toBe(buildClientCapabilities(client).catalogHash);
   });
 
   it('deduplicates unchanged catalogHash PUTs and handles 404/401 cleanly', async () => {

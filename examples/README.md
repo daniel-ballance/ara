@@ -56,8 +56,23 @@ The approval token belongs to Ara. The digest detects revisions and the idempote
 |---|---|
 | Upstream libraries | Pydantic AI owns tool execution. Harness supplies CodeMode. FastMCP exposes tools, resources, prompts, elicitation, tasks and events. |
 | Ara runtime | [Agent profiles](../ara-core/src/ara/agents/), [AG-UI streaming](../ara-core/src/ara/core/runtime/agui.py), [client component discovery](../ara-core/src/ara/core/a2ui/client_catalog.py), persisted surfaces and approval policy. |
-| Clients | Web and Electron share [preview formatting](../ara-ui/src/a2ui/toolPreview.ts). Textual renders a [confirmation card](../ara-tui/src/ara/tui/widgets/canvas_confirm.py). Each client returns the server-issued challenge. |
+| Clients | Web and Electron share [action requests and response checks](../ara-ui/src/protocol/surfaceActions.ts), [confirmation state](../ara-ui/src/canvas/canvasConfirmation.svelte.ts) and [preview formatting](../ara-ui/src/a2ui/toolPreview.ts). Textual renders a [confirmation card](../ara-tui/src/ara/tui/widgets/canvas_confirm.py). Each client returns the server-issued challenge. |
 | Compatibility code | [Host adapters](../ara-core/src/ara/_shims/mcp/) connect events and elicitation to agent sessions. The [provider bridge](../ara-core/src/ara/providers/_mcp_bridge.py) suspends a tool request until Pydantic AI returns the result. The standalone MCP server imports neither. |
+
+## Add a client-owned component
+
+[StockTicker](stock-ticker.mjs) registers a renderer and its schema together. It formats supplied numbers locally. It has no market data connection, Python renderer or agent plugin.
+
+To try it in a trusted web workspace, copy the file into that workspace's `.ara/web/` directory and reload the web client. Ask the agent to “Show a sample TEST quote at $42.50, up 1.2%, using the client’s stock ticker.” The example stays opt-in so other workspaces keep their own catalogs.
+
+1. The [web client](../ara-web/src/lib/uiCapabilities.ts) sends `PUT /ui/capabilities` with a client ID, component names, functions and `componentSpecs`. A custom spec supplies JSON Schema properties, required fields, a description, search terms and an example. Pass `props: {}` for a component without properties.
+2. The client supplies the same ID on the run as `clientId`, or as `forwardedProps.ara.clientId` for direct AG-UI streaming. [Ara selects the manifest for that turn](../ara-core/src/ara/core/runtime/turn.py). Without a client ID, matching connected peers can supply a common manifest. Headless runs fall back to the default catalog.
+3. The agent calls `search_ui_components` by intent and `describe_ui_components` for the exact properties and example. [The runtime](../ara-core/src/ara/core/a2ui_catalog.py) derives the validation schema from the same declaration. The web client resolves data bindings and calls the renderer.
+4. If a new component or nested `@call` falls outside the advertised lists, Canvas returns `unsupported_client_feature` before committing the edit. An empty list means no support. Omitting a list preserves the default behavior for older clients. Existing surfaces can still be read on other clients.
+
+[A2UI 1.0](https://a2ui.org/specification/v1.0/schemas/) defines renderer catalog IDs and optional inline catalogs. Ara uses its own capability endpoint and compact schema format with the A2UI SDK. Built-in schemas and action policy stay in core. Clients can describe rendering limitations and add new visualizers. Advertising a function name only selects among functions the catalog already understands.
+
+Run `make reference` for the [scripted agent discovery test](../ara-core/tests/test_client_ui_discovery.py) and `pnpm --filter ara-web exec vitest run src/lib/uiCapabilities.test.ts` to check the actual JavaScript renderer, updates and removal.
 
 ## Reproduce a failure
 

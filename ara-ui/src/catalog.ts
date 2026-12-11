@@ -93,6 +93,7 @@ export const ICON_COMPONENTS = ['Icon'] as const;
 
 /** Standard + Ara client-side `@call` functions evaluated by `@ara/ui/a2ui`. */
 export const A2UI_CLIENT_FUNCTIONS = [
+  '@index',
   'required',
   'regex',
   'length',
@@ -155,7 +156,7 @@ export function computeCatalogHash(input: Omit<ClientUICapabilitiesPayload, 'cli
     componentSpecs: [...(input.componentSpecs ?? [])].sort((a, b) =>
       a.name.toLowerCase().localeCompare(b.name.toLowerCase()),
     ),
-    functions: [...(input.functions ?? [])].sort(),
+    functions: input.functions ? [...input.functions].sort() : null,
     features: input.features ?? {},
   });
   let h1 = 0x811c9dc5;
@@ -210,7 +211,7 @@ export function buildClientCapabilities(input: {
     catalogHash,
     components,
     ...(componentSpecs.length ? { componentSpecs } : {}),
-    ...(functions?.length ? { functions } : {}),
+    ...(functions ? { functions } : {}),
     ...(features ? { features } : {}),
   };
 }

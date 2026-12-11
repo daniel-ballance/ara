@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Literal
 
+ComponentFidelity = Literal["full", "degraded"]
 UIComponentCategory = Literal[
     "layout",
     "content",

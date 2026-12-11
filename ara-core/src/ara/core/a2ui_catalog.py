@@ -1,19 +1,7 @@
-"""Ara Extended A2UI v1.0 Catalog (`ARA_CATALOG_ID`) and progressive component discovery.
+"""Build the agent's A2UI catalog from the SDK, Ara built-ins and active renderer schemas.
 
-Derives cleanly from Google's official A2UI v1.0 Basic Catalog via
-`BasicCatalog.derive(...)`, adding seven visualization/data components:
-
-- `Metric`       — KPI stat card with optional delta, caption, tone, and inline sparkline
-- `SegmentedBar` — Proportional stacked bar with optional target/threshold marker
-- `Table`        — Declarative sortable/searchable data table with formatted & bar cells
-- `CodeBlock`    — Syntax-highlighted code or unified diff block
-- `Chart`        — Quantitative SVG charts (`LayerChart v2`: bar/line/area/pie/donut/scatter)
-- `GeoMap`       — Interactive US states & World choropleth maps (`LayerChart v2` + TopoJSON)
-- `Diagram`      — Structural diagrams (`Mermaid`: flowchart, sequence, state, ER, Gantt, etc.)
-
-All 25 components (18 Basic + 7 Extended) are indexed for progressive discovery
-via `search_ui_components()` and `describe_ui_components()`, deriving exact prop
-schemas directly from the live `Catalog` so docs can never drift from validation.
+Discovery returns compact summaries first. Detailed properties come from the
+same catalog used to validate emitted components.
 """
 
 from __future__ import annotations
@@ -25,23 +13,19 @@ from typing import Any
 lazy from a2ui.core.catalog.functions import FunctionApi, create_function_implementation
 from pydantic import BaseModel, Field
 
-from ara.core.a2ui.client_catalog import (
+lazy from ara.core.a2ui.client_catalog import (
     ClientUICapabilities,
-    ComponentFidelity,
     current_client_ui_capabilities,
 )
-from ara.core.a2ui.custom_components import (
+lazy from ara.core.a2ui.custom_components import (
     CustomUIComponentSpec,
     build_custom_component_api,
     current_custom_ui_components,
 )
-from ara.core.a2ui.extended_components import build_extended_component_apis
-from ara.core.a2ui.operational_components import (
-    OPERATIONAL_COMPONENT_NAMES,
-    build_operational_component_apis,
-)
-from ara.core.a2ui.schema_summary import summarize_schema_props
-from ara.core.a2ui_docs import _COMPONENT_DOCS, UIComponentCategory, _ComponentDoc
+lazy from ara.core.a2ui.extended_components import build_extended_component_apis
+lazy from ara.core.a2ui.operational_components import build_operational_component_apis
+lazy from ara.core.a2ui.schema_summary import summarize_schema_props
+from ara.core.a2ui_docs import _COMPONENT_DOCS, ComponentFidelity, UIComponentCategory, _ComponentDoc
 from ara.core.protocol import BASIC_CATALOG_ID
 
 __all__ = [
@@ -67,21 +51,7 @@ ARA_CATALOG_ID = "https://ara.dev/specification/v1_0/catalogs/ara/catalog.json"
 BUILTIN_COMPONENT_NAMES: tuple[str, ...] = tuple(doc.name for doc in _COMPONENT_DOCS)
 
 
-EXTENDED_COMPONENT_NAMES: frozenset[str] = (
-    frozenset(
-        {
-            "Show",
-            "Metric",
-            "SegmentedBar",
-            "Table",
-            "CodeBlock",
-            "Chart",
-            "GeoMap",
-            "Diagram",
-        }
-    )
-    | OPERATIONAL_COMPONENT_NAMES
-)
+EXTENDED_COMPONENT_NAMES: frozenset[str] = frozenset(doc.name for doc in _COMPONENT_DOCS if doc.catalog == "ara")
 
 EXTENDED_FUNCTION_NAMES: frozenset[str] = frozenset(
     {

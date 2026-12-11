@@ -28,6 +28,7 @@ from ara.core.a2ui.builders import (
     build_update_components,
     build_update_data_model,
 )
+from ara.core.a2ui.client_catalog import unsupported_client_features
 from ara.core.a2ui.events import A2UIOperationsEvent
 from ara.core.a2ui.instructions import _A2UI_DESIGN_AND_CATALOG_RULES
 from ara.core.a2ui.validation import validate_surface_topology
@@ -426,6 +427,8 @@ class A2UICapability(AbstractCapability[Any]):
         ) -> ToolReturn:
             """Create (or replace) a live A2UI v1.0 surface using Basic Catalog components. Start `root` with a `Column` (not `Card`; the host already frames the surface)."""
             _validate_model_surface_id(surface_id)
+            if reason := unsupported_client_features(components):
+                raise ModelRetry(reason)
             try:
                 event = await emit_create_surface(
                     ctx,
@@ -448,6 +451,8 @@ class A2UICapability(AbstractCapability[Any]):
         ) -> ToolReturn:
             """Upsert components in an existing A2UI v1.0 surface by component `id`."""
             _validate_model_surface_id(surface_id)
+            if reason := unsupported_client_features(components):
+                raise ModelRetry(reason)
             try:
                 event = await emit_update_components(ctx, surface_id, components=components)
             except (A2uiError, ValidationError, ValueError, TypeError) as exc:

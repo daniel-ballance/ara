@@ -22,6 +22,7 @@ from ara.core.a2ui import (
     current_client_ui_capabilities,
     format_client_ui_manifest,
 )
+from ara.core.a2ui.client_catalog import unsupported_client_features
 from ara.core.a2ui_catalog import BUILTIN_COMPONENT_NAMES
 from ara.core.canvas import (
     UNSET as _CANVAS_UNSET,
@@ -137,6 +138,8 @@ class ThreadCanvasBackend:
         tool_bindings: dict[str, dict[str, Any]] | None = None,
         recipe_binding: dict[str, Any] | None = None,
     ) -> tuple[SurfaceToolResult, CanvasCommit | None]:
+        if reason := unsupported_client_features(components):
+            return SurfaceToolResult(ok=False, code="unsupported_client_feature", message=reason), None
         try:
             next_state, commit, rec, _ = await self._model_txn(
                 lambda state: state.render_surface(
@@ -194,6 +197,8 @@ class ThreadCanvasBackend:
         recipe_binding: dict[str, Any] | None = None,
         has_recipe_binding: bool = False,
     ) -> tuple[SurfaceToolResult, CanvasCommit | None]:
+        if reason := unsupported_client_features(components):
+            return SurfaceToolResult(ok=False, code="unsupported_client_feature", message=reason), None
         try:
             next_state, commit, rec = await self._model_txn(
                 lambda state: state.update_surface(

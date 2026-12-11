@@ -29,9 +29,9 @@ from ara.core.a2ui.custom_components import (
     CustomUIComponentSpec,
     UIComponentCategory,
 )
+from ara.core.a2ui_docs import ComponentFidelity
 
 ClientKind = Literal["web", "app", "tui", "other"]
-ComponentFidelity = Literal["full", "degraded"]
 
 MAX_REGISTERED_CLIENTS = 64
 MAX_CLIENT_COMPONENTS = 128
@@ -170,9 +170,10 @@ class ClientUICapabilities(BaseModel):
     client_id: str = Field(alias="clientId", min_length=1, max_length=80)
     client_kind: ClientKind = Field(default="other", alias="clientKind")
     catalog_hash: str | None = Field(default=None, alias="catalogHash", max_length=64)
-    components: tuple[str, ...] = ()
+    # Omitted lists leave the catalog unrestricted. An explicit empty list advertises no support.
+    components: tuple[str, ...] | None = None
     component_specs: tuple[ClientComponentSpec, ...] = Field(default=(), alias="componentSpecs")
-    functions: tuple[str, ...] = ()
+    functions: tuple[str, ...] | None = None
     features: dict[str, bool | str | int] = Field(default_factory=dict)
 
     @field_validator("client_id")
@@ -185,7 +186,9 @@ class ClientUICapabilities(BaseModel):
 
     @field_validator("components")
     @classmethod
-    def _validate_components(cls, value: Sequence[str]) -> tuple[str, ...]:
+    def _validate_components(cls, value: Sequence[str] | None) -> tuple[str, ...] | None:
+        if value is None:
+            return None
         seen: dict[str, str] = {}
         for item in value:
             cleaned = str(item).strip()
@@ -218,7 +221,9 @@ class ClientUICapabilities(BaseModel):
 
     @field_validator("functions")
     @classmethod
-    def _validate_functions(cls, value: Sequence[str]) -> tuple[str, ...]:
+    def _validate_functions(cls, value: Sequence[str] | None) -> tuple[str, ...] | None:
+        if value is None:
+            return None
         deduped = tuple(dict.fromkeys(str(fn).strip() for fn in value if str(fn).strip()))
         if len(deduped) > MAX_CLIENT_FUNCTIONS:
             raise ValueError(f"At most {MAX_CLIENT_FUNCTIONS} functions may be advertised.")
@@ -245,23 +250,23 @@ class ClientUICapabilities(BaseModel):
     def fingerprint(self) -> str:
         payload = {
             "clientKind": self.client_kind,
-            "components": sorted(self.components, key=str.lower),
+            "components": sorted(self.components, key=str.lower) if self.components is not None else None,
             "componentSpecs": [
                 s.model_dump(mode="json", exclude_none=True)
                 for s in sorted(self.component_specs, key=lambda item: item.name.lower())
             ],
-            "functions": sorted(self.functions),
+            "functions": sorted(self.functions) if self.functions is not None else None,
             "features": dict(sorted(self.features.items())),
         }
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(encoded).hexdigest()[:16]
 
     def has_component_filter(self) -> bool:
-        return bool(self.components or self.component_specs)
+        return self.components is not None or bool(self.component_specs)
 
     def supported_names_lower(self) -> frozenset[str]:
         return frozenset(
-            {c.lower() for c in self.components} | {s.name.lower() for s in self.component_specs}
+            {c.lower() for c in self.components or ()} | {s.name.lower() for s in self.component_specs}
         )
 
     def specs_by_lower(self) -> dict[str, ClientComponentSpec]:
@@ -402,6 +407,40 @@ def active_client_ui_capabilities(
         _ACTIVE_CLIENT_UI_CAPABILITIES.reset(token)
 
 
+def _function_calls(value: Any) -> Iterator[str]:
+    if isinstance(value, Mapping):
+        if isinstance(name := value.get("@call"), str):
+            yield name
+        for child in value.values():
+            yield from _function_calls(child)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _function_calls(item)
+
+
+def unsupported_client_features(components: Sequence[Mapping[str, Any]] | None) -> str | None:
+    """Check new model-authored components only. Stored surfaces can outlive their renderer."""
+    caps = current_client_ui_capabilities()
+    if caps is None or not components:
+        return None
+    missing: list[str] = []
+    if caps.has_component_filter():
+        supported = caps.supported_names_lower()
+        unknown = {
+            name for component in components
+            if isinstance(name := component.get("component"), str) and name.lower() not in supported
+        }
+        if unknown:
+            missing.append(f"components {', '.join(sorted(unknown))}")
+    if caps.functions is not None:
+        calls = set(_function_calls(components)) - set(caps.functions)
+        if calls:
+            missing.append(f"functions {', '.join(sorted(calls))}")
+    if not missing:
+        return None
+    return f"The connected {caps.client_kind} renderer does not support {' or '.join(missing)}. Use search_ui_components to find alternatives."
+
+
 def format_client_ui_manifest(
     capabilities: ClientUICapabilities | None,
     *,
@@ -425,11 +464,15 @@ def format_client_ui_manifest(
 
     lines = [f"[{header}]"]
     if has_filter:
-        unsupported = [name for name in builtin_names if name.lower() not in supported_lower]
-        if unsupported:
-            lines.append(
-                f"Unsupported on this client (do not emit): {', '.join(unsupported)}."
-            )
+        available = [name for name in builtin_names if name.lower() in supported_lower]
+        lines.append(f"Available built-ins: {', '.join(available) or 'none'}.")
+    if capabilities.functions is not None:
+        from ara.core.a2ui_catalog import get_ara_catalog
+
+        # A renderer can advertise a subset. Only offer calls the catalog can validate.
+        functions = get_ara_catalog(client_capabilities=capabilities).functions
+        available_calls = [name for name in functions if name in capabilities.functions]
+        lines.append(f"Available @call functions: {', '.join(available_calls) or 'none'}.")
 
     degraded = sorted(
         spec.name

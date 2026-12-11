@@ -25,11 +25,16 @@ from ara.core.a2ui import (
     build_create_surface,
     build_update_components,
     build_update_data_model,
+    format_client_ui_manifest,
+    get_basic_catalog,
     validate_a2ui_messages,
 )
+from ara.core.a2ui.client_catalog import unsupported_client_features
 from ara.core.a2ui.custom_components import CustomUIComponentSpec, active_custom_ui_components
 from ara.core.a2ui_catalog import (
     ARA_CATALOG_ID,
+    EXTENDED_COMPONENT_NAMES,
+    get_ara_catalog,
     describe_ui_components,
     search_ui_components,
 )
@@ -65,6 +70,7 @@ def _web_caps(client_id: str = "web-1", *, with_ticker: bool = True) -> ClientUI
             "Slider", "DateTimeInput", "Tabs", "Modal", "DataGrid", "RecordView", "ActionForm",
         ),
         componentSpecs=specs,
+        functions=("formatNumber", "eq"),
         features={"markdown": True, "remoteMedia": True, "canvas": True},
     )
 
@@ -185,6 +191,38 @@ def test_discovery_tailors_to_connected_client_and_preserves_plugin_precedence()
             assert "exchange" in merged_desc.components[0].props
 
 
+def test_component_discovery_matches_the_sdk_validation_catalog() -> None:
+    registered = set(get_ara_catalog().components)
+    assert {match.name for match in search_ui_components("").matches} == registered
+    assert registered - set(get_basic_catalog().components) == EXTENDED_COMPONENT_NAMES
+
+
+def test_renderer_filters_are_scoped_and_distinguish_empty_from_unspecified() -> None:
+    component = {"component": "Text", "text": {"@call": "formatNumber", "args": {"value": 12}}}
+    empty = ClientUICapabilities(clientId="minimal", components=[], functions=[])
+    unspecified = ClientUICapabilities(clientId="legacy")
+    assert empty.fingerprint() != unspecified.fingerprint()
+    with active_client_ui_capabilities(unspecified):
+        assert unsupported_client_features([component]) is None
+        with active_client_ui_capabilities(empty):
+            assert not search_ui_components("").matches
+            reason = unsupported_client_features([component])
+            assert reason and "Text" in reason and "formatNumber" in reason
+        assert search_ui_components("").matches
+    with active_client_ui_capabilities(_web_caps()):
+        assert unsupported_client_features([component]) is None
+        assert unsupported_client_features([{"component": "Text", "text": {"@call": "openUrl"}}])
+    assert unsupported_client_features([component]) is None
+
+
+def test_only_catalog_functions_are_advertised_to_the_model() -> None:
+    caps = ClientUICapabilities(clientId="tablet", components=["Text"], functions=["eq", "unknown"])
+    manifest = format_client_ui_manifest(caps, builtin_names=["Text", "Table"])
+    assert "Available built-ins: Text." in manifest
+    assert "Available @call functions: eq." in manifest
+    assert "unknown" not in manifest
+
+
 def test_registry_lru_ttl_and_unanimous_peer_resolution() -> None:
     now = [100.0]
     reg = ClientCapabilityRegistry(max_clients=2, ttl=60.0, clock=lambda: now[0])
@@ -211,10 +249,7 @@ def test_http_ui_capabilities_and_end_to_end_agent_discovery_turn(tmp_path: Path
     asyncio.run(_run_http_e2e(tmp_path))
 
 
-async def _run_http_e2e(workspace: Path) -> None:
-    captured_instructions: list[str] = []
-    search_results: list[dict[str, Any]] = []
-
+def _discovery_model(captured_instructions: list[str], results: list[dict[str, Any]]) -> FunctionModel:
     async def _stream_fn(
         messages: list[ModelMessage], info: AgentInfo
     ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
@@ -233,30 +268,47 @@ async def _run_http_e2e(workspace: Path) -> None:
                 )
             }
             return
+        content = tool_returns[-1].content
+        result = content.model_dump(mode="json") if hasattr(content, "model_dump") else content
+        results.append(result)
         if len(tool_returns) == 1:
-            content = tool_returns[0].content
-            if hasattr(content, "model_dump"):
-                search_results.append(content.model_dump(mode="json"))
-            elif isinstance(content, dict):
-                search_results.append(content)
-            yield {
-                0: DeltaToolCall(
-                    name="render_surface",
-                    json_args=json.dumps(
-                        {
-                            "surface_id": "nvda-live",
-                            "target": "canvas",
-                            "title": "NVDA",
-                            "components": [
-                                {"id": "root", "component": "StockTicker", "symbol": "NVDA", "price": 142.5}
-                            ],
-                        }
-                    ),
-                    tool_call_id="c2",
-                )
-            }
+            yield {0: DeltaToolCall(
+                name="describe_ui_components",
+                json_args=json.dumps({"names": [result["matches"][0]["name"]]}),
+                tool_call_id="c2",
+            )}
+            return
+        if len(tool_returns) == 2:
+            # The scripted agent gets the component and its properties entirely from the renderer.
+            example = result["components"][0]["example"]
+            yield {0: DeltaToolCall(
+                name="render_surface",
+                json_args=json.dumps({
+                    "surface_id": "nvda-live", "target": "canvas", "title": "NVDA",
+                    "components": [{**example, "id": "root"}],
+                }),
+                tool_call_id="c3",
+            )}
+            return
+        if len(tool_returns) == 3:
+            # The server knows LogStream, but this renderer cannot display it.
+            yield {0: DeltaToolCall(
+                name="update_surface",
+                json_args=json.dumps({
+                    "surface_id": "nvda-live", "expected_content_rev": result["content_rev"],
+                    "components": [{"id": "root", "component": "LogStream", "streamId": "other"}],
+                }),
+                tool_call_id="c4",
+            )}
             return
         yield "Rendered NVDA ticker."
+
+    return FunctionModel(stream_function=_stream_fn)
+
+
+async def _run_http_e2e(workspace: Path) -> None:
+    captured_instructions: list[str] = []
+    results: list[dict[str, Any]] = []
 
     registry = PluginRegistry(
         workspace_dir=workspace,
@@ -265,7 +317,7 @@ async def _run_http_e2e(workspace: Path) -> None:
         allow_project_code=False,
     )
     runtime = AraRuntime(
-        Agent(FunctionModel(stream_function=_stream_fn)),
+        Agent(_discovery_model(captured_instructions, results)),
         workspace_dir=workspace,
         plugins=registry,
         allow_extensions=False,
@@ -302,12 +354,18 @@ async def _run_http_e2e(workspace: Path) -> None:
             await runtime.wait_for_detached_runs(tid)
 
             assert any("Connected UI: web" in inst and "StockTicker" in inst for inst in captured_instructions)
-            assert any("Unsupported on this client (do not emit): LogStream." in inst for inst in captured_instructions)
-            assert search_results and any(m["name"] == "StockTicker" for m in search_results[0]["matches"])
+            assert any("Available @call functions: formatNumber, eq." in inst for inst in captured_instructions)
+            assert not any("LogStream" in inst for inst in captured_instructions)
+            assert results[0]["matches"][0]["name"] == "StockTicker"
+            assert results[1]["components"][0]["props"]["price"]["required"] is True
+            assert results[2]["ok"] is True
+            assert results[3]["code"] == "unsupported_client_feature"
 
             surfaces = (await client.get(f"/threads/{tid}/surfaces")).json()["surfaces"]
             assert len(surfaces) == 1
             assert surfaces[0]["payload"]["components"][0]["component"] == "StockTicker"
+            assert surfaces[0]["payload"]["components"][0]["price"] == 142.5
+            assert surfaces[0]["contentRev"] == results[2]["content_rev"]
 
             # 4. Unregister cleanly via DELETE /ui/capabilities/{id}.
             del_resp = await client.delete("/ui/capabilities/web-tab-1")

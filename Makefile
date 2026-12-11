@@ -130,7 +130,7 @@ laminar-status: ## Show self-hosted Laminar container and endpoint status
 ##@ Reference
 reference: ## Exercise the local Workbench example without a provider or network service
 	$(UV) run --extra $(EXTRAS) python examples/workbench.py
-	$(UV) run --extra $(EXTRAS) pytest -q ara-mcp/tests/test_mcp_workbench.py ara-mcp/tests/test_mcp_guarded_writes.py ara-core/tests/test_workbench_reference.py ara-core/tests/test_mcp_shims.py
+	$(UV) run --extra $(EXTRAS) pytest -q ara-mcp/tests/test_mcp_workbench.py ara-mcp/tests/test_mcp_guarded_writes.py ara-core/tests/test_workbench_reference.py ara-core/tests/test_mcp_shims.py ara-core/tests/test_client_ui_discovery.py
 
 clean: ## Remove generated web build and cache artifacts
 	rm -rf ara-web/dist .pytest_cache
