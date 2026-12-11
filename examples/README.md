@@ -1,10 +1,18 @@
-# Workbench walkthrough
+# From a typed tool to a live Canvas
 
-The example has two entry points. A scripted agent calls tools in Python. A user can reach the same tools through a saved Canvas. Both use the [Workbench server](../ara-mcp/src/ara/mcp/workbench.py).
+Run `make reference` from the repository root for the first four examples and their contract tests. Each script also runs independently with `uv run --extra all python examples/<filename>`. The models are scripted and the data is temporary.
+
+| Step | Entry point | What to look for |
+|---|---|---|
+| 1. Pydantic AI | [minimal_agent.py](minimal_agent.py) | A model requests one typed tool. The agent returns its result to the model and prints “Draft — Release notes”. |
+| 2. FastMCP | [mcp_client.py](mcp_client.py) | An in-memory client lists the Workbench tools, saves a note and reads it back by tag. No agent participates. |
+| 3. Harness CodeMode | [workbench.py](workbench.py) | One model call to `run_code` combines three MCP tools and returns a deletion preview. |
+| 4. A2UI and AG-UI | [renderer.py](renderer.py) | A simulated renderer advertises a temperature display. A scripted agent discovers its schema and emits a Canvas commit. The client prints 21.5 °C. |
+| 5. Full application | [Interactive Canvas](#use-the-interactive-canvas) | Use the web application and a persistent Workbench server to edit notes, inspect previews and test stale approval. |
 
 ## Follow an agent turn
 
-Run `uv run --extra all python examples/workbench.py` for the short demo, or `make reference` to run the demo and its contract tests. Look for a preview containing “Release notes” and a timestamp. The example never sends a delete request.
+Run `uv run --extra all python examples/workbench.py`. Look for a preview containing “Release notes” and a timestamp. The example never sends a delete request.
 
 1. [The scripted model](workbench.py) streams a `run_code` call. Change `PROGRAM` to experiment with a different sequence of tools. The model is deterministic so no provider credentials are needed.
 2. Pydantic AI Harness runs the program through `CodeMode`. The MCP toolset exposes the server's typed inputs, return schemas and tool annotations. The program writes a note, queries it by tag and passes its ID to `preview_note_delete`.
@@ -59,18 +67,29 @@ The approval token belongs to Ara. The digest detects revisions and the idempote
 | Clients | Web and Electron share [action requests and response checks](../ara-ui/src/protocol/surfaceActions.ts), [confirmation state](../ara-ui/src/canvas/canvasConfirmation.svelte.ts) and [preview formatting](../ara-ui/src/a2ui/toolPreview.ts). Textual renders a [confirmation card](../ara-tui/src/ara/tui/widgets/canvas_confirm.py). Each client returns the server-issued challenge. |
 | Compatibility code | [Host adapters](../ara-core/src/ara/_shims/mcp/) connect events and elicitation to agent sessions. The [provider bridge](../ara-core/src/ara/providers/_mcp_bridge.py) suspends a tool request until Pydantic AI returns the result. The standalone MCP server imports neither. |
 
+## Negotiate a renderer catalog
+
+Run `uv run --extra all python examples/renderer.py`. The example uses Ara's real HTTP routes in process. Change the Celsius value in the catalog example and rerun it. The scripted model only knows the search term “temperature” and the discovery tools.
+
+1. Read `a2uiAgentCapabilities` from `GET /ui/capabilities`. The `1.0` entry lists the Basic and Ara catalog IDs and declares `acceptsInlineCatalogs`.
+2. Send a `clientId` and `a2uiRendererCapabilities` to `PUT /ui/capabilities`. Under `1.0`, put known IDs in `supportedCatalogIds` in preference order and new catalog documents in `inlineCatalogs`. The [SDK resolver](../ara-core/src/ara/core/a2ui/negotiation.py) selects shared IDs followed by inline catalogs. Inspect `activeCatalogIds` in the response. A rejected registration leaves the previous one intact.
+3. Send the same ID in `forwardedProps.ara.clientId` on `POST /ag-ui`. Watch the event stream for `search_ui_components`, `describe_ui_components`, `render_surface`, `ara.canvas.commit` and `RUN_FINISHED`. The client reads the component from the commit. Its UI implementation stays local.
+4. To mix a Basic layout and an inline component, keep the component's `@catalogId` from discovery. The [negotiation tests](../ara-core/tests/test_a2ui_negotiation.py) show how validation applies each catalog's constraints and how visibility changes between clients.
+
+The capability objects follow the [A2UI 1.0 schemas](https://a2ui.org/specification/v1.0/schemas/). Ara owns the HTTP registration route and binds the result to the turn. Ara accepts declarative visual components with object schemas, a constant `component` name, local schema references and optional examples. Inline catalogs cannot replace built-ins, supply functions or change approval policy. Register the catalog again after a server restart or lease expiry before editing a surface that uses it.
+
 ## Add a client-owned component
 
 [StockTicker](stock-ticker.mjs) registers a renderer and its schema together. It formats supplied numbers locally. It has no market data connection, Python renderer or agent plugin.
 
 To try it in a trusted web workspace, copy the file into that workspace's `.ara/web/` directory and reload the web client. Ask the agent to “Show a sample TEST quote at $42.50, up 1.2%, using the client’s stock ticker.” The example stays opt-in so other workspaces keep their own catalogs.
 
-1. The [web client](../ara-web/src/lib/uiCapabilities.ts) sends `PUT /ui/capabilities` with a client ID, component names, functions and `componentSpecs`. A custom spec supplies JSON Schema properties, required fields, a description, search terms and an example. Pass `props: {}` for a component without properties.
+1. The [web client](../ara-web/src/lib/uiCapabilities.ts) sends `PUT /ui/capabilities` with a client ID, its preferred catalogs, component names, functions and `componentSpecs`. A custom spec supplies JSON Schema properties, required fields, a description, search terms and an example. Pass `props: {}` for a component without properties.
 2. The client supplies the same ID on the run as `clientId`, or as `forwardedProps.ara.clientId` for direct AG-UI streaming. [Ara selects the manifest for that turn](../ara-core/src/ara/core/runtime/turn.py). Without a client ID, matching connected peers can supply a common manifest. Headless runs fall back to the default catalog.
 3. The agent calls `search_ui_components` by intent and `describe_ui_components` for the exact properties and example. [The runtime](../ara-core/src/ara/core/a2ui_catalog.py) derives the validation schema from the same declaration. The web client resolves data bindings and calls the renderer.
 4. If a new component or nested `@call` falls outside the advertised lists, Canvas returns `unsupported_client_feature` before committing the edit. An empty list means no support. Omitting a list preserves the default behavior for older clients. Existing surfaces can still be read on other clients.
 
-[A2UI 1.0](https://a2ui.org/specification/v1.0/schemas/) defines renderer catalog IDs and optional inline catalogs. Ara uses its own capability endpoint and compact schema format with the A2UI SDK. Built-in schemas and action policy stay in core. Clients can describe rendering limitations and add new visualizers. Advertising a function name only selects among functions the catalog already understands.
+The web, desktop and terminal clients advertise Basic and Ara and narrow them to the components and functions they implement. Ara's compact `componentSpecs` format remains available for rendering notes and client extensions to the Ara catalog. Existing clients can continue to omit `a2uiRendererCapabilities`.
 
 Run `make reference` for the [scripted agent discovery test](../ara-core/tests/test_client_ui_discovery.py) and `pnpm --filter ara-web exec vitest run src/lib/uiCapabilities.test.ts` to check the actual JavaScript renderer, updates and removal.
 

@@ -2,7 +2,7 @@
 
 Ara is a reference implementation of an agent application built with [Pydantic AI](https://ai.pydantic.dev/), Pydantic AI Harness, FastMCP, AG-UI and A2UI. A single Python runtime serves a web app, an Electron console and a Textual terminal client.
 
-## Start with Workbench
+## Run the reference examples
 
 With Python 3.15+, `uv` and Make installed, run the following from the repository root.
 
@@ -10,10 +10,11 @@ With Python 3.15+, `uv` and Make installed, run the following from the repositor
 make reference
 ```
 
-A scripted model saves a draft, finds it by tag and previews deletion. The tools run against an in-memory SQLite database. The command then checks approvals, cancellation, task events, the checked-in Canvas template and discovery of a client-defined A2UI component. No API key, Docker service or JavaScript build is needed.
+Start with one typed tool, call Workbench directly through FastMCP, then let a scripted agent compose tools using Harness CodeMode. The last example streams a Canvas update over AG-UI using a component defined entirely by the renderer. The command also runs contract tests for discovery, approvals, cancellation, task events and the Workbench Canvas. No API key, Docker service or JavaScript build is needed.
 
-- [Read the runnable example](examples/workbench.py)
-- [Follow a tool call, open the interactive Canvas and try a stale approval](examples/README.md)
+- [Run each example independently](examples/README.md)
+- [Follow a tool call, open the interactive Canvas and try a stale approval](examples/README.md#follow-an-agent-turn)
+- [Negotiate a client-defined A2UI catalog](examples/README.md#negotiate-a-renderer-catalog)
 - [Teach the agent a new component from the web client](examples/README.md#add-a-client-owned-component)
 - [Check upstream compatibility and see which adapters Ara still needs](examples/upstream-alignment.md)
 

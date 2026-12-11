@@ -128,9 +128,13 @@ laminar-status: ## Show self-hosted Laminar container and endpoint status
 	./scripts/laminar-docker.sh status
 
 ##@ Reference
-reference: ## Exercise the local Workbench example without a provider or network service
+reference: export PYDANTIC_AI_NO_BANNER := 1
+reference: ## Run the offline examples and their contract tests
+	$(UV) run --extra $(EXTRAS) python examples/minimal_agent.py
+	$(UV) run --extra $(EXTRAS) python examples/mcp_client.py
 	$(UV) run --extra $(EXTRAS) python examples/workbench.py
-	$(UV) run --extra $(EXTRAS) pytest -q ara-mcp/tests/test_mcp_workbench.py ara-mcp/tests/test_mcp_guarded_writes.py ara-core/tests/test_workbench_reference.py ara-core/tests/test_mcp_shims.py ara-core/tests/test_client_ui_discovery.py
+	$(UV) run --extra $(EXTRAS) python examples/renderer.py
+	$(UV) run --extra $(EXTRAS) pytest -q ara-mcp/tests/test_mcp_workbench.py ara-mcp/tests/test_mcp_guarded_writes.py ara-core/tests/test_workbench_reference.py ara-core/tests/test_mcp_shims.py ara-core/tests/test_client_ui_discovery.py ara-core/tests/test_a2ui_negotiation.py
 
 clean: ## Remove generated web build and cache artifacts
 	rm -rf ara-web/dist .pytest_cache

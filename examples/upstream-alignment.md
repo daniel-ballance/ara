@@ -1,8 +1,8 @@
 # Which parts of Ara still need adapters?
 
-Audit date 2026-12-11, Python 3.15.2. Start with the [Workbench walkthrough](README.md) for a working example of the boundaries below.
+Audit date 2026-12-11, Python 3.15.2. Start with the [reference examples](README.md) for a working example of the boundaries below.
 
-**Keep Pydantic AI and Harness on the locked pair for now.** Try the FastMCP patch first, then the A2UI packages in a separate change. Both can move independently. This audit changes the minimum FastMCP version for Events users and leaves all locked versions in place.
+**Keep Pydantic AI and Harness on the locked pair for now.** FastMCP and its companion packages now use 4.2.8. The A2UI agent SDK and core now use 0.14.1 and 0.9.0 respectively. Each upgrade passed the full suite in a separate commit.
 
 ## Reproduce the dependency checks
 
@@ -16,7 +16,7 @@ scripts/deps/test-upstream.sh a2ui-agent-sdk==0.14.1
 scripts/deps/test-upstream.sh fastmcp==4.2.8 a2ui-agent-sdk==0.14.1
 ```
 
-| Candidate | Locked | Result |
+| Candidate | Before audit | Original probe result |
 |---|---|---|
 | [FastMCP 4.2.6](https://pypi.org/pypi/fastmcp/4.2.6/json) | 4.2.7 | Minimum tested release with the Events extra. Workbench and 234 tests passed. |
 | [FastMCP 4.2.8](https://pypi.org/project/fastmcp/4.2.8/) | 4.2.7 | Slim, Tasks and Events moved together. Workbench and 234 tests passed. |
@@ -51,6 +51,12 @@ The remaining registry entries need behavior checks before removal. These are fi
 - **Advisor, FileUnderstanding, ModelFallback and SubAgents** need Ara provider resolution and nested model settings. SubAgents also builds task controls. Exercise custom providers and child permissions before switching to native YAML.
 - **Memory and Skills** construct artifact scanners. Skills also resolves local directories and bundled content. Check both workspace and package discovery.
 - **CompactOnRequest, FallbackCompaction and ConversationSearch** turn YAML into live strategies and history sources. Verify a nested fallback and a persisted-history lookup. Successful parsing alone misses these behaviors.
+
+## Where can the renderer integration get simpler?
+
+- **Catalog selection** belongs to the [A2UI SDK resolver](../ara-core/src/ara/core/a2ui/negotiation.py). It orders registered and inline catalogs. Ara selects a default that covers the current surface and keeps its ID for subsequent edits. Discovery and validation use the same inline schema.
+- **Component discovery** uses one [built-in component list and category type](../ara-core/src/ara/core/a2ui_docs.py). This also reserves names against overrides. Catalog selection and renderer checks share one traversal for nested `@call` expressions.
+- **Client registration** still needs a bounded, expiring [client registry](../ara-core/src/ara/core/a2ui/client_catalog.py) because several interfaces can share a thread. The compact manifest also communicates renderer subsets and terminal fidelity. Retire the compact custom schema path once the [web extension](stock-ticker.mjs) and terminal extensions can publish inline catalogs with equivalent bindings, examples and search metadata.
 
 ## What should Ara own?
 
