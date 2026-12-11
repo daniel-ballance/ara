@@ -1,7 +1,7 @@
-"""Idiomatic FastMCP 4 + Pydantic AI reference MCP servers for Ara.
+"""Idiomatic FastMCP 4 + Pydantic AI Workbench reference server for Ara.
 
-Servers in this package speak **pure, standard MCP 2.0 (`2026-07-28`)** with
-zero Ara-specific hacks so they work identically with:
+Workbench speaks **pure, standard MCP 2.0 (`2026-07-28`)** with
+zero Ara-specific hacks so it works identically with:
   - `fastmcp.Client` (in-process, stdio, or Streamable HTTP)
   - `pydantic_ai.mcp.MCPToolset` + `CodeMode` + `IncludeToolReturnSchemas`
   - Ara's built-in `/mcp` extension (`.mcp.json` / `~/.config/ara/mcp.json`)

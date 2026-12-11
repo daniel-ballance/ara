@@ -1,7 +1,7 @@
 [project]
 name = "ara-mcp"
 version = "0.1.0"
-description = "Pure, portable FastMCP 4 (MCP 2.0) reference servers with zero Ara shims."
+description = "Pure, portable FastMCP 4 (MCP 2.0) Workbench reference server with zero Ara shims."
 requires-python = ">=3.15"
 dependencies = [
     "fastmcp[tasks,events]>=4.0.0",

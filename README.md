@@ -1,8 +1,21 @@
 # Ara
 
-YAML-driven [Pydantic AI](https://ai.pydantic.dev/) + Harness monorepo with a UI-free AG-UI 1.0 / A2UI v1.0 runtime (`ara-core`), Textual TUI (`ara-tui`), shared Svelte UI package (`ara-ui`), Svelte 5 Web UI (`ara-web`), Electron operational desktop console (`ara-app`), and standalone FastMCP 4 reference servers (`ara-mcp`).
+Ara is a reference implementation of an agent application built with [Pydantic AI](https://ai.pydantic.dev/), Pydantic AI Harness, FastMCP, AG-UI and A2UI. A single Python runtime serves a web app, an Electron console and a Textual terminal client.
 
-## Requirements & Setup
+## Start with Workbench
+
+With Python 3.15+, `uv` and Make installed, run the following from the repository root.
+
+```bash
+make reference
+```
+
+A scripted model saves a draft, finds it by tag and previews deletion. The tools run against an in-memory SQLite database. The command then checks approvals, cancellation, task events and the checked-in Canvas template. No API key, Docker service or JavaScript build is needed.
+
+- [Read the runnable example](examples/workbench.py)
+- [Follow a tool call, open the interactive Canvas and try a stale approval](examples/README.md)
+
+## Run the web app
 
 - Python 3.15+ (`uv`) and Node.js 22+ (`pnpm`)
 
@@ -22,7 +35,7 @@ uv run ara run "Summarize pyproject.toml"
 uv run ara serve --host 127.0.0.1 --port 8000
 uv run ara-mcp-workbench                 # standalone FastMCP 4 reference server
 make hygiene                             # static architecture, lints, deadcode, formal sync
-make check                               # full verification suite
+make check                               # hygiene, tests, builds and diff checks
 ./verification/run-tla.sh                # TLA+ / TLC lifecycle model checks
 ```
 
