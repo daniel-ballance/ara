@@ -20,6 +20,7 @@ interface ChatCallbacks {
 }
 
 export class ChatSession {
+  resetVersion = $state(0);
   threadId = $state<string | null>(null);
   streaming = $state(false);
   answering = $state(false);
@@ -35,6 +36,7 @@ export class ChatSession {
   constructor(private bridge: AraAppBridge, private callbacks: ChatCallbacks = {}) {}
 
   reset(threadId: string | null = null): void {
+    this.resetVersion++;
     this.generation++;
     this.abort?.();
     this.abort = null;

@@ -96,8 +96,13 @@ Screen {
     margin: 0;
 }
 
+.welcome-location {
+    height: 1;
+    color: $text-muted;
+}
+
 .welcome-hints {
-    margin: 0;
+    margin-top: 1;
 }
 
 /* Transcript rhythm: tight bursts, calm boundaries */

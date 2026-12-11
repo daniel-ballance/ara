@@ -411,3 +411,49 @@ def test_ctrl_c_cancels_busy_run_with_canvas_open_and_cancels_leader(tmp_path: P
             assert app._canvas_open
 
     asyncio.run(_run())
+
+
+def test_prompt_history_filters_inserts_and_cancels_without_sending(tmp_path: Path) -> None:
+    async def _run() -> None:
+        transport = FakeAGUITransport([])
+        app = _app(tmp_path, transport)
+        async with app.run_test(size=(58, 18)) as pilot:
+            editor = app.query_one(Composer).editor
+            await pilot.press("ctrl+r")
+            assert "No previous" in app.query_one(ActivityBar).hint
+            editor.record_history("shown twice")
+            editor.record_history("line one\nunique match")
+            editor.record_history("shown twice")
+            assert editor.recent_prompts() == ["shown twice", "line one\nunique match"]
+            editor.insert("draft ")
+            await pilot.press("ctrl+r", "s", "escape")
+            await pilot.pause()
+            assert editor.has_focus and editor.text == "draft "
+            await pilot.press("ctrl+r", "u", "n", "i", "enter")
+            await pilot.pause()
+            assert editor.has_focus and editor.text == "draft line one\nunique match"
+            assert not transport.received_prompts
+
+    asyncio.run(_run())
+
+
+def test_shortcuts_and_placeholder_fit_after_terminal_resize(tmp_path: Path) -> None:
+    async def _run() -> None:
+        app = _app(tmp_path, FakeAGUITransport([]))
+        async with app.run_test(size=(90, 22)) as pilot:
+            editor = app.query_one(Composer).editor
+            assert "ctrl+r" in str(app.query_one(".welcome-hints", Static).content)
+            assert "Ctrl+V" in str(editor.placeholder)
+            await pilot.resize_terminal(35, 12)
+            await pilot.pause()
+            assert len(str(editor.placeholder)) <= editor.size.width
+            assert app.query_one(".welcome-title").region.y >= 0
+            assert app.query_one(".welcome-hints").size.height <= 2
+            editor.record_history("previous")
+            editor.insert("draft")
+            await pilot.press("up")
+            assert editor.cursor_location == (0, len("previous"))
+            await pilot.press("down")
+            assert editor.text == "draft" and editor.cursor_location == (0, len("draft"))
+
+    asyncio.run(_run())

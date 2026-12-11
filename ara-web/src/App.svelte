@@ -35,18 +35,10 @@
     bootstrapping || timeline.pending || (store.activeThread.hydrating && !store.activeThread.hydrated),
   );
   const hideWhileHydrating = $derived(rawHydrating && !hydrateTimedOut);
-  // Cold-load reveal (zero CLS): /health- and thread-driven chrome stays invisible via CSS on
-  // `data-booting` until the first hydrated frame, then appears in its final position; layout
-  // transitions switch on two frames later so later landing/conversation moves still animate.
+  // Health and thread chrome appear in their final position on the first hydrated frame.
   let revealed = $state(false);
-  let motionReady = $state(false);
   $effect(() => {
-    if (hideWhileHydrating || motionReady) return;
-    revealed = true;
-    let raf = requestAnimationFrame(() => {
-      raf = requestAnimationFrame(() => (motionReady = true));
-    });
-    return () => cancelAnimationFrame(raf);
+    if (!hideWhileHydrating) revealed = true;
   });
   let timelineEl: HTMLElement | undefined = $state();
   let transcriptInnerEl: HTMLElement | undefined = $state();
@@ -384,7 +376,6 @@
   data-has-rail={store.sidebarCollapsed && store.projects.length > 1}
   data-stage-open={stagePinnedOpen ? 'true' : 'false'}
   data-booting={revealed ? undefined : 'true'}
-  data-motion-ready={motionReady ? 'true' : undefined}
   data-vv-pinned={vvPinned}
   data-keyboard-open={mobileKeyboardOpen}
   style:--shell-height={shellHeight ?? undefined}
@@ -427,6 +418,8 @@
       </div>
     {/if}
     <ChatHeader
+      navigation={!tabStageActive && !hideWhileHydrating && turnMeta.userTurns.length > 1
+        ? { turns: turnMeta.userTurns, active: activeTurnId, jump: jumpToTurn } : undefined}
       title={activeTitle}
       workspaceName={store.workspaceName}
       workspaceColor={store.activeProject?.color ?? null}

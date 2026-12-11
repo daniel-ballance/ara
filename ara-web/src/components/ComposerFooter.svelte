@@ -57,6 +57,7 @@
     <button
       type="button"
       class="btn btn-ghost btn-sm model-pill"
+      aria-label={`Switch model (${prettyModel})`}
       onclick={onOpenModelPicker}
       disabled={!connected || isRunning}
       title={touchOnly
@@ -379,13 +380,13 @@
     }
 
     .composer-controls-left {
-      flex-wrap: nowrap;
-      gap: 2px;
+      flex-wrap: wrap;
+      gap: 2px var(--sp-1);
       overflow: visible;
     }
 
     .model-pill {
-      max-inline-size: 9rem;
+      max-inline-size: min(9rem, 32cqi);
       min-inline-size: 0;
       min-block-size: 2rem;
       block-size: 2rem;
@@ -402,7 +403,8 @@
     }
 
     .composer-controls-right {
-      gap: 4px;
+      align-self: end;
+      gap: 6px;
     }
 
     .attach-btn,
@@ -452,6 +454,14 @@
     }
   }
 
+  @container workspace (inline-size < 30rem) {
+    .composer-controls-left .chip, .ctx-meter {
+      max-inline-size: 100%;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+  }
+
   /* Trim the idle pill on narrow panes such as the folded Duo. */
   @container workspace (inline-size < 25rem) {
     :global(.composer-box[data-compact-idle='true']) .compact-options-btn {
@@ -474,7 +484,7 @@
       content: '';
       position: absolute;
       inset-block: -6px;
-      inset-inline: -3px;
+      inset-inline: -2px;
     }
   }
 

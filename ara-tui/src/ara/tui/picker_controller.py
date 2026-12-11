@@ -284,6 +284,19 @@ class PickerController:
         nxt = _TUI_EFFORT_CYCLE[(idx + 1) % len(_TUI_EFFORT_CYCLE)]
         await self.set_reasoning_effort(nxt)
 
+    def open_history_picker(self, prompts: list[str]) -> None:
+        self.hide_suggestions()
+        self._app.query_one(InlinePickerPanel).open_picker(
+            kind="history",
+            title="Prompt history",
+            options=[
+                PickerOption(value=text, label=" ".join(text.split())[:120], search_text=text)
+                for text in prompts
+            ],
+            placeholder="Search previous prompts…",
+            hint="↑↓ move · enter insert · esc cancel",
+        )
+
     async def open_effort_picker(self) -> None:
         current = self._app.transport.reasoning_effort
         options = [
@@ -505,7 +518,10 @@ class PickerController:
 
     async def handle_picker_selected(self, message: PickerSelected) -> None:
         self._app.query_one(Composer).editor.focus()
-        if message.kind == "model":
+        if message.kind == "history":
+            # Insert at the cursor, preserving any draft and its undo history.
+            self._app.query_one(Composer).editor.insert(message.value)
+        elif message.kind == "model":
             await self.switch_model(message.value)
         elif message.kind == "effort":
             await self.set_reasoning_effort(message.value)

@@ -79,7 +79,7 @@
     onscroll={handleTimelineScroll}
   >
     <div bind:this={transcriptInnerEl} class="transcript-inner">
-    <TranscriptLanding {store} empty={timelineRows.length === 0} {isActiveScratch} {onSignIn} {handleSubmitPrompt} />
+    <TranscriptLanding {store} compact={mobileKeyboardOpen} empty={timelineRows.length === 0} {isActiveScratch} {onSignIn} {handleSubmitPrompt} />
 
     {#each timelineRows as row (row.id)}
       {@const turnAnchor = turnMeta.turnAnchorByRowId.get(row.id)}

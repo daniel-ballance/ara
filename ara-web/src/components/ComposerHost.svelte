@@ -589,7 +589,7 @@
       onkeyup={syncCursor}
       onkeydown={handleKeydown}
       disabled={!connected}
-      placeholder={connected ? 'Ask Ara… (/ or @)' : 'Connect to an Ara server…'}
+      placeholder={!connected ? 'Connect to an Ara server…' : touchOnly ? 'Ask Ara…' : 'Ask Ara… (/ or @)'}
     ></textarea>
 
     <ComposerFooter

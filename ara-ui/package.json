@@ -65,6 +65,10 @@
       "svelte": "./src/operational/A2UILogStream.svelte",
       "default": "./src/operational/A2UILogStream.svelte"
     },
+    "./chat/markdown": "./src/chat/markdown.ts",
+    "./chat/markdown.css": "./src/chat/markdown.css",
+    "./chat/icons": "./src/chat/icons.ts",
+    "./chat/welcome": "./src/chat/ChatWelcome.svelte",
     "./tokens.css": "./src/tokens.css",
     "./visualizers/leaf": {
       "svelte": "./src/visualizers/A2UIVisualLeaf.svelte",
@@ -102,6 +106,7 @@
     "dompurify": "^3.2.6",
     "highlight.js": "^11.12.0",
     "layerchart": "^2.16.0",
+    "marked": "^18.4.0",
     "mermaid": "^12.4.1",
     "topojson-client": "^3.1.0",
     "us-atlas": "^3.0.1",

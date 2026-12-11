@@ -4,8 +4,10 @@
   import ChatBreadcrumb from './ChatBreadcrumb.svelte';
   import ChatHeaderActions from './ChatHeaderActions.svelte';
   import Icon from './Icon.svelte';
+  import type { TurnNavigation } from '../lib/transcriptTurns';
 
   interface Props {
+    navigation?: TurnNavigation;
     title: string;
     workspaceName: string;
     workspaceColor?: string | null;
@@ -47,6 +49,7 @@
   }
 
   let {
+    navigation,
     title,
     workspaceName,
     workspaceColor = null,
@@ -153,7 +156,7 @@
       </button>
     {/if}
 
-    <ChatBreadcrumb {monogram} {title} {workspaceName} {workspaceColor} {isScratch} {projectMode} {gitBranch} {worktreePath} {isRunning} {connectionState} {onIsolateWorktree} />
+    <ChatBreadcrumb {navigation} {monogram} {title} {workspaceName} {workspaceColor} {isScratch} {projectMode} {gitBranch} {worktreePath} {isRunning} {connectionState} {onIsolateWorktree} />
   </div>
 
   <ChatHeaderActions

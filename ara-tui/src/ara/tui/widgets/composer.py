@@ -196,6 +196,10 @@ class PromptTextArea(TextArea):
         self._pasted_blocks.clear()
         self._last_folded = None
 
+    def recent_prompts(self) -> list[str]:
+        """Distinct prompts from this editor, newest first."""
+        return list(dict.fromkeys(reversed(self._history)))
+
     def record_history(self, text: str) -> None:
         stripped = text.strip()
         if not stripped:
@@ -323,6 +327,7 @@ class PromptTextArea(TextArea):
             event.prevent_default()
             event.stop()
             self.load_text(self._history[self._history_index])
+            self.move_cursor(self.document.end)
             return
 
         if (
@@ -338,6 +343,7 @@ class PromptTextArea(TextArea):
             else:
                 self._history_index = None
                 self.load_text(self._draft)
+            self.move_cursor(self.document.end)
             return
 
         await super()._on_key(event)
@@ -543,24 +549,35 @@ class Composer(Vertical):
         self._queue_count = count
         self.border_title = f" {count} queued ({escape(self._hints['recall'])} recalls) " if count > 0 else ""
 
+    def on_resize(self) -> None:
+        self._update_placeholder()
+
     def set_mode(self, mode: ComposerMode, *, permission_mode: str = "auto") -> None:
         self._mode, self._permission_mode = mode, permission_mode
         self.set_class(mode == "running", "-running")
         self.set_class(mode in ("approval", "question") or permission_mode == "read-only", "-warning")
         self._glyph.set_class(mode in ("approval", "question"), "-dimmed")
+        self._update_placeholder()
+
+    def _update_placeholder(self) -> None:
+        mode = self._mode
+        width = self.size.width - 2
         if mode == "question":
-            self.editor.placeholder = "answer the question above — esc to cancel"
+            self.editor.placeholder = "Answer above · Esc cancels"
         elif mode == "approval":
-            self.editor.placeholder = "waiting for approval — y / n / r / esc"
+            self.editor.placeholder = "Approve? y / n / r / Esc"
         elif mode == "running":
             hints = self._hints
-            self.editor.placeholder = (
-                f"Enter steers mid-run · {hints['queue']} queues follow-up · {hints['recall']} recalls"
-            )
+            hint = f"Enter steers · {hints['queue']} queues · {hints['recall']} recalls"
+            self.editor.placeholder = hint if len(hint) <= width else "Steer this turn…"
         else:
-            self.editor.placeholder = (
-                f"Ask anything (Ctrl+V / right-click pastes files · !cmd shell · {self._hints['effort']} effort)"
-            )
+            hint = "Ask Ara…"
+            for extra in ("/ commands", "@ files", "Ctrl+V paste", "!cmd shell", f"{self._hints['effort']} effort"):
+                candidate = f"{hint}  ·  {extra}"
+                if len(candidate) > width:
+                    break
+                hint = candidate
+            self.editor.placeholder = hint
 
     def insert_text(self, text: str) -> None:
         self.editor.insert(text)

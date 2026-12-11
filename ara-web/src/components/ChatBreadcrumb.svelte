@@ -1,7 +1,10 @@
 <script lang="ts">
+  import PromptNavigator from './PromptNavigator.svelte';
   import Icon from './Icon.svelte';
+  import type { TurnNavigation } from '../lib/transcriptTurns';
 
   interface Props {
+    navigation?: TurnNavigation;
     title: string;
     workspaceName: string;
     workspaceColor: string | null;
@@ -16,7 +19,7 @@
   }
 
   let {
-    title, workspaceName, workspaceColor, isScratch, projectMode, gitBranch, worktreePath, isRunning, connectionState, onIsolateWorktree, monogram,
+    navigation, title, workspaceName, workspaceColor, isScratch, projectMode, gitBranch, worktreePath, isRunning, connectionState, onIsolateWorktree, monogram,
   }: Props = $props();
 </script>
 
@@ -38,7 +41,11 @@
       {/if}
       <li class="crumb-current" aria-current="page">
         <div class="title-stack">
-          <h1 class="thread-title">{title}</h1>
+          {#if navigation}
+            <PromptNavigator {title} {navigation} />
+          {:else}
+            <h1 class="thread-title">{title}</h1>
+          {/if}
           {#if isScratch}
             <span class="mobile-subtitle">Chats</span>
           {:else if workspaceName}
@@ -199,12 +206,15 @@
     flex: 1;
   }
 
-  .thread-title {
+  .title-stack :global(.thread-title) {
     min-inline-size: 0;
     font-size: var(--text-sm);
     font-weight: 600;
     color: var(--text);
     line-height: 1.25;
+  }
+
+  .thread-title {
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
@@ -221,7 +231,15 @@
     text-overflow: ellipsis;
   }
 
+  .branch-chip > span:first-of-type {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   .branch-chip {
+    max-inline-size: 35%;
+    min-inline-size: 0;
     position: relative;
     align-items: center;
     gap: 4px;

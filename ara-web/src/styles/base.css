@@ -350,41 +350,23 @@
     }
   }
 
-  /* Center empty-thread landing hero + composer together on viewports with vertical breathing room. */
+  /* Let the two spare tracks share the remaining height. When content grows,
+   * the timeline can scroll all the way down to the stationary composer. */
+  .workspace-column[data-empty-landing='true'] {
+    grid-template-rows: auto 1fr minmax(0, max-content) auto 1fr;
+  }
+
+  .workspace-column[data-empty-landing='true'] .timeline-stage {
+    grid-row: 3;
+  }
+
   .workspace-column[data-empty-landing='true'] .timeline-viewport {
-    display: flex;
-    flex-direction: column;
-    padding-block: var(--sp-4) var(--sp-2);
+    padding-block: var(--sp-3) var(--sp-2);
+    scrollbar-gutter: auto;
   }
 
-  .workspace-column[data-empty-landing='true'] .transcript-inner {
-    margin-block: auto 0;
-  }
-
-  @media (min-height: 30rem) {
-    .workspace-column[data-empty-landing='true'] .composer-dock {
-      padding-block-end: clamp(var(--sp-4), 16dvh, 16rem);
-    }
-  }
-
-  @media (min-height: 40rem) {
-    .workspace-column[data-empty-landing='true'] .composer-dock {
-      padding-block-end: clamp(var(--sp-6), 25dvh, 16rem);
-    }
-  }
-
-  @media (max-height: 29.999rem) {
-    .workspace-column[data-empty-landing='true'] .transcript-inner {
-      margin-block: 0;
-    }
-  }
-
-  /* Animate landing <-> conversation moves only once the shell has painted settled: the cold-load
-   * reveal must land the centered composer in place, not slide it up (zero CLS). */
-  @media (prefers-reduced-motion: no-preference) {
-    .app-shell[data-motion-ready='true'] .composer-dock {
-      transition: padding-block-end var(--dur-2) var(--ease-out);
-    }
+  .workspace-column[data-empty-landing='true'] .composer-dock {
+    grid-row: 4;
   }
 
   :root[data-vv-pinned='true'] .composer-dock,

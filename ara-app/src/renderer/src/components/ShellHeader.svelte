@@ -7,6 +7,7 @@
 
   let { store }: Props = $props();
   const envId = $props.id();
+  const modifier = typeof navigator !== 'undefined' && /Mac/.test(navigator.platform) ? '⌘' : 'Ctrl+';
 
   function handleEnvChange(e: Event) {
     const val = (e.currentTarget as HTMLSelectElement).value;
@@ -16,9 +17,10 @@
 
 <header class="shell-header">
   <div class="header-left">
-    <strong class="brand">Ara Console</strong>
-    <code class="route-pill" data-testid="active-route">{store.activeRoute}</code>
-    <code class="view-pill" data-testid="window-view-id">{store.viewId}</code>
+    <strong class="brand" title={`${store.activeRoute} · ${store.viewId}`}>Ara Console</strong>
+    {#if store.workspace?.kind === 'module'}
+      <code class="route-pill" data-testid="active-route">{store.activeRoute}</code>
+    {/if}
     {#if store.reconnecting}
       <span class="reconn-pill" data-testid="reconnecting-badge">Reconnecting...</span>
     {/if}
@@ -113,7 +115,7 @@
       data-testid="omnibar-trigger"
       onclick={() => (store.omnibarOpen = true)}
     >
-      Interact <kbd>Ctrl+K</kbd>
+      Commands <kbd>{modifier}K</kbd>
     </button>
 
     <button
@@ -174,8 +176,12 @@
     letter-spacing: 0.01em;
   }
 
-  .route-pill,
-  .view-pill {
+  @media (width < 82rem) { .route-pill { display: none; } }
+  .route-pill {
+    max-inline-size: 17rem;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
     font-family: var(--font-mono);
     font-size: var(--text-2xs);
     padding: 2px var(--sp-2);
@@ -253,6 +259,8 @@
     cursor: pointer;
   }
 
+  .toolbar-btn:hover, .seg-btn[aria-pressed='false']:hover:enabled { background: var(--wash-hover); }
+  .toolbar-btn[aria-pressed='true'] { background: var(--accent-surface); border-color: var(--accent-border); }
   .toolbar-btn kbd {
     font-family: var(--font-mono);
     font-size: var(--text-2xs);

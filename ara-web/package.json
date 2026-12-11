@@ -14,9 +14,7 @@
     "deadcode": "knip"
   },
   "dependencies": {
-    "@ara/ui": "workspace:*",
-    "dompurify": "^3.2.6",
-    "marked": "^18.4.0"
+    "@ara/ui": "workspace:*"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.3.3",

@@ -490,6 +490,46 @@ describe('Wave 2 console workspaces', () => {
     }
   });
 
+  it('focuses a clean draft on new chat and sends a starter through the console session', async () => {
+    const { store, streams } = studioFixture();
+    await store.bootstrap();
+    const root = mountShell(store);
+    click(button(root, '+ New chat'));
+    const draft = field<HTMLTextAreaElement>(root, 'Message');
+    expect(document.activeElement).toBe(draft);
+    setField(draft, 'unfinished message');
+    click(button(root, '+ New chat'));
+    expect(field<HTMLTextAreaElement>(root, 'Message').value).toBe('');
+    click(button(root, 'List my connected tools'));
+    await vi.waitFor(() => expect(streams).toHaveLength(1));
+    expect(streams[0].body).toMatchObject({
+      forwardedProps: { ara: { agent: 'console', clientId: store.viewId } },
+      messages: [{ content: 'List my connected tools' }],
+    });
+    expect(root.querySelector('[aria-label="Getting started"]')).toBeNull();
+  });
+
+  it('keeps following late layout changes until the reader scrolls up', async () => {
+    const { store } = studioFixture();
+    await store.bootstrap();
+    await store.openChat('thread-1');
+    const root = mountShell(store);
+    const log = root.querySelector<HTMLElement>('[role="log"]')!;
+    Object.defineProperties(log, { scrollHeight: { value: 900 }, clientHeight: { value: 300 } });
+    const scroll = (top: number) => flushSync(() => {
+      log.scrollTop = top;
+      log.dispatchEvent(new Event('scroll'));
+    });
+    scroll(400); // A previous bottom after more content arrived.
+    expect(root.querySelector('.latest')).toBeNull();
+    scroll(150);
+    const latest = root.querySelector<HTMLButtonElement>('.latest')!;
+    expect(latest).toBeTruthy();
+    click(latest);
+    expect(log.scrollTop).toBeGreaterThanOrEqual(600);
+    expect(root.querySelector('.latest')).toBeNull();
+  });
+
   it('renders shared visualizers, hydrates a recent chat, and switches to a blank Dynamic Canvas', async () => {
     const { store, subscribers } = studioFixture();
     await store.bootstrap();

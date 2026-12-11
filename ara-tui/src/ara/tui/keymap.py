@@ -77,6 +77,8 @@ DEFAULT_ACTIONS: tuple[KeyAction, ...] = (
               keys=("tab",), leader=("q",), command="/queue", palette="Queue draft as follow-up"),
     KeyAction("composer.recall_queued", "Recall last queued prompt (↑ on empty composer)", "recall",
               "composer", keys=("up",), leader=("u",), palette="Recall last queued prompt"),
+    KeyAction("composer.history", "Search previous prompts", "history", "composer",
+              keys=("ctrl+r",), palette="Search prompt history"),
     KeyAction("composer.effort_cycle", "Cycle reasoning effort", "effort", "composer",
               keys=("shift+tab",), command="/effort"),
     KeyAction("view.toggle_tools", "Expand / collapse tool output", "tools",

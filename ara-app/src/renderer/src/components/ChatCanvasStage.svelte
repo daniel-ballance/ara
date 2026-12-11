@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { AraAppStore } from '../lib/appStore.svelte';
   import { navigateTabs } from '../lib/tabKeys';
+  import ChatWelcome from '@ara/ui/chat/welcome';
   import AskUserCard from './AskUserCard.svelte';
   import ChatComposer from './ChatComposer.svelte';
   import ChatTranscript from './ChatTranscript.svelte';
@@ -13,6 +14,12 @@
   let width = $state(0);
   let seenRev = $state(0);
   const narrow = $derived(width > 0 && width < 780);
+  const disabled = $derived(Boolean(session.askUser) || !store.connected || store.loading);
+  const showCanvas = $derived(store.tiles.length > 0 || narrow);
+  const starters = ['List my connected tools', 'Build a live dashboard', 'Show recent activity'];
+  function send(prompt: string) {
+    if (!disabled) void session.send(prompt, { forwardedProps: { ara: { agent: 'console', clientId: store.viewId } } });
+  }
   const freshCanvas = $derived(tab === 0 && store.canvasRev > seenRev);
   $effect(() => {
     if (store.canvasRev < seenRev || tab === 1 || !narrow) seenRev = store.canvasRev;
@@ -31,19 +38,25 @@
       </button>
     {/each}
   </div>
-  <div class="panes">
+  <div class="panes" class:solo={!showCanvas}>
     <section class="chat-pane" id={`${uid}-panel-0`} role={narrow ? 'tabpanel' : undefined}
       aria-labelledby={narrow ? `${uid}-tab-0` : `${uid}-chat-title`} data-current={tab === 0}>
       <header><h2 id={`${uid}-chat-title`}>Chat</h2></header>
-      <ChatTranscript items={session.items} streaming={session.streaming} />
+      {#if !session.items.length && !session.streaming && !session.askUser && !store.loading}
+        <div class="intro">
+          <ChatWelcome title="New chat" prompts={starters} onPick={send} {disabled} />
+        </div>
+      {:else}
+        <ChatTranscript items={session.items} streaming={session.streaming} />
+      {/if}
       {#if session.askUser}
         {#key session.askUser.request_id}
           <AskUserCard prompt={session.askUser} busy={session.answering} error={session.answerError}
             onAnswer={(answers, custom, cancelled) => void session.answerAskUser(answers, custom, cancelled)} />
         {/key}
       {/if}
-      <ChatComposer streaming={session.streaming} disabled={Boolean(session.askUser) || !store.connected || store.loading}
-        onSend={(prompt) => void session.send(prompt, { forwardedProps: { ara: { agent: 'console', clientId: store.viewId } } })} onStop={() => void session.stop()} />
+      <ChatComposer streaming={session.streaming} {disabled}
+        onSend={send} onStop={() => void session.stop()} />
     </section>
     <section class="canvas-pane" id={`${uid}-panel-1`} role={narrow ? 'tabpanel' : undefined}
       aria-labelledby={narrow ? `${uid}-tab-1` : `${uid}-canvas-title`} data-current={tab === 1}>
@@ -66,6 +79,22 @@
 <style>
   .chat-workspace { container: chat-workspace / inline-size; display: flex; flex: 1; flex-direction: column; min-block-size: 0; }
   .workspace-tabs { display: none; }
+  .panes.solo { grid-template-columns: minmax(0, 1fr); }
+  .solo .canvas-pane { display: none; }
+  .intro {
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+    min-block-size: 0;
+    padding: var(--sp-3);
+    margin-block-start: auto;
+  }
+  .intro :global(.welcome-stage) { flex: none; max-inline-size: var(--content-max); margin-inline: auto; }
+  .chat-pane:has(.intro)::after { content: ''; margin-block-end: auto; }
+  .chat-pane { container: chat / inline-size; }
+  @container chat (width >= 42rem) {
+    .chat-pane > header { display: none; }
+  }
   .panes { display: grid; grid-template-columns: minmax(0, .8fr) minmax(0, 1.2fr); flex: 1; min-block-size: 0; gap: var(--sp-3); }
   .chat-pane, .canvas-pane { display: flex; flex-direction: column; min-inline-size: 0; min-block-size: 0; border: 1px solid var(--border-faint); border-radius: var(--r-lg); background: var(--surface); }
   header { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); padding: var(--sp-3); border-block-end: 1px solid var(--border-faint); min-block-size: 3.25rem; }

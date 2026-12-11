@@ -76,6 +76,7 @@ class KeymapController:
             "canvas.toggle": self._simple(lambda: app.action_toggle_canvas()),
             "composer.external_editor": self._simple(lambda: app._turns.open_external_editor()),
             "composer.newline": self._newline,
+            "composer.history": self._simple(self._history),
             "composer.queue": self._queue,
             "composer.recall_queued": self._recall,
             "composer.effort_cycle": self._simple(lambda: app._pickers.cycle_effort()),
@@ -209,6 +210,13 @@ class KeymapController:
 
     def _composer(self) -> Composer:
         return self._app.query_one(Composer)
+
+    def _history(self) -> None:
+        history = self._composer().editor.recent_prompts()
+        if history:
+            self._app._pickers.open_history_picker(history)
+        else:
+            self._show_hint("No previous prompts yet", timeout=1.5)
 
     async def _newline(self, _origin: Origin) -> bool:
         editor = self._composer().editor
@@ -354,15 +362,16 @@ class KeymapController:
         if app._canvas.canvas_open:
             app.call_later(app._canvas.refresh_canvas_pane)
 
-    def welcome_hints(self) -> str:
+    def welcome_hints(self) -> list[tuple[str, str]]:
         km = self.keymap
         bits = [("enter", "send")]
         for action_id, label in (
-            ("composer.newline", "newline"), ("view.toggle_tools", "tools"),
-            ("view.toggle_thinking", "thinking"), ("canvas.toggle", "canvas"), ("app.palette", "palette"),
+            ("composer.newline", "newline"), ("composer.history", "history"),
+            ("app.palette", "palette"), ("canvas.toggle", "canvas"), ("view.toggle_tools", "tools"),
+            ("view.toggle_thinking", "thinking"),
         ):
             if hint := km.hint(action_id, lower=True):
                 bits.append((hint, label))
         if km.leader_key:
             bits.append((key_label(km.leader_key).lower(), "more"))
-        return "  ·  ".join([*(f"{k} {v}" for k, v in bits), "/keys", "/help"])
+        return [*bits, ("/keys", "shortcuts"), ("/help", "guide")]

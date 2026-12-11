@@ -16,6 +16,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from pydantic_core import to_json
+from rich.cells import cell_len, set_cell_size
 from rich.console import Group
 from rich.markup import escape
 from rich.syntax import Syntax
@@ -73,14 +74,12 @@ class WelcomeBlock(Vertical):
 
     DEFAULT_CLASSES = "welcome-block"
 
-    DEFAULT_HINTS = "enter send  ·  ctrl+j newline  ·  ctrl+o tools  ·  ctrl+t thinking  ·  ctrl+p palette  ·  /keys  ·  /help"
-
     def __init__(
         self, *, model_label: str, branch: str | None, cwd_label: str, agent_name: str | None = None,
-        hints: str | None = None,
+        hints: list[tuple[str, str]],
     ) -> None:
         super().__init__()
-        self._hints = hints or self.DEFAULT_HINTS
+        self._hints = hints
         self._model = self._model_name(model_label)
         self._agent = agent_name or "ara"
         self._branch = branch
@@ -99,18 +98,54 @@ class WelcomeBlock(Vertical):
         self.query_one(".welcome-title", Static).update(self._title())
 
     def _title(self) -> str:
-        loc = f"{self._branch}  ·  {self._cwd_label}" if self._branch else self._cwd_label
-        return f"[bold]{escape(self._agent)}[/bold]  [dim]·  {escape(self._model)}  ·  {escape(loc)}[/dim]"
+        agent, model = sanitize_terminal(self._agent), sanitize_terminal(self._model)
+        label = f"[$accent]✦[/] [bold]{escape(agent)}[/bold]"
+        width = self.size.width
+        remaining = width - cell_len(agent) - 6
+        if width and remaining < 8:
+            return label
+        if width and cell_len(model) > remaining:
+            model = set_cell_size(model, remaining - 1) + "…"
+        return f"{label}  [dim]· {escape(model)}[/dim]"
+
+    def _shortcut_rows(self) -> str:
+        width = self.size.width or 80
+        rows: list[str] = []
+        line = ""
+        used = 0
+        for key, description in self._hints:
+            size = cell_len(key) + 1 + cell_len(description)
+            if used and used + 3 + size > width:
+                rows.append(line)
+                line, used = "", 0
+            if len(rows) == 2:
+                break
+            if size <= width:
+                if line:
+                    line += "   "
+                    used += 3
+                line += f"[$accent]{escape(key)}[/] [dim]{escape(description)}[/dim]"
+                used += size
+        return "\n".join([*rows, line]).rstrip()
 
     def compose(self) -> ComposeResult:
         yield Static(self._title(), classes="welcome-title")
-        yield Static(f"[dim]{escape(self._hints)}[/dim]", classes="welcome-hints")
+        yield Static("", classes="welcome-location", markup=False)
+        yield Static(self._shortcut_rows(), classes="welcome-hints")
 
-    def set_hints(self, hints: str) -> None:
-        """Replace the keymap-derived shortcut hint row (refreshed on `/reload`)."""
+    def on_resize(self) -> None:
+        self.query_one(".welcome-title", Static).update(self._title())
+        location = self.query_one(".welcome-location", Static)
+        path = sanitize_terminal(self._cwd_label)
+        branch = sanitize_terminal(self._branch or "")
+        full = f"{path}  ·  {branch}" if branch else path
+        location.update(full if cell_len(full) <= self.size.width else path)
+        self.query_one(".welcome-hints", Static).update(self._shortcut_rows())
+
+    def set_hints(self, hints: list[tuple[str, str]]) -> None:
         self._hints = hints
         if self.is_mounted:
-            self.query_one(".welcome-hints", Static).update(f"[dim]{escape(hints)}[/dim]")
+            self.query_one(".welcome-hints", Static).update(self._shortcut_rows())
 
 
 class UserPromptBlock(Vertical):

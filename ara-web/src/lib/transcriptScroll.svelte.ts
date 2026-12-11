@@ -110,7 +110,8 @@ export function createTranscriptScroll(options: ScrollOptions) {
   $effect(() => {
     const scroller = options.timelineEl;
     const turns = options.turnMeta.userTurns;
-    if (!scroller || turns.length < 2 || typeof IntersectionObserver === 'undefined') {
+    // A long final answer can fill the viewport with its prompt above the observed strip.
+    if (options.isFollowingBottom || !scroller || turns.length < 2 || typeof IntersectionObserver === 'undefined') {
       options.activeTurnId = turns[turns.length - 1]?.anchorId ?? null;
       return;
     }
@@ -188,9 +189,9 @@ export function createTranscriptScroll(options: ScrollOptions) {
     if (!target) return;
     options.isFollowingBottom = false;
     options.activeTurnId = anchorId;
-    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    const top = Math.max(0, target.offsetTop - 16);
-    scroller.scrollTo({ top, behavior: reduced ? 'auto' : 'smooth' });
+    // Land before the next scroll event. A smooth jump starts inside the 48px
+    // follow zone and can re-pin the transcript before leaving the latest turn.
+    scroller.scrollTo({ top: Math.max(0, target.offsetTop - 16), behavior: 'instant' });
     target.focus({ preventScroll: true });
   }
 

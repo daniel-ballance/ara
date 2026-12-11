@@ -43,7 +43,9 @@
     {/if}
 
     {#if store.workspace?.kind === 'chat'}
-      <ChatCanvasStage {store} />
+      {#key store.chatWorkspaceSession.resetVersion}
+        <ChatCanvasStage {store} />
+      {/key}
     {:else if store.loading && !store.tiles.length}
       <div class="empty-stage">Loading module…</div>
     {:else if !store.tiles.length}
