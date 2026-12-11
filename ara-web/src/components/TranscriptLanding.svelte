@@ -17,6 +17,7 @@
     'Run the test suite and report any failures.',
     'Show me a live A2UI status card of this workspace.',
   ];
+  const starters = $derived(store.customizations.starterPrompts);
 </script>
 
 {#if store.authRequired || (!store.connected && store.connectionError)}
@@ -61,7 +62,7 @@
       </p>
     </div>
     <div class="starter-list">
-      {#each STARTER_PROMPTS as prompt}
+      {#each (starters.length ? starters : STARTER_PROMPTS) as prompt}
         <button
           type="button"
           class="starter-row"

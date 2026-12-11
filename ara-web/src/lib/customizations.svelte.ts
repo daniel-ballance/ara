@@ -55,6 +55,7 @@ export interface WebCommandSpec {
 }
 
 export interface AraWebAPI {
+  registerStarterPrompt: (prompt: string) => () => void;
   registerComponent: (
     kind: string,
     renderer: CustomA2UIRenderer,
@@ -110,6 +111,7 @@ function wrapInCustomizationsLayer(css: string): string {
 }
 
 export class CustomizationManager {
+  starterPrompts = $state.raw<string[]>([]);
   themes = $state<CustomThemeMeta[]>([]);
   styles = $state<WebAssetMeta[]>([]);
   scripts = $state<WebAssetMeta[]>([]);
@@ -202,6 +204,7 @@ export class CustomizationManager {
         // ignore disposer error during teardown
       }
     }
+    this.starterPrompts = [];
     this.renderers.clear();
     this.componentNames.clear();
     this.componentSpecs.clear();
@@ -232,6 +235,14 @@ export class CustomizationManager {
       this.activeLoadGen === loadGen && this.activeProjectId === owningProjectId;
 
     return {
+      registerStarterPrompt: (prompt) => {
+        const text = prompt.trim();
+        if (!isAlive() || !text || this.starterPrompts.includes(text)) return () => {};
+        this.starterPrompts = [...this.starterPrompts, text];
+        return () => {
+          if (isAlive()) this.starterPrompts = this.starterPrompts.filter((entry) => entry !== text);
+        };
+      },
       registerComponent: (
         kind: string,
         renderer: CustomA2UIRenderer,

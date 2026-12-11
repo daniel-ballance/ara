@@ -1,6 +1,6 @@
 # From a typed tool to a live Canvas
 
-Run `make reference` from the repository root for the first four examples and their contract tests. Each script also runs independently with `uv run --extra all python examples/<filename>`. The models are scripted and the data is temporary.
+Run `make examples` for steps 1–4 or `make reference` to include their contract tests. Step 5 runs independently. All five use scripted models and temporary data. Run commands from the repository root.
 
 | Step | Entry point | What to look for |
 |---|---|---|
@@ -8,11 +8,26 @@ Run `make reference` from the repository root for the first four examples and th
 | 2. FastMCP | [mcp_client.py](mcp_client.py) | An in-memory client lists the Workbench tools, saves a note and reads it back by tag. No agent participates. |
 | 3. Harness CodeMode | [workbench.py](workbench.py) | One model call to `run_code` combines three MCP tools and returns a deletion preview. |
 | 4. A2UI and AG-UI | [renderer.py](renderer.py) | A simulated renderer advertises a temperature display. A scripted agent discovers its schema and emits a Canvas commit. The client prints 21.5 °C. |
-| 5. Full application | [Interactive Canvas](#use-the-interactive-canvas) | Use the web application and a persistent Workbench server to edit notes, inspect previews and test stale approval. |
+| 5. Web demo | [demo.py](demo.py) | `make demo` connects the Svelte UI to Ara with a scripted model and an in-process Workbench server. |
+
+## Try the web demo
+
+Run `make demo` and open [http://127.0.0.1:8765/](http://127.0.0.1:8765/). Pick a suggestion, then type the remaining prompts in the same thread. The [starter prompts](demo-prompts.mjs) belong to a web extension in the temporary workspace.
+
+| Prompt | What to inspect |
+|---|---|
+| `catalog` | The names come from this browser. Find `StockTicker` alongside the shared components. |
+| `show donut` | Look for `search_ui_components`, `describe_ui_components` and `render_surface` in the terminal. The model selects the requested variant from the advertised enum. |
+| `show ticker` | The web extension supplies the schema, sample quote and formatting. Try [changing the example](#add-a-client-owned-component). |
+| `workbench` | On **Notes**, enter an ID, title and body. Save, choose **Delete Note**, read the preview and cancel. The note stays in the table. |
+
+To trace a turn, open the browser’s Network panel before reloading. Find the [capability registration](../ara-web/src/lib/uiCapabilities.ts) at `PUT /ui/capabilities`. Compare its `clientId` with the [run request](../ara-web/src/lib/stores/runCommands.ts) sent to `POST /threads/{id}/runs`. [Turn setup](../ara-core/src/ara/core/runtime/turn.py) selects that renderer’s catalog. Follow `scripted_model` in [demo.py](demo.py) through [discovery](../ara-core/src/ara/core/a2ui_catalog.py) and [surface validation](../ara-core/src/ara/core/a2ui/builders.py). For a compact printout of the AG-UI events, run `uv run --extra mcp python examples/renderer.py`.
+
+The demo trusts only its temporary copy of the example assets. It needs no local `.mcp.json` or provider login. Press **Ctrl+C** to discard the workspace. For persistent notes and a configured model, use the [standalone setup](#use-the-interactive-canvas).
 
 ## Follow an agent turn
 
-Run `uv run --extra all python examples/workbench.py`. Look for a preview containing “Release notes” and a timestamp. The example never sends a delete request.
+Run `uv run --extra mcp python examples/workbench.py`. Look for a preview containing “Release notes” and a timestamp. The example never sends a delete request.
 
 1. [The scripted model](workbench.py) streams a `run_code` call. Change `PROGRAM` to experiment with a different sequence of tools. The model is deterministic so no provider credentials are needed.
 2. Pydantic AI Harness runs the program through `CodeMode`. The MCP toolset exposes the server's typed inputs, return schemas and tool annotations. The program writes a note, queries it by tag and passes its ID to `preview_note_delete`.
@@ -69,7 +84,7 @@ The approval token belongs to Ara. The digest detects revisions and the idempote
 
 ## Negotiate a renderer catalog
 
-Run `uv run --extra all python examples/renderer.py`. The example uses Ara's real HTTP routes in process. Change the Celsius value in the catalog example and rerun it. The scripted model only knows the search term “temperature” and the discovery tools.
+Run `uv run --extra mcp python examples/renderer.py`. The example uses Ara's real HTTP routes in process. Change the Celsius value in the catalog example and rerun it. The scripted model only knows the search term “temperature” and the discovery tools.
 
 1. Read `a2uiAgentCapabilities` from `GET /ui/capabilities`. The `1.0` entry lists the Basic and Ara catalog IDs and declares `acceptsInlineCatalogs`.
 2. Send a `clientId` and `a2uiRendererCapabilities` to `PUT /ui/capabilities`. Under `1.0`, put known IDs in `supportedCatalogIds` in preference order and new catalog documents in `inlineCatalogs`. The [SDK resolver](../ara-core/src/ara/core/a2ui/negotiation.py) selects shared IDs followed by inline catalogs. Inspect `activeCatalogIds` in the response. A rejected registration leaves the previous one intact.
@@ -95,6 +110,8 @@ The [shared capability builder](../ara-ui/src/catalog.ts) and [terminal client](
 ## Add a client-owned component
 
 [StockTicker](stock-ticker.mjs) registers a renderer and its schema together. It formats supplied numbers locally. It has no market data connection, Python renderer or agent plugin.
+
+**Try a change in the demo.** Stop `make demo`. In [stock-ticker.mjs](stock-ticker.mjs), add `'watchlist'` to `keywords` and change the example price to `42.5`. Restart `make demo`, reopen the root URL and send `show watchlist`. Look for **NVDA $42.50 (+1.2%)**. The Python model stays unchanged. Restore the sample values after the exercise, since the [web contract test](../ara-web/src/lib/uiCapabilities.test.ts) checks the original example.
 
 To try it in a trusted web workspace, copy the file into that workspace's `.ara/web/` directory and reload the web client. Ask the agent to “Show a sample TEST quote at $42.50, up 1.2%, using the client’s stock ticker.” The example stays opt-in so other workspaces keep their own catalogs.
 

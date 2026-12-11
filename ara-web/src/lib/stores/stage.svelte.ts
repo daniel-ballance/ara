@@ -231,7 +231,7 @@ export class CanvasStageState {
     const thread = opts.thread ?? this.port.activeThread();
     if (!thread?.id) return;
     void this.presence.report(this.port.requestOptions(thread.projectId), thread.id, {
-      activePageId: thread.activeCanvasPageId || 'main',
+      activePageId: thread.resolvedActiveCanvasPageId,
       focusedInstanceId: opts.leaving || opts.unfocused ? null : this.stageFocusedId,
       leaving: opts.leaving,
     });

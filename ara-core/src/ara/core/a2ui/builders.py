@@ -27,13 +27,14 @@ lazy from a2ui.core.schema.v1_0 import (
     UpdateDataModelMessage,
 )
 
+from ara.core.a2ui.client_catalog import current_client_ui_capabilities
 from ara.core.a2ui.validation import (
     _assert_canonical_components,
     validate_a2ui_messages,
     validate_surface_topology,
 )
 from ara.core.a2ui_catalog import resolve_catalog_id
-from ara.core.protocol import A2UI_PROTOCOL_VERSION, BASIC_CATALOG_ID
+from ara.core.protocol import A2UI_PROTOCOL_VERSION, ARA_CATALOG_ID, BASIC_CATALOG_ID
 
 if TYPE_CHECKING:
     from a2ui.builder.core.base_node import ComponentBuilderNode as _ComponentBuilderNode
@@ -186,6 +187,15 @@ def build_create_surface(
 ) -> dict[str, Any]:
     """Construct and validate a canonical A2UI v1.0 `createSurface` message."""
     flat = normalize_components(root=root, components=components)
+    if flat and catalog_id == ARA_CATALOG_ID:
+        # Legacy Ara templates stored visual components without @catalogId.
+        # Only qualify names supplied by this renderer. Preserve explicit IDs.
+        client = current_client_ui_capabilities()
+        if client and client.negotiated:
+            for component in flat:
+                name = component.get("component")
+                if isinstance(name, str) and (owner := client.negotiated.inline_owner(name)):
+                    component.setdefault("@catalogId", owner.catalog_id)
     resolved_catalog_id = resolve_catalog_id(flat, requested=catalog_id)
     safe_dm = to_jsonable_python(data_model) if data_model is not None else None
     msg = CreateSurfaceMessage(

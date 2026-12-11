@@ -2,37 +2,41 @@
 
 Ara is a reference implementation of an agent application built with [Pydantic AI](https://ai.pydantic.dev/), Pydantic AI Harness, FastMCP, AG-UI and A2UI. A single Python runtime serves a web app, an Electron console and a Textual terminal client.
 
-## Run the reference examples
+## Try Ara without credentials
 
-With Python 3.15+, `uv` and Make installed, run the following from the repository root.
+Start in the repository root with Make, `uv` and Python 3.15+. For the web demo, also install Node.js 22+ and `pnpm`. The first run installs dependencies.
 
-```bash
-make reference
-```
+| Goal | Command | What you’ll see |
+|---|---|---|
+| Try the web app | `make demo` | Open [localhost on port 8765](http://127.0.0.1:8765/). Choose **Show a donut chart** or **Open Workbench**. |
+| Read the stack one layer at a time | `make examples` | Four small scripts go from a typed tool call to an AG-UI stream carrying a renderer-defined component. Python only. |
+| Verify the examples | `make reference` | The same scripts plus contract tests for discovery, approvals, cancellation, tasks and Canvas. Python only. |
 
-Start with one typed tool, call Workbench directly through FastMCP, then let a scripted agent compose tools using Harness CodeMode. The last example streams a Canvas update over AG-UI using a component defined entirely by the renderer. The command also runs contract tests for discovery, approvals, cancellation, task events and the Workbench Canvas. No API key, Docker service or JavaScript build is needed.
+The demo uses the real browser client, Ara runtime and an in-process FastMCP server. A scripted Pydantic AI model handles a small set of prompts. Watch the terminal for tool calls. **Ctrl+C** stops the server and discards demo notes and conversations. Use `make demo DEMO_PORT=8766` if the port is taken.
 
-- [Run each example independently](examples/README.md)
-- [Follow a tool call, open the interactive Canvas and try a stale approval](examples/README.md#follow-an-agent-turn)
+- [Follow a request from the browser to the model and back](examples/README.md#try-the-web-demo)
+- [Change a component using only the interface](examples/README.md#add-a-client-owned-component)
+- [Trace a Workbench action and test stale approval](examples/README.md#use-the-interactive-canvas)
 - [Negotiate a client-defined A2UI catalog](examples/README.md#negotiate-a-renderer-catalog)
-- [Teach the agent a new component from the web client](examples/README.md#add-a-client-owned-component)
-- [Check upstream compatibility and see which adapters Ara still needs](examples/upstream-alignment.md)
+- [Check upstream compatibility and Ara’s adapters](examples/upstream-alignment.md)
 
 ## Run the web app
 
-- Python 3.15+ (`uv`) and Node.js 22+ (`pnpm`)
+For open-ended prompts, set up a provider. The following example uses ChatGPT. Run `uv run ara login --help` for other sign-in options.
 
 ```bash
-uv sync --extra all       # or individual extras: chatgpt, x, claude, google-ai, mcp, telemetry
-pnpm install --frozen-lockfile
-make web                  # build ara-web/dist/ and start ara serve at http://127.0.0.1:8000/
+make setup
+uv run ara providers
+uv run ara login chatgpt
+make web                  # http://127.0.0.1:8000/
 ```
+
+For UI development, `make dev` starts the Python server and Vite with hot reload at [localhost:5173](http://localhost:5173/). If another service uses port 8000, set `PORT=8001` on either Make command.
 
 ## Common Commands
 
 ```bash
-uv run ara providers                     # provider install & sign-in status
-uv run ara login <chatgpt|x|claude|google-ai>
+make help                                # available targets and overrides
 uv run ara                               # Textual TUI
 uv run ara run "Summarize pyproject.toml"
 uv run ara serve --host 127.0.0.1 --port 8000

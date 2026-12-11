@@ -45,6 +45,7 @@ export default defineConfig({
       '/telemetry/client': backend,
       '/ag-ui': backend,
       '/a2ui': backend,
+      '/ui/capabilities': backend,
       '/customizations': backend,
       '/ext': backend,
       '/events': backend,

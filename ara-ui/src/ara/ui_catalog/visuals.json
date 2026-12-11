@@ -470,27 +470,31 @@
       "x-ara-notes": "`data` is an array of row dicts (or `{'@path': '/...'}`). `xKey` names the category/x field; `series` lists 1+ `{key, label?, color?, tone?}` numeric fields. For `pie`/`donut`, each data row also accepts optional `color` or `tone` for per-slice colors. `valueFormat: 'percent'` appends `%` directly (pass `49.8` for `49.8%`, NOT `0.498`). Keep pie/donut to <=6 slices; prefer `horizontalBar` for long labels. Use line or area for a time series and donut for a small number of shares of a total.",
       "examples": [
         {
-          "id": "pop_chart",
+          "id": "tasks_chart",
           "component": "Chart",
           "chartType": "horizontalBar",
-          "title": "Popular Vote (millions)",
-          "xKey": "candidate",
+          "title": "Sample tasks by status",
+          "xKey": "status",
           "series": [
             {
-              "key": "votes",
-              "label": "Votes (M)",
+              "key": "tasks",
+              "label": "Tasks",
               "color": "#3b7ddd"
             }
           ],
           "valueFormat": "number",
           "data": [
             {
-              "candidate": "Donald Trump",
-              "votes": 77.3
+              "status": "Planned",
+              "tasks": 8
             },
             {
-              "candidate": "Kamala Harris",
-              "votes": 75.0
+              "status": "In progress",
+              "tasks": 5
+            },
+            {
+              "status": "Complete",
+              "tasks": 12
             }
           ]
         }

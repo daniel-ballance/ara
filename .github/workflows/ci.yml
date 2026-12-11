@@ -28,6 +28,9 @@ jobs:
       - name: Sync Python dependencies
         run: uv sync --extra all
 
+      - name: Run the reference examples
+        run: make examples
+
       - name: Set up pnpm
         uses: pnpm/action-setup@v4
         with:
@@ -67,7 +70,7 @@ jobs:
             fi
           fi
           uv run -- python3 scripts/hygiene-check.py "${ratchet_args[@]}"
-          uv run ruff check ara-core ara-tui ara-mcp
+          uv run ruff check ara-core ara-tui ara-mcp examples
           pnpm --filter ara-web run lint
           pnpm --filter ara-web run deadcode
           pnpm --filter ara-app run lint

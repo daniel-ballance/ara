@@ -9,6 +9,7 @@ AGENT ?=
 MODEL ?=
 HOST ?= 127.0.0.1
 PORT ?= 8000
+DEMO_PORT ?= 8765
 TOKEN ?=
 MODE ?=
 PYTEST_ARGS ?=
@@ -27,7 +28,7 @@ ARA_SERVE_FLAGS := \
 	--port "$(PORT)" \
 	$(if $(TOKEN),--token "$(TOKEN)")
 
-.PHONY: help setup sync web-install web-build web-check web-test app-check app-test app-build web serve dev tui providers list test check hygiene shims clean laminar-up laminar-down laminar-status reference
+.PHONY: help setup sync web-install web-build web-check web-test app-check app-test app-build web serve dev tui providers list test check hygiene shims clean laminar-up laminar-down laminar-status reference examples demo
 
 ##@ General
 help: ## Show this help message
@@ -105,7 +106,7 @@ test: ## Run pytest suite across all workspace packages (override via PYTEST_ARG
 
 hygiene: node_modules/.pnpm/lock.yaml ## Check architecture, lint, dead code and verification sync
 	$(UV) run --extra $(EXTRAS) -- python3 scripts/hygiene-check.py
-	$(UV) run --extra $(EXTRAS) ruff check ara-core ara-tui ara-mcp
+	$(UV) run --extra $(EXTRAS) ruff check ara-core ara-tui ara-mcp examples
 	$(PNPM) --filter ara-web run lint
 	$(PNPM) --filter ara-web run deadcode
 	$(PNPM) --filter ara-app run lint
@@ -128,13 +129,27 @@ laminar-status: ## Show self-hosted Laminar container and endpoint status
 	./scripts/laminar-docker.sh status
 
 ##@ Reference
-reference: export PYDANTIC_AI_NO_BANNER := 1
-reference: ## Run the offline examples and their contract tests
+demo: ara-web/dist/index.html ## Try the web UI with a scripted model and temporary data (DEMO_PORT=8765)
+	PYDANTIC_AI_NO_BANNER=1 $(UV) run --extra mcp python examples/demo.py "$(DEMO_PORT)"
+
+examples reference: EXTRAS = mcp
+examples reference: export PYDANTIC_AI_NO_BANNER := 1
+examples: ## Run the four scripted examples without a provider or web build
+	@echo "1. Pydantic AI — call one typed tool"
 	$(UV) run --extra $(EXTRAS) python examples/minimal_agent.py
+	@echo "2. FastMCP — save and retrieve a note"
 	$(UV) run --extra $(EXTRAS) python examples/mcp_client.py
+	@echo "3. Harness CodeMode — compose tools and preview deletion"
 	$(UV) run --extra $(EXTRAS) python examples/workbench.py
+	@echo "4. AG-UI and A2UI — discover and render a component"
 	$(UV) run --extra $(EXTRAS) python examples/renderer.py
-	$(UV) run --extra $(EXTRAS) pytest -q ara-mcp/tests/test_mcp_workbench.py ara-mcp/tests/test_mcp_guarded_writes.py ara-core/tests/test_workbench_reference.py ara-core/tests/test_mcp_shims.py ara-core/tests/test_client_ui_discovery.py ara-core/tests/test_a2ui_negotiation.py
+
+reference: examples ## Run the offline examples and their contract tests
+	$(UV) run --extra $(EXTRAS) pytest -q \
+		ara-mcp/tests/test_mcp_workbench.py ara-mcp/tests/test_mcp_guarded_writes.py \
+		ara-core/tests/test_workbench_reference.py ara-core/tests/test_mcp_shims.py \
+		ara-core/tests/test_client_ui_discovery.py ara-core/tests/test_a2ui_negotiation.py \
+		ara-core/tests/test_demo.py
 
 clean: ## Remove generated web build and cache artifacts
 	rm -rf ara-web/dist .pytest_cache

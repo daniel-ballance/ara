@@ -98,6 +98,16 @@ it('rolls back a permanently rejected (400) batch, clears dirty pointers, and re
   expect(callsTo('/surfaces/sf_1/data', 'PATCH')).toHaveLength(1);
 });
 
+it('reports the visible page after restoring a template without a main page', () => {
+  workbench.connected = true;
+  const thread = seedTile({});
+  thread.canvasLayout.pages = [{ id: 'notes', title: 'Notes', order: ['sf_1'] }];
+  thread.activeCanvasPageId = 'main';
+  workbench.openStage();
+  expect(presenceBodies()[0]).toMatchObject({ activePageId: 'notes', leaving: false });
+  workbench.closeStage();
+});
+
 it('renews Canvas presence every 15s while open and stops on close', async () => {
   vi.useFakeTimers();
   workbench.connected = true;

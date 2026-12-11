@@ -30,6 +30,9 @@ describe('CustomizationManager (real ESM scripts, project-switch disposal, 401)'
 
     const scriptCode = `
       export function activate(api) {
+        api.registerStarterPrompt('  List components ');
+        api.registerStarterPrompt('List components');
+        api.registerStarterPrompt('Remove me')();
         api.registerComponent('sparkline', (el, comp) => {
           el.textContent = 'spark:' + JSON.stringify(comp.values || []);
         });
@@ -82,6 +85,7 @@ describe('CustomizationManager (real ESM scripts, project-switch disposal, 401)'
     await mgr.loadForProject('proj-a', { baseUrl: '/p/a', token: 'tok' });
 
     // Real ESM script actually executed!
+    expect(mgr.starterPrompts).toEqual(['List components']);
     expect(mgr.getRenderer('sparkline')).toBeTypeOf('function');
     // Protected `button` override was rejected!
     expect(mgr.getRenderer('button')).toBeUndefined();
@@ -100,6 +104,7 @@ describe('CustomizationManager (real ESM scripts, project-switch disposal, 401)'
     // Project switch immediately disposes `proj-a` assets and runs disposer!
     await mgr.loadForProject('proj-b', { baseUrl: '/p/b', token: 'tok' });
     expect(disposedCount).toBe(1);
+    expect(mgr.starterPrompts).toEqual([]);
     expect(mgr.getRenderer('sparkline')).toBeUndefined();
     expect(mgr.getCommand('/hello')).toBeUndefined();
     expect(mgr.themes).toEqual([]);
@@ -119,6 +124,7 @@ describe('CustomizationManager (real ESM scripts, project-switch disposal, 401)'
     const slowScript = `
       export async function activate(api) {
         await globalThis.__araSlowHook.wait();
+        api.registerStarterPrompt('Too late');
         api.registerComponent('stale', () => {});
         return () => globalThis.__araSlowHook.onDispose();
       }
@@ -166,6 +172,7 @@ describe('CustomizationManager (real ESM scripts, project-switch disposal, 401)'
     // Stale component was NOT registered, and its late disposer ran immediately!
     expect(mgr.getRenderer('stale')).toBeUndefined();
     expect(lateDisposed).toBe(true);
+    expect(mgr.starterPrompts).toEqual([]);
 
     // 401 propagates UnauthorizedError and sets authRequired callback!
     await expect(mgr.loadForProject('auth', { baseUrl: '/p/auth', token: null })).rejects.toBeInstanceOf(
