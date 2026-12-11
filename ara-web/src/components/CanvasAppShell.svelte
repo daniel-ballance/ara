@@ -73,7 +73,7 @@
   <dialog
     bind:this={copilotDialogEl}
     class="canvas-app-copilot-sheet"
-    {...{ closedby: 'any' } as Record<string, string>}
+    closedby="any"
     aria-label="Ara copilot"
     onclose={handleDialogClose}
   >

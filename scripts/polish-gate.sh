@@ -76,7 +76,7 @@ if run_stage 0; then
   else
     DEP_JSON="$(mktemp)"
     CLEANUP_FILES+=("$DEP_JSON")
-    DEP_ARGS=(.agents/skills/ara-dependency-audit/scripts/inventory_deps.py --no-uv-dry-run --format json)
+    DEP_ARGS=(scripts/deps/inventory_deps.py --no-uv-dry-run --format json)
     DEP_RC=0
     if [ "$FAIL_ON_VULNS" -eq 1 ]; then
       python3 "${DEP_ARGS[@]}" --fail-on-vulns > "$DEP_JSON" || DEP_RC=$?
@@ -100,7 +100,7 @@ PY
     NPM_VULN_RC=0
     pnpm audit --audit-level=moderate --prod >/dev/null 2>&1 || NPM_VULN_RC=$?
     if [ "$DEP_RC" -ne 0 ] || { [ "$FAIL_ON_VULNS" -eq 1 ] && [ "$NPM_VULN_RC" -ne 0 ]; }; then
-      echo "FAILED: Stage 0 detected security vulnerabilities (run ara-dependency-audit to roll fixes)." >&2
+      echo "FAILED: Stage 0 detected security vulnerabilities (run scripts/deps/inventory_deps.py to inspect)." >&2
       exit 1
     fi
     FIRST_LINE="$(printf '%s\n' "$SUMMARY" | head -n 1)"
@@ -175,7 +175,7 @@ if run_stage 3; then
     if [ "$COMPARE_T3" -eq 1 ]; then
       BP_ARGS+=(--compare-t3)
     fi
-    node .agents/skills/ui-qa-web/scripts/browser-perf.mjs "${BP_ARGS[@]}"
+    node scripts/qa/web/browser-perf.mjs "${BP_ARGS[@]}"
     S3="PASS"
   fi
   if [ "$SKIP_TUI" -eq 1 ]; then
@@ -199,7 +199,7 @@ if run_stage 3; then
     TUI_JSON="$(mktemp)"
     CLEANUP_FILES+=("$TUI_JSON")
     TUI_RC=0
-    python3 .agents/skills/ui-qa-tui/scripts/tui-smoke.py "${TUI_ARGS[@]}" > "$TUI_JSON" || TUI_RC=$?
+    python3 scripts/qa/tui/tui-smoke.py "${TUI_ARGS[@]}" > "$TUI_JSON" || TUI_RC=$?
     cat "$TUI_JSON"
     if [ "$TUI_RC" -ne 0 ]; then
       exit "$TUI_RC"

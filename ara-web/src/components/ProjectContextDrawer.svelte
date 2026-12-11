@@ -254,7 +254,7 @@
 
 {#if modal}
   <dialog bind:this={dialog} class="context-dialog mobile-sheet" aria-label="Project context"
-    {...{ closedby: 'any' } as Record<string, string>}
+    closedby="any"
     onclose={onClose} onkeydown={handleKeys}>
     {@render content()}
   </dialog>

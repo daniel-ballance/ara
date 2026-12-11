@@ -229,7 +229,7 @@
 <dialog
   bind:this={dialogEl}
   class="modal-dialog settings-dialog mobile-sheet"
-  {...{ closedby: 'any' } as Record<string, string>}
+  closedby="any"
   aria-labelledby="settings-dialog-title"
   onclose={handleClose}
 >

@@ -217,7 +217,7 @@
 <dialog
   bind:this={dialogEl}
   class="modal-dialog palette-dialog mobile-sheet"
-  {...{ closedby: 'any' } as Record<string, string>}
+  closedby="any"
   aria-label="Command palette"
   onclose={handleClose}
   onkeydown={handleKeydown}

@@ -190,7 +190,7 @@
     <dialog
       bind:this={lightboxEl}
       class="image-lightbox"
-      {...{ closedby: 'any' } as Record<string, string>}
+      closedby="any"
       aria-label="Image preview: {previewImage.name}"
       onclose={() => {
         previewImage = null;

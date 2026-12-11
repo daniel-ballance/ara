@@ -406,7 +406,54 @@ def enclosing_scopes(node: ast.AST, parents: dict, kinds=(*FUNCTIONS, ast.ClassD
     return scopes[::-1]
 
 
+def _literal_string_args(node: ast.expr) -> list[str] | None:
+    if not isinstance(node, ast.Subscript):
+        return None
+    base = node.value
+    is_literal = (isinstance(base, ast.Name) and base.id == "Literal") or (
+        isinstance(base, ast.Attribute) and base.attr == "Literal"
+    )
+    if not is_literal:
+        return None
+    raw = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+    values = []
+    for item in raw:
+        if isinstance(item, ast.Constant) and type(item.value) is str:
+            values.append(item.value)
+        else:
+            return None
+    return values
+
+
+def python_literal_aliases(tree: ast.Module) -> dict[str, list[str]]:
+    aliases: dict[str, list[str]] = {}
+    for node in tree.body:
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)) or node.value is None:
+            continue
+        values = _literal_string_args(node.value)
+        if values is None:
+            continue
+        for target in assignment_targets(node):
+            if isinstance(target, ast.Name) and not target.id.startswith("_"):
+                aliases[target.id] = values
+    return aliases
+
+
+def _resolve_get_args(node: ast.expr, aliases: dict[str, list[str]]) -> list[str] | None:
+    if not isinstance(node, ast.Call) or len(node.args) != 1 or node.keywords:
+        return None
+    fn = node.func
+    is_get_args = (isinstance(fn, ast.Name) and fn.id == "get_args") or (
+        isinstance(fn, ast.Attribute) and fn.attr == "get_args"
+    )
+    arg = node.args[0]
+    if is_get_args and isinstance(arg, ast.Name) and arg.id in aliases:
+        return list(aliases[arg.id])
+    return None
+
+
 def python_constants(tree: ast.Module) -> dict:
+    aliases = python_literal_aliases(tree)
     constants = {}
     for node in tree.body:
         if not isinstance(node, (ast.Assign, ast.AnnAssign)) or node.value is None:
@@ -414,11 +461,15 @@ def python_constants(tree: ast.Module) -> dict:
         public = [name.id for name in assignment_targets(node)
                   if isinstance(name, ast.Name) and not name.id.startswith("_")]
         for name in public:
+            resolved = _resolve_get_args(node.value, aliases)
+            if resolved is not None:
+                constants[name] = resolved
+                continue
             try:
                 value = ast.literal_eval(node.value)
             except ValueError:
                 if name.isupper():
-                    raise ValueError(f"{name} must use a literal wire value") from None
+                    raise ValueError(f"{name} must use a literal wire value or get_args(LiteralAlias)") from None
                 continue  # Type aliases, e.g. ThreadStatus.
             constants[name] = wire_value(value)
     return constants
@@ -508,6 +559,15 @@ def check_protocol(scan: Scan) -> None:
             scan.issue(path, 1, f"missing Python wire constant {key} (TypeScript has {typescript[key]!r})")
         elif python[key] != typescript[key]:
             scan.issue(path, 1, f"wire constant {key} differs: Python {python[key]!r}, TypeScript {typescript[key]!r}")
+    for alias, alias_values in sorted(python_literal_aliases(scan.protocol).items()):
+        upper = re.sub(r"(?<!^)([A-Z])", r"_\1", alias).upper()
+        for candidate in (f"{upper}S", upper):
+            if candidate in python and isinstance(python[candidate], list) and python[candidate] != alias_values:
+                scan.issue(
+                    "ara-core/src/ara/core/protocol.py",
+                    1,
+                    f"Literal alias {alias} ({alias_values!r}) drifts from wire constant {candidate} ({python[candidate]!r}); derive via get_args({alias})",
+                )
 
 
 def check_tcss(scan: Scan) -> None:
@@ -619,6 +679,10 @@ def check_manifests(scan: Scan) -> None:
 
 
 def check_js_boundaries(scan: Scan, path: str, text: str) -> None:
+    if path.startswith("ara-web/src/") and path.endswith(".svelte"):
+        for match in re.finditer(r"\{\s*\.\.\.\s*\{\s*closedby\s*:", text):
+            line = text.count("\n", 0, match.start()) + 1
+            scan.issue(path, line, 'use closedby="any" directly on <dialog> instead of a Record spread cast')
     for match in STATIC_JS_IMPORT_RE.finditer(text):
         target = match.group(1)
         line = text.count("\n", 0, match.start()) + 1

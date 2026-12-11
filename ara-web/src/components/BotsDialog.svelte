@@ -207,7 +207,7 @@
 <dialog
   bind:this={dialogEl}
   class="bots-dialog"
-  {...{ closedby: 'any' } as Record<string, string>}
+  closedby="any"
   aria-labelledby="bots-dialog-title"
   onclose={() => {
     if (dialogEl) dialogEl.returnValue = '';

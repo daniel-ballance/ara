@@ -71,7 +71,7 @@
 <dialog
   bind:this={mobileDrawerEl}
   class="drawer-dialog"
-  {...{ closedby: 'any' } as Record<string, string>}
+  closedby="any"
   aria-label="Projects and threads drawer"
   onclose={() => {
     if (mobileDrawerEl) mobileDrawerEl.returnValue = '';

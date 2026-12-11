@@ -84,3 +84,60 @@ def test_hygiene_enforces_manifest_and_tla_view_rules(tmp_path: Path, monkeypatc
     assert any("fast-check" in i for i in scan.issues)
     assert any("export default" in i for i in scan.issues)
     assert any("sourceLines" in i for i in scan.issues)
+
+
+def test_hygiene_resolves_protocol_get_args_and_catches_literal_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ast
+
+    hygiene = _load_hygiene_module()
+    monkeypatch.setattr(hygiene, "ROOT", tmp_path)
+    (tmp_path / "ara-ui/src").mkdir(parents=True)
+    (tmp_path / "ara-ui/src/protocol.ts").write_text(
+        "export const EXPORT_FORMATS = ['html', 'jsonl'] as const;\n",
+        encoding="utf-8",
+    )
+
+    derived_py = (
+        "from typing import Literal, get_args\n"
+        'ExportFormat = Literal["html", "jsonl"]\n'
+        "EXPORT_FORMATS: tuple[str, ...] = get_args(ExportFormat)\n"
+    )
+    scan_ok = hygiene.Scan()
+    scan_ok.protocol = ast.parse(derived_py)
+    hygiene.check_protocol(scan_ok)
+    assert scan_ok.issues == []
+
+    drifted_py = (
+        "from typing import Literal\n"
+        'ExportFormat = Literal["html", "jsonl", "md"]\n'
+        'EXPORT_FORMATS: tuple[str, ...] = ("html", "jsonl")\n'
+    )
+    scan_drift = hygiene.Scan()
+    scan_drift.protocol = ast.parse(drifted_py)
+    hygiene.check_protocol(scan_drift)
+    assert any("drifts from wire constant EXPORT_FORMATS" in i for i in scan_drift.issues)
+
+
+def test_hygiene_bans_closedby_spread_cast_and_makefile_preserves_extras() -> None:
+    hygiene = _load_hygiene_module()
+    scan = hygiene.Scan()
+
+    hygiene.check_js_boundaries(
+        scan,
+        "ara-web/src/components/BadDialog.svelte",
+        "<dialog {...{ closedby: 'any' } as Record<string, string>}></dialog>\n",
+    )
+    hygiene.check_js_boundaries(
+        scan,
+        "ara-web/src/components/GoodDialog.svelte",
+        '<dialog closedby="any"></dialog>\n',
+    )
+    assert any("closedby" in i for i in scan.issues)
+    assert not any("GoodDialog.svelte" in i for i in scan.issues)
+
+    makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+    assert "$(UV) run --extra $(EXTRAS) pytest" in makefile
+    assert "$(UV) run --extra $(EXTRAS) -- python3 scripts/hygiene-check.py" in makefile
+    assert "$(UV) run --extra $(EXTRAS) ruff check" in makefile

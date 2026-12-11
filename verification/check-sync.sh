@@ -162,7 +162,7 @@ for entry in areas:
 
     results.append({
         "area": area_name,
-        "skill": f"formal-verify-{area_name}",
+        "skill": "formal-verify",
         "sync_commit": sync_commit[:12],
         "covered": covered,
         "commands": commands,

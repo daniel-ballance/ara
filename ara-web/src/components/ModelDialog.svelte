@@ -96,7 +96,7 @@
 <dialog
   bind:this={dialogEl}
   class="modal-dialog mobile-sheet"
-  {...{ closedby: 'any' } as Record<string, string>}
+  closedby="any"
   aria-labelledby="model-dialog-title"
   onclose={handleClose}
 >

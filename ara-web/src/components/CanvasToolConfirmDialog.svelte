@@ -94,7 +94,7 @@
 <dialog
   bind:this={dialogEl}
   class="modal-dialog mobile-sheet tool-confirm-dialog"
-  {...{ closedby: 'any' } as Record<string, string>}
+  closedby="any"
   aria-labelledby="tool-confirm-title"
   aria-describedby={pending?.confirmation.reason ? 'tool-confirm-reason tool-confirm-args' : 'tool-confirm-args'}
   onclose={handleClose}

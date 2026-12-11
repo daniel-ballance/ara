@@ -238,7 +238,7 @@
   id={menuId}
   bind:this={menuEl}
   class="effort-popover mobile-sheet" class:perm-popover={permission}
-  {...{ closedby: 'any' } as Record<string, string>}
+  closedby="any"
   aria-labelledby={titleId}
   ontoggle={handleMenuToggle}
   onclose={handleMenuClose}

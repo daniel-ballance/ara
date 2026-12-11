@@ -144,7 +144,7 @@
 <dialog
   bind:this={dialogEl}
   class="modal-dialog mobile-sheet add-project-dialog"
-  {...{ closedby: 'any' } as Record<string, string>}
+  closedby="any"
   aria-labelledby="add-project-title"
   onclose={handleDialogClose}
 >

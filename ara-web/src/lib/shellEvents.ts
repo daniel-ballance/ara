@@ -36,6 +36,14 @@ export function createShellEvents(options: ShellEventOptions) {
 
   let lastEscAt = 0;
 
+  function isAnyModalOpen(): boolean {
+    return (
+      Object.values(overlays).some(Boolean) ||
+      Boolean(options.getMobileDrawer()?.open) ||
+      Boolean(document.querySelector('dialog[open]'))
+    );
+  }
+
   function handleWindowKeydown(event: KeyboardEvent) {
     if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
     const mod = event.metaKey || event.ctrlKey;
@@ -43,16 +51,7 @@ export function createShellEvents(options: ShellEventOptions) {
 
     // Ignore global shortcuts while any modal dialog is open (except Escape, handled natively
     // by <dialog>, and the shortcut that toggles the currently open surface closed).
-    const anyModalOpen =
-      overlays.paletteOpen ||
-      overlays.modelDialogOpen ||
-      overlays.settingsDialogOpen ||
-      overlays.addProjectDialogOpen ||
-      overlays.botsDialogOpen ||
-      Boolean(options.getMobileDrawer()?.open) ||
-      Boolean(document.querySelector('dialog[open]'));
-
-    if (anyModalOpen) {
+    if (isAnyModalOpen()) {
       if (mod && key === 'k' && overlays.paletteOpen) {
         event.preventDefault();
         overlays.paletteOpen = false;
@@ -208,14 +207,7 @@ export function createShellEvents(options: ShellEventOptions) {
   }
 
   function handleWindowPaste(event: ClipboardEvent) {
-    if (!store.connected || document.querySelector("dialog[open]")) return;
-    const anyModalOpen =
-      overlays.paletteOpen ||
-      overlays.modelDialogOpen ||
-      overlays.settingsDialogOpen ||
-      overlays.addProjectDialogOpen ||
-      Boolean(options.getMobileDrawer()?.open);
-    if (anyModalOpen) return;
+    if (!store.connected || isAnyModalOpen()) return;
 
     const target = event.target;
     if (

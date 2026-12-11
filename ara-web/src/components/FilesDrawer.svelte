@@ -252,7 +252,7 @@
 <dialog
   bind:this={dialogEl}
   class="files-dialog mobile-sheet"
-  {...{ closedby: 'any' } as Record<string, string>}
+  closedby="any"
   aria-label="Changed files in thread"
   onclose={handleDialogClose}
 >

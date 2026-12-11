@@ -1,7 +1,7 @@
 """Canonical cross-stack AG-UI / A2UI / Canvas wire-protocol constants and codecs.
 
 Single source of truth for Python (`ara-core`, `ara-tui`) verified for parity against
-`ara-web/src/lib/protocol.ts` by `scripts/hygiene-check.py`.
+`ara-ui/src/protocol.ts` by `scripts/hygiene-check.py`.
 """
 
 from __future__ import annotations

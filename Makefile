@@ -101,11 +101,11 @@ list: ## List available YAML agent specs
 
 ##@ Verify & Maintenance
 test: ## Run pytest suite across all workspace packages (override via PYTEST_ARGS="-k ...")
-	$(UV) run pytest $(PYTEST_ARGS)
+	$(UV) run --extra $(EXTRAS) pytest $(PYTEST_ARGS)
 
 hygiene: node_modules/.pnpm/lock.yaml ## Check architecture, lint, dead code and verification sync
-	$(UV) run -- python3 scripts/hygiene-check.py
-	$(UV) run ruff check ara-core ara-tui ara-mcp
+	$(UV) run --extra $(EXTRAS) -- python3 scripts/hygiene-check.py
+	$(UV) run --extra $(EXTRAS) ruff check ara-core ara-tui ara-mcp
 	$(PNPM) --filter ara-web run lint
 	$(PNPM) --filter ara-web run deadcode
 	$(PNPM) --filter ara-app run lint
