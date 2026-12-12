@@ -319,7 +319,6 @@ class AntigravityACPSession:
             instructions=instructions,
             model_request_parameters=model_request_parameters,
         )
-        await self._apply_model_settings(model_settings)
         self._seen_message_count = len(messages)
 
         tool_returns = extract_latest_tool_returns(messages)
@@ -337,6 +336,8 @@ class AntigravityACPSession:
             newly_started = True
             self._seen_message_count = len(messages)
 
+        # Apply effort only to a new ACP prompt, never to a suspended tool call.
+        await self._apply_model_settings(model_settings)
         prompt_text = (
             serialize_history_seed(messages)
             if newly_started

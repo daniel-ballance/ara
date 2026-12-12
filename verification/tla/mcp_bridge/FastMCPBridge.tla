@@ -102,6 +102,9 @@ WaitForResult(c) ==
     /\ UNCHANGED <<backend, turn, phase, active, stream>>
 
 \* start_or_resume_step receives returns for the batch handed to Pydantic AI.
+\* Effort is a prompt setting. A changed effort on a continuation neither
+\* resets Claude nor awaits ACP configuration before Deliver. The HTTP gate
+\* test test_effort_change_preserves_suspended_tool_call checks both backends.
 \* deliver_tool_results is synchronous. Each ID identifies one distinct key.
 Deliver ==
     /\ phase = "running" /\ active /\ step /= {}

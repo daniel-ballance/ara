@@ -199,7 +199,7 @@ def _mock_backend(monkeypatch, name, *, block_start=False, complete_prompt=False
                 raise RuntimeError("backend prompt failed")
 
         monkeypatch.setattr(model, "ClaudeSDKClient", Backend)
-        instance = model.ClaudeModel("test", provider=_provider(name), profile=ModelProfile(supports_tools=True))
+        instance = model.ClaudeModel("test", provider=_provider(name), profile=ModelProfile(supports_tools=True, supports_thinking=True))
     else:
         schema = pytest.importorskip("acp").schema
         from ara.providers.google_ai import model
@@ -211,7 +211,10 @@ def _mock_backend(monkeypatch, name, *, block_start=False, complete_prompt=False
                     await asyncio.Future()
 
             async def new_session(self, **kwargs):
-                return SimpleNamespace(session_id="session", config_options=[])
+                return SimpleNamespace(session_id="session", config_options=[SimpleNamespace(id="thought_level")])
+
+            async def set_config_option(self, *, config_id, session_id, value):
+                self.efforts = [*getattr(self, "efforts", []), value]
 
             async def prompt(self, **kwargs):
                 prompt.set()
@@ -246,7 +249,7 @@ def _mock_backend(monkeypatch, name, *, block_start=False, complete_prompt=False
                 closed.set()
 
         monkeypatch.setattr(model.acp, "spawn_agent_process", spawn)
-        instance = model.GoogleAIModel("test", provider=_provider(name), profile=ModelProfile(supports_tools=True))
+        instance = model.GoogleAIModel("test", provider=_provider(name), profile=ModelProfile(supports_tools=True, supports_thinking=True))
     return instance, started, closed, prompt, reply, failed, callbacks
 
 
@@ -404,3 +407,38 @@ async def test_claude_eof_publishes_error_instead_of_leaving_the_stream_waiting(
     assert isinstance(error, RuntimeError)
     assert "before a result message" in str(error)
     assert session.bridge._turn is None
+
+
+@pytest.mark.parametrize("name", ["claude", "google-ai"])
+async def test_effort_change_preserves_suspended_tool_call(monkeypatch, name):
+    model, _, closed, _, reply, *_ = _mock_backend(monkeypatch, name)
+    session = model._session
+    messages = [ModelRequest(parts=[UserPromptPart("first")])]
+    async with asyncio.timeout(5):
+        try:
+            reply.set()
+            result = await model.request(messages, {"thinking": "high"}, PARAMETERS)
+            assert result.parts[0].tool_call_id == "a"
+            if name == "claude":
+                assert session._active_effort == "high"
+            else:
+                assert session._conn.efforts == ["high"]
+            messages.extend([result, ModelRequest(parts=[ToolReturnPart("run", "returned", "a")])])
+            async with _client(session.bridge) as client:
+                waiting = asyncio.Event()
+                original = session.bridge._await_tool_result
+
+                async def observed(tool, arguments):
+                    waiting.set()
+                    return await original(tool, arguments)
+
+                monkeypatch.setattr(session.bridge, "_await_tool_result", observed)
+                task = asyncio.create_task(client.call_tool("run", {"n": 1}))
+                await waiting.wait()
+                async with model.request_stream(messages, {"thinking": "low"}, PARAMETERS):
+                    assert not closed.is_set()
+                    assert (await task).content[0].text == "returned"
+                    if name == "google-ai":
+                        assert session._conn.efforts == ["high"]
+        finally:
+            await session.reset()

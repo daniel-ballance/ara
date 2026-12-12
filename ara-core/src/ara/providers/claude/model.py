@@ -285,7 +285,9 @@ class _ClaudeSession:
             return True
         if instructions != self._instructions:
             return True
-        if effort != self._active_effort or thinking != self._active_thinking:
+        # A tool return resumes the same SDK prompt. Changing effort here would
+        # tear down its waiting FastMCP handler. A fresh prompt resets below.
+        if not self._turn_in_progress and (effort != self._active_effort or thinking != self._active_thinking):
             return True
         return native_tools != self._active_native_tools
 

@@ -88,6 +88,9 @@ class BridgedAgentModel(Model):
         model_settings, model_request_parameters = self.prepare_request(
             model_settings, model_request_parameters
         )
+        # prepare_request moves supported thinking settings onto the resolved parameters.
+        if model_request_parameters.thinking is not None:
+            model_settings = {**(model_settings or {}), "thinking": model_request_parameters.thinking}
         await self._session.start_or_resume_step(
             messages=messages,
             model_settings=model_settings,
