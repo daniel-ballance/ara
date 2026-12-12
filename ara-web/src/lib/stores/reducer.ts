@@ -158,6 +158,13 @@ function resetStreamState(state: ReducerState): void {
 }
 
 export function accumulateUsage(state: ReducerState, raw: unknown): void {
+  // AG-UI 1.0 reports one entry per provider/model. Older clients send one object.
+  for (const entry of Array.isArray(raw) ? raw : [raw]) {
+    if (!Array.isArray(entry)) accumulateModelUsage(state, entry);
+  }
+}
+
+function accumulateModelUsage(state: ReducerState, raw: unknown): void {
   if (!raw || typeof raw !== 'object') return;
   const u = raw as Record<string, unknown>;
   const tokens = (value: unknown): number => {
