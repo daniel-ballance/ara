@@ -14,6 +14,7 @@
   import { createThreadSwipe } from '../lib/threadSwipe';
   import type { ProjectInfo, SessionSummary, ThreadStatus } from '../lib/types';
   import { SCRATCH_PROJECT_ID } from '../lib/state.svelte';
+  import Icon from './Icon.svelte';
   import SidebarHeader from './sidebar/SidebarHeader.svelte';
   import SidebarFilters from './sidebar/SidebarFilters.svelte';
   import SidebarFooter from './sidebar/SidebarFooter.svelte';
@@ -58,6 +59,8 @@
     onRemoveProject: (projectId: string) => void;
     onToggleShowArchived: () => void;
     onSearch: (query: string) => void;
+    branch?: string | null;
+    onOpenPalette?: () => void;
     onOpenSettings: () => void;
     onOpenBots?: () => void;
     onCollapse?: () => void;
@@ -101,6 +104,8 @@
     onRemoveProject,
     onToggleShowArchived,
     onSearch,
+    branch,
+    onOpenPalette,
     onOpenSettings,
     onOpenBots,
     onCollapse,
@@ -279,10 +284,13 @@
   data-sheet-focus-root={idPrefix === 'mobile' ? '' : undefined}
   autofocus={idPrefix === 'mobile' ? true : undefined}
 >
-  <SidebarHeader {connectionState} {touchOnly} {onCollapse} {onClose}
+  <SidebarHeader {onOpenPalette} {connectionState} {touchOnly} {onCollapse} {onClose}
     onNewThread={() => onNewThreadInProject(scopeProjectId ?? activeProjectId)} />
 
   <div class="sidebar-body">
+    {#if branch}
+      <div class="branch"><Icon name="git-branch" size={13} /><span>{branch}</span></div>
+    {/if}
     <SidebarFilters {idPrefix} {layout} {multiProject} {hubEnabled} {scopeProject}
       {scopeProjectId} {orderedProjectIds} {projectsById} {onRemoveProject}
       {onSearch} {onQuickWork} {showArchived} {onToggleShowArchived} />
@@ -419,7 +427,15 @@
     overflow: hidden;
   }
 
-  /* Replace WebKit's unlabeled native search cancel button with our labeled button */
+  .branch {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    padding: var(--sp-1) var(--sp-3);
+    font: var(--text-xs) var(--font-mono);
+    color: var(--text-muted);
+  }
+  .branch span { min-inline-size: 0; overflow-x: auto; white-space: nowrap; }
 
   .session-list {
     flex: 1;

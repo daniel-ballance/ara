@@ -113,7 +113,7 @@ describe('ComposerHost markup and accessibility', () => {
   it('renders enterkeyhint="send" on desktop and hides the duplicate file input from a11y', () => {
     const { body } = render(ComposerHost, { props: makeComposerProps() });
     expect(body).toContain('enterkeyhint="send"');
-    // Only the visible attach button should carry the accessible name, not the hidden <input type="file">.
+    // The attachment action in the options sheet owns the accessible name.
     expect(body.match(/aria-label="Attach images or files"/g)).toHaveLength(1);
     expect(body).toMatch(/<input[^>]*type="file"[^>]*hidden/);
     // Effort & permission pills ship only their triggers; each menu mounts lazily on first open.
@@ -136,19 +136,33 @@ describe('ComposerHost markup and accessibility', () => {
     expect(body).not.toContain('Enter to send');
   });
 
-  it('marks idle empty composer as compact-idle eligible and expands when a draft or run is active', () => {
-    const idle = render(ComposerHost, { props: makeComposerProps() }).body;
-    expect(idle).toContain('data-compact-idle="true"');
-    expect(idle).toContain('aria-label="Composer options (GPT-6 Luna, High, Auto)"');
+  it('keeps healthy status and configuration in options while composing or steering', () => {
+    for (const isRunning of [false, true]) {
+      const { body } = render(ComposerHost, { props: {
+        ...makeComposerProps(), draft: 'Hello', isRunning,
+        statusChips: [{ id: 'mcp-servers', label: 'mcp:1/1', tone: 'success' }],
+      } });
+      const [row, options] = body.split('<dialog');
+      expect(row).toContain('aria-label="Composer options (GPT-6 Luna, High, Auto)"');
+      expect(row).not.toContain('mcp:1/1');
+      expect(row).not.toContain('Switch model');
+      expect(options).toContain('mcp:1/1');
+      expect(options).toContain('Switch model');
+      expect(row).toContain(isRunning ? 'Steer running turn' : 'Send message');
+      if (isRunning) expect(row).toContain('Stop generation');
+    }
+  });
 
-    const withDraft = render(ComposerHost, {
-      props: { ...makeComposerProps(), draft: 'Hello' },
-    }).body;
-    expect(withDraft).not.toContain('data-compact-idle="true"');
-
-    const running = render(ComposerHost, {
-      props: { ...makeComposerProps(), isRunning: true },
-    }).body;
-    expect(running).not.toContain('data-compact-idle="true"');
+  it('keeps permission overrides, context pressure and plugin failures visible without opening options', () => {
+    const props = makeComposerProps();
+    const { body } = render(ComposerHost, { props: {
+      ...props, permissionMode: 'read-only',
+      usage: { ...props.usage, totalTokens: 330000, lastInputTokens: 320000 },
+      statusChips: [{ id: 'mcp-servers', label: 'mcp:0/1 (1 err)', tone: 'error' }],
+    } });
+    const [row] = body.split('<dialog');
+    expect(row).toContain('mcp:0/1 (1 err)');
+    expect(row).toContain('80% context used');
+    expect(row).toMatch(/>Read.only</i);
   });
 });

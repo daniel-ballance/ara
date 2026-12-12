@@ -131,3 +131,20 @@ it('renders a semantic desktop breadcrumb with workspace monogram and current th
   expect(body).toContain('>Ara Core<');
   expect(body).toContain('>Fix auth redirect<');
 });
+
+it('provides one reversible Canvas action in tab mode without repeating healthy status', () => {
+  const noop = () => {};
+  for (const stageMobileTab of ['chat', 'canvas'] as const) {
+    const { body } = render(ChatHeader, { props: {
+      title: 'Thread', workspaceName: 'Design', gitBranch: null, sidebarCollapsed: false,
+      canvasTileCount: 2, canvasUnreadCount: 1, stageMode: 'tabs', stageMobileTab,
+      hasMessages: false, hasWorkGroups: false, allWorkExpanded: false, isRunning: false,
+      authRequired: false, connectionState: 'connected', onOpenMobileDrawer: noop,
+      onToggleDesktopSidebar: noop, onOpenPalette: noop, onFork: noop, onSelectStageTab: noop,
+      onToggleAllWork: noop, onOpenSettings: noop,
+    } });
+    expect(body).not.toContain('mobile-dot');
+    expect(body).not.toContain('role="tablist"');
+    expect(body).toContain(stageMobileTab === 'chat' ? 'Show Canvas, 2 tiles, 1 unread' : 'Back to chat');
+  }
+});

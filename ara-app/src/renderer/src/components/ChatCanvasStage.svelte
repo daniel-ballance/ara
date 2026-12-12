@@ -44,7 +44,7 @@
       <header><h2 id={`${uid}-chat-title`}>Chat</h2></header>
       {#if !session.items.length && !session.streaming && !session.askUser && !store.loading}
         <div class="intro">
-          <ChatWelcome title="New chat" prompts={starters} onPick={send} {disabled} />
+          <ChatWelcome prompts={starters} onPick={send} {disabled} />
         </div>
       {:else}
         <ChatTranscript items={session.items} streaming={session.streaming} />

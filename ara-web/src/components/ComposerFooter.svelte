@@ -1,4 +1,6 @@
 <script lang="ts">
+  import type { Snippet } from 'svelte';
+  import { attachBackdropLightDismiss } from '../lib/sheet';
   import {
     PERMISSION_MODE_OPTIONS, REASONING_EFFORT_OPTIONS, formatEffortLabel,
     formatPermissionMode, formatPrettyModel,
@@ -8,14 +10,12 @@
   import Icon from './Icon.svelte';
 
   let {
-    effortOpen = $bindable(), permOpen = $bindable(), mobileTrayOpen = $bindable(),
+    input,
     connected, isRunning, modelLabel, modelDisplayName, reasoningEffort, permissionMode,
-    contextMetrics, contextWindow, usage, statusChips, coarsePointer, touchOnly, touchKeyboardPrimary,
+    contextMetrics, contextWindow, usage, statusChips, coarsePointer, touchOnly,
     hasInput, onOpenModelPicker, onSetReasoningEffort, onSetPermissionMode, onAttach, onSteer, onCancel,
   }: {
-    effortOpen: boolean;
-    permOpen: boolean;
-    mobileTrayOpen: boolean;
+    input: Snippet;
     connected: boolean;
     isRunning: boolean;
     modelLabel: string;
@@ -28,7 +28,6 @@
     statusChips: StatusChip[];
     coarsePointer: boolean;
     touchOnly: boolean;
-    touchKeyboardPrimary: boolean;
     hasInput: boolean;
     onOpenModelPicker: () => void;
     onSetReasoningEffort: (effort: ReasoningEffort | null) => Promise<boolean> | void;
@@ -46,31 +45,94 @@
   const effortLabel = $derived(formatEffortLabel(reasoningEffort));
   const permLabel = $derived(formatPermissionMode(permissionMode));
 
-
-  const hasCustomMobileOptions = $derived(
-    reasoningEffort !== null || permissionMode !== 'auto',
-  );
+  let dialog: HTMLDialogElement;
+  $effect(() => attachBackdropLightDismiss(dialog));
+  const warnings = $derived(statusChips.filter(chip => chip.tone === 'warning' || chip.tone === 'error'));
 </script>
 
-<div class="composer-footer">
-  <div class="composer-controls-left">
+{#if permissionMode !== 'auto' || contextMetrics?.warn || warnings.length}
+  <div class="alerts" role="status">
+    {#if permissionMode !== 'auto'}<span>{permLabel}</span>{/if}
+    {#if contextMetrics?.warn}<span>{contextMetrics.pct}% context used</span>{/if}
+    {#each warnings as chip}
+      <span class="chip" data-tone={chip.tone}>{chip.label}</span>
+    {/each}
+  </div>
+{/if}
+
+<div class="composer-row">
+  <button type="button" class="icon-btn options" aria-haspopup="dialog"
+    aria-label={`Composer options (${compactModel}, ${effortLabel}, ${permLabel})`}
+    title={`Attach files or change settings · ${prettyModel} · ${effortLabel} · ${permLabel}`}
+    onclick={() => dialog.showModal()}>
+    <Icon name="plus" size={20} />
+  </button>
+  {@render input()}
+  {#if isRunning && hasInput}
+    <button
+      type="button"
+      class="send-btn"
+      data-mode="steer"
+      onclick={onSteer}
+      aria-label="Steer running turn"
+      title={touchOnly ? 'Steer running turn' : 'Steer mid-run (Enter)'}
+    >
+      <Icon name="zap" size={14} />
+    </button>
+  {/if}
+  {#if isRunning}
+    <button
+      type="button"
+      class="send-btn"
+      data-mode="stop"
+      onclick={onCancel}
+      aria-label="Stop generation"
+      title={touchOnly ? 'Stop generation' : 'Stop (Esc)'}
+    >
+      <Icon name="square" size={11} />
+    </button>
+  {:else}
+    <button
+      type="submit"
+      class="send-btn"
+      disabled={!connected || !hasInput}
+      aria-label="Send message"
+      title={touchOnly ? 'Send message' : 'Send (Enter)'}
+    >
+      <Icon name="arrow-up" size={16} />
+    </button>
+  {/if}
+</div>
+
+<dialog bind:this={dialog} class="modal-dialog mobile-sheet" aria-label="Composer options" closedby="any">
+  <!-- svelte-ignore a11y_autofocus -->
+  <header tabindex="-1" data-sheet-focus-root="" autofocus={coarsePointer ? true : undefined}>
+    <h2>Message options</h2>
+    <button type="button" class="icon-btn" aria-label="Close options" onclick={() => dialog.close()}>
+      <Icon name="x" size={16} />
+    </button>
+  </header>
+  <div class="choices">
+    <button type="button" class="btn btn-ghost attach-btn" disabled={!connected}
+      onclick={() => { dialog.close(); onAttach(); }} aria-label="Attach images or files">
+      <Icon name="paperclip" size={16} /> Attach images or files
+    </button>
     <button
       type="button"
       class="btn btn-ghost btn-sm model-pill"
       aria-label={`Switch model (${prettyModel})`}
-      onclick={onOpenModelPicker}
+      onclick={() => { dialog.close(); onOpenModelPicker(); }}
       disabled={!connected || isRunning}
       title={touchOnly
         ? `${prettyModel} (${modelLabel}) · Switch model`
         : `${prettyModel} (${modelLabel}) · Switch model (⌘⇧M)`}
     >
-      <span class="model-pill-text model-pill-full">{prettyModel}</span>
-      <span class="model-pill-text model-pill-short" aria-hidden="true">{compactModel}</span>
+      Model <span>{prettyModel}</span>
       <Icon name="chevron-down" size={12} />
     </button>
 
     <ComposerChoiceMenu
-      bind:this={effortMenu} bind:open={effortOpen}
+      bind:this={effortMenu}
       title="Reasoning effort" triggerId="ara-reasoning-effort-trigger"
       menuId="ara-reasoning-effort-menu" titleId="effort-sheet-title"
       closeLabel="Close reasoning effort menu" label={effortLabel}
@@ -79,7 +141,7 @@
       onBeforeOpen={() => permMenu?.closeMenu()} onSelect={onSetReasoningEffort}
     />
     <ComposerChoiceMenu
-      bind:this={permMenu} bind:open={permOpen}
+      bind:this={permMenu}
       title="Permission mode" triggerId="ara-permission-mode-trigger"
       menuId="ara-permission-mode-menu" titleId="perm-sheet-title"
       closeLabel="Close permission mode menu" label={permLabel}
@@ -120,122 +182,59 @@
       <span class="chip" data-tone={chip.tone}>{chip.label}</span>
     {/each}
   </div>
-
-  <div class="composer-controls-right">
-    <button
-      type="button"
-      class="compact-options-btn"
-      data-custom={hasCustomMobileOptions ? 'true' : undefined}
-      aria-expanded={mobileTrayOpen}
-      aria-label={mobileTrayOpen
-        ? 'Collapse composer options'
-        : `Composer options (${compactModel}, ${effortLabel}, ${permLabel})`}
-      title={mobileTrayOpen ? 'Collapse options' : `${compactModel} · ${effortLabel} · ${permLabel}`}
-      onclick={() => {
-        mobileTrayOpen = !mobileTrayOpen;
-      }}
-    >
-      <span class="compact-options-label">{compactModel}</span>
-      <Icon name={mobileTrayOpen ? 'chevron-down' : 'chevrons-up-down'} size={11} />
-    </button>
-    <button
-      type="button"
-      class="icon-btn attach-btn"
-      onclick={onAttach}
-      disabled={!connected}
-      aria-label="Attach images or files"
-      title={touchOnly ? 'Attach images or files' : 'Attach images or files (or paste from clipboard)'}
-    >
-      <Icon name="paperclip" size={15} />
-    </button>
-    {#if !touchKeyboardPrimary}
-      <span class="enter-hint">
-        {isRunning ? 'Enter steers · ⌥Enter queues' : 'Enter to send · ⇧Tab effort'}
-      </span>
-    {/if}
-    {#if isRunning && hasInput}
-      <button
-        type="button"
-        class="send-btn"
-        data-mode="steer"
-        onclick={onSteer}
-        aria-label="Steer running turn"
-        title={touchOnly ? 'Steer running turn' : 'Steer mid-run (Enter)'}
-      >
-        <Icon name="zap" size={14} />
-      </button>
-    {/if}
-    {#if isRunning}
-      <button
-        type="button"
-        class="send-btn"
-        data-mode="stop"
-        onclick={onCancel}
-        aria-label="Stop generation"
-        title={touchOnly ? 'Stop generation' : 'Stop (Esc)'}
-      >
-        <Icon name="square" size={11} />
-      </button>
-    {:else}
-      <button
-        type="submit"
-        class="send-btn"
-        disabled={!connected || !hasInput}
-        aria-label="Send message"
-        title={touchOnly ? 'Send message' : 'Send (Enter)'}
-      >
-        <Icon name="arrow-up" size={16} />
-      </button>
-    {/if}
-  </div>
-</div>
+</dialog>
 
 <style>
-  .composer-footer {
+  .composer-row {
+    display: flex;
+    gap: var(--sp-1);
+    align-items: flex-end;
+  }
+  .options, .send-btn { flex: none; inline-size: 2.75rem; block-size: 2.75rem; }
+  .options { border-radius: var(--r-full); }
+  .alerts {
+    display: flex;
+    gap: var(--sp-3);
+    padding: var(--sp-1) var(--sp-3) 0;
+    color: var(--warn-text);
+    font-size: var(--text-xs);
+    overflow-x: auto;
+    white-space: nowrap;
+  }
+  @media (width > 34rem) {
+    dialog { inline-size: min(92vw, 26rem); }
+  }
+  header {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: var(--sp-2);
+    padding: var(--sp-2) var(--sp-3);
   }
-
-  .composer-controls-left {
+  h2 { font-size: var(--text-md); }
+  .choices {
     display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: var(--sp-1h);
-    min-inline-size: 0;
+    flex-direction: column;
+    padding: 0 var(--sp-2) var(--sp-2);
+    overflow-y: auto;
   }
-
-  .model-pill {
-    max-inline-size: min(46vw, 19rem);
-    font-family: var(--font-sans);
-    font-size: var(--text-xs);
-    font-weight: 500;
+  .choices .btn {
+    min-block-size: 2.75rem;
+    justify-content: flex-start;
+    gap: var(--sp-2);
+    font-size: var(--text-sm);
+    padding-inline: var(--sp-3);
+    text-align: start;
+  }
+  .model-pill { block-size: auto; }
+  .model-pill span {
     color: var(--text-muted);
-    padding-inline: var(--sp-2);
-    margin-inline-start: calc(-1 * var(--sp-2));
+    margin-inline-start: auto;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-align: end;
   }
-
-  @media (hover: hover) {
-    .model-pill:hover:not(:disabled) {
-      color: var(--text);
-    }
-  }
-
-  .model-pill:active:not(:disabled) {
-    background: var(--wash-press);
-    color: var(--text);
-  }
-
-  .model-pill-text {
-    overflow: hidden;
-    white-space: nowrap;
-    text-overflow: ellipsis;
-  }
-
-  .model-pill-short {
-    display: none;
-  }
+  .ctx-meter, .choices .chip { margin: var(--sp-2) var(--sp-3); }
+  .choices .chip { white-space: normal; overflow-wrap: anywhere; }
 
   .ctx-meter {
     display: inline-flex;
@@ -267,74 +266,7 @@
     stroke-linecap: round;
   }
 
-  .composer-controls-right {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-2);
-    flex-shrink: 0;
-  }
-
-  .compact-options-btn {
-    display: none;
-    align-items: center;
-    gap: 3px;
-    max-inline-size: 6.25rem;
-    min-inline-size: 0;
-    block-size: 2rem;
-    min-block-size: 2rem;
-    padding-inline: 0.45rem;
-    border: 1px solid var(--border-faint);
-    border-radius: var(--r-full);
-    background: var(--surface);
-    color: var(--text-muted);
-    font-size: var(--text-2xs);
-    font-weight: 500;
-    cursor: pointer;
-    flex-shrink: 0;
-    transition:
-      background-color var(--dur-1) var(--ease-out),
-      border-color var(--dur-1) var(--ease-out),
-      color var(--dur-1) var(--ease-out);
-  }
-
-  .compact-options-btn[data-custom='true'] {
-    border-color: var(--accent-border);
-    background: var(--accent-surface);
-    color: var(--accent-text);
-  }
-
-  .compact-options-btn:active {
-    background: var(--wash-press);
-    color: var(--text);
-  }
-
-  .compact-options-label {
-    overflow: hidden;
-    white-space: nowrap;
-    text-overflow: ellipsis;
-  }
-
-  .enter-hint {
-    font-size: var(--text-2xs);
-    color: var(--text-faint);
-  }
-
-  @container workspace (inline-size < 36rem) {
-    .enter-hint,
-    .ctx-tok-extra {
-      display: none;
-    }
-  }
-
-  @media (hover: none) and (pointer: coarse) {
-    .enter-hint {
-      display: none;
-    }
-  }
-
   .send-btn {
-    inline-size: max(2rem, var(--target-size));
-    block-size: max(2rem, var(--target-size));
     border: 0;
     border-radius: var(--r-full);
     display: inline-grid;
@@ -373,140 +305,7 @@
     color: var(--warn-text);
   }
 
-  @container workspace (inline-size < 34rem) {
-
-    .composer-footer {
-      gap: 4px;
-    }
-
-    .composer-controls-left {
-      flex-wrap: wrap;
-      gap: 2px var(--sp-1);
-      overflow: visible;
-    }
-
-    .model-pill {
-      max-inline-size: min(9rem, 32cqi);
-      min-inline-size: 0;
-      min-block-size: 2rem;
-      block-size: 2rem;
-      padding-inline: 0.4rem;
-      margin-inline-start: -0.4rem;
-    }
-
-    .model-pill-full {
-      display: none;
-    }
-
-    .model-pill-short {
-      display: inline;
-    }
-
-    .composer-controls-right {
-      align-self: end;
-      gap: 6px;
-    }
-
-    .attach-btn,
-    .send-btn {
-      min-inline-size: 2rem;
-      min-block-size: 2rem;
-      inline-size: 2rem;
-      block-size: 2rem;
-    }
-
-    :global(.composer-box[data-compact-idle='true']) .composer-footer,
-    :global(.composer-box[data-compact-idle='true']) .composer-controls-right {
-      display: contents;
-    }
-
-    :global(.composer-box[data-compact-idle='true']) .composer-controls-left {
-      display: none;
-    }
-
-    :global(.composer-box[data-compact-idle='true']) .attach-btn {
-      order: 1;
-      flex-shrink: 0;
-    }
-
-    :global(.composer-box[data-compact-idle='true']) .compact-options-btn {
-      display: inline-flex;
-      order: 3;
-    }
-
-    :global(.composer-box[data-compact-idle='true']) .send-btn {
-      order: 4;
-      flex-shrink: 0;
-    }
-
-    /* Keep the explicit collapse control compact when options are expanded. */
-    :global(.composer-box:not([data-compact-idle='true'])) .compact-options-btn[aria-expanded='true'] {
-      display: inline-grid;
-      place-items: center;
-      inline-size: 2rem;
-      padding-inline: 0;
-      border-color: transparent;
-      background: transparent;
-    }
-
-    :global(.composer-box:not([data-compact-idle='true'])) .compact-options-btn[aria-expanded='true'] .compact-options-label {
-      display: none;
-    }
-  }
-
-  @container workspace (inline-size < 30rem) {
-    .composer-controls-left .chip, .ctx-meter {
-      max-inline-size: 100%;
-      white-space: normal;
-      overflow-wrap: anywhere;
-    }
-  }
-
-  /* Trim the idle pill on narrow panes such as the folded Duo. */
-  @container workspace (inline-size < 25rem) {
-    :global(.composer-box[data-compact-idle='true']) .compact-options-btn {
-      max-inline-size: 5rem;
-      padding-inline: 0.35rem;
-    }
-  }
-  @media (pointer: coarse) {
-    .model-pill,
-    .compact-options-btn,
-    .attach-btn,
-    .send-btn {
-      position: relative;
-    }
-
-    .model-pill::after,
-    .compact-options-btn::after,
-    .attach-btn::after,
-    .send-btn::after {
-      content: '';
-      position: absolute;
-      inset-block: -6px;
-      inset-inline: -2px;
-    }
-  }
-
-  :global(:is(:root, .app-shell)[data-keyboard-open='true']) .composer-controls-left,
-  :global(:is(:root, .app-shell)[data-keyboard-open='true']) .enter-hint {
-    display: none;
-  }
-
-  :global(:is(:root, .app-shell)[data-keyboard-open='true']) .composer-footer {
-    flex-shrink: 0;
-    gap: 4px;
-  }
-
-  :global(:is(:root, .app-shell)[data-keyboard-open='true']) .composer-controls-right {
-    gap: 4px;
-  }
-
-  :global(:is(:root, .app-shell)[data-keyboard-open='true']) .attach-btn,
-  :global(:is(:root, .app-shell)[data-keyboard-open='true']) .send-btn {
-    min-inline-size: 2rem;
-    min-block-size: 2rem;
-    inline-size: 2rem;
-    block-size: 2rem;
+  @media (hover: hover) and (pointer: fine) {
+    .send-btn { scale: 0.86; }
   }
 </style>

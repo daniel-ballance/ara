@@ -53,6 +53,7 @@
     return { label, iso: d.toISOString() };
   });
 
+  let actionsOpen = $state(false);
   let copyState = $state<'idle' | 'copied' | 'failed'>('idle');
   let copyTimer: number | null = null;
   let previewImage = $state<{ src: string; name: string } | null>(null);
@@ -98,6 +99,14 @@
     );
   }
 </script>
+
+{#snippet actionToggle()}
+  <button type="button" class="icon-btn action-toggle" aria-expanded={actionsOpen}
+    aria-label={role === 'user' ? 'Message actions' : 'Reply actions'}
+    onclick={() => { actionsOpen = !actionsOpen; }}>
+    <Icon name={actionsOpen ? 'x' : 'ellipsis'} size={17} />
+  </button>
+{/snippet}
 
 {#if role === 'user'}
   <article
@@ -150,6 +159,7 @@
     </div>
     {#if text.trim()}
       <div class="msg-actions msg-actions-user" data-copy-state={copyState}>
+        {@render actionToggle()}
         {#if copyState === 'failed'}
           <span class="copy-failed-label" role="status">Copy failed</span>
         {/if}
@@ -232,6 +242,7 @@
     ></div>
     {#if done && text.trim()}
       <div class="msg-actions msg-actions-assistant" data-copy-state={copyState}>
+        {@render actionToggle()}
         <button
           type="button"
           class="icon-btn msg-copy-btn"
@@ -464,10 +475,7 @@
     justify-content: flex-end;
   }
 
-  .msg-actions-assistant {
-    justify-content: flex-start;
-    opacity: 0.56;
-  }
+  .action-toggle { display: none; }
 
   .msg-timestamp {
     margin-inline-start: var(--sp-1);
@@ -527,31 +535,22 @@
     }
 
     .msg-actions {
-      opacity: 0.72;
+      opacity: 1;
       gap: var(--sp-1);
-      block-size: 1.5rem;
-      overflow: visible;
+      min-block-size: 1.75rem;
     }
 
-    .msg-actions-user {
-      margin-inline-end: -0.5rem;
-    }
+    .msg-actions-user { margin-inline-end: -0.375rem; }
+    .msg-actions-assistant { margin-inline-start: -0.375rem; }
 
-    .msg-actions-assistant {
-      margin-inline-start: -0.5rem;
-    }
-
-    .msg-actions :global(.icon-btn) {
+    .msg-actions .icon-btn {
       inline-size: var(--target-size);
       block-size: var(--target-size);
-      min-inline-size: var(--target-size);
-      min-block-size: var(--target-size);
-      margin-block: -0.625rem;
-      border-radius: var(--r-md);
+      margin-block: -0.5rem;
     }
 
-    .msg-actions:has(:active, :focus-visible) {
-      opacity: 1;
-    }
+    .action-toggle { display: inline-grid; }
+    .action-toggle[aria-expanded='false'] { color: var(--text-muted); }
+    .action-toggle[aria-expanded='false'] ~ * { display: none; }
   }
 </style>

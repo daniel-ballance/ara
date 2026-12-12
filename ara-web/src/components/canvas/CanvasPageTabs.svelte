@@ -1,4 +1,5 @@
 <script lang="ts">
+  import CanvasToolsToggle from './CanvasToolsToggle.svelte';
   import Icon from '../Icon.svelte';
   import type { CanvasPage } from '../../lib/types';
 
@@ -179,6 +180,9 @@
     {/each}
   </div>
 
+  {#if !creatingPage && !renamingPageId}
+    <CanvasToolsToggle label="Canvas page actions" />
+  {/if}
   <div class="page-bar-actions">
     {#if creatingPage}
       <form class="page-inline-form" onsubmit={submitCreatePage}>
@@ -431,5 +435,12 @@
   .tile-icon-btn:disabled {
     opacity: 0.32;
     cursor: default;
+  }
+
+  @container stage (inline-size < 40rem) {
+    .stage-page-bar { flex-wrap: wrap; }
+    .page-tab { min-block-size: 2.75rem; }
+    .page-tablist { max-inline-size: calc(100% - 3.25rem); }
+    .page-bar-actions { margin-inline-start: auto; }
   }
 </style>

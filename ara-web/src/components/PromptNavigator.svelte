@@ -76,8 +76,8 @@
     position: relative;
   }
   .trigger::before { content: ''; position: absolute; inset: -.75rem 0; }
-  @container workspace (inline-size < 34rem) {
-    .trigger::before { inset-block: -.4rem -1.25rem; }
+  @media (pointer: coarse) {
+    .trigger { min-block-size: var(--target-size); }
   }
   .trigger span { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
   .trigger :global(svg) { flex: none; }

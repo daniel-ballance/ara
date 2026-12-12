@@ -1,9 +1,10 @@
 <script lang="ts">
   import Icon from '../Icon.svelte';
 
-  let { connectionState, touchOnly, onNewThread, onCollapse, onClose }: {
+  let { connectionState, touchOnly, onOpenPalette, onNewThread, onCollapse, onClose }: {
     connectionState: 'connected' | 'running' | 'error' | 'idle';
     touchOnly: boolean;
+    onOpenPalette?: () => void;
     onNewThread: () => void;
     onCollapse?: () => void;
     onClose?: () => void;
@@ -18,6 +19,11 @@
   </div>
 
   <div class="sidebar-header-actions">
+    {#if onOpenPalette}
+      <button type="button" class="icon-btn" onclick={onOpenPalette} aria-label="Open command palette">
+        <Icon name="search" size={17} />
+      </button>
+    {/if}
     <button
       type="button"
       class="icon-btn"

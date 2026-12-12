@@ -6,6 +6,7 @@
   interface Props {
     navigation?: TurnNavigation;
     title: string;
+    hasMessages: boolean;
     workspaceName: string;
     workspaceColor: string | null;
     isScratch: boolean;
@@ -19,12 +20,14 @@
   }
 
   let {
-    navigation, title, workspaceName, workspaceColor, isScratch, projectMode, gitBranch, worktreePath, isRunning, connectionState, onIsolateWorktree, monogram,
+    navigation, hasMessages, title, workspaceName, workspaceColor, isScratch, projectMode, gitBranch, worktreePath, isRunning, connectionState, onIsolateWorktree, monogram,
   }: Props = $props();
 </script>
 
 <div class="title-cluster">
-  <span class="status-dot mobile-dot" data-state={connectionState} aria-hidden="true"></span>
+  {#if connectionState === 'error' || connectionState === 'running'}
+    <span class="status-dot mobile-dot" data-state={connectionState} aria-hidden="true"></span>
+  {/if}
   <nav class="header-breadcrumb" aria-label="Breadcrumb">
     <ol class="breadcrumb-list">
       {#if isScratch || workspaceName}
@@ -44,12 +47,14 @@
           {#if navigation}
             <PromptNavigator {title} {navigation} />
           {:else}
-            <h1 class="thread-title">{title}</h1>
-          {/if}
-          {#if isScratch}
-            <span class="mobile-subtitle">Chats</span>
-          {:else if workspaceName}
-            <span class="mobile-subtitle">{projectMode === 'code' && gitBranch ? `${workspaceName} · ${gitBranch}` : workspaceName}</span>
+            <h1 class="thread-title">
+              {#if !hasMessages && workspaceName && !isScratch}
+                <span class="wide-title">{title}</span>
+                <span class="compact-title">{workspaceName}</span>
+              {:else}
+                {title}
+              {/if}
+            </h1>
           {/if}
         </div>
       </li>
@@ -220,16 +225,7 @@
     text-overflow: ellipsis;
   }
 
-  .mobile-subtitle {
-    display: none;
-    min-inline-size: 0;
-    font-size: 0.68rem;
-    line-height: 1.15;
-    color: var(--text-muted);
-    overflow: hidden;
-    white-space: nowrap;
-    text-overflow: ellipsis;
-  }
+  .compact-title { display: none; }
 
   .branch-chip > span:first-of-type {
     overflow: hidden;
@@ -290,15 +286,15 @@
     opacity: 0.85;
   }
 
-  @container workspace (inline-size < 34rem) {
+  @container workspace (inline-size < 40rem) {
 
     .title-cluster {
       gap: var(--sp-2);
     }
 
-    .mobile-subtitle {
-      display: block;
-    }
+    .compact-title { display: inline; }
+    .wide-title { display: none; }
+    .title-stack :global(.thread-title) { font-size: var(--text-md); }
 
     .crumb-workspace {
       display: none;

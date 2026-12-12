@@ -15,6 +15,7 @@
   import CanvasPageTabs from './canvas/CanvasPageTabs.svelte';
   import CanvasTile from './canvas/CanvasTile.svelte';
   import CanvasTemplatePicker from './canvas/CanvasTemplatePicker.svelte';
+  import CanvasToolsToggle from './canvas/CanvasToolsToggle.svelte';
   import Icon from './Icon.svelte';
 
   interface Props {
@@ -322,6 +323,7 @@
       {/if}
     </div>
 
+    {#if mode === 'tabs'}<CanvasToolsToggle label="Canvas tools" />{/if}
     <div class="stage-header-right">
       {#if !showPageBar && onCreatePage}
         <button
@@ -627,14 +629,14 @@
     padding-inline: var(--sp-2h);
   }
 
-  @container stage (inline-size < 34rem) {
+  @container stage (inline-size < 40rem) {
     /* Narrow (phone / coarse-pointer) stages: title and controls wrap onto separate rows when
      * needed, and the control row scrolls horizontally instead of overflowing the pane. */
     .stage-header {
       min-block-size: 2.35rem;
       flex-wrap: wrap;
       row-gap: var(--sp-1);
-      padding-block: var(--sp-1);
+      padding-block: 0;
     }
 
     /* Controls always take their own row, flush-left with the "Canvas" heading above it. */

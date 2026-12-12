@@ -9,10 +9,11 @@
     focusComposer: () => void;
     openAddProject: () => void;
     openSettings: () => void;
+    openPalette?: () => void;
     openBots?: () => void;
   }
 
-  let { placement, connectionState, closeMobileDrawer, focusComposer, openAddProject, openSettings, openBots }: Props = $props();
+  let { placement, connectionState, closeMobileDrawer, focusComposer, openAddProject, openSettings, openPalette, openBots }: Props = $props();
 
   // Thread lifecycle wiring shared by the desktop rail and the mobile drawer.
   const sidebarLifecycle = $derived({
@@ -33,6 +34,8 @@
 
 <SidebarRail
   idPrefix={placement}
+  branch={placement === 'mobile' && store.projectMode === 'code' && !store.activeProject?.is_scratch
+    ? store.gitBranch : null}
   projects={store.projects}
   hubEnabled={store.hubEnabled}
   activeProjectId={store.activeProjectId}
@@ -73,6 +76,7 @@
     store.showArchived = !store.showArchived;
   }}
   onSearch={(q) => void store.refreshSessions(q)}
+  onOpenPalette={openPalette ? () => { closeMobileDrawer(); openPalette(); } : undefined}
   onOpenSettings={() => {
     if (placement === 'mobile') closeMobileDrawer();
     openSettings();

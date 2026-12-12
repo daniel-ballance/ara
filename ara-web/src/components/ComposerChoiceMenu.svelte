@@ -121,7 +121,7 @@
   onfocus={warmSheet}
   onkeydown={handleTriggerKeydown}
 >
-  <Icon name={permission ? 'shield' : 'brain'} size={permission ? 12 : 13} />
+  {title}
   <span class:effort-pill-text={!permission} class:perm-pill-text={permission}>{label}</span>
   <span class="pill-chevron" aria-hidden="true"><Icon name="chevron-down" size={11} /></span>
 </button>
@@ -143,21 +143,16 @@
     color: var(--text);
   }
 
-  .pill-chevron {
-    display: inline-flex;
-    align-items: center;
-  }
-
-  .effort-pill,
-  .perm-pill-btn {
-    font-family: var(--font-sans);
-    font-size: var(--text-xs);
-    font-weight: 500;
-    color: var(--text-muted);
-    padding-inline: var(--sp-2);
-    gap: 4px;
+  .effort-pill, .perm-pill-btn {
+    min-block-size: 2.75rem;
+    justify-content: flex-start;
+    padding-inline: var(--sp-3);
+    font-size: var(--text-sm);
+    gap: var(--sp-2);
     flex-shrink: 0;
   }
+  .pill-chevron { display: inline-flex; }
+  .effort-pill-text, .perm-pill-text { margin-inline-start: auto; color: var(--text-muted); }
 
   .effort-pill { anchor-name: --ara-effort-trigger; }
   .perm-pill-btn { anchor-name: --ara-perm-trigger; }
@@ -209,42 +204,5 @@
   .perm-pill-btn[aria-expanded='true'] {
     background: var(--wash-hover);
     color: var(--text);
-  }
-
-  @container workspace (inline-size < 34rem) {
-
-    .effort-pill,
-    .perm-pill-btn {
-      min-inline-size: 2rem;
-      min-block-size: 2rem;
-      block-size: 2rem;
-      padding-inline: 0.35rem;
-      gap: 3px;
-    }
-
-    .effort-pill .pill-chevron,
-    .perm-pill-btn .pill-chevron {
-      display: none;
-    }
-  }
-  @container workspace (inline-size < 28rem) {
-    .effort-pill:not([data-custom='true']) .effort-pill-text,
-    .perm-pill-btn[data-mode='auto'] .perm-pill-text {
-      display: none;
-    }
-  }
-  @media (pointer: coarse) {
-    .effort-pill,
-    .perm-pill-btn {
-      position: relative;
-    }
-
-    .effort-pill::after,
-    .perm-pill-btn::after {
-      content: '';
-      position: absolute;
-      inset-block: -6px;
-      inset-inline: -3px;
-    }
   }
 </style>

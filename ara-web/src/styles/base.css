@@ -140,7 +140,7 @@
     block-size: var(--vv-height, var(--shell-height, 100dvh));
   }
 
-  /* On ultra-cramped phone landscape in Safari with full keyboard (< 180px visual height),
+  /* When a phone keyboard leaves only a few lines of conversation,
    * collapse the topbar while typing in the composer so typed text and Send stay visible. */
   :root[data-vv-cramped='true'] .topbar {
     display: none;
@@ -350,23 +350,26 @@
     }
   }
 
-  /* Let the two spare tracks share the remaining height. When content grows,
-   * the timeline can scroll all the way down to the stationary composer. */
-  .workspace-column[data-empty-landing='true'] {
-    grid-template-rows: auto 1fr minmax(0, max-content) auto 1fr;
-  }
-
-  .workspace-column[data-empty-landing='true'] .timeline-stage {
-    grid-row: 3;
-  }
-
   .workspace-column[data-empty-landing='true'] .timeline-viewport {
-    padding-block: var(--sp-3) var(--sp-2);
     scrollbar-gutter: auto;
+    padding-block: var(--sp-2);
+    /* Auto margins center short invitations and leave long prompt lists scrollable. */
+    display: flex;
+    flex-direction: column;
   }
 
-  .workspace-column[data-empty-landing='true'] .composer-dock {
-    grid-row: 4;
+  .workspace-column[data-empty-landing='true'] .transcript-inner {
+    margin-block: auto;
+    flex: none;
+  }
+
+  @media (min-width: 48rem) and (min-height: 32rem) {
+    .workspace-column[data-empty-landing='true'] {
+      grid-template-rows: auto 1fr minmax(0, max-content) auto 1fr;
+    }
+
+    .workspace-column[data-empty-landing='true'] .timeline-stage { grid-row: 3; }
+    .workspace-column[data-empty-landing='true'] .composer-dock { grid-row: 4; }
   }
 
   :root[data-vv-pinned='true'] .composer-dock,

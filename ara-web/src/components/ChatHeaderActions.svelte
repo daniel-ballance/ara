@@ -2,7 +2,6 @@
   import Icon from './Icon.svelte';
 
   interface Props {
-    title: string;
     projectMode: 'code' | 'chat';
     agentName?: string;
     contextCount: number;
@@ -32,7 +31,7 @@
   }
 
   let {
-    title, projectMode, agentName, contextCount, contextOpen, onToggleContext, sidebarCollapsed, changedFileCount, filesDrawerOpen, canvasTileCount, canvasUnreadCount, stageOpen, stageMode, stageMobileTab, hasMessages, hasWorkGroups, allWorkExpanded, isRunning, authRequired, onOpenPalette, onFork, onToggleFilesDrawer, onToggleStage, onSelectStageTab, onToggleAllWork, onOpenSettings, touchOnly,
+    projectMode, agentName, contextCount, contextOpen, onToggleContext, sidebarCollapsed, changedFileCount, filesDrawerOpen, canvasTileCount, canvasUnreadCount, stageOpen, stageMode, stageMobileTab, hasMessages, hasWorkGroups, allWorkExpanded, isRunning, authRequired, onOpenPalette, onFork, onToggleFilesDrawer, onToggleStage, onSelectStageTab, onToggleAllWork, onOpenSettings, touchOnly,
   }: Props = $props();
 
   const changedFilesWord = $derived(changedFileCount === 1 ? 'file' : 'files');
@@ -40,6 +39,10 @@
     canvasTileCount > 0
       ? `Canvas ${canvasTileCount}, ${stageOpen ? 'hide' : 'show'} panel`
       : `Canvas, ${stageOpen ? 'hide' : 'show'} panel`,
+  );
+  const canvasTabLabel = $derived(
+    `Show Canvas, ${canvasTileCount} ${canvasTileCount === 1 ? 'tile' : 'tiles'}` +
+    (canvasUnreadCount ? `, ${canvasUnreadCount} unread` : ''),
   );
   const canvasTitle = $derived(
     stageOpen
@@ -53,37 +56,19 @@
 <div class="header-right">
   {#if canvasTileCount > 0 || stageOpen}
     {#if stageMode === 'tabs' && onSelectStageTab}
-      <div class="stage-switcher" role="tablist" aria-label="Switch between Chat and Canvas">
-        <button
-          type="button"
-          role="tab"
-          class="stage-tab-btn"
-          aria-selected={stageMobileTab === 'chat'}
-          data-active={stageMobileTab === 'chat'}
-          onclick={() => onSelectStageTab('chat')}
-        >
-          Chat
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="stage-tab-btn"
-          aria-selected={stageMobileTab === 'canvas'}
-          data-active={stageMobileTab === 'canvas'}
-          onclick={() => onSelectStageTab('canvas')}
-        >
-          <span>Canvas</span>
-          {#if canvasTileCount > 0}
-            <span class="stage-tab-count">{canvasTileCount}</span>
-          {/if}
-          {#if canvasUnreadCount > 0 && stageMobileTab !== 'canvas'}
-            <span
-              class="stage-unread-dot"
-              aria-label={`${canvasUnreadCount} unread Canvas ${canvasUnreadCount === 1 ? 'update' : 'updates'}`}
-            ></span>
-          {/if}
-        </button>
-      </div>
+      {@const back = stageMobileTab === 'canvas'}
+      <button
+        type="button"
+        class="icon-btn badge-anchor"
+        aria-label={back ? 'Back to chat' : canvasTabLabel}
+        title={back ? 'Back to chat' : 'Show Canvas'}
+        onclick={() => onSelectStageTab(back ? 'chat' : 'canvas')}
+      >
+        <Icon name={back ? 'arrow-left' : 'layout-dashboard'} size={18} />
+        {#if canvasUnreadCount > 0 && !back}
+          <span class="stage-unread-dot" aria-hidden="true"></span>
+        {/if}
+      </button>
     {:else if onToggleStage}
       <button
         type="button"
@@ -166,6 +151,7 @@
   <button
     type="button"
     class="palette-trigger"
+    class:desktop-only={canvasTileCount > 0 || stageOpen || (projectMode === 'chat' && !!onToggleContext) || changedFileCount > 0}
     onclick={onOpenPalette}
     aria-label={touchOnly ? 'Open command palette' : '⌘K Open command palette'}
     title={touchOnly ? 'Command palette' : 'Command palette (⌘K)'}
@@ -249,46 +235,9 @@
     color: var(--text);
   }
 
-  .stage-switcher {
-    display: inline-flex;
-    align-items: center;
-    padding: 2px;
-    border-radius: var(--r-md);
-    border: 1px solid var(--border-faint);
-    background: var(--surface);
-    gap: 2px;
-  }
-
-  .stage-tab-btn {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    gap: 0.3rem;
-    padding: 0.18rem 0.55rem;
-    border: none;
-    border-radius: calc(var(--r-md) - 2px);
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-xs);
-    font-weight: 500;
-    cursor: pointer;
-  }
-
-  .stage-tab-btn:active {
-    background: var(--wash-press);
-    color: var(--text);
-  }
-
-  .stage-tab-btn[data-active='true'] {
-    background: var(--wash-hover);
-    color: var(--text);
-    font-weight: 600;
-  }
-
-  .stage-tab-count {
-    font-family: var(--font-mono);
-    font-size: var(--text-2xs);
-    color: var(--text-muted);
+  .icon-btn .stage-unread-dot {
+    position: absolute;
+    inset: 7px 7px auto auto;
   }
 
   .stage-unread-dot {
@@ -331,8 +280,9 @@
     color: var(--text);
   }
 
+  .palette-trigger:not(.desktop-only) { display: inline-flex; }
+
   .palette-trigger {
-    display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: var(--sp-1h);
@@ -374,14 +324,9 @@
       min-inline-size: var(--target-size);
       min-block-size: var(--target-size);
     }
-
-    .stage-tab-btn {
-      min-block-size: var(--target-size);
-      min-inline-size: var(--target-size);
-    }
   }
 
-  @container workspace (inline-size < 34rem) {
+  @container workspace (inline-size < 40rem) {
 
     .header-right {
       gap: var(--sp-1);
@@ -396,13 +341,6 @@
 
     .compact-hide {
       display: none;
-    }
-
-    .stage-tab-btn {
-      padding: 0.16rem 0.45rem;
-      font-size: 0.72rem;
-      min-block-size: max(1.85rem, var(--target-size));
-      min-inline-size: var(--target-size);
     }
 
     .canvas-trigger,

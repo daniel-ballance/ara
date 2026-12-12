@@ -114,8 +114,6 @@
   }: Props = $props();
 
 
-  let effortOpen = $state(false);
-  let permOpen = $state(false);
   let formEl: HTMLFormElement | undefined = $state();
   let textareaEl: HTMLTextAreaElement | undefined = $state();
   let fileInputEl: HTMLInputElement | undefined = $state();
@@ -136,7 +134,6 @@
   );
   const caret = createComposerCaret(() => textareaEl);
   let composerFocused = $state(false);
-  let mobileTrayOpen = $state(false);
   // Coarse-pointer devices without a fine hover pointer (phones, touch-only iPads)
   // use Return for newline; desktops and iPads with Magic Keyboard/trackpad use Enter to send.
   const touchKeyboardPrimary = $derived(coarsePointer && !hasFineHoverPointer);
@@ -199,6 +196,14 @@
     if (textareaEl) {
       caret.schedule();
     }
+  });
+
+  // Rotation and folding can rewrap a draft without an input event.
+  $effect(() => {
+    if (!composerFocused || !textareaEl || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(caret.schedule);
+    observer.observe(textareaEl);
+    return () => observer.disconnect();
   });
 
   function syncCursor() {
@@ -354,25 +359,6 @@
     return { total, pct, warn: pct !== null && pct >= 80 };
   });
 
-  // Collapse into a sleek single-row pill on phone-narrow panes when idle & empty,
-  // while keeping a 1-tap expand toggle for model/effort/permission controls without raising the keyboard.
-  const isIdlePill = $derived(
-    !mobileTrayOpen &&
-      !composerFocused &&
-      !draft.trim() &&
-      attachedFiles.length === 0 &&
-      !isRunning &&
-      interrupts.length === 0 &&
-      !askUser &&
-      queue.length === 0 &&
-      !effortOpen &&
-      !permOpen &&
-      slashSuggestions.length === 0 &&
-      fileSuggestions.length === 0 &&
-      statusChips.length === 0 &&
-      !contextMetrics?.warn,
-  );
-
   export function focusInput() {
     textareaEl?.focus();
   }
@@ -503,7 +489,6 @@
 
     slashDismissed = false;
     fileMentionDismissed = false;
-    mobileTrayOpen = false;
     attachedFiles = [];
     onDraftChange('');
     onSubmit(promptText, queueMode, contentParts, displayAttachments);
@@ -541,7 +526,6 @@
     bind:this={formEl}
     class="composer-box"
     data-chat-composer-form=""
-    data-compact-idle={isIdlePill ? 'true' : undefined}
     data-drag-over={isDragOver}
     onsubmit={handleSubmit}
     onpaste={handleFormPaste}
@@ -561,42 +545,45 @@
       onchange={handleFileInputChange}
     />
 
-    <label for="ara-prompt-input" class="visually-hidden">
-      Message Ara or enter a slash command
-    </label>
-    <textarea
-      bind:this={textareaEl}
-      id="ara-prompt-input"
-      class="composer-textarea"
-      enterkeyhint={touchKeyboardPrimary ? 'enter' : 'send'}
-      value={draft}
-      onfocus={() => {
-        composerFocused = true;
-        caret.schedule();
-      }}
-      onblur={() => {
-        composerFocused = false;
-      }}
-      oninput={(e) => {
-        const el = e.currentTarget as HTMLTextAreaElement;
-        fileMentionDismissed = false;
-        cursorPos = el.selectionStart ?? el.value.length;
-        // The `draft` effect schedules the (rAF-deferred) caret check once per change.
-        onDraftChange(el.value);
-      }}
-      onpaste={handleTextareaPaste}
-      onclick={syncCursor}
-      onkeyup={syncCursor}
-      onkeydown={handleKeydown}
-      disabled={!connected}
-      placeholder={!connected ? 'Connect to an Ara server…' : touchOnly ? 'Ask Ara…' : 'Ask Ara… (/ or @)'}
-    ></textarea>
+    {#snippet input()}
+      <label for="ara-prompt-input" class="visually-hidden">
+        Message Ara or enter a slash command
+      </label>
+      <textarea
+        bind:this={textareaEl}
+        id="ara-prompt-input"
+        class="composer-textarea"
+        enterkeyhint={touchKeyboardPrimary ? 'enter' : 'send'}
+        rows="1"
+        value={draft}
+        onfocus={() => {
+          composerFocused = true;
+          caret.schedule();
+        }}
+        onblur={() => {
+          composerFocused = false;
+        }}
+        oninput={(e) => {
+          const el = e.currentTarget as HTMLTextAreaElement;
+          fileMentionDismissed = false;
+          cursorPos = el.selectionStart ?? el.value.length;
+          // The `draft` effect schedules the (rAF-deferred) caret check once per change.
+          onDraftChange(el.value);
+        }}
+        onpaste={handleTextareaPaste}
+        onclick={syncCursor}
+        onkeyup={syncCursor}
+        onkeydown={handleKeydown}
+        disabled={!connected}
+        placeholder={!connected ? 'Connect to an Ara server…' : 'Ask Ara…'}
+      ></textarea>
+    {/snippet}
 
     <ComposerFooter
-      bind:effortOpen bind:permOpen bind:mobileTrayOpen
+      {input}
       {connected} {isRunning} {modelLabel} {modelDisplayName} {reasoningEffort} {permissionMode}
       {contextMetrics} {contextWindow} {usage} {statusChips}
-      {coarsePointer} {touchOnly} {touchKeyboardPrimary} hasInput={Boolean(draft.trim() || attachedFiles.length)}
+      {coarsePointer} {touchOnly} hasInput={Boolean(draft.trim() || attachedFiles.length)}
       {onOpenModelPicker} {onSetReasoningEffort} {onSetPermissionMode}
       onAttach={() => { void loadIngest().catch(() => {}); fileInputEl?.click(); }} onSteer={() => submitComposer('steer')} {onCancel}
     />
@@ -604,94 +591,44 @@
 </div>
 
 <style>
-  .composer-box :global(.composer-textarea) {
-    overflow-y: auto;
-    overscroll-behavior-y: contain;
-  }
-
   .composer-box {
     background: var(--surface-raised);
     border: 1px solid var(--border);
-    border-radius: var(--r-2xl);
-    padding: var(--sp-3) var(--sp-2) var(--sp-2) var(--sp-4);
+    border-radius: 1.65rem;
+    padding: var(--sp-1);
     box-shadow: var(--shadow-float);
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-1h);
-    transition:
-      border-color var(--dur-1) var(--ease-out),
-      box-shadow var(--dur-1) var(--ease-out);
+    transition: border-color var(--dur-1) var(--ease-out);
   }
 
   .composer-box:focus-within,
   .composer-box[data-drag-over='true'] {
     border-color: var(--ring);
-    box-shadow: var(--shadow-float), 0 0 0 3px var(--accent-surface);
+  }
+
+  .composer-textarea {
+    flex: 1;
+    min-inline-size: 0;
+    align-self: center;
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+    min-block-size: calc(1lh + 0.3rem);
+    max-block-size: calc(12lh + 0.3rem);
+    padding-block: 0.15rem;
+    line-height: 1.4;
   }
 
   @container workspace (inline-size < 34rem) {
-    .composer-box {
-      border-radius: 1.25rem;
-      padding: 0.45rem 0.45rem 0.35rem 0.75rem;
-      gap: 0.2rem;
-    }
-
-    .composer-box :global(.composer-textarea) {
-      min-block-size: 1lh;
-      max-block-size: 5lh;
-      line-height: 1.4;
-    }
-
-    /* Single-line mobile idle pill (~46px tall) to maximize vertical reading area. */
-    .composer-box[data-compact-idle='true'] {
-      flex-direction: row;
-      align-items: center;
-      border-radius: var(--r-full);
-      padding: 0.35rem 0.4rem;
-      gap: 0.25rem;
-    }
-
-    .composer-box[data-compact-idle='true'] :global(.composer-textarea) {
-      order: 2;
-      flex: 1 1 0;
-      width: 100%;
-      height: auto;
-      min-inline-size: 0;
-      min-block-size: 1lh;
-      max-block-size: 1lh;
-      padding-block: 0.15rem;
-      padding-inline: 0.2rem;
-      line-height: 1.4;
-      overflow: hidden;
-    }
+    .composer-textarea { max-block-size: calc(5lh + 0.3rem); }
   }
 
-  /* Collapse into a compact single-row pill whenever the on-screen keyboard is open
-   * (portrait phones, landscape phones, and unfolded Duo 951x669 alike), preserving
-   * several lines of transcript above the composer. */
-  :global(:is(:root, .app-shell)[data-keyboard-open='true']) .composer-box:not(:has(:global(.attachment-strip))) {
-    flex-direction: row;
-    align-items: flex-end;
-    border-radius: 1.25rem;
-    padding: 0.25rem 0.35rem 0.25rem 0.75rem;
-    gap: 0.35rem;
-  }
-
-  :global(:is(:root, .app-shell)[data-keyboard-open='true']) .composer-box:not(:has(:global(.attachment-strip))) :global(.composer-textarea) {
-    flex: 1;
-    min-inline-size: 0;
-    min-block-size: 1lh;
-    /* Whole lines plus the block padding, so no line is cut off at the top or bottom. */
+  :global(:root[data-keyboard-open='true']) .composer-textarea {
     max-block-size: calc(round(down, clamp(2lh, calc((var(--vv-height, 100dvh) - 9rem) * 0.28), 4lh), 1lh) + 0.3rem);
     scroll-padding-block: 0.15rem;
-    line-height: 1.4;
-    align-self: center;
-    padding-block: 0.15rem;
   }
-
   @media (max-height: 30rem) {
-    :global(:is(:root, .app-shell)[data-keyboard-open='true']) .composer-box:not(:has(:global(.attachment-strip))) :global(.composer-textarea) {
-      max-block-size: calc(2lh + 0.3rem);
-    }
+    .composer-textarea { max-block-size: calc(4lh + 0.3rem); }
+  }
+  :global(:root[data-vv-cramped='true']) .composer-textarea {
+    max-block-size: calc(2lh + 0.3rem);
   }
 </style>

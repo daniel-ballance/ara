@@ -625,7 +625,7 @@
   {focusComposer} {openModelPicker} {handleSubmitPrompt} {toggleAllWork} {toggleSettleActiveThread}
 >
   {#snippet sidebar()}
-    <ShellSidebar placement="mobile" {connectionState} {closeMobileDrawer} {focusComposer} {openAddProject} {openSettings} {openBots} />
+    <ShellSidebar placement="mobile" {openPalette} {connectionState} {closeMobileDrawer} {focusComposer} {openAddProject} {openSettings} {openBots} />
   {/snippet}
 </ShellOverlays>
 <ShellNotifications />

@@ -53,12 +53,9 @@
   </section>
 {/if}
 
-{#if empty && store.connected}
+{#if empty && store.connected && !compact}
   <ChatWelcome
-    title={isActiveScratch ? 'New chat' : store.workspaceName}
-    branch={chat ? null : store.gitBranch}
     prompts={starters.length ? starters : chat ? CHAT_PROMPTS : STARTER_PROMPTS}
-    {compact}
     disabled={store.isRunning}
     onPick={handleSubmitPrompt}
   />

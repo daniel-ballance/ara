@@ -156,11 +156,11 @@
       </button>
     {/if}
 
-    <ChatBreadcrumb {navigation} {monogram} {title} {workspaceName} {workspaceColor} {isScratch} {projectMode} {gitBranch} {worktreePath} {isRunning} {connectionState} {onIsolateWorktree} />
+    <ChatBreadcrumb {hasMessages} {navigation} {monogram} {title} {workspaceName} {workspaceColor} {isScratch} {projectMode} {gitBranch} {worktreePath} {isRunning} {connectionState} {onIsolateWorktree} />
   </div>
 
   <ChatHeaderActions
-    {touchOnly} {title}
+    {touchOnly}
     {projectMode}
     {agentName}
     {contextCount}

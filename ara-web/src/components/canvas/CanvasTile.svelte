@@ -1,4 +1,5 @@
 <script lang="ts">
+  import CanvasToolsToggle from './CanvasToolsToggle.svelte';
   import Icon from '../Icon.svelte';
   import A2UISurface from '../A2UISurface.svelte';
   import { surfaceRecordToA2UIState, type A2UIActionMessage } from '../../lib/a2ui';
@@ -201,6 +202,7 @@
         <span class="stage-badge stale">Expired</span>
       {/if}
 
+      <CanvasToolsToggle label="Actions for {tile.payload.title || tile.surfaceId}" />
       <div class="stage-tile-controls">
         {#if effectivePages.length > 1 && onMoveTileToPage}
           <select
@@ -478,10 +480,13 @@
     color: var(--text-muted);
   }
 
-  @container stage (inline-size < 34rem) {
+  @container stage (inline-size < 40rem) {
+    .stage-tile:not(.stage-tile-focused) .stage-tile-controls { flex-basis: 100%; justify-content: flex-end; flex-wrap: wrap; }
+    .stage-tile-focus { min-block-size: 2.75rem; }
 
     .stage-tile-header {
       min-block-size: 2rem;
+      flex-wrap: wrap;
     }
   }
 

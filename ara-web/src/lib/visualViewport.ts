@@ -86,9 +86,9 @@ export function watchVisualViewport(
     const floatingBarShifted = vv.offsetTop > 4 || heightDelta > 40;
     const shouldPin = touch && unzoomed && editable && (softKeyboardOpen || floatingBarShifted);
     const keyboardOpen = touch && unzoomed && editable && softKeyboardOpen;
-    // Only collapse .topbar when visual height is too short to fit both header (44px) and
-    // compact composer (~48px) with breathing room (e.g. iPhone 17e / 18 Pro Safari landscape).
-    const cramped = shouldPin && isComposerFocused() && vv.height < 115;
+    // On a folded phone the keyboard can leave under 270px even in portrait.
+    // Give those few lines to the transcript while the user is typing.
+    const cramped = keyboardOpen && isComposerFocused() && vv.height < 280;
 
     if (shouldPin) {
       // If Safari shifted vv.offsetTop without shrinking vv.height (floating shortcut bar),

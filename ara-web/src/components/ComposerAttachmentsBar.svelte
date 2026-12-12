@@ -56,16 +56,18 @@
 
   .attachment-strip {
     display: flex;
-    flex-wrap: wrap;
+    overflow-x: auto;
+    overscroll-behavior-inline: contain;
+    padding: var(--sp-1) var(--sp-2);
     gap: var(--sp-1h);
-    padding-inline-end: var(--sp-2);
   }
 
   .attachment-pill {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    max-inline-size: 16rem;
+    flex: none;
+    max-inline-size: min(16rem, 95%);
     padding: 3px var(--sp-1h) 3px var(--sp-2);
     border-radius: var(--r-full);
     background: var(--wash-hover);
@@ -133,14 +135,12 @@
     color: var(--text);
   }
   @media (pointer: coarse) {
-    .attachment-remove {
-      position: relative;
-    }
-
-    .attachment-remove::after {
-      content: '';
-      position: absolute;
-      inset: -12px;
-    }
+    .attachment-remove { flex: none; inline-size: 2.75rem; block-size: 2.75rem; }
+    .attachment-pill { padding-block: 0; padding-inline-end: 0; }
+  }
+  /* In very short landscape viewports keep the input and send button reachable. */
+  :global(:root[data-vv-cramped='true']) .attachment-strip {
+    padding-block: 0;
+    max-block-size: max(0px, calc(var(--vv-height) - 5.5rem));
   }
 </style>
