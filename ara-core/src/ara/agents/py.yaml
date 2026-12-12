@@ -59,7 +59,7 @@ capabilities:
   - ReportToolErrors          # Surfaces tool failures cleanly back to the model
 
   # --- Context & Skills ---
-  - CurrentTime               # Cache-friendly date awareness appended to history
+  - AnnounceCurrentTime               # Cache-friendly date awareness appended to history
   - RepoContext:
       filenames: [AGENTS.md, CLAUDE.md]
       walk_up: repo_root
@@ -85,8 +85,9 @@ capabilities:
   - ClearToolResults:         # Prune old tool outputs at 70% context
       max_fraction: 0.7
   - NativeCompaction          # Native provider compaction where supported; falls through otherwise
-  - SummarizingCompaction:    # Single transparent compaction step at 85% context
-      max_fraction: 0.85
+  - CompactionThreshold:
+      fraction: 0.85
+  - SummarizingCompaction:
       keep_tokens: 50000
   - Caching                   # Provider prompt caching breakpoints
   - RaiseContentFilterError   # Surfaces content-filter stops explicitly

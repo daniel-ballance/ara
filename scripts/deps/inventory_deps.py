@@ -34,7 +34,7 @@ REQ_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 KEY_TRANSITIVE_PY = [
     ("anthropic", "transitive (pydantic-ai-slim[anthropic])"),
     ("google-genai", "transitive (pydantic-ai-slim[google])"),
-    ("mcp", "transitive (pydantic-ai-slim[mcp] / fastmcp)"),
+    ("mcp", "transitive (fastmcp-slim[client] / fastmcp)"),
     ("fastmcp-tasks", "transitive (fastmcp[tasks])"),
     ("fastmcp-events", "transitive (fastmcp[events])"),
     ("genai-prices", "transitive (pydantic-ai-slim)"),

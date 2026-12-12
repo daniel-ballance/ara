@@ -32,7 +32,7 @@ capabilities:
   - RepairToolArguments
   - ReportToolErrors
 
-  - CurrentTime
+  - AnnounceCurrentTime
   - LabelCrossModelHistory
 
   - ClampOversizedMessages:
@@ -42,8 +42,9 @@ capabilities:
   - ClearToolResults:
       max_fraction: 0.7
   - NativeCompaction
+  - CompactionThreshold:
+      fraction: 0.85
   - SummarizingCompaction:
-      max_fraction: 0.85
       keep_tokens: 40000
   - Caching
 

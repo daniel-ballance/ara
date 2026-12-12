@@ -15,9 +15,8 @@ from typing import Any
 lazy import pydantic_ai_harness as harness
 lazy from pydantic_ai.capabilities import AbstractCapability
 
-lazy from ara._shims.main.cdp_browser import build_cdp_browser_type
 lazy from ara._shims.main.code_mode import build_code_mode_type
-lazy from ara._shims.main.compact_on_request import build_compact_on_request_type
+lazy from ara._shims.main.compaction import SpecClearToolResults, SpecCompactionThreshold
 lazy from ara._shims.main.conversation_search import build_conversation_search_type
 lazy from ara._shims.main.dynamic_workflow import build_dynamic_workflow_type
 lazy from ara._shims.main.fallback_compaction import build_fallback_compaction_type
@@ -34,9 +33,9 @@ lazy from ara._shims.main.sub_agents import build_sub_agents_type
 # Lambdas keep the PEP 810 `lazy from` bindings deferred until a capability is requested.
 _SHIM_BUILDERS: dict[str, Callable[[], type[AbstractCapability[Any]]]] = {
     "Advisor": lambda: build_advisor_type(),
-    "CDPBrowser": lambda: build_cdp_browser_type(),
     "CodeMode": lambda: build_code_mode_type(),
-    "CompactOnRequest": lambda: build_compact_on_request_type(),
+    "CompactionThreshold": lambda: SpecCompactionThreshold,
+    "ClearToolResults": lambda: SpecClearToolResults,
     "ConversationSearch": lambda: build_conversation_search_type(),
     "DynamicWorkflow": lambda: build_dynamic_workflow_type(),
     "FallbackCompaction": lambda: build_fallback_compaction_type(),

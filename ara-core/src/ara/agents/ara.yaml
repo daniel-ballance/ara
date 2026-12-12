@@ -200,7 +200,7 @@ capabilities:
   - ReportToolErrors          # Surfaces tool failures cleanly back to the model
 
   # --- Context Injections ---
-  - CurrentTime               # Cache-friendly date awareness appended to history (no instruction rewrite)
+  - AnnounceCurrentTime               # Cache-friendly date awareness appended to history (no instruction rewrite)
   - RepoContext:
       filenames: [AGENTS.md, CLAUDE.md]
       walk_up: repo_root      # Inject AGENTS.md / CLAUDE.md files from repo root down to cwd
@@ -231,14 +231,13 @@ capabilities:
   - ClearToolResults:         # First line of defense: prune old tool outputs at 70% context
       max_fraction: 0.7
   - NativeCompaction          # Core capability: native provider compaction on x:/openai:/anthropic:; falls through otherwise
-  - CompactOnRequest:         # Gives the model `compact_context` to compact cleanly at natural task boundaries (shimmed via `_shims/main/compact_on_request.py`)
+  - CompactOnRequest:
       min_tokens: 40000
       max_per_run: 3
-      strategy:
-        SummarizingCompaction:
-          keep_tokens: 50000
+  - CompactionThreshold:
+      fraction: 0.85
   - FallbackCompaction:       # Shimmed via `_shims/main/fallback_compaction.py`
-      max_fraction: 0.85      # Trigger full compaction at 85% context; try strategies in order
+      max_fraction: 0.85      # Size the background job against the same threshold
       background_start: 0.9   # Preemptively start background summarization at 90% of max_fraction (~76.5% context)
       fallback_chain:
         - SummarizingCompaction:

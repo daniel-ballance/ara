@@ -24,23 +24,10 @@ class ThreadOps:
 
     def find_compaction_strategy(self, *, agent: Agent[Any, Any] | None = None) -> Any:
         """Find the agent's configured compaction strategy, or fall back to `SummarizingCompaction`."""
-        from pydantic_ai_harness.compaction import (
-            CompactOnRequest,
-            FallbackCompaction,
-            SummarizingCompaction,
-        )
+        from pydantic_ai_harness.compaction import FallbackCompaction, SummarizingCompaction
 
-        rt = self._rt
-        root_cap = getattr(agent or rt._agent, "root_capability", None)
-        caps = getattr(root_cap, "capabilities", None) or ()
-        for cap in caps:
-            if isinstance(cap, CompactOnRequest):
-                return cap.strategy
-        for cap in caps:
-            if isinstance(cap, FallbackCompaction):
-                return cap
-        for cap in caps:
-            if callable(getattr(cap, "compact", None)):
+        for cap in (agent or self._rt._agent).root_capability.capabilities:
+            if isinstance(cap, (FallbackCompaction, SummarizingCompaction)):
                 return cap
         return SummarizingCompaction(keep_messages=8)
 

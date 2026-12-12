@@ -56,7 +56,7 @@ capabilities:
   - PromptInjectionDefender
 
   # --- Context & Skills ---
-  - CurrentTime
+  - AnnounceCurrentTime
   - RepoContext:
       filenames: [AGENTS.md, CLAUDE.md]
       walk_up: repo_root
@@ -80,8 +80,9 @@ capabilities:
   - ClearToolResults:
       max_fraction: 0.7
   - NativeCompaction
+  - CompactionThreshold:
+      fraction: 0.85
   - SummarizingCompaction:
-      max_fraction: 0.85
       keep_tokens: 50000
   - Caching
   - RaiseContentFilterError

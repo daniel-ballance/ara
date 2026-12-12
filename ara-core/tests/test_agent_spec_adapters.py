@@ -71,3 +71,60 @@ def test_delegate_model_validation_identifies_menu_key():
 
     with pytest.raises(ValidationError, match="researcher"):
         build_sub_agents_type().from_spec(models={"researcher": {"settings": {}}})
+
+
+@pytest.mark.parametrize("name", ["ara", "py", "review", "bot", "console"])
+def test_compaction_thresholds_and_manual_strategy(name, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from pydantic_ai.capabilities import CompactionThreshold
+    from pydantic_ai.models.test import TestModel
+    from pydantic_ai_harness import ClearToolResults, FallbackCompaction, SummarizingCompaction
+
+    from ara.core.runtime.thread_ops import ThreadOps
+    from ara.main import AGENTS_DIR, load_agent
+
+    monkeypatch.chdir(tmp_path)
+    agent = load_agent(AGENTS_DIR / f"{name}.yaml", model=TestModel())
+    caps = agent.root_capability.capabilities
+    early, full = [cap for cap in caps if isinstance(cap, CompactionThreshold)]
+    assert early.fraction == 0.7
+    assert early.capability is next(cap for cap in caps if isinstance(cap, ClearToolResults))
+    assert not early.fallback
+    assert full.fraction == 0.85 and full.capability is None
+    strategy = ThreadOps(SimpleNamespace(_agent=agent)).find_compaction_strategy()
+    if name == "ara":
+        assert isinstance(strategy, FallbackCompaction)
+        assert strategy.max_fraction == full.fraction
+        assert strategy.background_start == 0.9
+        strategy = strategy.fallback_chain[0]
+    assert isinstance(strategy, SummarizingCompaction)
+    assert strategy.keep_tokens == (40_000 if name in {"bot", "console"} else 50_000)
+
+
+@pytest.mark.anyio
+async def test_unknown_window_uses_scoped_threshold_without_changing_model_defaults():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from pydantic_ai.messages import ModelResponse
+    from pydantic_ai.usage import RequestUsage
+    from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+    from pydantic_ai.models.test import TestModel
+
+    from ara._shims.main.compaction import SpecClearToolResults, SpecCompactionThreshold
+
+    early, clear = SpecClearToolResults.from_spec(max_fraction=0.7).capabilities
+    full = SpecCompactionThreshold(fraction=0.85)
+    ctx = SimpleNamespace(request_compaction=Mock(), in_durable_context=False)
+    request = ModelRequestContext(
+        model=TestModel(),
+        messages=[ModelResponse(parts=[], usage=RequestUsage(input_tokens=150_000))],
+        model_settings=None,
+        model_request_parameters=ModelRequestParameters(),
+    )
+    assert request.model.context_window is None
+    await early.prepare_model_request(ctx, request)
+    await full.prepare_model_request(ctx, request)
+    ctx.request_compaction.assert_called_once_with(reason="threshold", capability=clear, fallback=False)
+    assert early.context_window is full.context_window is None

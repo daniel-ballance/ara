@@ -1,7 +1,7 @@
 """YAML-spec adapter for `pydantic_ai_harness.repair_tool_arguments.RepairToolArguments`.
 
-SHIM(pydantic-ai-harness): Harness 0.77 lacks a top-level spec-loadable
-`RepairToolArguments`. In 0.80 resolving the export eagerly loads `json_repair`.
+SHIM(pydantic-ai-harness): Resolving the native spec-loadable
+`RepairToolArguments` eagerly loads `json_repair`.
 Remove when: the native YAML capability passes
 `test_yaml_argument_repair_loads_on_first_run` without this adapter.
 """

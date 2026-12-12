@@ -7,10 +7,13 @@ dependencies = [
     "a2ui-agent-sdk>=0.14.1",
     "a2ui-core>=0.9.0",
     "ag-ui-protocol>=1.0.0",
+    # Pydantic AI [mcp] caps kept-alive stdio clients (pydantic/pydantic-ai#15175).
+    # Ara owns the client and sets keep_alive=False. See test_mcp_stdio_lifecycle.py.
+    "fastmcp-slim[client]>=4.2.6",
     "httpx2>=2.0.0",
     "pydantic>=2.14.4",
-    "pydantic-ai-harness[cdp-browser,code-mode,coder,prompt-injection-defender,researcher,skills]>=0.77.0",
-    "pydantic-ai-slim[ag-ui,anthropic,google,mcp,openai]>=2.77.0",
+    "pydantic-ai-harness[cdp-browser,code-mode,coder,prompt-injection-defender,researcher,skills]>=0.81.0",
+    "pydantic-ai-slim[ag-ui,anthropic,google,openai]>=2.81.0",
     "pydantic-settings>=2.16.4",
     "python-dotenv>=1.2.0",
     "pyyaml>=6.0.2",

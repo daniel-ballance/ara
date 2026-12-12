@@ -63,7 +63,7 @@ capabilities:
   - ReportToolErrors
 
   # --- Context, Skills & History ---
-  - CurrentTime
+  - AnnounceCurrentTime
   - ConversationSearch:
       database: .agent-steps.db
       scope: all
@@ -87,8 +87,9 @@ capabilities:
   - ClearToolResults:
       max_fraction: 0.7
   - NativeCompaction
+  - CompactionThreshold:
+      fraction: 0.85
   - SummarizingCompaction:
-      max_fraction: 0.85
       keep_tokens: 40000
   - Caching
   - PromptInjectionDefender:
