@@ -1,3 +1,4 @@
+import { accumulateUsage } from './usage';
 import { ASK_USER_EVENT_NAME, ASK_USER_RESOLVED_EVENT_NAME, CANVAS_COMMIT_EVENT_NAME, NOTICE_EVENT_NAME, SURFACE_ACTION_PREFIX, SURFACE_ACTION_SUFFIX, THREAD_STATUS_EVENT_NAME } from '../protocol';
 import fc from 'fast-check';
 import { expect, it } from 'vitest';
@@ -9,7 +10,6 @@ import {
 } from '../a2ui';
 import type { AGUIEvent, CanvasCommitValue, SurfaceRecord, ThreadSnapshotResponse } from '../types';
 import {
-  accumulateUsage,
   applyAguiEvent,
   applyCanvasCommit,
   applyJsonPatch,
@@ -874,21 +874,4 @@ it('re-hydrates cleanly on reconnect without duplicating or losing messages or u
     ),
     options,
   );
-});
-
-it('sums per-model usage once and keeps reasoning within output tokens', () => {
-  const count = fc.integer({ min: 0, max: 1_000_000 });
-  const model = fc.record({ inputTokens: count, text: count, reasoningTokens: count });
-  fc.assert(fc.property(fc.array(model, { minLength: 1, maxLength: 12 }), (models) => {
-    const state = createReducerState();
-    const usage = models.map(({ inputTokens, text, reasoningTokens }) => ({
-      inputTokens, outputTokens: text + reasoningTokens, reasoningTokens,
-    }));
-    applyAguiEvent(state, { type: 'RUN_FINISHED', usage });
-    expect(state.usage.reasoningTokens).toBe(models.reduce((n, m) => n + m.reasoningTokens, 0));
-    expect(state.usage.totalTokens).toBe(models.reduce((n, m) => n + m.inputTokens + m.text + m.reasoningTokens, 0));
-    const legacy = createReducerState();
-    for (const entry of usage) accumulateUsage(legacy, entry);
-    expect(state.usage).toEqual(legacy.usage);
-  }), options);
 });

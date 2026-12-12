@@ -20,8 +20,6 @@ How the queue-suspended FastMCP bridge works:
    resuming Claude Code inside its live session and prompt cache.
 """
 
-from __future__ import annotations
-
 import asyncio
 import json
 import logging
