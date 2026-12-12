@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 _CASE_PERF_FIELDS = {
     "ttft_ms", "first_event_ms", "active_duration_ms", "loop_lag_max_ms", "tool_calls_count",
-    "input_tokens", "output_tokens", "total_tokens", "duration_ms", "tokens_per_sec",
+    "input_tokens", "output_tokens", "total_tokens", "reasoning_tokens", "duration_ms", "tokens_per_sec",
 }
 
 

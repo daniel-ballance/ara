@@ -124,6 +124,9 @@ class StatusFooter(Horizontal):
         elif self.usage.total_tokens > 0:
             right_parts.append(f"[dim]{_fmt_tokens(self.usage.total_tokens)} tok[/dim]")
 
+        if not narrow and self.usage.reasoning_tokens:
+            right_parts.append(f"[dim]{_fmt_tokens(self.usage.reasoning_tokens)} reasoning tok[/dim]")
+
         if narrow and not right_parts:
             right_parts.append(escape(model))
         return "  ".join(left_parts), "  [dim]·[/dim]  ".join(right_parts)

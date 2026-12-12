@@ -15,6 +15,9 @@ from __future__ import annotations
 
 from typing import Any
 
+lazy from pydantic_ai.tools import ToolAnnotations
+lazy from pydantic_ai.toolsets import FunctionToolset
+
 lazy from ara._shims.mcp.elicitation import make_ask_user_elicitation_handler
 lazy from ara._shims.mcp.events import (
     MCPEventSubscriber,
@@ -23,6 +26,12 @@ lazy from ara._shims.mcp.events import (
 )
 lazy from ara._shims.mcp.resources_prompts import MCPResourcesAndPromptsCapability
 lazy from ara._shims.mcp.skills import MCPSkillsCapability
+
+
+def read_only_tool(toolset: FunctionToolset[Any]):
+    """Annotate Ara-owned tools. Harness CodeMode still reads the metadata flag for speculation."""
+    annotations = ToolAnnotations(read_only=True)
+    return toolset.tool_plain(annotations=annotations, metadata={"read_only": annotations.read_only})
 
 
 def _extract_mcp_text(block: Any, *, fallback_str: bool = True) -> str | None:

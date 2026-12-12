@@ -87,6 +87,7 @@ REASONING_EFFORT_LABELS: dict[str, str] = {
     "high": "High",
     "xhigh": "Extra",
     "max": "Max",
+    "adaptive": "Adaptive",
 }
 
 

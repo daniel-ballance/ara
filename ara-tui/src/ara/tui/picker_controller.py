@@ -31,7 +31,7 @@ from ara.tui.widgets.footer import short_project_name
 if TYPE_CHECKING:
     from ara.tui.app import AraTuiApp
 
-_TUI_EFFORT_CYCLE: tuple[str | None, ...] = (None, "none", *EFFORT_CYCLE, "max")
+_TUI_EFFORT_CYCLE: tuple[str | None, ...] = (None, "none", *EFFORT_CYCLE, "max", "adaptive")
 
 _EFFORT_CHOICES: tuple[tuple[str, str, str], ...] = (
     ("default", "Default", "Model or agent default"),
@@ -42,6 +42,7 @@ _EFFORT_CHOICES: tuple[tuple[str, str, str], ...] = (
     ("high", "High", "Deep multi-step reasoning"),
     ("xhigh", "Extra", "Extended deep reasoning"),
     ("max", "Max", "Maximum reasoning budget"),
+    ("adaptive", "Adaptive", "High at turn start and on errors, low after successful tools"),
 )
 
 
@@ -314,7 +315,7 @@ class PickerController:
             title="Reasoning Effort",
             subtitle=f"current: {format_reasoning_effort(current)}",
             options=options,
-            placeholder="Filter levels (default, none, minimal, low, medium, high, extra, max)…",
+            placeholder="Filter levels (default, none, minimal, low, medium, high, extra, max, adaptive)…",
             hint="↑↓ move · enter apply · esc cancel",
         )
 

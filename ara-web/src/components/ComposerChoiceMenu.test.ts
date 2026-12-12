@@ -33,6 +33,7 @@ describe('ComposerChoiceMenu (lazy sheet)', () => {
   it('renders the menu sheet with one checked radio item per option', () => {
     const { body } = render(ComposerChoiceSheet, { props: { ...props, triggerEl: undefined } });
     expect(body).toContain('id="effort-menu"');
+    expect(body).toContain('Adaptive');
     expect(body.match(/role="menu"/g)).toHaveLength(1);
     expect(body.match(/role="menuitemradio"/g)).toHaveLength(REASONING_EFFORT_OPTIONS.length);
     expect(body.match(/aria-checked="true"/g)).toHaveLength(1);

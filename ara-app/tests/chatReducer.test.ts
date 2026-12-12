@@ -1,4 +1,4 @@
-import { CANVAS_ACTIVITY_EVENT_NAME, CANVAS_COMMIT_EVENT_NAME } from '@ara/ui/protocol';
+import { CANVAS_ACTIVITY_EVENT_NAME, CANVAS_COMMIT_EVENT_NAME, NOTICE_EVENT_NAME } from '@ara/ui/protocol';
 import type { AGUIEvent } from '@ara/ui/protocol/events';
 import { describe, expect, it, vi } from 'vitest';
 import type { AraAppBridge, AraStreamEvent } from '../src/shared/ipc';
@@ -7,6 +7,12 @@ import { emptyTranscript, reduceChat } from '../src/renderer/src/lib/chatReducer
 import { ChatSession } from '../src/renderer/src/lib/chatSession.svelte';
 
 describe('chat transcript reduction', () => {
+  it('keeps one copy of a replayed context notice', () => {
+    const event = { type: 'CUSTOM', name: NOTICE_EVENT_NAME, value: { id: 'context', text: 'Compacted context.' } };
+    const state = reduceChat(reduceChat(emptyTranscript(), event), event);
+    expect(state.items).toEqual([{ kind: 'notice', id: 'context', text: 'Compacted context.', level: 'info' }]);
+  });
+
   it('reduces text and parallel tool calls and preserves reducer input', () => {
     const events: AGUIEvent[] = [
       { type: 'TEXT_MESSAGE_START', messageId: 'a' },

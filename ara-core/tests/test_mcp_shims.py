@@ -291,11 +291,13 @@ def test_shim_mcp_skills_and_resources_prompts_capabilities() -> None:
             skills_cap = MCPSkillsCapability(server_name="workbench", client=client)
             res_cap = MCPResourcesAndPromptsCapability(server_name="workbench", client=client)
 
-            # Verify read_only metadata for `CodeMode(speculate='declared')`.
-            skills_tools = skills_cap.get_toolset()
-            res_tools = res_cap.get_toolset()
-            assert all(t.metadata.get("read_only") is True for t in skills_tools.tools.values())  # type: ignore[union-attr]
-            assert all(t.metadata.get("read_only") is True for t in res_tools.tools.values())  # type: ignore[union-attr]
+            # Native annotations and Harness's speculation metadata must agree.
+            for cap in (skills_cap, res_cap):
+                toolset = cap.get_toolset()
+                assert toolset.tools
+                for tool in toolset.tools.values():
+                    assert tool.annotations.read_only is True
+                    assert tool.metadata["read_only"] is True
 
             # Drive all tools through `CodeMode` in a single turn.
             code = (

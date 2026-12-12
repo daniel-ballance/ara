@@ -128,7 +128,7 @@ def run_evals(
         if report.results:
             cases_table = Table(
                 "Case", "Agent / Model", "Wall ms", "Active ms", "TTFT ms", "First event ms",
-                "Lag ms", "In / Out / Total tokens", "Tok/s", "Tools", title="Eval Case Performance",
+                "Lag ms", "In / Out / Reasoning / Total", "Tok/s", "Tools", title="Eval Case Performance",
             )
             for result in report.results:
                 cases_table.add_row(
@@ -137,7 +137,7 @@ def run_evals(
                     _perf_value(result.ttft_ms), _perf_value(result.first_event_ms),
                     _perf_value(result.loop_lag_max_ms),
                     " / ".join(_perf_value(value) for value in (
-                        result.input_tokens, result.output_tokens, result.total_tokens,
+                        result.input_tokens, result.output_tokens, result.reasoning_tokens, result.total_tokens,
                     )),
                     _perf_value(result.tokens_per_sec), _perf_value(result.tool_calls_count),
                 )

@@ -44,5 +44,6 @@ export const REASONING_EFFORT_LEVELS = [
   'high',
   'xhigh',
   'max',
+  'adaptive',
 ] as const;
 export const EFFORT_CYCLE = ['low', 'medium', 'high', 'xhigh'] as const;

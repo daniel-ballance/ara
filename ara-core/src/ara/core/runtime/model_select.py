@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, cast
 
 from ag_ui.core import CustomEvent
+from pydantic_ai.agent import AgentModelSettings
 from pydantic_ai.models import Model, infer_model, infer_model_profile
 from pydantic_ai.settings import ModelSettings, ThinkingLevel
 from pydantic_ai_harness.permissions import PermissionMode, Permissions
@@ -137,11 +138,16 @@ class ModelSelector:
 
     def build_run_model_settings(
         self, reasoning_effort: str | None = None, *, use_default: bool = True
-    ) -> ModelSettings | None:
+    ) -> AgentModelSettings[Any] | None:
         rt = self._rt
         eff = rt._reasoning_effort if (reasoning_effort is None and use_default) else reasoning_effort
         if eff is None:
             return None
+        if eff == "adaptive":
+            from pydantic_ai_harness import AdaptiveReasoning
+
+            # Resolve on each request. Never send "adaptive" as a provider thinking level.
+            return AdaptiveReasoning(deliberate="high", routine="low").get_model_settings()
         thinking: ThinkingLevel = (
             False
             if eff == "none"

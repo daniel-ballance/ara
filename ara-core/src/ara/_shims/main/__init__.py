@@ -5,15 +5,15 @@ When upstream `pydantic-ai` / `pydantic-ai-harness` adds native YAML support
 for a capability, delete its module and drop its entry here.
 """
 
-from __future__ import annotations
-
 from collections.abc import Callable
+from functools import cache
 from typing import Any
 
 # PEP 810 (Python 3.15): defer loading `pydantic_ai_harness` and individual shim
 # modules until a YAML spec actually references them.
 lazy import pydantic_ai_harness as harness
-lazy from pydantic_ai.capabilities import AbstractCapability
+lazy from pydantic_ai.agent.spec import CapabilityNamespace
+lazy from pydantic_ai.capabilities import CAPABILITY_TYPES, AbstractCapability
 
 lazy from ara._shims.main.code_mode import build_code_mode_type
 lazy from ara._shims.main.compaction import SpecClearToolResults, SpecCompactionThreshold
@@ -48,17 +48,20 @@ _SHIM_BUILDERS: dict[str, Callable[[], type[AbstractCapability[Any]]]] = {
 }
 
 
-def has_capability_shim(name: str) -> bool:
-    """Return True if Ara provides a YAML-spec shim for `name` (including core overrides)."""
-    return name in _SHIM_BUILDERS
-
-
-def resolve_capability_type(name: str) -> type[AbstractCapability[Any]] | None:
-    """Resolve a YAML capability name via Ara shims or `pydantic_ai_harness`."""
-    builder = _SHIM_BUILDERS.get(name)
-    if builder is not None:
+def __getattr__(name: str) -> type[AbstractCapability[Any]]:
+    """Expose shim classes lazily to Pydantic AI's module:attribute resolver."""
+    if builder := _SHIM_BUILDERS.get(name):
         return builder()
-    cls = getattr(harness, name, None)
-    if isinstance(cls, type) and issubclass(cls, AbstractCapability):
-        return cls
-    return None
+    raise AttributeError(name)
+
+
+@cache
+def capability_namespace() -> CapabilityNamespace:
+    """Allow only application-owned targets. Specs cannot import arbitrary modules."""
+    names = {
+        name: f"pydantic_ai_harness:{name}"
+        for name in harness.__all__
+        if name not in CAPABILITY_TYPES
+    }
+    names.update({name: f"{__name__}:{name}" for name in _SHIM_BUILDERS})
+    return CapabilityNamespace(names=names)

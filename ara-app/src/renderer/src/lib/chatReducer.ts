@@ -1,4 +1,4 @@
-import { ASK_USER_EVENT_NAME, ASK_USER_RESOLVED_EVENT_NAME, USER_SUBMITTED_EVENT_NAME } from '@ara/ui/protocol';
+import { ASK_USER_EVENT_NAME, ASK_USER_RESOLVED_EVENT_NAME, NOTICE_EVENT_NAME, USER_SUBMITTED_EVENT_NAME } from '@ara/ui/protocol';
 import type { AGUIEvent, AskUserPrompt, TranscriptItem, WireMessage } from '@ara/ui/protocol/events';
 
 export interface ChatTranscriptState {
@@ -129,6 +129,18 @@ export function reduceChat(state: ChatTranscriptState, event: AGUIEvent): ChatTr
       return { items, activeText: null, activeTool: null, askUser: null };
     }
     case 'CUSTOM': {
+      if (event.name === NOTICE_EVENT_NAME) {
+        const notice = event.value as { id?: unknown; text?: unknown; level?: unknown } | null;
+        const message = text(notice?.text).trim();
+        if (!message) return state;
+        const level = notice?.level === 'warning' || notice?.level === 'error' ? notice.level : 'info';
+        return {
+          ...state,
+          items: upsert(state, {
+            kind: 'notice', id: text(notice?.id) || `notice-${state.items.length}`, level, text: message,
+          }),
+        };
+      }
       if (event.name === USER_SUBMITTED_EVENT_NAME) {
         const value = event.value as { messageId?: string; content?: WireMessage['content'] } | undefined;
         if (value?.messageId) return {

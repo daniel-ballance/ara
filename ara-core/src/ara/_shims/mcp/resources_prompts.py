@@ -32,7 +32,7 @@ from pydantic import BaseModel, Field
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 
-from ara._shims.mcp import _extract_mcp_text
+from ara._shims.mcp import _extract_mcp_text, read_only_tool
 
 try:
     from fastmcp import Client
@@ -123,7 +123,7 @@ class MCPResourcesAndPromptsCapability(AbstractCapability[Any]):
             id=self.id or "mcp_resources_prompts"
         )
 
-        @toolset.tool_plain(metadata={"read_only": True})
+        @read_only_tool(toolset)
         async def list_mcp_resources() -> MCPResourceCatalog:
             """List concrete resources and URI templates advertised by the MCP server."""
             raw_res = await self.client.list_resources()
@@ -154,7 +154,7 @@ class MCPResourcesAndPromptsCapability(AbstractCapability[Any]):
                 templates=templates,
             )
 
-        @toolset.tool_plain(metadata={"read_only": True})
+        @read_only_tool(toolset)
         async def read_mcp_resource(uri: str) -> MCPResourceContent:
             """Read a concrete or templated MCP resource URI (e.g. `workbench://stats`)."""
             blocks = await self.client.read_resource(uri)
@@ -171,7 +171,7 @@ class MCPResourcesAndPromptsCapability(AbstractCapability[Any]):
                 content="\n".join(chunks),
             )
 
-        @toolset.tool_plain(metadata={"read_only": True})
+        @read_only_tool(toolset)
         async def list_mcp_prompts() -> list[MCPPromptInfo]:
             """List reusable prompt templates advertised by the MCP server."""
             raw_prompts = await self.client.list_prompts()
@@ -188,7 +188,7 @@ class MCPResourcesAndPromptsCapability(AbstractCapability[Any]):
                 )
             return out
 
-        @toolset.tool_plain(metadata={"read_only": True})
+        @read_only_tool(toolset)
         async def get_mcp_prompt(
             name: str,
             arguments: dict[str, Any] | None = None,

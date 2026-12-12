@@ -29,7 +29,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 
-from ara._shims.mcp import _extract_mcp_text
+from ara._shims.mcp import _extract_mcp_text, read_only_tool
 
 try:
     from fastmcp import Client
@@ -131,12 +131,12 @@ class MCPSkillsCapability(AbstractCapability[Any]):
     def get_toolset(self) -> AbstractToolset[Any]:
         toolset: FunctionToolset[Any] = FunctionToolset(id=self.id or "mcp_skills")
 
-        @toolset.tool_plain(metadata={"read_only": True})
+        @read_only_tool(toolset)
         async def list_mcp_skills() -> list[MCPSkillSummary]:
             """List available skills advertised by the connected MCP server."""
             return await self.refresh_catalog()
 
-        @toolset.tool_plain(metadata={"read_only": True})
+        @read_only_tool(toolset)
         async def load_mcp_skill(
             name: str,
             file_path: str | None = None,

@@ -50,6 +50,7 @@ REASONING_EFFORT_LEVELS: tuple[str, ...] = (
     "high",
     "xhigh",
     "max",
+    "adaptive",
 )
 EFFORT_CYCLE: tuple[str, ...] = ("low", "medium", "high", "xhigh")
 

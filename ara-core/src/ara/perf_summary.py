@@ -76,6 +76,8 @@ class TurnRow(BaseModel, frozen=True):
     session_save_ms: Number | None = None
     agent_load_ms: Number | None = None
     tool_calls_count: Count | None = None
+    reasoning_tokens: Count | None = None
+    in_flight_peak: Count | None = None
 
 
 class SlowTurn(TurnRow, frozen=True):
@@ -159,7 +161,7 @@ class PerfReport(BaseModel, frozen=True):
 _TURN_METRICS = (
     "duration_ms", "active_duration_ms", "lock_wait_ms", "ttft_ms", "first_event_ms",
     "approval_wait_ms", "deferred_approval_wait_ms", "loop_lag_max_ms", "session_load_ms",
-    "session_save_ms", "agent_load_ms", "tool_calls_count",
+    "session_save_ms", "agent_load_ms", "tool_calls_count", "reasoning_tokens", "in_flight_peak",
 )
 _SPAWN_METRICS = ("duration_ms", "launch_ms", "ready_ms", "health_attempts")
 _MAX_LINE = 64 * 1024

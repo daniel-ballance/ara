@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import PrefixTools
 from pydantic_ai.models import Model
 
 from ara.core.runtime.types import AgentProfile, normalize_reasoning_effort
@@ -31,11 +32,20 @@ def _iter_capabilities_recursive(cap: Any) -> list[Any]:
     return [cap]
 
 
+def _unwrap_prefix(cap: Any) -> tuple[str, Any]:
+    prefix = ""
+    while isinstance(cap, PrefixTools):
+        prefix += f"{cap.prefix}_"
+        cap = cap.wrapped
+    return prefix, cap
+
+
 def _is_hard_read_only_agent(agent: Agent[Any, Any]) -> bool:
     """Return True when `agent` is a read-only spec (FileSystem(read_only=True) and no Shell)."""
     root_cap = getattr(agent, "root_capability", None)
     has_ro_fs = False
     for cap in _iter_capabilities_recursive(root_cap):
+        _, cap = _unwrap_prefix(cap)
         name = (
             cap.get_serialization_name()
             if callable(getattr(cap, "get_serialization_name", None))
@@ -46,8 +56,14 @@ def _is_hard_read_only_agent(agent: Agent[Any, Any]) -> bool:
         if name == "FileSystem":
             if not getattr(cap, "read_only", False):
                 return False
-            tools = set(getattr(cap, "tools", ()) or ())
-            if tools & {"write_file", "edit_file", "create_directory"}:
+            # Harness keeps its default tool tuple on read-only filesystems and
+            # filters it at toolset creation. Only explicit write lists conflict.
+            from pydantic_ai_harness import FileSystem
+
+            tools = getattr(cap, "tools", ()) or ()
+            if tools is not FileSystem.tools and set(tools) & {
+                "write_file", "edit_file", "create_directory",
+            }:
                 return False
             has_ro_fs = True
     return has_ro_fs
@@ -63,17 +79,18 @@ def _collect_agent_tool_names(agent: Agent[Any, Any]) -> set[str]:
         names.update(fn_ts.tools.keys())
     root_cap = getattr(agent, "root_capability", None)
     for cap in _iter_capabilities_recursive(root_cap):
+        prefix, cap = _unwrap_prefix(cap)
         raw_tools = getattr(cap, "tools", None)
         if isinstance(raw_tools, Sequence) and not isinstance(raw_tools, (str, bytes)):
             for item in raw_tools:
                 if isinstance(item, str):
-                    names.add(item)
+                    names.add(prefix + item)
         try:
             ts = cap.get_toolset()
         except Exception:
             ts = None
         if ts is not None and isinstance(getattr(ts, "tools", None), dict):
-            names.update(ts.tools.keys())
+            names.update(prefix + key for key in ts.tools)
     return names
 
 logger = logging.getLogger("ara.core.session")

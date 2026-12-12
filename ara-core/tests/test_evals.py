@@ -35,11 +35,11 @@ async def test_eval_sums_terminal_usage_and_reads_perf_after_stream_exhaustion(m
             turn = self.perf.start_turn("t", "r", "test", "m")
             try:
                 yield RunErrorEvent(message="error", usage=[
-                    TokenUsage(input_tokens=1, output_tokens=2, total_tokens=3),
+                    TokenUsage(input_tokens=1, output_tokens=2, reasoning_tokens=1, total_tokens=3),
                 ])
                 yield RunFinishedEvent(thread_id="t", run_id="r", usage=[
                     TokenUsage(input_tokens=4, total_tokens=4),
-                    TokenUsage(input_tokens=0, output_tokens=6, total_tokens=6),
+                    TokenUsage(input_tokens=0, output_tokens=6, reasoning_tokens=4, total_tokens=6),
                 ])
             finally:
                 calls.append("stream finalized")
@@ -57,6 +57,7 @@ async def test_eval_sums_terminal_usage_and_reads_perf_after_stream_exhaustion(m
     )
     assert calls == ["stream finalized", "closed"]
     assert result.error == "error"
+    assert result.reasoning_tokens == 5
     assert (result.input_tokens, result.output_tokens, result.total_tokens) == (5, 8, 13)
     assert result.active_duration_ms == 0 and result.tokens_per_sec is None
     assert result.ttft_ms is None and result.tool_calls_count == 0

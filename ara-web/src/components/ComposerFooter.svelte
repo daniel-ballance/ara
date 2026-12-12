@@ -154,9 +154,9 @@
       <span
         class="ctx-meter"
         data-warn={contextMetrics.warn}
-        title={contextWindow
+        title={(contextWindow
           ? `${usage.lastInputTokens.toLocaleString()} / ${contextWindow.toLocaleString()} context tokens (${usage.totalTokens.toLocaleString()} session total)`
-          : `${usage.totalTokens.toLocaleString()} tokens used`}
+          : `${usage.totalTokens.toLocaleString()} tokens used`) + (usage.reasoningTokens ? ` · ${usage.reasoningTokens.toLocaleString()} reasoning tokens` : '')}
       >
         {#if contextMetrics.pct !== null}
           <svg class="ctx-ring" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">

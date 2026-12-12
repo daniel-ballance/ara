@@ -11,24 +11,8 @@ from dataclasses import dataclass
 from typing import Any
 
 lazy import pydantic_ai_harness as harness
-from pydantic_ai.agent.spec import CapabilitySpec
+from pydantic_ai.agent.spec import load_capability_from_nested_spec
 from pydantic_ai.capabilities import AbstractCapability
-
-
-def resolve_compaction_strategy(spec_item: Any) -> Any:
-    """Resolve one YAML compaction strategy capability entry into a live instance."""
-    from ara._shims.main import resolve_capability_type
-
-    cs = CapabilitySpec.model_validate(spec_item)
-    sub_cls = resolve_capability_type(cs.name)
-    if sub_cls is None:
-        raise ValueError(f"Unknown compaction strategy capability: {cs.name!r}")
-    args = cs.arguments
-    if isinstance(args, dict):
-        return sub_cls.from_spec(**args)
-    if args is None:
-        return sub_cls.from_spec()
-    return sub_cls.from_spec(args)
 
 
 def build_fallback_compaction_type() -> type[AbstractCapability[Any]]:
@@ -46,7 +30,7 @@ def build_fallback_compaction_type() -> type[AbstractCapability[Any]]:
         def from_spec(
             cls, *, fallback_chain: list[Any], **kwargs: Any
         ) -> harness.FallbackCompaction:
-            strategies = [resolve_compaction_strategy(item) for item in fallback_chain]
+            strategies = [load_capability_from_nested_spec(item) for item in fallback_chain]
             return harness.FallbackCompaction(fallback_chain=strategies, **kwargs)
 
     return _SpecFallbackCompaction

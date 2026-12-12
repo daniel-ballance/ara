@@ -16,15 +16,18 @@ from ag_ui.core import (
     CustomEvent,
     MessagesSnapshotEvent,
     ResumeEntry,
+    RunFinishedEvent,
     RunStartedEvent,
     StateSnapshotEvent,
 )
 from pydantic_ai.exceptions import RunCancelled
 from pydantic_ai.messages import CapabilityEvent, ModelMessage
+from pydantic_ai.ui import NativeEvent
 from pydantic_ai.ui.ag_ui import AGUIAdapter, AGUIEventStream
 
+from ara.core.runtime.run_activity import run_activity
 from ara.core.runtime.types import USER_CANCELLED_TOOL_RETURN_CONTENT, InterruptDecision, monotonic
-from ara.perf import Outcome, RuntimePerf, TurnTiming
+from ara.perf import Outcome, RuntimePerf, TurnTiming, current_turn
 from ara.telemetry import log_event, record_span_cancelled, record_span_ok
 
 
@@ -33,6 +36,20 @@ logger = logging.getLogger("ara.core.session")
 
 class AraAGUIEventStream(AGUIEventStream[Any, Any]):
     """AG-UI 1.0 event stream forwarding `ara-core` capability events with `to_agui_event()`."""
+
+    async def handle_event(self, event: NativeEvent) -> AsyncIterator[BaseEvent]:
+        if notice := run_activity(event):
+            yield notice
+        async for agui_event in super().handle_event(event):
+            yield agui_event
+
+    async def after_stream(self) -> AsyncIterator[BaseEvent]:
+        async for event in super().after_stream():
+            if isinstance(event, RunFinishedEvent) and event.usage and (turn := current_turn()):
+                counts = [u.reasoning_tokens for u in event.usage if u.reasoning_tokens is not None]
+                if counts:
+                    turn.reasoning_tokens = sum(counts)
+            yield event
 
     async def handle_capability_event(self, event: CapabilityEvent) -> AsyncIterator[BaseEvent]:
         to_agui = getattr(event, "to_agui_event", None)

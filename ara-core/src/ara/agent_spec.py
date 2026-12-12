@@ -11,12 +11,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from pydantic import PositiveInt
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
 lazy from pydantic_ai import Agent
 lazy from pydantic_ai.agent.spec import AgentSpec, CapabilitySpec
-lazy from pydantic_ai.capabilities import CAPABILITY_TYPES, AbstractCapability
 lazy from pydantic_ai.models import Model
 
-lazy from ara._shims.main import has_capability_shim, resolve_capability_type
+lazy from ara._shims.main import capability_namespace
 lazy from ara._shims.main._models import AraModelResolver
 lazy from ara._shims.main._spec import load_agent_spec, resolve_spec_model
 from ara.perf import measure_operation
@@ -26,6 +28,13 @@ AGENTS_DIR = Path(__file__).parent / "agents"
 _SPEC_READ_ONLY_VAR: ContextVar[bool] = ContextVar("_ara_spec_read_only", default=False)
 
 logger = logging.getLogger(__name__)
+
+
+class _AgentLimits(BaseSettings):
+    """Per-run limits for agents assembled from YAML or a validated spec."""
+
+    model_config = SettingsConfigDict(env_prefix="ARA_", strict=True)
+    max_tool_concurrency: PositiveInt | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,10 +54,17 @@ _ACTIVE_SPEC_BINDING_VAR: ContextVar[WorkspaceSpecBinding | None] = ContextVar(
 )
 
 
+def _unwrap_prefix(cap: CapabilitySpec) -> CapabilitySpec:
+    if cap.name == "PrefixTools" and "capability" in cap.kwargs:
+        return _unwrap_prefix(CapabilitySpec.model_validate(cap.kwargs["capability"]))
+    return cap
+
+
 def spec_is_hard_read_only(spec: AgentSpec) -> bool:
     """Return True when `spec` declares read-only `FileSystem` and omits `Shell`."""
     has_ro_fs = False
-    for cap in spec.capabilities:
+    for entry in spec.capabilities:
+        cap = _unwrap_prefix(entry)
         if cap.name == "Shell":
             return False
         if cap.name == "FileSystem":
@@ -69,12 +85,13 @@ def build_agent_from_spec(
     spec: AgentSpec,
     *,
     model: str | Model | None = None,
+    max_tool_concurrency: int | None = None,
 ) -> Agent[None, str]:
     """Construct an Agent from an already validated spec."""
     with measure_operation("agent.load", logger, root_level=logging.INFO) as timing:
         started = time.monotonic() if timing is not None else 0.0
         try:
-            return construct_agent_from_spec(spec, model=model)
+            return construct_agent_from_spec(spec, model=model, max_tool_concurrency=max_tool_concurrency)
         finally:
             if timing is not None:
                 timing["build_ms"] = (time.monotonic() - started) * 1000
@@ -84,30 +101,26 @@ def construct_agent_from_spec(
     spec: AgentSpec,
     *,
     model: str | Model | None = None,
+    max_tool_concurrency: int | None = None,
     binding: WorkspaceSpecBinding | None = None,
 ) -> Agent[None, str]:
     """Construct an `Agent` from a validated `AgentSpec`, resolving Harness & Ara shims."""
-    custom: list[type[AbstractCapability[Any]]] = []
-    seen: set[str] = set()
-
-    for cap in spec.capabilities:
-        if cap.name in seen:
-            continue
-        # Core capabilities (e.g. Caching, SetToolMetadata, ToolSearch) are
-        # already registered by Pydantic AI unless Ara explicitly shims them.
-        if cap.name in CAPABILITY_TYPES and not has_capability_shim(cap.name):
-            continue
-        cls = resolve_capability_type(cap.name)
-        if cls is not None:
-            custom.append(cls)
-            seen.add(cap.name)
-
-    resolved_model = resolve_spec_model(model if model is not None else spec.model)
+    if max_tool_concurrency is None:
+        max_tool_concurrency = (spec.metadata or {}).get("max_tool_concurrency")
+    limits = (
+        _AgentLimits() if max_tool_concurrency is None
+        else _AgentLimits(max_tool_concurrency=max_tool_concurrency)
+    )
+    # Leave native provider mappings to Agent.from_spec, which owns provider validation.
+    if model is None and isinstance(spec.model, str):
+        model = spec.model
+    resolved_model = resolve_spec_model(model)
 
     with _ACTIVE_SPEC_BINDING_VAR.set(binding), _SPEC_READ_ONLY_VAR.set(spec_is_hard_read_only(spec)):
         return Agent.from_spec(
             spec,
-            custom_capability_types=custom,
+            capability_namespace=capability_namespace(),
+            max_tool_concurrency=limits.max_tool_concurrency,
             model=resolved_model,
             capabilities=[AraModelResolver()],
         )
@@ -132,7 +145,10 @@ _STATE_DATABASES = {
 
 def _bind_capability(cap: CapabilitySpec, binding: WorkspaceSpecBinding) -> CapabilitySpec:
     args = cap.kwargs.copy()
-    if cap.name in _STATE_DATABASES:
+    if cap.name == "PrefixTools" and "capability" in args:
+        nested = CapabilitySpec.model_validate(args["capability"])
+        args["capability"] = _bind_capability(nested, binding).model_dump(context={"use_short_form": True})
+    elif cap.name in _STATE_DATABASES:
         database = args.get("database")
         backend = args.get("backend")
         relative_database = database is None or not Path(database).expanduser().is_absolute()

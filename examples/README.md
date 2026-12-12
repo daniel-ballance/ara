@@ -10,6 +10,16 @@ Run `make examples` for steps 1–4 or `make reference` to include their contrac
 | 4. A2UI and AG-UI | [renderer.py](renderer.py) | A simulated renderer advertises a temperature display. A scripted agent discovers its schema and emits a Canvas commit. The client prints 21.5 °C. |
 | 5. Web demo | [demo.py](demo.py) | `make demo` connects the Svelte UI to Ara with a scripted model and an in-process Workbench server. |
 
+## Configure and observe an agent
+
+- [Agent construction](agent-construction.md) covers tool concurrency, capability names and nested workspace policies.
+- [Agent intelligence](agent-intelligence.md) covers Adaptive effort, model-specific instructions and structured workflow results.
+- [Conversation recall and compaction](../benchmarks/compaction.md) describes SQLite indexing, the scan fallback and an offline benchmark.
+
+During a run, Ara reports compaction requests and completed attempts separately. A strategy can decline a request. The reported summary size counts output tokens for that attempt, while the next model response supplies the updated context usage. The notices omit the conversation, compaction focus and tool arguments.
+
+When performance collection is enabled, turn samples include the peak number of live tasks reported by Pydantic AI and the reasoning tokens reported in terminal usage. Reasoning is part of output usage. Providers can omit it. Cross-turn MCP tasks continue to use FastMCP Events.
+
 ## Try the web demo
 
 Run `make demo` and open [http://127.0.0.1:8765/](http://127.0.0.1:8765/). Pick a suggestion, then type the remaining prompts in the same thread. The [starter prompts](demo-prompts.mjs) belong to a web extension in the temporary workspace.

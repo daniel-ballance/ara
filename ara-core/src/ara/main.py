@@ -35,6 +35,7 @@ def load_agent(
     path: Path,
     *,
     model: str | Model | None = None,
+    max_tool_concurrency: int | None = None,
     binding: WorkspaceSpecBinding | None = None,
 ) -> Agent[None, str]:
     """Load an Agent from a YAML spec, dynamically resolving Harness capabilities."""
@@ -49,7 +50,9 @@ def load_agent(
         try:
             if binding is not None:
                 spec = bind_agent_spec(spec, binding=binding)
-            return construct_agent_from_spec(spec, model=model, binding=binding)
+            return construct_agent_from_spec(
+                spec, model=model, binding=binding, max_tool_concurrency=max_tool_concurrency,
+            )
         finally:
             if timing is not None:
                 timing["build_ms"] = (time.monotonic() - started) * 1000
@@ -62,5 +65,9 @@ def load_bound_agent(
     state_dir: Path,
     mode: Literal["code", "chat"],
     model: str | Model | None = None,
+    max_tool_concurrency: int | None = None,
 ) -> Agent[None, str]:
-    return load_agent(path, model=model, binding=WorkspaceSpecBinding(mode, workspace_dir, state_dir))
+    return load_agent(
+        path, model=model, binding=WorkspaceSpecBinding(mode, workspace_dir, state_dir),
+        max_tool_concurrency=max_tool_concurrency,
+    )

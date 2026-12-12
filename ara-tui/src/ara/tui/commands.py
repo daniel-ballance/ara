@@ -47,7 +47,7 @@ class BuiltinCommand:
 BUILTIN_COMMANDS: tuple[BuiltinCommand, ...] = (
     BuiltinCommand("/help", "Show keybindings and slash commands", help_desc="Show this help"),
     BuiltinCommand("/model", "Open interactive model picker (or /model <provider:name>)", "[provider:name]", "Open interactive model picker or switch model directly"),
-    BuiltinCommand("/effort", "Open reasoning effort picker (or /effort <default|none|minimal|low|medium|high|extra|max>)", "[level]", "Set reasoning effort (default|none|minimal|low|medium|high|extra|max)"),
+    BuiltinCommand("/effort", "Open reasoning effort picker (or /effort <default|none|minimal|low|medium|high|extra|max|adaptive>)", "[level]", "Set reasoning effort (default|none|minimal|low|medium|high|extra|max|adaptive)"),
     BuiltinCommand("/resume", "Open saved session picker (or /resume <id>)", "[id]", "Open session picker or resume a saved session by ID/prefix"),
     BuiltinCommand("/fork", "Branch current conversation into a new session (/fork [title])", "[title]", "Branch current conversation into a new persisted session"),
     BuiltinCommand("/tree", "Browse user turns and fork from any earlier turn", help_desc="Browse turns and fork from any earlier point"),

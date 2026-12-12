@@ -83,6 +83,8 @@ _ALLOWED_LOG_EXTRA_KEYS: frozenset[str] = frozenset(
         "session_save_ms",
         "agent_load_ms",
         "tool_calls_count",
+        "reasoning_tokens",
+        "in_flight_peak",
         "launch_ms",
         "ready_ms",
         "health_attempts",

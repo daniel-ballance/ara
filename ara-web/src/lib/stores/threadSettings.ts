@@ -17,7 +17,7 @@ import { formatEffortLabel, formatPermissionMode, formatPrettyModel } from '../f
 import type { PermissionMode, ReasoningEffort } from '../types';
 import { defaultMakeId as makeId } from './reducer';
 
-const UI_EFFORT_CYCLE: ReadonlyArray<ReasoningEffort | null> = [null, 'none', ...EFFORT_CYCLE, 'max'];
+const UI_EFFORT_CYCLE: ReadonlyArray<ReasoningEffort | null> = [null, 'none', ...EFFORT_CYCLE, 'max', 'adaptive'];
 
 export async function compactActiveThread(this: WorkbenchStore, focus?: string | null) {
   const projectId = this.activeProjectId;

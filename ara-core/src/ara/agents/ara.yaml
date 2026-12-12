@@ -72,6 +72,7 @@ capabilities:
         max_memory: 1073741824  # 1 GiB
       agents:
         - name: researcher
+          allow_output_schema: true
           description: Read-only codebase and web researcher for parallel information gathering and fact verification.
           read_only: true
           instructions: |
@@ -90,6 +91,7 @@ capabilities:
             - Citations
             - ToolOutputLimits
         - name: reviewer
+          allow_output_schema: true
           description: Read-only code, diff, and design reviewer for spotting bugs, edge cases, and regressions.
           read_only: true
           instructions: |

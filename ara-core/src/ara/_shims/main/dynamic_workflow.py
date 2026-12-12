@@ -123,6 +123,7 @@ class _WorkflowEntry(BaseModel):
     name: str | None = None
     description: str | None = None
     read_only: bool = False
+    allow_output_schema: bool = False
     model: str | ModelSpec | None = None
     settings: dict[str, Any] | None = None
 
@@ -155,7 +156,10 @@ def _build_workflow_agent(entry: dict[str, Any]) -> Any:
     lazy_agent = _LazyWorkflowAgent(
         spec, read_only=options.read_only, model_spec=options.model, model_settings=options.settings,
     )
-    return WorkflowAgent(cast(Any, lazy_agent), name=options.name, description=options.description)
+    return WorkflowAgent(
+        cast(Any, lazy_agent), name=options.name, description=options.description,
+        allow_output_schema=options.allow_output_schema,
+    )
 
 
 def build_dynamic_workflow_type() -> type[AbstractCapability[Any]]:

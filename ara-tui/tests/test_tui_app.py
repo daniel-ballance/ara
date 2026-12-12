@@ -524,7 +524,7 @@ def test_tui_user_markdown_rendering_effort_picker_and_pretty_footer(tmp_path: P
             picker = app.query_one(InlinePickerPanel)
             assert picker.is_open and picker.kind == "effort"
             labels = [opt.label for opt in picker._all_options]
-            assert labels == ["Default", "None", "Minimal", "Low", "Medium", "High", "Extra", "Max"]
+            assert labels == ["Default", "None", "Minimal", "Low", "Medium", "High", "Extra", "Max", "Adaptive"]
 
     asyncio.run(_run())
 

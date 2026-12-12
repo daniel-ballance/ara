@@ -159,7 +159,7 @@ dependencies = [
     { name = "fastmcp-slim", extra = ["client"] },
     { name = "httpx2" },
     { name = "pydantic" },
-    { name = "pydantic-ai-harness", extra = ["cdp-browser", "code-mode", "coder", "prompt-injection-defender", "researcher", "skills"] },
+    { name = "pydantic-ai-harness", extra = ["cdp-browser", "code-mode", "coder", "dynamic-workflow", "prompt-injection-defender", "researcher", "skills"] },
     { name = "pydantic-ai-slim", extra = ["ag-ui", "anthropic", "google", "openai"] },
     { name = "pydantic-settings" },
     { name = "python-dotenv" },
@@ -225,7 +225,7 @@ requires-dist = [
     { name = "opentelemetry-exporter-otlp-proto-http", marker = "extra == 'telemetry'", specifier = ">=1.46.0" },
     { name = "opentelemetry-sdk", marker = "extra == 'telemetry'", specifier = ">=1.46.0" },
     { name = "pydantic", specifier = ">=2.14.4" },
-    { name = "pydantic-ai-harness", extras = ["cdp-browser", "code-mode", "coder", "prompt-injection-defender", "researcher", "skills"], specifier = ">=0.81.0" },
+    { name = "pydantic-ai-harness", extras = ["cdp-browser", "code-mode", "coder", "dynamic-workflow", "prompt-injection-defender", "researcher", "skills"], specifier = ">=0.81.0" },
     { name = "pydantic-ai-slim", extras = ["ag-ui", "anthropic", "google", "openai"], specifier = ">=2.81.0" },
     { name = "pydantic-settings", specifier = ">=2.16.4" },
     { name = "python-dotenv", specifier = ">=1.2.0" },
@@ -1619,6 +1619,10 @@ coder = [
     { name = "pillow" },
     { name = "ripgrep", marker = "sys_platform != 'android'" },
 ]
+dynamic-workflow = [
+    { name = "pydantic-ai-slim", extra = ["jsonschema"] },
+    { name = "pydantic-monty" },
+]
 prompt-injection-defender = [
     { name = "stackone-defender" },
 ]
@@ -1662,6 +1666,9 @@ duckduckgo = [
 ]
 google = [
     { name = "google-genai" },
+]
+jsonschema = [
+    { name = "jsonschema" },
 ]
 openai = [
     { name = "openai" },

@@ -5,8 +5,6 @@ more `(agent, model)` configurations, records OTel GenAI traces, scores determin
 evaluators, and optionally publishes scored datapoints linked to traces in Laminar.
 """
 
-from __future__ import annotations
-
 import json
 import os
 import subprocess
@@ -56,7 +54,7 @@ _MAX_SNAPSHOT_FILE_BYTES = 2_000_000
 _SAMPLE_FIELDS = {
     "ttft_ms", "first_event_ms", "active_duration_ms", "loop_lag_max_ms", "tool_calls_count",
 }
-_USAGE_FIELDS = ("input_tokens", "output_tokens", "total_tokens")
+_USAGE_FIELDS = ("input_tokens", "output_tokens", "total_tokens", "reasoning_tokens")
 
 
 class EvalCase(BaseModel):
@@ -108,6 +106,7 @@ class EvalCaseResult(BaseModel):
     loop_lag_max_ms: float | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
+    reasoning_tokens: int | None = None
     total_tokens: int | None = None
     tokens_per_sec: float | None = None
     tool_calls_count: int | None = None

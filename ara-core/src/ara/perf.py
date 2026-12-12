@@ -48,6 +48,8 @@ class TurnPerfSample(BaseModel, frozen=True):
     session_save_ms: float = 0.0
     agent_load_ms: float = 0.0
     tool_calls_count: int = 0
+    reasoning_tokens: int | None = None
+    in_flight_peak: int = 0
 
 
 class RuntimePerfSnapshot(BaseModel, frozen=True):
@@ -120,6 +122,8 @@ class TurnTiming:
         self.session_load_ms = 0.0
         self.session_save_ms = 0.0
         self.agent_load_ms = 0.0
+        self.reasoning_tokens: int | None = None
+        self.in_flight_peak = 0
         self._tool_calls: set[str] = set()
         self._wait_depth = 0
         self._wait_started = 0.0
@@ -216,6 +220,7 @@ class TurnTiming:
             peak_rss_mb=peak / 1_000_000 if peak is not None else None,
             session_bytes=self.session_bytes, session_messages_count=self.session_messages_count,
             session_load_ms=self.session_load_ms, session_save_ms=self.session_save_ms,
+            reasoning_tokens=self.reasoning_tokens, in_flight_peak=self.in_flight_peak,
             agent_load_ms=self.agent_load_ms, tool_calls_count=len(self._tool_calls),
         )
         return self._sample

@@ -33,6 +33,7 @@ export const REASONING_EFFORT_OPTIONS: readonly ReasoningEffortOption[] = [
   { value: 'high', label: 'High', description: 'Deep reasoning' },
   { value: 'xhigh', label: 'Extra', description: 'Extended reasoning' },
   { value: 'max', label: 'Max', description: 'Maximum budget' },
+  { value: 'adaptive', label: 'Adaptive', description: 'High at turn start and on errors, low after successful tools' },
 ] as const;
 
 const EFFORT_LABELS: Record<ReasoningEffort, string> = {
@@ -43,6 +44,7 @@ const EFFORT_LABELS: Record<ReasoningEffort, string> = {
   high: 'High',
   xhigh: 'Extra',
   max: 'Max',
+  adaptive: 'Adaptive',
 };
 
 export function formatEffortLabel(effort: ReasoningEffort | null | undefined): string {

@@ -3,7 +3,7 @@
   "areas": [
     {
       "name": "bridge",
-      "sync_commit": "fd9a7ff",
+      "sync_commit": "8d3a22d",
       "tla_dir": "mcp_bridge",
       "commands": [
         "./verification/run-tla.sh mcp_bridge",
@@ -108,11 +108,11 @@
     },
     {
       "name": "invariants",
-      "sync_commit": "5fa9d17",
+      "sync_commit": "8d3a22d",
       "tla_dir": null,
       "commands": [
         "uv run pytest -q ara-core/tests/test_sessions_properties.py ara-core/tests/test_sessions_and_headless.py ara-core/tests/test_canvas.py ara-core/tests/test_canvas_persistence.py ara-core/tests/test_canvas_http.py ara-core/tests/test_canvas_capability.py ara-core/tests/test_canvas_codrive_properties.py ara-core/tests/test_canvas_template_properties.py ara-core/tests/test_canvas_template_storage.py ara-core/tests/test_canvas_template_integration.py ara-core/tests/test_canvas_console_contracts.py",
-        "pnpm --filter ara-web test -- src/lib/stores/reducer.property.test.ts src/lib/stores/canvasCoDrive.property.test.ts src/lib/stores/canvasDraftRecovery.test.ts src/lib/stores/canvasConfirmation.test.ts src/lib/threadLifecycle.property.test.ts"
+        "pnpm --filter ara-web test -- src/lib/stores/reducer.property.test.ts src/lib/stores/usage.property.test.ts src/lib/stores/canvasCoDrive.property.test.ts src/lib/stores/canvasDraftRecovery.test.ts src/lib/stores/canvasConfirmation.test.ts src/lib/threadLifecycle.property.test.ts"
       ],
       "covered": [
         "ara-core/src/ara/core/sessions.py",
@@ -133,6 +133,7 @@
         "ara-core/src/ara/core/template_library/validation.py",
         "ara-core/src/ara/core/template_library/export.py",
         "ara-web/src/lib/stores/reducer.ts",
+        "ara-web/src/lib/stores/usage.ts",
         "ara-web/src/lib/stores/canvasReducer.ts",
         "ara-web/src/lib/stores/canvasCoDrive.ts",
         "ara-ui/src/canvas/canvasDiff.ts",
