@@ -7,13 +7,12 @@ Remove when: `pydantic_ai_harness.DynamicWorkflow` supports declarative YAML
 sub-agents and automatic parent-workspace forwarding.
 """
 
-from __future__ import annotations
-
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
+from pydantic import BaseModel
 from pydantic_ai import Agent
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
@@ -22,7 +21,7 @@ from pydantic_ai.toolsets import ToolsetTool, WrapperToolset
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import ReadOnlyWorkspace, Workspace
 
-from ara._shims.main._models import resolve_model_spec
+from ara._shims.main._models import ModelSpec, resolve_model_spec
 from ara._shims.main._spec import load_agent_spec
 from ara.agent_spec import (
     _ACTIVE_SPEC_BINDING_VAR,
@@ -68,7 +67,7 @@ class _LazyWorkflowAgent:
         spec: AgentSpec,
         *,
         read_only: bool = False,
-        model_spec: Any = None,
+        model_spec: str | ModelSpec | None = None,
         model_settings: dict[str, Any] | None = None,
     ) -> None:
         self._read_only = read_only
@@ -117,41 +116,46 @@ class _LazyWorkflowAgent:
         return getattr(self.resolve(), item)
 
 
+class _WorkflowEntry(BaseModel):
+    """Options shared by inline and file-backed workflow agents."""
+
+    spec: str | None = None
+    name: str | None = None
+    description: str | None = None
+    read_only: bool = False
+    model: str | ModelSpec | None = None
+    settings: dict[str, Any] | None = None
+
+
 def _build_workflow_agent(entry: dict[str, Any]) -> Any:
     """Build a `WorkflowAgent` from a YAML workflow-agent mapping."""
     from pydantic_ai_harness.dynamic_workflow import WorkflowAgent
 
-    read_only = bool(entry.get("read_only", False))
-    name = entry.get("name")
-    description = entry.get("description")
-    model_spec = entry.get("model") if "model" in entry else None
-    model_settings = entry.get("settings")
-
-    spec_ref = entry.get("spec")
-    if spec_ref is not None:
+    options = _WorkflowEntry.model_validate(entry)
+    if options.spec is not None:
         from ara.packages import resolve_agent_spec
 
         binding = _ACTIVE_SPEC_BINDING_VAR.get()
-        spec_path = resolve_agent_spec(spec_ref, workspace_dir=binding.workspace_dir if binding else Path.cwd())
+        spec_path = resolve_agent_spec(options.spec, workspace_dir=binding.workspace_dir if binding else Path.cwd())
         spec = load_agent_spec(spec_path)
         if binding is not None:
             spec = bind_agent_spec(spec, binding=binding)
     else:
-        if not name or not description:
+        if not options.name or not options.description:
             raise ValueError(
                 "Inline DynamicWorkflow agents require both `name` and `description` "
                 "(or a sibling `spec:` YAML reference)."
             )
         spec = AgentSpec.model_validate({
-            "name": name,
-            "description": description,
+            "name": options.name,
+            "description": options.description,
             "capabilities": entry.get("capabilities") or [],
             **({"instructions": entry["instructions"]} if "instructions" in entry else {}),
         })
     lazy_agent = _LazyWorkflowAgent(
-        spec, read_only=read_only, model_spec=model_spec, model_settings=model_settings,
+        spec, read_only=options.read_only, model_spec=options.model, model_settings=options.settings,
     )
-    return WorkflowAgent(cast(Any, lazy_agent), name=name, description=description)
+    return WorkflowAgent(cast(Any, lazy_agent), name=options.name, description=options.description)
 
 
 def build_dynamic_workflow_type() -> type[AbstractCapability[Any]]:

@@ -12,11 +12,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from pydantic import TypeAdapter
 from pydantic_ai import ModelRetry
 from pydantic_ai.capabilities import AbstractCapability, Hooks
 from pydantic_ai.settings import ModelSettings
 
-from ara._shims.main._models import AraModelResolver
+from ara._shims.main._models import AraModelResolver, ModelSpec
+
+
+class _DelegateModel(ModelSpec):
+    description: str | None = None
+
+
+_MODEL_MENU = TypeAdapter(dict[str, str | _DelegateModel])
 
 
 def _upload_write_guard(binding):
@@ -57,22 +65,16 @@ def build_sub_agents_type() -> type[AbstractCapability[Any]]:
             shared_capabilities: list[Any] | None = None,
             **kwargs: Any,
         ) -> SubAgents:
-            parsed_models: dict[str, str | ModelOption] = {}
-            for key, value in (models or {}).items():
-                if isinstance(value, dict):
-                    raw_settings = value.get("settings")
-                    model_settings = (
-                        ModelSettings(**raw_settings)
-                        if isinstance(raw_settings, dict)
-                        else None
-                    )
-                    parsed_models[key] = ModelOption(
-                        value["model"],
-                        description=value.get("description"),
-                        settings=model_settings,
-                    )
-                else:
-                    parsed_models[key] = value
+            parsed_models = {
+                key: ModelOption(
+                    option.model,
+                    description=option.description,
+                    settings=ModelSettings(**option.settings) if option.settings is not None else None,
+                )
+                if isinstance(option, _DelegateModel)
+                else option
+                for key, option in _MODEL_MENU.validate_python(models if models is not None else {}).items()
+            }
 
             expanded_folders: str | list[str] | None
             if agent_folders is None:
@@ -90,9 +92,7 @@ def build_sub_agents_type() -> type[AbstractCapability[Any]]:
             elif isinstance(task_control, dict):
                 parsed_task_control = TaskControl(**task_control)
             else:
-                raise ValueError(
-                    f"Expected boolean or mapping for `task_control`, got {task_control!r}."
-                )
+                raise ValueError(f"Expected boolean or mapping for `task_control`, got {task_control!r}.")
 
             shared = list(shared_capabilities or ())
             if not any(isinstance(cap, AraModelResolver) for cap in shared):

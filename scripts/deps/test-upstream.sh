@@ -23,6 +23,6 @@ export PYDANTIC_AI_NO_BANNER=1
 .venv/bin/python examples/workbench.py
 .venv/bin/python -m pytest -q \
     ara-mcp/tests ara-core/tests/test_mcp*.py ara-core/tests/test_workbench_reference.py \
-    ara-core/tests/test_agent_spec.py ara-core/tests/test_spec_binding_and_context.py \
+    ara-core/tests/test_agent_spec.py ara-core/tests/test_agent_spec_adapters.py ara-core/tests/test_spec_binding_and_context.py \
     ara-core/tests/test_workflow_workspace.py ara-core/tests/test_import_boundaries.py \
     ara-core/tests/test_a2ui*.py ara-core/tests/test_client_ui_discovery.py ara-core/tests/test_canvas*.py ara-core/tests/test_plugin_ui_components.py

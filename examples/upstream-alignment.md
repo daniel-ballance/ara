@@ -1,8 +1,8 @@
 # Which parts of Ara still need adapters?
 
-Audit date 2026-12-11, Python 3.15.2. Start with the [reference examples](README.md) for a working example of the boundaries below.
+Dependency review 2026-12-12, Python 3.15.2. Start with the [reference examples](README.md) for a working example of the boundaries below.
 
-**Keep Pydantic AI and Harness on the locked pair for now.** FastMCP and its companion packages now use 4.2.8. The A2UI agent SDK and core now use 0.14.1 and 0.9.0 respectively. Each upgrade passed the full suite in a separate commit.
+**Keep Pydantic AI and Harness on the locked pair for now.** The lockfile uses Pydantic AI Slim 2.77.0, Harness 0.77.0 and FastMCP 4.2.9 with matching Slim, Tasks and Events packages. The A2UI agent SDK and core remain at 0.14.1 and 0.9.0 respectively.
 
 ## Reproduce the dependency checks
 
@@ -11,7 +11,7 @@ Audit date 2026-12-11, Python 3.15.2. Start with the [reference examples](README
 ```bash
 scripts/deps/test-upstream.sh
 scripts/deps/test-upstream.sh fastmcp==4.2.6
-scripts/deps/test-upstream.sh fastmcp==4.2.8
+scripts/deps/test-upstream.sh fastmcp==4.2.9
 scripts/deps/test-upstream.sh a2ui-agent-sdk==0.14.1
 scripts/deps/test-upstream.sh fastmcp==4.2.8 a2ui-agent-sdk==0.14.1
 ```
@@ -25,13 +25,13 @@ scripts/deps/test-upstream.sh fastmcp==4.2.8 a2ui-agent-sdk==0.14.1
 
 MCP 2.3.0 and AG-UI Protocol 1.0.0 stayed fixed. The candidate checks cover Python integrations. Client builds and the full suite ran on the locked stack.
 
-The following command should fail at dependency resolution with the audited releases.
+The resolver rejected every matching Slim and Harness pair from 2.78.0/0.78.0 through 2.81.0/0.81.0. Reproduce the latest conflict with the following command.
 
 ```bash
-scripts/deps/test-upstream.sh pydantic-ai-slim==2.80.0 pydantic-ai-harness==0.80.0
+scripts/deps/test-upstream.sh pydantic-ai-slim==2.81.0 pydantic-ai-harness==0.81.0
 ```
 
-The Pydantic AI MCP extra requires `fastmcp-slim<4.2.6` in 2.80.0. FastMCP pins its matching Slim version. With Ara's previous minimum, uv selected [FastMCP 4.2.5](https://pypi.org/pypi/fastmcp/4.2.5/json), warned about the missing Events extra and completed installation. Importing Workbench then failed on `fastmcp_events`. Both the standalone server and Ara's MCP extra now require at least 4.2.6.
+The Pydantic AI MCP extra requires `fastmcp-slim<4.2.6` in all four releases. FastMCP pins its matching Slim version. With Ara's previous minimum, uv selected [FastMCP 4.2.5](https://pypi.org/pypi/fastmcp/4.2.5/json), warned about the missing Events extra and completed installation. Importing Workbench then failed on `fastmcp_events`. Both the standalone server and Ara's MCP extra now require at least 4.2.6.
 
 ## What can be removed?
 

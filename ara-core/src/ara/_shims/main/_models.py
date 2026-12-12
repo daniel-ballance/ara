@@ -7,11 +7,10 @@ Remove when: `pydantic_ai` supports global custom provider registration and
 per-model `settings` in YAML capability specs.
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from typing import Any
 
+from pydantic import BaseModel, Field
 from pydantic_ai.capabilities import AbstractCapability
 lazy from pydantic_ai.models import Model, ModelResolutionContext, infer_model
 from pydantic_ai.settings import ModelSettings
@@ -40,26 +39,23 @@ class AraModelResolver(AbstractCapability[Any]):
         return None
 
 
+class ModelSpec(BaseModel):
+    """YAML model option. Keep provider-specific settings intact."""
+
+    model: str = Field(min_length=1)
+    settings: dict[str, Any] | None = None
+
+
 def resolve_model_spec(
-    entry: str | dict[str, Any],
+    entry: str | dict[str, Any] | ModelSpec,
     *,
     settings: dict[str, Any] | None = None,
 ) -> str | Model:
     """Resolve a YAML model string or `{model, settings?}` mapping into a `Model` or name."""
-    if isinstance(entry, dict):
-        model_id = str(entry["model"])
-        raw_settings = entry.get("settings")
-        if settings and isinstance(raw_settings, dict):
-            merged = {**settings, **raw_settings}
-        elif isinstance(raw_settings, dict):
-            merged = raw_settings
-        else:
-            merged = settings
-    else:
-        model_id = str(entry)
-        merged = settings
-
-    model_settings = ModelSettings(**merged) if isinstance(merged, dict) and merged else None
+    option = ModelSpec(model=entry) if isinstance(entry, str) else ModelSpec.model_validate(entry)
+    model_id = option.model
+    merged = (settings or {}) | (option.settings or {})
+    model_settings = ModelSettings(**merged) if merged else None
 
     if is_ara_model(model_id):
         return resolve_model(model_id, settings=model_settings)

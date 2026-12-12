@@ -4,8 +4,6 @@ Keeps workspace-binding rules, hard-read-only detection, and capability assembly
 separate from the quarantined upstream shims in `ara._shims.main._spec`.
 """
 
-from __future__ import annotations
-
 import logging
 import time
 from contextvars import ContextVar
@@ -14,7 +12,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 lazy from pydantic_ai import Agent
-lazy from pydantic_ai.agent.spec import AgentSpec
+lazy from pydantic_ai.agent.spec import AgentSpec, CapabilitySpec
 lazy from pydantic_ai.capabilities import CAPABILITY_TYPES, AbstractCapability
 lazy from pydantic_ai.models import Model
 
@@ -54,7 +52,7 @@ def spec_is_hard_read_only(spec: AgentSpec) -> bool:
         if cap.name == "Shell":
             return False
         if cap.name == "FileSystem":
-            args = cap.arguments if isinstance(cap.arguments, dict) else {}
+            args = cap.kwargs
             if not args.get("read_only", False):
                 return False
             tools = set(args.get("tools") or ())
@@ -106,18 +104,13 @@ def construct_agent_from_spec(
 
     resolved_model = resolve_spec_model(model if model is not None else spec.model)
 
-    binding_token = _ACTIVE_SPEC_BINDING_VAR.set(binding)
-    ro_tok = _SPEC_READ_ONLY_VAR.set(spec_is_hard_read_only(spec))
-    try:
+    with _ACTIVE_SPEC_BINDING_VAR.set(binding), _SPEC_READ_ONLY_VAR.set(spec_is_hard_read_only(spec)):
         return Agent.from_spec(
             spec,
             custom_capability_types=custom,
             model=resolved_model,
             capabilities=[AraModelResolver()],
         )
-    finally:
-        _SPEC_READ_ONLY_VAR.reset(ro_tok)
-        _ACTIVE_SPEC_BINDING_VAR.reset(binding_token)
 
 
 _build_agent_from_spec = construct_agent_from_spec
@@ -125,68 +118,76 @@ _build_agent_from_spec = construct_agent_from_spec
 
 def bind_agent_spec(spec: AgentSpec, *, binding: WorkspaceSpecBinding) -> AgentSpec:
     """Bind declared capabilities to the effective workspace without mutating the spec."""
-    databases = {
-        "Memory": "memory.db",
-        "Planning": "plan.db",
-        "StepPersistence": "steps.db",
-        "ConversationSearch": "steps.db",
-    }
-    capabilities = []
-    for cap in spec.capabilities:
-        args = dict(cap.arguments) if isinstance(cap.arguments, dict) else {}
-        if cap.name in databases:
-            database = args.get("database")
-            backend = args.get("backend")
-            relative_database = database is None or not Path(database).expanduser().is_absolute()
-            bind_sqlite = backend in (None, "sqlite") and relative_database
-            if bind_sqlite:
-                args["backend"] = "sqlite"
-                args["database"] = str(binding.state_dir / databases[cap.name])
-                if cap.name == "StepPersistence":
-                    args["capture_frontier"] = True
-                    args["max_snapshots_per_run"] = (
-                        args.get("max_snapshots_per_run") or binding.step_max_snapshots_per_run
-                    )
-        if binding.mode == "chat" and cap.name == "FileSystem" and not args.get("read_only"):
-            from pydantic_ai_harness.file_system import FileSystem
-
-            # Preserve Harness's own error if both aliases are specified; otherwise carry defaults.
-            if "protected_patterns" in args and "read_only_patterns" not in args:
-                defaults = args.pop("protected_patterns")
-            else:
-                defaults = FileSystem().read_only_patterns
-            patterns = list(args.get("read_only_patterns", defaults))
-            root_setting = args.get("root_dir")
-            if root_setting is None:
-                patterns.extend(("uploads", "uploads/**"))
-            else:
-                root = (binding.workspace_dir / root_setting).resolve()
-                for upload_dir in binding.upload_dirs:
-                    if upload_dir.is_relative_to(root):
-                        relative = upload_dir.relative_to(root).as_posix()
-                        patterns.extend((relative, f"{relative}/**"))
-            args["read_only_patterns"] = list(dict.fromkeys(patterns))
-        if binding.mode == "chat" and cap.name == "RepoContext":
-            args["walk_up"] = None
-            args.pop("home_dir", None)
-        if cap.name == "DynamicWorkflow" and "agents" in args:
-            entries = []
-            for entry in args["agents"]:
-                inline = entry.get("capabilities")
-                if inline is not None:
-                    nested = bind_agent_spec(
-                        AgentSpec.from_dict({"capabilities": inline}), binding=binding
-                    )
-                    entry = {
-                        **entry,
-                        "capabilities": [
-                            {c.name: c.arguments} if c.arguments else c.name for c in nested.capabilities
-                        ],
-                    }
-                entries.append(entry)
-            args["agents"] = entries
-        capabilities.append(cap.model_copy(update={"arguments": args}) if args else cap)
+    capabilities = [_bind_capability(cap, binding) for cap in spec.capabilities]
     return spec.model_copy(update={"capabilities": capabilities})
+
+
+_STATE_DATABASES = {
+    "Memory": "memory.db",
+    "Planning": "plan.db",
+    "StepPersistence": "steps.db",
+    "ConversationSearch": "steps.db",
+}
+
+
+def _bind_capability(cap: CapabilitySpec, binding: WorkspaceSpecBinding) -> CapabilitySpec:
+    args = cap.kwargs.copy()
+    if cap.name in _STATE_DATABASES:
+        database = args.get("database")
+        backend = args.get("backend")
+        relative_database = database is None or not Path(database).expanduser().is_absolute()
+        bind_sqlite = backend in (None, "sqlite") and relative_database
+        if bind_sqlite:
+            args["backend"] = "sqlite"
+            args["database"] = str(binding.state_dir / _STATE_DATABASES[cap.name])
+            if cap.name == "StepPersistence":
+                args["capture_frontier"] = True
+                args["max_snapshots_per_run"] = (
+                    args.get("max_snapshots_per_run") or binding.step_max_snapshots_per_run
+                )
+    elif binding.mode == "chat" and cap.name == "FileSystem" and not args.get("read_only"):
+        _protect_uploads(args, binding)
+    elif binding.mode == "chat" and cap.name == "RepoContext":
+        args["walk_up"] = None
+        args.pop("home_dir", None)
+    elif cap.name == "DynamicWorkflow" and "agents" in args:
+        args["agents"] = [_bind_workflow_entry(entry, binding) for entry in args["agents"]]
+    else:
+        return cap
+    return cap.model_copy(update={"arguments": args}) if args else cap
+
+
+def _protect_uploads(args: dict[str, Any], binding: WorkspaceSpecBinding) -> None:
+    from pydantic_ai_harness.file_system import FileSystem
+
+    # Preserve Harness's own error if both aliases are specified; otherwise carry defaults.
+    if "protected_patterns" in args and "read_only_patterns" not in args:
+        defaults = args.pop("protected_patterns")
+    else:
+        defaults = FileSystem().read_only_patterns
+    patterns = list(args.get("read_only_patterns", defaults))
+    root_setting = args.get("root_dir")
+    if root_setting is None:
+        patterns.extend(("uploads", "uploads/**"))
+    else:
+        root = (binding.workspace_dir / root_setting).resolve()
+        for upload_dir in binding.upload_dirs:
+            if upload_dir.is_relative_to(root):
+                relative = upload_dir.relative_to(root).as_posix()
+                patterns.extend((relative, f"{relative}/**"))
+    args["read_only_patterns"] = list(dict.fromkeys(patterns))
+
+
+def _bind_workflow_entry(entry: dict[str, Any], binding: WorkspaceSpecBinding) -> dict[str, Any]:
+    inline = entry.get("capabilities")
+    if inline is None:
+        return entry
+    nested = bind_agent_spec(AgentSpec(capabilities=inline), binding=binding)
+    # Use AgentSpec's own wire format so positional and keyword arguments stay distinct.
+    return {
+        **entry,
+        "capabilities": [cap.model_dump(context={"use_short_form": True}) for cap in nested.capabilities],
+    }
 
 
 __all__ = [
