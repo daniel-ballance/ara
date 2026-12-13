@@ -18,6 +18,7 @@ from pydantic_ai.exceptions import UserError
 from pydantic_ai.providers.openai_codex import (
     OpenAICodexCredentials,
     OpenAICodexCredentialSource,
+    OpenAICodexDeviceOAuthFlow,
     OpenAICodexOAuthFlow,
 )
 
@@ -98,29 +99,70 @@ class ChatGPTCredentialSource(OpenAICodexCredentialSource):
         )
 
 
+async def _login_with_device_code(
+    *,
+    target: str,
+    out: Console,
+    open_browser_tab: bool,
+) -> OpenAICodexCredentials:
+    flow = OpenAICodexDeviceOAuthFlow()
+    challenge = await flow.start()
+    out.print(
+        f"[bold cyan]Starting device-code sign-in for {target} (ChatGPT subscription)...[/bold cyan]"
+    )
+    out.print(f"Open: [link={challenge.verification_uri}]{challenge.verification_uri}[/link]")
+    out.print(f"Code: [bold yellow]{challenge.user_code}[/bold yellow]")
+    if open_browser_tab:
+        try:
+            webbrowser.open(challenge.verification_uri)
+        except Exception:
+            pass
+    out.print("[dim]Waiting for device-code approval...[/dim]")
+    return await flow.wait_for_authorization()
+
+
 async def login_interactive(
     *,
     profile: str | None = None,
     console: Console | None = None,
     store: JsonCredentialStore | None = None,
     open_browser_tab: bool = True,
+    device_code: bool = False,
 ) -> str:
-    """Run the ChatGPT PKCE localhost-callback OAuth flow and save credentials under `chatgpt`."""
+    """Run ChatGPT OAuth sign-in (localhost PKCE callback or headless device-code flow)."""
     out = console or Console()
     target = account_name(profile)
-    flow = OpenAICodexOAuthFlow()
-    url = flow.authorization_url()
+    if device_code:
+        creds = await _login_with_device_code(
+            target=target, out=out, open_browser_tab=open_browser_tab
+        )
+    else:
+        flow = OpenAICodexOAuthFlow()
+        url = flow.authorization_url()
 
-    out.print(f"[bold cyan]Starting OAuth sign-in for {target} (ChatGPT subscription)...[/bold cyan]")
-    out.print(f"Open: [link={url}]{url}[/link]")
-    if open_browser_tab:
+        out.print(
+            f"[bold cyan]Starting OAuth sign-in for {target} (ChatGPT subscription)...[/bold cyan]"
+        )
+        out.print(f"Open: [link={url}]{url}[/link]")
+        if open_browser_tab:
+            try:
+                webbrowser.open(url)
+            except Exception:
+                pass
+
+        out.print(
+            "[dim]Waiting for browser callback on http://localhost:1455/auth/callback "
+            "(or use `--device-code` on headless/SSH machines)...[/dim]"
+        )
         try:
-            webbrowser.open(url)
-        except Exception:
-            pass
-
-    out.print("[dim]Waiting for browser callback on http://localhost:1455/auth/callback...[/dim]")
-    creds = await flow.exchange_code_from_callback()
+            creds = await flow.exchange_code_from_callback()
+        except OSError as exc:
+            out.print(
+                f"[yellow]Local callback unavailable ({exc}); switching to device-code login.[/yellow]"
+            )
+            creds = await _login_with_device_code(
+                target=target, out=out, open_browser_tab=open_browser_tab
+            )
 
     cred_store = store or JsonCredentialStore()
     await anyio.to_thread.run_sync(cred_store.save_model, target, creds, _CREDENTIALS_TA)

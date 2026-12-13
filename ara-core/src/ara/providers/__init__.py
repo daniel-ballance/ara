@@ -477,6 +477,7 @@ async def login_provider(
     *,
     profile: str | None = None,
     console: object | None = None,
+    device_code: bool = False,
 ) -> str:
     """Run interactive login for `prefix`, lazily importing only that provider's extra."""
     spec = PROVIDERS.get(prefix)
@@ -484,6 +485,10 @@ async def login_provider(
         supported = ", ".join(PROVIDERS)
         raise UserError(
             f"Unsupported provider {prefix!r}. Supported subscription providers: {supported}."
+        )
+    if device_code and prefix not in ("chatgpt", "x"):
+        raise UserError(
+            f"`--device-code` is only supported for `chatgpt` (and default for `x`), not `{prefix}`."
         )
 
     try:
@@ -502,6 +507,10 @@ async def login_provider(
             f"Missing `{spec.extra}` extra. Run `uv sync --extra {spec.extra}` first."
         ) from exc
 
+    if prefix == "chatgpt":
+        return await login_interactive(
+            profile=profile, console=console, device_code=device_code  # type: ignore[arg-type,call-arg]
+        )
     if spec.supports_profiles:
         return await login_interactive(profile=profile, console=console)  # type: ignore[arg-type]
     return await login_interactive(console=console)  # type: ignore[arg-type]

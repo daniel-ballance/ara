@@ -561,6 +561,13 @@ def login(
             help="Provider to sign in to, e.g. 'chatgpt', 'x', 'x@work', 'claude', or 'google-ai'."
         ),
     ] = "chatgpt",
+    device_code: Annotated[
+        bool,
+        typer.Option(
+            "--device-code",
+            help="Use device-code login for headless/SSH machines (`chatgpt`; default for `x`).",
+        ),
+    ] = False,
 ) -> None:
     """Sign in to an Ara subscription provider."""
     from ara.providers import PROVIDERS, login_provider
@@ -578,7 +585,9 @@ def login(
 
     try:
         message = asyncio.run(
-            login_provider(provider, profile=resolved_profile, console=console)
+            login_provider(
+                provider, profile=resolved_profile, console=console, device_code=device_code
+            )
         )
     except Exception as exc:
         console.print(f"[bold red]Login failed:[/bold red] {exc}")

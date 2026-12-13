@@ -631,3 +631,56 @@ def test_google_ai_acp_thinking_usage_stop_reason_and_common_helpers() -> None:
     assert instr == "Base\n\nPrompted schema\n\nStand"
     assert "Fix JSON shape" in extract_latest_user_prompt(msgs)
     assert "Fix JSON shape" in serialize_history_seed(msgs)
+
+
+@pytest.mark.anyio
+async def test_chatgpt_device_code_login_and_callback_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ChatGPT login supports explicit `--device-code` and falls back when localhost:1455 cannot bind."""
+    from rich.console import Console
+    from pydantic_ai.exceptions import UserError
+    from pydantic_ai.providers.openai_codex import OpenAICodexCredentials, OpenAICodexDeviceAuthorization
+    from ara.providers import login_provider
+    from ara.providers.chatgpt import auth as chatgpt_auth
+
+    fake_creds = OpenAICodexCredentials(access_token="acc-dev", refresh_token="ref-dev", account_id="acct-1")
+    device_calls = 0
+
+    class _FakeDeviceFlow:
+        async def start(self) -> OpenAICodexDeviceAuthorization:
+            return OpenAICodexDeviceAuthorization(device_auth_id="d1", user_code="ABCD-1234")
+
+        async def wait_for_authorization(self) -> OpenAICodexCredentials:
+            nonlocal device_calls
+            device_calls += 1
+            return fake_creds
+
+    class _FailingCallbackFlow:
+        def authorization_url(self) -> str:
+            return "https://auth.openai.com/oauth/authorize"
+
+        async def exchange_code_from_callback(self) -> OpenAICodexCredentials:
+            raise OSError("Address already in use")
+
+    monkeypatch.setattr(chatgpt_auth, "OpenAICodexDeviceOAuthFlow", _FakeDeviceFlow)
+    monkeypatch.setattr(chatgpt_auth, "OpenAICodexOAuthFlow", _FailingCallbackFlow)
+
+    store = JsonCredentialStore(fallback_dir=tmp_path, use_keyring=False)
+    console = Console(record=True)
+    msg1 = await chatgpt_auth.login_interactive(
+        store=store, console=console, open_browser_tab=False, device_code=True
+    )
+    assert "Signed in to chatgpt" in msg1
+    assert device_calls == 1
+    assert store.load_model("chatgpt", chatgpt_auth._CREDENTIALS_TA) == fake_creds
+
+    msg2 = await chatgpt_auth.login_interactive(
+        profile="ssh", store=store, console=console, open_browser_tab=False, device_code=False
+    )
+    assert "Signed in to chatgpt@ssh" in msg2
+    assert device_calls == 2
+    assert store.load_model("chatgpt@ssh", chatgpt_auth._CREDENTIALS_TA) == fake_creds
+
+    with pytest.raises(UserError, match="--device-code"):
+        await login_provider("claude", device_code=True)
