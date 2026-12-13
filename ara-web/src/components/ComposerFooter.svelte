@@ -60,14 +60,34 @@
   </div>
 {/if}
 
+{@render input()}
 <div class="composer-row">
-  <button type="button" class="icon-btn options" aria-haspopup="dialog"
-    aria-label={`Composer options (${compactModel}, ${effortLabel}, ${permLabel})`}
-    title={`Attach files or change settings · ${prettyModel} · ${effortLabel} · ${permLabel}`}
-    onclick={() => dialog.showModal()}>
-    <Icon name="plus" size={20} />
+  <button type="button" class="icon-btn attach" disabled={!connected}
+    onclick={onAttach} aria-label="Attach images or files" title="Attach images or files">
+    <Icon name="paperclip" size={17} />
   </button>
-  {@render input()}
+  <button type="button" class="btn btn-ghost btn-sm model-pill"
+    disabled={!connected || isRunning} aria-haspopup="dialog"
+    aria-label={`Switch model (${prettyModel})`}
+    title={isRunning ? 'Change model after this turn' : `${prettyModel} · Switch model${touchOnly ? '' : ' (⌘⇧M)'}`}
+    onclick={onOpenModelPicker}>
+    <span>{compactModel}</span>
+    <Icon name="chevron-down" size={11} />
+  </button>
+  <ComposerChoiceMenu
+    bind:this={effortMenu}
+    title="Reasoning effort" triggerId="ara-reasoning-effort-trigger"
+    menuId="ara-reasoning-effort-menu" titleId="effort-sheet-title"
+    closeLabel="Close reasoning effort menu" label={effortLabel}
+    value={reasoningEffort} options={REASONING_EFFORT_OPTIONS}
+    disabled={!connected || isRunning} {coarsePointer}
+    onBeforeOpen={() => permMenu?.closeMenu()} onSelect={onSetReasoningEffort}
+  />
+  <button type="button" class="icon-btn options" aria-haspopup="dialog"
+    aria-label={`Composer options (${permLabel})`} title="Permissions and context usage"
+    onclick={() => dialog.showModal()}>
+    <Icon name="ellipsis" size={17} />
+  </button>
   {#if isRunning && hasInput}
     <button
       type="button"
@@ -113,33 +133,6 @@
     </button>
   </header>
   <div class="choices">
-    <button type="button" class="btn btn-ghost attach-btn" disabled={!connected}
-      onclick={() => { dialog.close(); onAttach(); }} aria-label="Attach images or files">
-      <Icon name="paperclip" size={16} /> Attach images or files
-    </button>
-    <button
-      type="button"
-      class="btn btn-ghost btn-sm model-pill"
-      aria-label={`Switch model (${prettyModel})`}
-      onclick={() => { dialog.close(); onOpenModelPicker(); }}
-      disabled={!connected || isRunning}
-      title={touchOnly
-        ? `${prettyModel} (${modelLabel}) · Switch model`
-        : `${prettyModel} (${modelLabel}) · Switch model (⌘⇧M)`}
-    >
-      Model <span>{prettyModel}</span>
-      <Icon name="chevron-down" size={12} />
-    </button>
-
-    <ComposerChoiceMenu
-      bind:this={effortMenu}
-      title="Reasoning effort" triggerId="ara-reasoning-effort-trigger"
-      menuId="ara-reasoning-effort-menu" titleId="effort-sheet-title"
-      closeLabel="Close reasoning effort menu" label={effortLabel}
-      value={reasoningEffort} options={REASONING_EFFORT_OPTIONS}
-      disabled={!connected || isRunning} {coarsePointer}
-      onBeforeOpen={() => permMenu?.closeMenu()} onSelect={onSetReasoningEffort}
-    />
     <ComposerChoiceMenu
       bind:this={permMenu}
       title="Permission mode" triggerId="ara-permission-mode-trigger"
@@ -147,7 +140,11 @@
       closeLabel="Close permission mode menu" label={permLabel}
       value={permissionMode} options={PERMISSION_MODE_OPTIONS} permission
       disabled={!connected || isRunning} {coarsePointer}
-      onBeforeOpen={() => effortMenu?.closeMenu()} onSelect={onSetPermissionMode}
+      onBeforeOpen={() => effortMenu?.closeMenu()} onSelect={async mode => {
+        const ok = await onSetPermissionMode(mode);
+        if (ok !== false) dialog.close();
+        return ok;
+      }}
     />
 
     {#if contextMetrics}
@@ -188,10 +185,35 @@
   .composer-row {
     display: flex;
     gap: var(--sp-1);
-    align-items: flex-end;
+    align-items: center;
   }
-  .options, .send-btn { flex: none; inline-size: 2.75rem; block-size: 2.75rem; }
-  .options { border-radius: var(--r-full); }
+  .attach, .options, .send-btn {
+    flex: none;
+    inline-size: max(2rem, var(--target-size));
+    block-size: max(2rem, var(--target-size));
+  }
+  .options { margin-inline-end: auto; border-radius: var(--r-full); }
+  @container workspace (inline-size < 24rem) {
+    .composer-row:has([data-mode="steer"]) .model-pill :global(svg) { display: none; }
+    .composer-row:has([data-mode="steer"]) .model-pill { padding-inline: 0; }
+  }
+  .model-pill {
+    min-inline-size: 0;
+    padding-inline: var(--sp-1h);
+    gap: var(--sp-1);
+    font-size: var(--text-xs);
+    min-block-size: max(2rem, var(--target-size));
+    color: var(--text);
+  }
+  .model-pill span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  @container workspace (inline-size < 26rem) {
+    .composer-row { gap: 0; }
+    .model-pill { padding-inline: var(--sp-1); }
+  }
   .alerts {
     display: flex;
     gap: var(--sp-3);
@@ -216,22 +238,6 @@
     flex-direction: column;
     padding: 0 var(--sp-2) var(--sp-2);
     overflow-y: auto;
-  }
-  .choices .btn {
-    min-block-size: 2.75rem;
-    justify-content: flex-start;
-    gap: var(--sp-2);
-    font-size: var(--text-sm);
-    padding-inline: var(--sp-3);
-    text-align: start;
-  }
-  .model-pill { block-size: auto; }
-  .model-pill span {
-    color: var(--text-muted);
-    margin-inline-start: auto;
-    white-space: normal;
-    overflow-wrap: anywhere;
-    text-align: end;
   }
   .ctx-meter, .choices .chip { margin: var(--sp-2) var(--sp-3); }
   .choices .chip { white-space: normal; overflow-wrap: anywhere; }
@@ -305,7 +311,5 @@
     color: var(--warn-text);
   }
 
-  @media (hover: hover) and (pointer: fine) {
-    .send-btn { scale: 0.86; }
-  }
+
 </style>

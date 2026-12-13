@@ -1,5 +1,6 @@
 <script lang="ts">
   import { store } from '../lib/state.svelte';
+  import { railState } from '../lib/sidebarRail.svelte';
   import SidebarRail from './SidebarRail.svelte';
 
   interface Props {
@@ -14,6 +15,19 @@
   }
 
   let { placement, connectionState, closeMobileDrawer, focusComposer, openAddProject, openSettings, openPalette, openBots }: Props = $props();
+
+  let searchTimer: ReturnType<typeof setTimeout> | undefined;
+  function search(query: string) {
+    clearTimeout(searchTimer);
+    if (!query.trim()) return;
+    searchTimer = setTimeout(() => {
+      if (query !== railState.searchQuery) return;
+      const scope = store.sidebarLayout === 'inbox' ? railState.scopeProjectId : null;
+      for (const pid of scope ? [scope] : store.sidebarProjectIds) {
+        void store.refreshSessionsForProject(pid, query);
+      }
+    }, 220);
+  }
 
   // Thread lifecycle wiring shared by the desktop rail and the mobile drawer.
   const sidebarLifecycle = $derived({
@@ -71,11 +85,16 @@
     if (placement === 'mobile') closeMobileDrawer();
     openAddProject();
   }}
-  onRemoveProject={(pid) => void store.removeProjectWorkspace(pid)}
+  onRemoveProject={(pid) => {
+    const project = store.projects.find(p => p.id === pid);
+    if (project && window.confirm(`Remove “${project.name}” from the sidebar? Files on disk will be kept.`)) {
+      void store.removeProjectWorkspace(pid);
+    }
+  }}
   onToggleShowArchived={() => {
     store.showArchived = !store.showArchived;
   }}
-  onSearch={(q) => void store.refreshSessions(q)}
+  onSearch={search}
   onOpenPalette={openPalette ? () => { closeMobileDrawer(); openPalette(); } : undefined}
   onOpenSettings={() => {
     if (placement === 'mobile') closeMobileDrawer();

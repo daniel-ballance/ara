@@ -212,6 +212,11 @@ export function resetToBlankThread(store: WorkbenchStore, projectId: string): st
   store[workbenchInternals].stage.onThreadSwitch(store.activeThread, projectId, newId);
   store.activeProjectId = projectId;
   store.activeThreadId = newId;
+  store.stageOpen = false;
+  store.stageUserCollapsed = false;
+  store.stageFocusedId = null;
+  store.stageMobileTab = 'chat';
+  if (store.webLayout === 'canvas-first') store.toggleWebLayout();
   clientPerf.setForeground(reqOptsFor(store, projectId).baseUrl ?? '', newId);
   const ts = store.ensureThread(projectId, newId);
   ts.hydrated = true;

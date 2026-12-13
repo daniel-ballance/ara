@@ -184,10 +184,11 @@
       type="button"
       class="row-action-btn"
       data-tone="danger"
+      disabled={!canTriage(row.live)}
       onclick={() => requestDelete(pid, sid)}
     >
       <Icon name="trash-2" size={12} />
-      <span>Delete</span>
+      <span>{canTriage(row.live) ? 'Delete…' : 'Stop the turn to delete'}</span>
     </button>
   </div>
 {/if}

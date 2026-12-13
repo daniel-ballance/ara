@@ -16,16 +16,18 @@
     activeModel: string;
     models: ModelChoice[];
     loading: boolean;
+    error?: string | null;
+    onRetry?: () => void;
     onClose: () => void;
     onSelect: (modelRef: string) => Promise<boolean>;
   }
 
-  let { open, activeModel, models, loading, onClose, onSelect }: Props = $props();
+  let { open, activeModel, models, loading, error, onRetry, onClose, onSelect }: Props = $props();
 
   let dialogEl: HTMLDialogElement | undefined = $state();
   let filterEl: HTMLInputElement | undefined = $state();
   let filterText = $state('');
-  let customRef = $state('');
+  let failed = $state(false);
   let switching = $state(false);
   let coarsePointer = $state(isCoarsePointer());
   let openerEl: HTMLElement | null = null;
@@ -45,7 +47,7 @@
     if (!dialogEl) return;
     if (open && !dialogEl.open) {
       filterText = '';
-      customRef = '';
+      failed = false;
       openerEl = captureOpener();
       dialogEl.showModal();
       if (!isCoarsePointer()) {
@@ -82,14 +84,33 @@
     const trimmed = ref.trim();
     if (!trimmed || switching) return;
     switching = true;
-    const ok = await onSelect(trimmed);
-    switching = false;
-    if (ok) dialogEl?.close();
+    failed = false;
+    try {
+      if (await onSelect(trimmed)) dialogEl?.close();
+      else failed = true;
+    } catch {
+      failed = true;
+    } finally {
+      switching = false;
+    }
   }
 
-  function handleCustomSubmit(event: SubmitEvent) {
+  const custom = $derived(filterText.trim());
+  function navigate(event: KeyboardEvent) {
+    if (event.isComposing || event.keyCode === 229 || switching) return;
+    const rows = [...(dialogEl?.querySelectorAll<HTMLButtonElement>('.model-row') ?? [])];
+    const index = rows.findIndex(el => el === event.target);
+    if (event.key === 'Enter' && event.target === filterEl && custom) {
+      event.preventDefault();
+      const exact = filteredModels.find(m => m.model_ref.toLowerCase() === custom.toLowerCase());
+      if (exact) void pick(exact.model_ref);
+      else if (filteredModels.length) void pick(filteredModels[0].model_ref);
+      else if (/^[^:\s]+:\S+$/.test(custom)) void pick(custom);
+    }
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
     event.preventDefault();
-    void pick(customRef);
+    if (index < 0) rows[event.key === 'ArrowDown' ? 0 : rows.length - 1]?.focus();
+    else (rows[index + (event.key === 'ArrowDown' ? 1 : -1)] ?? filterEl)?.focus();
   }
 </script>
 
@@ -119,7 +140,7 @@
   </header>
 
   <div class="dialog-search-bar">
-    <label for="model-filter-input" class="field-label">Filter discovered models</label>
+    <label for="model-filter-input" class="field-label">Find a model or enter a custom reference</label>
     <div class="search-input-wrap">
       <input
         bind:this={filterEl}
@@ -132,7 +153,9 @@
         spellcheck={false}
         class="field-input model-filter-input"
         bind:value={filterText}
-        placeholder="Search by provider or model name…"
+        onkeydown={navigate}
+        oninput={() => failed = false}
+        placeholder="Search models or enter provider:model…"
       />
       {#if filterText.length > 0}
         <button
@@ -152,11 +175,19 @@
   </div>
 
   <div class="dialog-body">
-    <div class="model-list" role="region" aria-label="Available models">
+    {#if failed}<p role="alert">Could not switch models. Check the reference and provider access.</p>{/if}
+    {#if error}
+      <p role="alert">{error} <button type="button" class="btn btn-ghost btn-sm" onclick={onRetry}>Retry</button></p>
+    {/if}
+    {#if custom && !filteredModels.some(m => m.model_ref === custom) && (custom.includes(':') || !filteredModels.length)}
+      <button class="btn btn-ghost custom" type="button" disabled={switching} onclick={() => void pick(custom)}>Use “{custom}”</button>
+    {/if}
+    {#if switching}<p role="status" class="muted-note">Switching model…</p>{/if}
+    <div class="model-list" aria-busy={switching || loading} role="region" aria-label="Available models">
       {#if loading && models.length === 0}
         <p class="muted-note">Discovering signed-in provider models…</p>
       {:else if filteredModels.length === 0}
-        <p class="muted-note">No matching models. Enter a custom reference below.</p>
+        <p class="muted-note">No matching models. You can use a custom reference.</p>
       {:else}
         {#each filteredModels as m (m.model_ref)}
           {@const current = m.model_ref === activeModel}
@@ -165,6 +196,8 @@
             type="button"
             class="model-row"
             data-current={current}
+            aria-current={current ? 'true' : undefined}
+            onkeydown={navigate}
             disabled={switching}
             onclick={() => void pick(m.model_ref)}
           >
@@ -176,7 +209,7 @@
               </span>
               <span class="model-identity">
                 <span class="model-pretty">{pretty}</span>
-                <span class="model-ref">{m.model_ref}</span>
+                <span class="model-ref">{m.model_ref}{m.source === 'subscription' ? ' · Subscription' : m.source === 'api-key' ? ' · API key' : ''}</span>
               </span>
             </span>
             <span class="model-row-right">
@@ -189,21 +222,6 @@
       {/if}
     </div>
 
-    <form class="custom-model-form" onsubmit={handleCustomSubmit}>
-      <label for="custom-model-input" class="field-label">Or enter any model reference</label>
-      <div class="inline-row">
-        <input
-          id="custom-model-input"
-          type="text"
-          class="field-input"
-          bind:value={customRef}
-          placeholder="e.g. chatgpt:gpt-6 or claude:opus"
-        />
-        <button type="submit" class="btn btn-primary" disabled={!customRef.trim() || switching}>
-          Use
-        </button>
-      </div>
-    </form>
   </div>
 </dialog>
 
@@ -263,24 +281,13 @@
     overscroll-behavior-y: contain;
   }
 
-  .custom-model-form {
-    display: flex;
-    flex-direction: column;
-    gap: var(--sp-1h);
-    flex-shrink: 0;
-    padding-block-start: var(--sp-2);
-    border-block-start: 1px solid var(--border-faint);
-  }
+  .custom { white-space: normal; overflow-wrap: anywhere; block-size: auto; }
+  [role='alert'] { margin: 0; font-size: var(--text-sm); color: var(--err-text); }
 
   .field-label {
     font-size: var(--text-xs);
     font-weight: 500;
     color: var(--text-muted);
-  }
-
-  .inline-row {
-    display: flex;
-    gap: var(--sp-2);
   }
 
   .model-list {

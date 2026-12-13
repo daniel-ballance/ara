@@ -1,7 +1,8 @@
 <script lang="ts">
   import Icon from '../Icon.svelte';
 
-  let { connectionState, touchOnly, onOpenPalette, onNewThread, onCollapse, onClose }: {
+  let { projectName, connectionState, touchOnly, onOpenPalette, onNewThread, onCollapse, onClose }: {
+    projectName: string;
     connectionState: 'connected' | 'running' | 'error' | 'idle';
     touchOnly: boolean;
     onOpenPalette?: () => void;
@@ -28,8 +29,8 @@
       type="button"
       class="icon-btn"
       onclick={onNewThread}
-      aria-label="New thread in active project"
-      title={touchOnly ? 'New thread' : 'New thread (⌘⇧O)'}
+      aria-label="New thread in {projectName}"
+      title="New thread in {projectName}"
     >
       <Icon name="square-pen" size={15} />
     </button>

@@ -263,13 +263,11 @@
       <Icon name="x" size={16} />
     </button>
   </header>
-  <!-- svelte-ignore a11y_autofocus -->
   <div
     bind:this={groupEl}
     role="menu"
     tabindex="-1"
     data-sheet-focus-root=""
-    autofocus={coarsePointer ? true : undefined}
     aria-labelledby={triggerId}
     class="effort-menu"
     onkeydown={handleMenuKeydown}
@@ -494,9 +492,8 @@
     margin-inline-start: auto;
     font-size: var(--text-2xs);
     color: var(--text-muted);
-    overflow: hidden;
-    white-space: nowrap;
-    text-overflow: ellipsis;
+    white-space: normal;
+    text-align: end;
   }
 
   @supports (position-area: block-start) {

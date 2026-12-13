@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ThreadDialog from './ThreadDialog.svelte';
   import { railState, shelfExpanded, toggleShelf, SETTLED_PAGE_STEP, type Shelf } from '../lib/sidebarRail.svelte';
   import ThreadRow from './sidebar/ThreadRow.svelte';
   import ThreadShelf from './sidebar/ThreadShelf.svelte';
@@ -118,7 +119,7 @@
   /** Value of the custom snooze field while it is open (`null` = showing the presets). */
   let customSnooze = $state<string | null>(null);
   let customSnoozeInvalid = $state(false);
-  let confirmingDeleteKey = $state<string | null>(null);
+  let deleting = $state<{ projectId: string; sessionId: string; title: string } | null>(null);
   let editingKey = $state<string | null>(null);
   let editingDraft = $state('');
 
@@ -185,7 +186,6 @@
   }
 
   function toggleMenu(rowKey: string, mode: 'actions' | 'snooze' = 'actions') {
-    confirmingDeleteKey = null;
     customSnooze = null;
     customSnoozeInvalid = false;
     railState.swipe = null;
@@ -245,7 +245,6 @@
     editingKey = `${projectId}:${s.session_id}`;
     editingDraft = s.title || '';
     closeMenu();
-    confirmingDeleteKey = null;
   }
 
   /** The inline action menu can open below the visible part of the list (last row). */
@@ -263,17 +262,18 @@
   }
 
   function requestDelete(projectId: string, sessionId: string) {
-    const key = `${projectId}:${sessionId}`;
-    if (confirmingDeleteKey === key) {
-      confirmingDeleteKey = null;
-      closeMenu();
-      onDeleteSession(projectId, sessionId);
-    } else {
-      confirmingDeleteKey = key;
-      closeMenu();
-    }
+    closeMenu();
+    const session = projectSessions[projectId]?.find(s => s.session_id === sessionId);
+    if (session) deleting = { projectId, sessionId, title: session.title || '' };
   }
 </script>
+
+{#if deleting}
+  {@const target = deleting}
+  <ThreadDialog title={target.title} scratch={target.projectId === SCRATCH_PROJECT_ID}
+    onConfirm={() => onDeleteSession(target.projectId, target.sessionId)}
+    onClose={() => deleting = null} />
+{/if}
 
 <!-- svelte-ignore a11y_autofocus, a11y_no_noninteractive_tabindex -->
 <div
@@ -285,6 +285,7 @@
   autofocus={idPrefix === 'mobile' ? true : undefined}
 >
   <SidebarHeader {onOpenPalette} {connectionState} {touchOnly} {onCollapse} {onClose}
+    projectName={scopeProject?.name ?? projectsById.get(activeProjectId)?.name ?? 'active project'}
     onNewThread={() => onNewThreadInProject(scopeProjectId ?? activeProjectId)} />
 
   <div class="sidebar-body">
@@ -305,7 +306,6 @@
           proj={projectsById.get(row.projectId)}
           {actionMenuKey}
           bind:actionMenuMode
-          bind:confirmingDeleteKey
           {editingKey}
           bind:editingDraft
           bind:customSnooze

@@ -185,8 +185,8 @@ it('deleting a newly created thread waits for in-flight POST and leaves no phant
   const createdId = workbench.activeThreadId;
   const deletePromise = workbench.removeSession(createdId, 'default');
 
-  // Optimistically removed immediately
-  expect(workbench.projectSessions.default.some((s) => s.session_id === createdId)).toBe(false);
+  // Keep the row available until the server accepts deletion.
+  expect(workbench.projectSessions.default.some((s) => s.session_id === createdId)).toBe(true);
 
   resolveCreate(
     Response.json(

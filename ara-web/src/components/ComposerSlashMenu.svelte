@@ -17,11 +17,12 @@
 </script>
 
 {#if fileSuggestions.length > 0}
-  <div class="slash-popover" role="listbox" aria-label="Workspace files">
+  <div class="slash-popover" id="prompt-suggestions" role="listbox" aria-label="Workspace files">
     {#each fileSuggestions as relPath, idx (relPath)}
       <button
         type="button"
         role="option"
+        id={`prompt-option-${idx}`}
         aria-selected={idx === activeFileIdx}
         class="slash-row"
         data-active={idx === activeFileIdx}
@@ -36,11 +37,12 @@
     {/each}
   </div>
 {:else if slashSuggestions.length > 0}
-  <div class="slash-popover" role="listbox" aria-label="Slash commands">
+  <div class="slash-popover" id="prompt-suggestions" role="listbox" aria-label="Slash commands">
     {#each slashSuggestions as cmd, idx (cmd.name)}
       <button
         type="button"
         role="option"
+        id={`prompt-option-${idx}`}
         aria-selected={idx === activeSlashIdx}
         class="slash-row"
         data-active={idx === activeSlashIdx}

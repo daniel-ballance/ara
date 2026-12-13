@@ -306,6 +306,7 @@ export class WorkbenchStore {
   set lifecycleUndo(value: ThreadTriage['lifecycleUndo']) { this[workbenchInternals].threadTriage.lifecycleUndo = value; }
 
   modelsLoading = $state(false);
+  modelsError = $state<string | null>(null);
 
   get stageOpen() { return this[workbenchInternals].stage.stageOpen; }
 
@@ -528,27 +529,19 @@ export class WorkbenchStore {
   }
 
   get modelDisplayName(): string | null {
-    return (
-      this.activeThread.modelDisplayName ??
-      this.projectHealth[this.activeProjectId]?.modelDisplayName ??
-      null
-    );
+    if (this.activeThread.modelLabel) return this.activeThread.modelDisplayName;
+    return this.projectHealth[this.activeProjectId]?.modelDisplayName ?? null;
   }
 
   get reasoningEffort(): ReasoningEffort | null {
-    return (
-      this.activeThread.reasoningEffort ??
-      this.projectHealth[this.activeProjectId]?.reasoningEffort ??
-      null
-    );
+    // A loaded thread can explicitly use Default (null), even if a sibling chose High.
+    if (this.activeThread.modelLabel) return this.activeThread.reasoningEffort;
+    return this.projectHealth[this.activeProjectId]?.reasoningEffort ?? null;
   }
 
   get contextWindow(): number | null {
-    return (
-      this.activeThread.contextWindow ??
-      this.projectHealth[this.activeProjectId]?.contextWindow ??
-      null
-    );
+    if (this.activeThread.modelLabel) return this.activeThread.contextWindow;
+    return this.projectHealth[this.activeProjectId]?.contextWindow ?? null;
   }
 
   get permissionMode(): PermissionMode {

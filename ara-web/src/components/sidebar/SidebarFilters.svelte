@@ -73,7 +73,10 @@
             id="{idPrefix}-project-scope"
             class="scope-select"
             value={scopeProjectId ?? ''}
-            onchange={(e) => (railState.scopeProjectId = e.currentTarget.value || null)}
+            onchange={(e) => {
+              railState.scopeProjectId = e.currentTarget.value || null;
+              onSearch(railState.searchQuery);
+            }}
           >
             <option value="">All projects</option>
             {#each orderedProjectIds as pid (pid)}
@@ -122,7 +125,7 @@
         spellcheck={false}
         class="search-input"
         bind:value={railState.searchQuery}
-        oninput={() => onSearch(railState.searchQuery)}
+        oninput={(e) => onSearch(e.currentTarget.value)}
         placeholder="Filter threads…"
       />
       {#if railState.searchQuery.length > 0}

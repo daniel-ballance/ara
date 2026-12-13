@@ -11,6 +11,7 @@
   import { watchVisualViewport } from './lib/visualViewport';
   import { watchThemeColor } from './lib/themeDocument';
   import { onMount, tick } from 'svelte';
+  import ConversationActions from './components/ConversationActions.svelte';
   import ChatHeader from './components/ChatHeader.svelte';
   import ComposerHost from './components/ComposerHost.svelte';
   import Icon from './components/Icon.svelte';
@@ -23,7 +24,7 @@
   import { canTriage, isSettled } from './lib/threadLifecycle';
   import type { UserAttachmentPreview, UserContentPart } from './lib/types';
 
-  const overlays = $state<ShellOverlayState>({
+  let overlays = $state<ShellOverlayState>({
     modelDialogOpen: false, settingsDialogOpen: false, addProjectDialogOpen: false, paletteOpen: false, botsDialogOpen: false,
   });
   let mobileDrawerEl: HTMLDialogElement | undefined = $state();
@@ -297,6 +298,11 @@
     contentParts?: UserContentPart[],
     attachments?: UserAttachmentPreview[],
   ) {
+    if (!contentParts?.length && text.trim().toLowerCase() === '/model') {
+      if (!store.isRunning) openModelPicker();
+      else store.showToast('Wait for this turn to finish before changing models.', 'warning');
+      return;
+    }
     isFollowingBottom = true;
     timeline.warmForSend();
     void store.sendPrompt(text, queueMode, contentParts, attachments);
@@ -338,7 +344,7 @@
   const openBots = () => { overlays.botsDialogOpen = true; };
 
   const events = createShellEvents({
-    store, overlays,
+    store, get overlays() { return overlays; },
     getMobileDrawer: () => mobileDrawerEl,
     getComposer: () => composerRef,
     onWorkspaceDragChange: (active) => { isWorkspaceDragOver = active; },
@@ -402,6 +408,11 @@
         </div>
       </div>
     {/if}
+    {#snippet conversationActions()}
+      {#key store.activeThread}
+        <ConversationActions {focusComposer} />
+      {/key}
+    {/snippet}
     <ChatHeader
       navigation={!tabStageActive && !hideWhileHydrating && turnMeta.userTurns.length > 1
         ? { turns: turnMeta.userTurns, active: activeTurnId, jump: jumpToTurn } : undefined}
@@ -439,7 +450,7 @@
       onOpenMobileDrawer={openMobileDrawer}
       onToggleDesktopSidebar={() => store.toggleSidebar()}
       onOpenPalette={openPalette}
-      onFork={() => void store.forkActiveSession()}
+      actions={conversationActions}
       onToggleFilesDrawer={() => {
         store.toggleFilesDrawer();
       }}
@@ -496,6 +507,7 @@
       />
       <ComposerHost
         bind:this={composerRef}
+        draftOwner={store.activeThread}
         draft={store.composerDraft}
         isRunning={store.isRunning}
         connected={store.connected && !store.authRequired}
@@ -596,7 +608,7 @@
 </div>
 
 <ShellOverlays
-  {overlays} bind:mobileDrawerEl {allWorkExpanded} {hasMessages} {activeSettled}
+  bind:overlays bind:mobileDrawerEl {allWorkExpanded} {hasMessages} {activeSettled}
   canSettleThread={Boolean(activeSummary) && canTriage(activeLive)}
   {focusComposer} {openModelPicker} {handleSubmitPrompt} {toggleAllWork} {toggleSettleActiveThread}
 >

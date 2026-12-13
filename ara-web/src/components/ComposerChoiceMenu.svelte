@@ -114,14 +114,14 @@
   aria-haspopup="menu"
   aria-expanded={open}
   aria-label="{title}: {label}"
-  title="{title}: {label}"
+  title={permission || coarsePointer ? `${title}: ${label}` : `${title}: ${label} · Alt+E to cycle`}
   {disabled}
   onclick={handleTriggerClick}
   onpointerdown={handleTriggerPointerDown}
   onfocus={warmSheet}
   onkeydown={handleTriggerKeydown}
 >
-  {title}
+  {#if permission}{title}{:else}<Icon name="brain" size={14} />{/if}
   <span class:effort-pill-text={!permission} class:perm-pill-text={permission}>{label}</span>
   <span class="pill-chevron" aria-hidden="true"><Icon name="chevron-down" size={11} /></span>
 </button>
@@ -157,26 +157,19 @@
   .effort-pill { anchor-name: --ara-effort-trigger; }
   .perm-pill-btn { anchor-name: --ara-perm-trigger; }
 
-  .effort-pill[data-custom='true'] {
-    color: var(--accent-text);
-    background: var(--accent-surface);
+  .effort-pill {
+    min-block-size: max(2rem, var(--target-size));
+    padding-inline: var(--sp-1h);
+    gap: var(--sp-1);
+    font-size: var(--text-xs);
+    color: var(--text-muted);
   }
-
-  @media (hover: hover) {
-    .effort-pill[data-custom='true']:hover:not(:disabled) {
-      color: var(--accent-text);
-      background: color-mix(in oklab, var(--accent) 20%, transparent);
-    }
-  }
-
-  .effort-pill[aria-expanded='true'] {
-    background: var(--wash-hover);
-    color: var(--text);
-  }
-
-  .effort-pill[data-custom='true'][aria-expanded='true'] {
-    color: var(--accent-text);
-    background: color-mix(in oklab, var(--accent) 20%, transparent);
+  .effort-pill[aria-expanded='true'] { background: var(--wash-hover); }
+  .effort-pill[data-custom='true'] .effort-pill-text { color: var(--text); }
+  @container workspace (inline-size < 23rem) {
+    .effort-pill .pill-chevron { display: none; }
+    .effort-pill:disabled :global(svg) { display: none; }
+    .effort-pill:disabled { padding-inline: var(--sp-1); }
   }
 
   .perm-pill-btn[data-mode='read-only'] {

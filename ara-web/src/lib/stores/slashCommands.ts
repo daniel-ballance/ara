@@ -1,8 +1,9 @@
 import type { CustomizationManager } from '../customizations.svelte';
-import type { CommandSpec, ReasoningEffort } from '../types';
+import { REASONING_EFFORT_OPTIONS, formatEffortLabel } from '../format';
+import type { CommandSpec } from '../types';
 import type { WorkbenchStore } from './workbench.svelte';
 
-type SlashCommandHost = Pick<WorkbenchStore, 'newSession' | 'forkActiveSession' | 'reloadServerPlugins' | 'compactActiveThread' | 'exportActiveThread' | 'isolateActiveThreadWorktree' | 'startQuickWork' | 'selectReasoningEffort' | 'selectPermissionMode' | 'showToast' | 'toggleStage'>;
+type SlashCommandHost = Pick<WorkbenchStore, 'selectModel' | 'reasoningEffort' | 'newSession' | 'forkActiveSession' | 'reloadServerPlugins' | 'compactActiveThread' | 'exportActiveThread' | 'isolateActiveThreadWorktree' | 'startQuickWork' | 'selectReasoningEffort' | 'selectPermissionMode' | 'showToast' | 'toggleStage'>;
 
 export async function runSlashCommand(
   host: SlashCommandHost,
@@ -45,14 +46,16 @@ export async function runSlashCommand(
     await host.startQuickWork(rest || undefined);
     return;
   }
+  if (cmd === 'model' && rest) {
+    await host.selectModel(rest);
+    return;
+  }
   if (cmd === 'effort') {
-    const rawEffort = rest.toLowerCase();
-    if (!rawEffort || rawEffort === 'default' || rawEffort === 'auto') {
-      await host.selectReasoningEffort(null);
-    } else {
-      const mapped = rawEffort === 'extra' ? 'xhigh' : rawEffort;
-      await host.selectReasoningEffort(mapped as ReasoningEffort);
-    }
+    const input = rest.toLowerCase();
+    const option = REASONING_EFFORT_OPTIONS.find(o => o.value === (input === 'extra' ? 'xhigh' : input));
+    if (input === 'auto' || input === 'default') await host.selectReasoningEffort(null);
+    else if (option) await host.selectReasoningEffort(option.value);
+    else host.showToast(`Effort is ${formatEffortLabel(host.reasoningEffort)}. Use /effort ${REASONING_EFFORT_OPTIONS.map(o => o.value ?? 'default').join(' | ')}`, input ? 'warning' : 'info');
     return;
   }
   if (cmd === 'mode') {

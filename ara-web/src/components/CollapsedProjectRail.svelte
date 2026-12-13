@@ -1,6 +1,7 @@
 <script lang="ts">
   import { SCRATCH_PROJECT_ID, store } from '../lib/state.svelte';
   import { makeMonogram } from '../lib/format';
+  import { resetToBlankThread } from '../lib/stores/threadRegistry.svelte';
   import Icon from './Icon.svelte';
 
   let { focusComposer, openAddProject }: { focusComposer: () => void; openAddProject: () => void } = $props();
@@ -28,7 +29,14 @@
         class="rail-pill"
         data-active={active}
         onclick={() => {
-          void store.startNewThreadInProject(proj.id);
+          if (active) return;
+          const latest = (store.projectSessions[proj.id] ?? [])
+            .filter(s => !s.archived).sort((a, b) => b.updated_at.localeCompare(a.updated_at))[0];
+          if (latest) void store.openSession(latest.session_id, proj.id);
+          else {
+            resetToBlankThread(store, proj.id);
+            void store.connectProject(proj.id, { wake: true });
+          }
         }}
         title={proj.name}
         aria-label="{makeMonogram(proj.name)} Switch to {proj.name}"

@@ -147,6 +147,7 @@
     flex-shrink: 0;
   }
   @media (pointer: coarse) {
+    .queue-kind-pill { min-block-size: var(--target-size); }
     .queue-rm {
       position: relative;
     }

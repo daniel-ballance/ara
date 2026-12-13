@@ -186,6 +186,7 @@ export function buildPaletteEntries({
       id: 'act-new',
       group: 'Actions',
       label: 'New thread in active project',
+      subtitle: 'Start fresh · /new or /clear keeps the previous conversation',
       icon: 'square-pen',
       shortcut: '⌘⇧O',
       run: onNewSession,
@@ -334,7 +335,7 @@ export function buildPaletteEntries({
   ];
   for (const proj of orderedProjects) {
     const list = projectSessions[proj.id] ?? [];
-    for (const s of list.slice(0, 12)) {
+    for (const s of list) {
       entries.push({
         id: `sess-${proj.id}-${s.session_id}`,
         group: 'Threads',
@@ -346,7 +347,7 @@ export function buildPaletteEntries({
     }
   }
 
-  for (const m of models.slice(0, 20)) {
+  for (const m of models) {
     entries.push({
       id: `model-${m.model_ref}`,
       group: 'Models',

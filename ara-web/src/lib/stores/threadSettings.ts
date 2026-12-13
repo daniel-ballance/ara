@@ -2,7 +2,6 @@ import { reqOptsFor } from './connection.svelte';
 import { workbenchInternals } from './workbenchInternals';
 import { syncWebCapabilities } from '../uiCapabilities';
 import type { WorkbenchStore } from './workbench.svelte';
-import { EFFORT_CYCLE } from '../protocol';
 import {
   UnauthorizedError,
   compactThread,
@@ -13,11 +12,11 @@ import {
   setReasoningEffort,
   switchModel,
 } from '../agui';
-import { formatEffortLabel, formatPermissionMode, formatPrettyModel } from '../format';
+import { REASONING_EFFORT_OPTIONS, formatEffortLabel, formatPermissionMode, formatPrettyModel } from '../format';
 import type { PermissionMode, ReasoningEffort } from '../types';
 import { defaultMakeId as makeId } from './reducer';
 
-const UI_EFFORT_CYCLE: ReadonlyArray<ReasoningEffort | null> = [null, 'none', ...EFFORT_CYCLE, 'max', 'adaptive'];
+const UI_EFFORT_CYCLE: ReadonlyArray<ReasoningEffort | null> = REASONING_EFFORT_OPTIONS.map(o => o.value);
 
 export async function compactActiveThread(this: WorkbenchStore, focus?: string | null) {
   const projectId = this.activeProjectId;
@@ -93,6 +92,7 @@ export async function isolateActiveThreadWorktree(this: WorkbenchStore, branch?:
 
 export async function refreshModels(this: WorkbenchStore, projectId = this.activeProjectId) {
   this.modelsLoading = true;
+  this.modelsError = null;
   try {
     if (this.hubEnabled && this.projectHealth[projectId]?.workerStatus === 'stopped') {
       if (!await this.connectProject(projectId, { wake: true })) return;
@@ -106,18 +106,23 @@ export async function refreshModels(this: WorkbenchStore, projectId = this.activ
         [projectId]: {
           ...health,
           model: data.active,
-          modelDisplayName: data.activeDisplayName ?? health.modelDisplayName,
+          modelDisplayName: data.activeDisplayName ?? null,
         },
       };
     }
   } catch (err) {
     if (err instanceof UnauthorizedError) this.authRequired = true;
+    else this.modelsError = 'Could not load available models.';
   } finally {
     this.modelsLoading = false;
   }
 }
 
 export async function selectModel(this: WorkbenchStore, modelRef: string): Promise<boolean> {
+  if (this.isRunning) {
+    this.showToast('Wait for this turn to finish before changing settings.', 'warning');
+    return false;
+  }
   const projectId = this.activeProjectId;
   const thread = this.activeThread;
   try {
@@ -133,7 +138,8 @@ export async function selectModel(this: WorkbenchStore, modelRef: string): Promi
         [projectId]: {
           ...health,
           model: data.model,
-          modelDisplayName: data.modelDisplayName ?? health.modelDisplayName,
+          modelDisplayName: data.modelDisplayName ?? null,
+          reasoningEffort: data.reasoningEffort === undefined ? health.reasoningEffort : data.reasoningEffort,
           contextWindow: data.contextWindow,
         },
       };
@@ -152,6 +158,10 @@ export async function selectModel(this: WorkbenchStore, modelRef: string): Promi
 }
 
 export async function selectReasoningEffort(this: WorkbenchStore, effort: ReasoningEffort | null): Promise<boolean> {
+  if (this.isRunning) {
+    this.showToast('Wait for this turn to finish before changing settings.', 'warning');
+    return false;
+  }
   const projectId = this.activeProjectId;
   const thread = this.activeThread;
   try {
@@ -185,6 +195,10 @@ export async function cycleReasoningEffort(this: WorkbenchStore) {
 }
 
 export async function selectPermissionMode(this: WorkbenchStore, mode: PermissionMode): Promise<boolean> {
+  if (this.isRunning) {
+    this.showToast('Wait for this turn to finish before changing settings.', 'warning');
+    return false;
+  }
   const projectId = this.activeProjectId;
   const thread = this.activeThread;
   try {

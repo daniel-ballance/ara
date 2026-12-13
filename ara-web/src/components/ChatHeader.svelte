@@ -39,7 +39,7 @@
     onOpenMobileDrawer: () => void;
     onToggleDesktopSidebar: () => void;
     onOpenPalette: () => void;
-    onFork: () => void;
+    actions?: import('svelte').Snippet;
     onToggleFilesDrawer?: () => void;
     onToggleStage?: () => void;
     onSelectStageTab?: (tab: 'chat' | 'canvas') => void;
@@ -81,7 +81,7 @@
     onOpenMobileDrawer,
     onToggleDesktopSidebar,
     onOpenPalette,
-    onFork,
+    actions,
     onToggleFilesDrawer,
     onToggleStage,
     onSelectStageTab,
@@ -174,13 +174,11 @@
     {stageOpen}
     {stageMode}
     {stageMobileTab}
-    {hasMessages}
     {hasWorkGroups}
     {allWorkExpanded}
-    {isRunning}
     {authRequired}
     {onOpenPalette}
-    {onFork}
+    {actions}
     {onToggleFilesDrawer}
     {onToggleStage}
     {onSelectStageTab}

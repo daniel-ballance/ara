@@ -18,7 +18,6 @@
     proj?: ProjectInfo;
     actionMenuKey: string | null;
     actionMenuMode: 'actions' | 'snooze';
-    confirmingDeleteKey: string | null;
     editingKey: string | null;
     editingDraft: string;
     customSnooze: string | null;
@@ -50,7 +49,7 @@
 
   let {
     row, variant, activeProjectId, activeThreadId, proj, actionMenuKey,
-    actionMenuMode = $bindable(), confirmingDeleteKey = $bindable(),
+    actionMenuMode = $bindable(),
     editingKey, editingDraft = $bindable(), customSnooze = $bindable(),
     customSnoozeInvalid = $bindable(), swipe, touchOnly, workNow, lifecycleNow,
     getRunStartedAt, toggleMenu, closeMenu, swipeHandlers, commitRename, startRename, cancelRename, requestDelete,
@@ -63,10 +62,9 @@
   const sid = $derived(s.session_id);
   const rowKey = $derived(row.key);
   const active = $derived(pid === activeProjectId && sid === activeThreadId);
-  const confirming = $derived(confirmingDeleteKey === rowKey);
   const editing = $derived(editingKey === rowKey);
   const status = $derived(row.status);
-  const title = $derived(s.title || 'New thread');
+  const title = $derived(s.title || (proj?.is_scratch ? 'New chat' : 'New thread'));
 
   /** Fetch the lazy actions menu while the pointer/focus is on its toggle, so opening is instant. */
   function warmMenu() {
@@ -84,7 +82,6 @@
   data-status={status?.kind}
   data-receding={rowRecedes(status, active)}
   data-archived={Boolean(s.archived)}
-  data-confirming={confirming}
   data-menu-open={actionMenuKey === rowKey}
   data-swiping={swipe?.key === rowKey ? (swipe.dragging ? 'drag' : 'open') : undefined}
   style:--swipe-x={swipe?.key === rowKey ? `${swipe.x}px` : null}
@@ -110,7 +107,6 @@
       class="session-btn"
       aria-current={active ? 'page' : undefined}
       onclick={() => {
-        confirmingDeleteKey = null;
         closeMenu();
         onSelectThread(pid, sid);
       }}
@@ -128,6 +124,9 @@
         </span>
       {/if}
       <span class="session-title">{title}</span>
+      {#if s.archived}
+        <span title="Archived"><Icon name="archive" size={12} /><span class="visually-hidden">Archived</span></span>
+      {/if}
       {#if s.pinned}
         <span class="row-pin" title="Pinned" aria-hidden="true"><Icon name="pin" size={11} /></span>
       {/if}
@@ -136,131 +135,113 @@
       </span>
     </button>
 
-    {#if confirming}
-      <div class="confirm-actions">
-        <button type="button" class="confirm-del" onclick={() => requestDelete(pid, sid)}>
-          Delete
-        </button>
-        <button
-          type="button"
-          class="icon-btn xs"
-          onclick={() => {
-            confirmingDeleteKey = null;
-          }}
-          aria-label="Cancel delete"
-        >
-          <Icon name="x" size={12} />
-        </button>
-      </div>
-    {:else}
-      <div class="row-trail">
-        <!-- What the row says about itself: a status when there is one, else its age. -->
-        <span class="row-meta">
-          {#if status?.kind === 'woke'}
-            <button
-              type="button"
-              class="row-status"
-              data-kind="woke"
-              title="Woke from snooze. Dismiss"
-              aria-label="Dismiss woke notice for {title}"
-              onclick={() => onMarkVisited(pid, sid)}
-            >
-              <Icon name={status.icon} size={13} />
-              <span>{status.label}</span>
-            </button>
-          {:else if status?.kind === 'working'}
-            <span class="row-status" data-kind="working" title="Working" aria-hidden="true">
-              <Icon name={status.icon} size={13} />
-              <span>{workingDuration(getRunStartedAt(pid, sid), workNow) || status.label}</span>
-            </span>
-          {:else if status}
-            <span class="row-status" data-kind={status.kind} aria-hidden="true">
-              <Icon name={status.icon} size={13} />
-              <span>{status.label}</span>
-            </span>
-          {:else if row.section === 'snoozed'}
-            <span class="row-status" data-kind="snoozed" title="Snoozed" aria-hidden="true">
-              <Icon name="alarm-clock" size={12} />
-              <span>{snoozeRemaining(s.snoozed_until, lifecycleNow)}</span>
-            </span>
-          {:else}
-            <span class="session-time">
-              {compactAge(row.section === 'settled' ? (s.settled_at ?? s.updated_at) : s.updated_at, lifecycleNow)}
-            </span>
-          {/if}
-        </span>
-        <!-- One-tap triage; on pointer devices it takes the place of the age on hover. -->
-        <span class="row-quick">
-          {#if row.section === 'settled'}
-            <button
-              type="button"
-              class="icon-btn row-quick-btn"
-              title="Un-settle thread"
-              aria-label="Un-settle {title}"
-              onclick={() => onUnsettle(pid, sid)}
-            >
-              <Icon name="undo-2" size={14} />
-            </button>
-          {:else if row.section === 'snoozed'}
-            <button
-              type="button"
-              class="icon-btn row-quick-btn"
-              title="Wake thread now"
-              aria-label="Wake {title} now"
-              onclick={() => onWake(pid, sid)}
-            >
-              <Icon name="alarm-clock-off" size={14} />
-            </button>
-          {:else if canTriage(row.live)}
-            <button
-              type="button"
-              class="icon-btn row-quick-btn"
-              title="Snooze thread"
-              aria-label="Snooze {title}"
-              aria-expanded={actionMenuKey === rowKey && actionMenuMode === 'snooze'}
-              onclick={() => toggleMenu(rowKey, 'snooze')}
-            >
-              <Icon name="clock" size={14} />
-            </button>
-            <button
-              type="button"
-              class="icon-btn row-quick-btn"
-              title="Settle thread"
-              aria-label="Settle {title}"
-              onclick={() => {
-                closeMenu();
-                onSettle(pid, sid);
-              }}
-            >
-              <Icon name="check" size={14} />
-            </button>
-          {/if}
-        </span>
-        <button
-          type="button"
-          class="icon-btn thread-actions-toggle"
-          aria-label="Thread actions for {title}"
-          aria-expanded={actionMenuKey === rowKey && actionMenuMode === 'actions'}
-          onpointerenter={warmMenu}
-          onfocus={warmMenu}
-          onclick={() => toggleMenu(rowKey)}
-        >
-          <Icon name="ellipsis" size={14} />
-        </button>
-      </div>
+    <div class="row-trail">
+      <!-- What the row says about itself: a status when there is one, else its age. -->
+      <span class="row-meta">
+        {#if status?.kind === 'woke'}
+          <button
+            type="button"
+            class="row-status"
+            data-kind="woke"
+            title="Woke from snooze. Dismiss"
+            aria-label="Dismiss woke notice for {title}"
+            onclick={() => onMarkVisited(pid, sid)}
+          >
+            <Icon name={status.icon} size={13} />
+            <span>{status.label}</span>
+          </button>
+        {:else if status?.kind === 'working'}
+          <span class="row-status" data-kind="working" title="Working" aria-hidden="true">
+            <Icon name={status.icon} size={13} />
+            <span>{workingDuration(getRunStartedAt(pid, sid), workNow) || status.label}</span>
+          </span>
+        {:else if status}
+          <span class="row-status" data-kind={status.kind} aria-hidden="true">
+            <Icon name={status.icon} size={13} />
+            <span>{status.label}</span>
+          </span>
+        {:else if row.section === 'snoozed'}
+          <span class="row-status" data-kind="snoozed" title="Snoozed" aria-hidden="true">
+            <Icon name="alarm-clock" size={12} />
+            <span>{snoozeRemaining(s.snoozed_until, lifecycleNow)}</span>
+          </span>
+        {:else}
+          <span class="session-time">
+            {compactAge(row.section === 'settled' ? (s.settled_at ?? s.updated_at) : s.updated_at, lifecycleNow)}
+          </span>
+        {/if}
+      </span>
+      <!-- One-tap triage; on pointer devices it takes the place of the age on hover. -->
+      <span class="row-quick">
+        {#if row.section === 'settled'}
+          <button
+            type="button"
+            class="icon-btn row-quick-btn"
+            title="Un-settle thread"
+            aria-label="Un-settle {title}"
+            onclick={() => onUnsettle(pid, sid)}
+          >
+            <Icon name="undo-2" size={14} />
+          </button>
+        {:else if row.section === 'snoozed'}
+          <button
+            type="button"
+            class="icon-btn row-quick-btn"
+            title="Wake thread now"
+            aria-label="Wake {title} now"
+            onclick={() => onWake(pid, sid)}
+          >
+            <Icon name="alarm-clock-off" size={14} />
+          </button>
+        {:else if canTriage(row.live)}
+          <button
+            type="button"
+            class="icon-btn row-quick-btn"
+            title="Snooze thread"
+            aria-label="Snooze {title}"
+            aria-expanded={actionMenuKey === rowKey && actionMenuMode === 'snooze'}
+            onclick={() => toggleMenu(rowKey, 'snooze')}
+          >
+            <Icon name="clock" size={14} />
+          </button>
+          <button
+            type="button"
+            class="icon-btn row-quick-btn"
+            title="Settle thread"
+            aria-label="Settle {title}"
+            onclick={() => {
+              closeMenu();
+              onSettle(pid, sid);
+            }}
+          >
+            <Icon name="check" size={14} />
+          </button>
+        {/if}
+      </span>
+      <button
+        type="button"
+        class="icon-btn thread-actions-toggle"
+        aria-label="Thread actions for {title}"
+        aria-expanded={actionMenuKey === rowKey && actionMenuMode === 'actions'}
+        onpointerenter={warmMenu}
+        onfocus={warmMenu}
+        onclick={() => toggleMenu(rowKey)}
+      >
+        <Icon name="ellipsis" size={14} />
+      </button>
+    </div>
 
-      {#if actionMenuKey === rowKey}
-        <LazyMount component={lazyThreadRowMenu}>
-          {#snippet children(ThreadRowMenu)}
-            <ThreadRowMenu
-              {row} bind:actionMenuMode bind:customSnooze bind:customSnoozeInvalid
-              {lifecycleNow} {closeMenu} {onSnooze} {submitCustomSnooze}
-              {onTogglePin} {onUnsettle} {onSettle} {onWake} {startRename}
-              {canMarkUnread} {onMarkUnread} {onToggleArchive} {requestDelete}
-            />
-          {/snippet}
-        </LazyMount>
-      {/if}
+    {#if actionMenuKey === rowKey}
+      <LazyMount component={lazyThreadRowMenu}>
+        {#snippet children(ThreadRowMenu)}
+          <ThreadRowMenu
+            {row} bind:actionMenuMode bind:customSnooze bind:customSnoozeInvalid
+            {lifecycleNow} {closeMenu} {onSnooze} {submitCustomSnooze}
+            {onTogglePin} {onUnsettle} {onSettle} {onWake} {startRename}
+            {canMarkUnread} {onMarkUnread} {onToggleArchive} {requestDelete}
+          />
+        {/snippet}
+      </LazyMount>
     {/if}
   {/if}
 </li>
@@ -522,35 +503,6 @@
     .session-time {
       font-size: var(--text-xs);
     }
-  }
-
-  .icon-btn.xs {
-    inline-size: 1.4rem;
-    block-size: 1.4rem;
-  }
-
-  /* Explicit Cancel / Save only where there is no Escape key or hover. */
-
-  .confirm-actions {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-  }
-
-  .confirm-del {
-    border: 1px solid color-mix(in oklab, var(--err) 35%, transparent);
-    border-radius: var(--r-sm);
-    background: var(--error-surface);
-    color: var(--err-text);
-    font-size: var(--text-2xs);
-    font-weight: 600;
-    min-block-size: max(1.6rem, var(--target-size));
-    padding: 0.15rem 0.45rem;
-    cursor: pointer;
-  }
-
-  .confirm-del:active {
-    background: color-mix(in oklab, var(--err) 22%, transparent);
   }
 
   @keyframes ara-spin {

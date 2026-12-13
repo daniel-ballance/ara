@@ -4,12 +4,12 @@
 
 <script lang="ts">
   import { decideComposerEnterAction } from '../lib/composerKeyboard';
+  import { attachmentDraft } from '../lib/attachmentDrafts.svelte';
   import { createComposerCaret } from '../lib/composerCaret';
   import {
     buildUserWireContent,
     extractClipboardFiles,
     reportIngestFailure,
-    type ComposerAttachment,
   } from '../lib/attachments';
   import {
     COARSE_POINTER_MEDIA_QUERY,
@@ -40,6 +40,7 @@
   import { lazyInterruptCards } from '../lib/lazyComponents';
 
   interface Props {
+    draftOwner?: object;
     draft: string;
     isRunning: boolean;
     connected: boolean;
@@ -82,6 +83,7 @@
   }
 
   let {
+    draftOwner = {},
     draft,
     isRunning,
     connected,
@@ -122,7 +124,7 @@
   let activeFileIdx = $state(0);
   let fileMentionDismissed = $state(false);
   let cursorPos = $state(0);
-  let attachedFiles = $state<ComposerAttachment[]>([]);
+  const attachments = $derived(attachmentDraft(draftOwner));
   let isDragOver = $state(false);
   let coarsePointer = $state(isCoarsePointer());
   let touchOnly = $state(isTouchOnly());
@@ -234,12 +236,15 @@
   const loadIngest = () => import('../lib/attachmentIngest');
 
   function ingestFiles(files: FileList | File[]) {
+    const target = attachments;
+    target.pending++;
     const incoming = Array.from(files);
     return loadIngest().then(({ ingestComposerFiles }) =>
-      ingestComposerFiles(incoming, () => attachedFiles.length, (attachment) => {
-        attachedFiles = [...attachedFiles, attachment];
+      ingestComposerFiles(incoming, () => target.files.length, (attachment) => {
+        target.files = [...target.files, attachment];
       }, onNotify),
-    ).catch((err: unknown) => reportIngestFailure(err, incoming.length, onNotify));
+    ).catch((err: unknown) => reportIngestFailure(err, incoming.length, onNotify))
+      .finally(() => { target.pending--; });
   }
 
   function handleClipboardPaste(event: ClipboardEvent): boolean {
@@ -285,7 +290,7 @@
   }
 
   function removeAttachment(id: string) {
-    attachedFiles = attachedFiles.filter((f) => f.id !== id);
+    attachments.files = attachments.files.filter((f) => f.id !== id);
   }
 
   function handleDragOver(event: DragEvent) {
@@ -319,15 +324,18 @@
     const query = draft.slice(1).toLowerCase();
     const builtins: CommandSpec[] = [
       { name: '/new', description: 'Start a fresh thread' },
+      { name: '/model', description: 'Choose a model or enter /model provider:name' },
+      { name: '/mode', description: 'Set permissions: auto, read-only or full' },
+      { name: '/clear', description: 'Start fresh and keep this conversation in history' },
+      { name: '/effort', description: 'Set reasoning effort, e.g. /effort high or /effort default' },
       { name: '/scratch', description: 'Start a new chat' },
       { name: '/compact', description: 'Compact thread history (/compact [focus])' },
       { name: '/export', description: 'Export thread transcript (html or jsonl)' },
       { name: '/worktree', description: 'Isolate this thread in a git worktree' },
       { name: '/fork', description: 'Fork this thread into a new branch' },
-      { name: '/clear', description: 'Clear the active transcript' },
       { name: '/reload', description: 'Hot-reload core plugins and commands' },
     ];
-    const all = [...commands, ...builtins];
+    const all = [...builtins, ...commands];
     const seen = new Set<string>();
     return all
       .filter((c) => {
@@ -336,6 +344,7 @@
         seen.add(key);
         return key.slice(1).includes(query);
       })
+      .sort((a, b) => Number(b.name.toLowerCase() === draft.toLowerCase()) - Number(a.name.toLowerCase() === draft.toLowerCase()))
       .slice(0, 7);
   });
 
@@ -344,6 +353,9 @@
     if (draft.startsWith('/')) {
       slashDismissed = false;
     }
+  });
+
+  $effect(() => {
     if (activeSlashIdx >= slashSuggestions.length) {
       activeSlashIdx = 0;
     }
@@ -377,7 +389,7 @@
 
   function applySlash(cmd: CommandSpec, executeDirectly = false) {
     slashDismissed = true;
-    if (executeDirectly) {
+    if (executeDirectly && !['/effort', '/mode'].includes(cmd.name)) {
       onDraftChange('');
       onSubmit(cmd.name);
       return;
@@ -390,6 +402,7 @@
     // IME-safe check before acting on navigation or Enter.
     if (event.isComposing || event.keyCode === 229) return;
 
+    if (event.key === 'Tab' && event.shiftKey) return;
     const softKbOpen =
       typeof document !== 'undefined' && document.documentElement.dataset.keyboardOpen === 'true';
     const effectiveTouchPrimary = touchKeyboardPrimary || (coarsePointer && softKbOpen);
@@ -448,7 +461,7 @@
       }
     }
 
-    if (event.key === 'Tab' && event.shiftKey && !isRunning) {
+    if (event.altKey && event.code === 'KeyE' && !event.metaKey && !event.ctrlKey && !isRunning) {
       event.preventDefault();
       onCycleReasoningEffort?.();
       return;
@@ -472,7 +485,7 @@
     });
     if (enterAction === 'submit-steer' || enterAction === 'submit-followup') {
       event.preventDefault();
-      if (draft.trim() || attachedFiles.length > 0) {
+      if (draft.trim() || attachments.files.length > 0) {
         submitComposer(enterAction === 'submit-followup' ? 'followUp' : 'steer');
       }
     }
@@ -480,16 +493,16 @@
 
   function submitComposer(queueMode: 'steer' | 'followUp' = 'steer') {
     const text = draft.trim();
-    if (!text && attachedFiles.length === 0) return;
+    if (!text && attachments.files.length === 0) return;
 
     const { promptText, contentParts, displayAttachments } = buildUserWireContent(
       text,
-      attachedFiles,
+      attachments.files,
     );
 
     slashDismissed = false;
     fileMentionDismissed = false;
-    attachedFiles = [];
+    attachments.files = [];
     onDraftChange('');
     onSubmit(promptText, queueMode, contentParts, displayAttachments);
   }
@@ -533,7 +546,7 @@
     ondragleave={handleDragLeave}
     ondrop={handleDrop}
   >
-    <ComposerAttachmentsBar {attachedFiles} {removeAttachment} />
+    <ComposerAttachmentsBar attachedFiles={attachments.files} {removeAttachment} />
 
     <input
       bind:this={fileInputEl}
@@ -553,6 +566,10 @@
         bind:this={textareaEl}
         id="ara-prompt-input"
         class="composer-textarea"
+        aria-autocomplete="list"
+        aria-controls={fileSuggestions.length || slashSuggestions.length ? 'prompt-suggestions' : undefined}
+        aria-activedescendant={fileSuggestions.length ? `prompt-option-${activeFileIdx}` :
+          slashSuggestions.length ? `prompt-option-${activeSlashIdx}` : undefined}
         enterkeyhint={touchKeyboardPrimary ? 'enter' : 'send'}
         rows="1"
         value={draft}
@@ -583,7 +600,7 @@
       {input}
       {connected} {isRunning} {modelLabel} {modelDisplayName} {reasoningEffort} {permissionMode}
       {contextMetrics} {contextWindow} {usage} {statusChips}
-      {coarsePointer} {touchOnly} hasInput={Boolean(draft.trim() || attachedFiles.length)}
+      {coarsePointer} {touchOnly} hasInput={Boolean(draft.trim() || attachments.files.length)}
       {onOpenModelPicker} {onSetReasoningEffort} {onSetPermissionMode}
       onAttach={() => { void loadIngest().catch(() => {}); fileInputEl?.click(); }} onSteer={() => submitComposer('steer')} {onCancel}
     />
@@ -594,7 +611,7 @@
   .composer-box {
     background: var(--surface-raised);
     border: 1px solid var(--border);
-    border-radius: 1.65rem;
+    border-radius: 1.25rem;
     padding: var(--sp-1);
     box-shadow: var(--shadow-float);
     transition: border-color var(--dur-1) var(--ease-out);
@@ -606,14 +623,14 @@
   }
 
   .composer-textarea {
-    flex: 1;
+    display: block;
     min-inline-size: 0;
-    align-self: center;
+    padding-inline: var(--sp-3);
     overflow-y: auto;
     overscroll-behavior-y: contain;
     min-block-size: calc(1lh + 0.3rem);
     max-block-size: calc(12lh + 0.3rem);
-    padding-block: 0.15rem;
+    padding-block: var(--sp-2) var(--sp-1);
     line-height: 1.4;
   }
 

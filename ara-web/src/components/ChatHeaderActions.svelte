@@ -15,13 +15,11 @@
     stageOpen: boolean;
     stageMode: 'split' | 'tabs';
     stageMobileTab: 'chat' | 'canvas';
-    hasMessages: boolean;
     hasWorkGroups: boolean;
     allWorkExpanded: boolean;
-    isRunning: boolean;
     authRequired: boolean;
     onOpenPalette: () => void;
-    onFork: () => void;
+    actions?: import('svelte').Snippet;
     onToggleFilesDrawer?: () => void;
     onToggleStage?: () => void;
     onSelectStageTab?: (tab: 'chat' | 'canvas') => void;
@@ -31,7 +29,7 @@
   }
 
   let {
-    projectMode, agentName, contextCount, contextOpen, onToggleContext, sidebarCollapsed, changedFileCount, filesDrawerOpen, canvasTileCount, canvasUnreadCount, stageOpen, stageMode, stageMobileTab, hasMessages, hasWorkGroups, allWorkExpanded, isRunning, authRequired, onOpenPalette, onFork, onToggleFilesDrawer, onToggleStage, onSelectStageTab, onToggleAllWork, onOpenSettings, touchOnly,
+    projectMode, agentName, contextCount, contextOpen, onToggleContext, sidebarCollapsed, changedFileCount, filesDrawerOpen, canvasTileCount, canvasUnreadCount, stageOpen, stageMode, stageMobileTab, hasWorkGroups, allWorkExpanded, authRequired, onOpenPalette, actions, onToggleFilesDrawer, onToggleStage, onSelectStageTab, onToggleAllWork, onOpenSettings, touchOnly,
   }: Props = $props();
 
   const changedFilesWord = $derived(changedFileCount === 1 ? 'file' : 'files');
@@ -121,19 +119,6 @@
     </button>
   {/if}
 
-  {#if hasMessages}
-    <button
-      type="button"
-      class="icon-btn compact-hide"
-      disabled={isRunning}
-      onclick={onFork}
-      aria-label="Fork current thread"
-      title="Fork thread"
-    >
-      <Icon name="git-fork" size={15} />
-    </button>
-  {/if}
-
   <button
     type="button"
     class="palette-trigger"
@@ -147,6 +132,8 @@
       <span class="kbd-hint desktop-only">⌘K</span>
     {/if}
   </button>
+
+  {@render actions?.()}
 
   {#if sidebarCollapsed || authRequired}
     <button

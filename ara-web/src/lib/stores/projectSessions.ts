@@ -1,9 +1,9 @@
-import * as clientPerf from '../client-perf';
+import { attachmentDraft } from '../attachmentDrafts.svelte';
+import { canTriage } from '../threadLifecycle';
+import { railState } from '../sidebarRail.svelte';
 import { workbenchInternals, SCRATCH_PROJECT_ID } from './workbenchInternals';
-import { reqOptsFor, clearHydrationRetryTimer } from './connection.svelte';
-import { loadActiveCustomizations } from './threadSettings';
-import { pushLocationHash, resetToBlankThread, removeThread, threadKey } from './threadRegistry.svelte';
-import { startMultiplexedStream } from './projectStream';
+import { reqOptsFor } from './connection.svelte';
+import { resetToBlankThread, removeThread, threadKey } from './threadRegistry.svelte';
 import type {
   HealthResponse,
   ProjectInfo,
@@ -26,8 +26,7 @@ import {
   forkSession,
   patchSession,
 } from '../agui';
-import { defaultMakeId as makeId } from './reducer';
-import { SCRATCH_EXPANDED_KEY, persistLastRoute } from './preferences';
+import { SCRATCH_EXPANDED_KEY } from './preferences';
 
 function makeLocalSessionSummary(
   threadId: string,
@@ -209,13 +208,16 @@ export async function refreshSessions(this: WorkbenchStore, query?: string) {
 
 export async function refreshSessionsForProject(this: WorkbenchStore, projectId: string, query?: string) {
   const sessionState = this[workbenchInternals].sessions;
+  const request = (sessionState.listRequests.get(projectId) ?? 0) + 1;
+  sessionState.listRequests.set(projectId, request);
   if (projectId === this.activeProjectId) this.sessionsLoading = true;
   try {
     const list = await fetchSessions(reqOptsFor(this, projectId), {
       query,
       includeArchived: true,
-      limit: 80,
+      limit: query?.trim() ? 200 : 80,
     });
+    if (sessionState.listRequests.get(projectId) !== request) return;
     const merged = reconcileProjectSessions(list, {
       projectId, query,
       existing: this.projectSessions[projectId] ?? [],
@@ -224,44 +226,43 @@ export async function refreshSessionsForProject(this: WorkbenchStore, projectId:
       fallbackSessions: sessionState.localFallbackSessions,
       createSummary: (id) => localSessionSummary(this, projectId, id),
     });
+    // A search supplements the cached inbox. It must not evict the open conversation.
+    if (query?.trim()) {
+      const seen = new Set(merged.map(s => s.session_id));
+      merged.push(...(this.projectSessions[projectId] ?? []).filter(s => !seen.has(s.session_id)));
+    }
     this.projectSessions = { ...this.projectSessions, [projectId]: merged };
   } catch (err) {
     if (err instanceof UnauthorizedError) this.authRequired = true;
   } finally {
-    if (projectId === this.activeProjectId) this.sessionsLoading = false;
+    if (projectId === this.activeProjectId && sessionState.listRequests.get(projectId) === request) this.sessionsLoading = false;
   }
 }
 
 export async function startNewThreadInProject(this: WorkbenchStore, projectId: string): Promise<string> {
   const sessionState = this[workbenchInternals].sessions;
-  const projectChanged = projectId !== this.activeProjectId;
-  clearHydrationRetryTimer(this);
-  if (projectChanged) {
-    void loadActiveCustomizations(this, projectId);
-  }
-  const newId = makeId('thread');
-  const key = threadKey(projectId, newId);
   ensureProjectExpanded(this, projectId);
-  this.activeProjectId = projectId;
-  this.activeThreadId = newId;
+  railState.searchQuery = '';
+  if (railState.scopeProjectId && railState.scopeProjectId !== projectId) railState.scopeProjectId = null;
+  const current = this.activeThread;
+  const summary = this.sessionSummary(projectId, current.id);
+  const uploads = attachmentDraft(current);
+  // Repeated compose clicks should focus an untouched blank, never overwrite a draft.
+  if (projectId === this.activeProjectId && current.hydrated && summary &&
+      !summary.title && !summary.message_count && !summary.archived && !summary.pinned &&
+      !summary.settled && !summary.snoozed_until && !summary.worktree_path &&
+      !current.title && !current.items.length && !current.composerDraft && !current.isRunning &&
+      !current.canvasTiles.length && !uploads.pending && !uploads.files.length &&
+      (projectId !== SCRATCH_PROJECT_ID || (!this.contextSnapshot?.uploads.length && !this.contextSnapshot?.artifacts.length))) {
+    await sessionState.pendingCreatePromises.get(threadKey(projectId, current.id));
+    return current.id;
+  }
+  const newId = resetToBlankThread(this, projectId);
+  const key = threadKey(projectId, newId);
   if (projectId === SCRATCH_PROJECT_ID) void this.loadChatAgentChoices();
-  persistLastRoute(projectId, newId);
-  clientPerf.setForeground(reqOptsFor(this, projectId).baseUrl ?? '', newId);
-  const ts = this.ensureThread(projectId, newId);
-  ts.hydrated = true;
-  this.stageOpen = false;
-  this.stageUserCollapsed = false;
-  this.stageFocusedId = null;
-  this.stageMobileTab = 'chat';
   const optimistic = localSessionSummary(this, projectId, newId);
   sessionState.pendingSessionCreates.set(key, optimistic);
   upsertProjectSession(this, projectId, optimistic);
-  pushLocationHash(this, projectId, newId);
-  if (projectChanged && this[workbenchInternals].connection.hasConnectedOnce && this.connected) {
-    startMultiplexedStream(this, projectId);
-  }
-  this[workbenchInternals].registry.versionCounter++;
-  this.syncDocumentTitle();
   this.announce(`Started new thread in ${this.workspaceName}`);
 
   const persistPromise = (async () => {
@@ -373,7 +374,7 @@ export async function toggleArchiveSession(this: WorkbenchStore, sessionId: stri
     const ts = this[workbenchInternals].registry.threadMap.get(threadKey(projectId, sessionId));
     if (ts) ts.archived = Boolean(updated.archived);
     await this.refreshSessionsForProject(projectId);
-    this.announce(nextArchived ? 'Archived thread' : 'Restored thread');
+    this.showToast(nextArchived ? 'Archived. Use Show archived threads to restore it.' : 'Conversation restored', 'info');
   } catch (err) {
     this.showToast(err instanceof Error ? err.message : String(err), 'error');
   }
@@ -394,9 +395,13 @@ export function sessionSummary(this: WorkbenchStore, projectId: string, sessionI
 export async function removeSession(this: WorkbenchStore, sessionId: string, projectId = this.activeProjectId) {
   const sessionState = this[workbenchInternals].sessions;
   const key = threadKey(projectId, sessionId);
+  if (!canTriage(this.getThreadStatus(projectId, sessionId)) ||
+      this[workbenchInternals].registry.threadMap.get(key)?.isRunning) {
+    this.showToast('Stop the current turn before deleting this conversation.', 'warning');
+    return;
+  }
   const hadLocal =
     sessionState.pendingSessionCreates.has(key) || sessionState.localFallbackSessions.has(key);
-  removeProjectSessionLocal(this, projectId, sessionId);
   try {
     await sessionState.pendingCreatePromises.get(key);
     const res = await deleteSession(reqOptsFor(this, projectId), sessionId);
@@ -405,13 +410,13 @@ export async function removeSession(this: WorkbenchStore, sessionId: string, pro
       this.showToast(res.detail || `Could not delete thread (HTTP ${res.status})`, 'error');
       return;
     }
-    removeThread(this, projectId, sessionId);
-
+    removeProjectSessionLocal(this, projectId, sessionId);
     if (projectId === this.activeProjectId && sessionId === this.activeThreadId) {
       resetToBlankThread(this, projectId);
     }
+    removeThread(this, projectId, sessionId);
     await this.refreshSessionsForProject(projectId);
-    this.announce('Thread deleted');
+    this.showToast(projectId === SCRATCH_PROJECT_ID ? 'Chat deleted' : 'Thread deleted', 'info');
   } catch (err) {
     if (err instanceof UnauthorizedError) {
       this.authRequired = true;

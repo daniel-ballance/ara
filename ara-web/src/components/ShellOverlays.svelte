@@ -33,7 +33,7 @@
   }
 
   let {
-    overlays, mobileDrawerEl = $bindable(), sidebar, allWorkExpanded, hasMessages,
+    overlays = $bindable(), mobileDrawerEl = $bindable(), sidebar, allWorkExpanded, hasMessages,
     activeSettled, canSettleThread, focusComposer, openModelPicker, handleSubmitPrompt,
     toggleAllWork, toggleSettleActiveThread,
   }: Props = $props();
@@ -211,6 +211,8 @@
       activeModel={store.modelLabel}
       models={store.models}
       loading={store.modelsLoading}
+      error={store.modelsError}
+      onRetry={() => void store.refreshModels()}
       onClose={() => {
         overlays.modelDialogOpen = false;
       }}

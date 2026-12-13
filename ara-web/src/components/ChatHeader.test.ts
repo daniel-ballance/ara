@@ -9,7 +9,7 @@ it('includes the visible shortcut and counts in header button names', () => {
     attentionCount: 2, changedFileCount: 3, hasMessages: true, hasWorkGroups: true,
     allWorkExpanded: false, isRunning: true, authRequired: false, connectionState: 'running',
     onOpenMobileDrawer: noop, onToggleDesktopSidebar: noop, onOpenPalette: noop,
-    onFork: noop, onToggleFilesDrawer: noop, onToggleAllWork: noop, onOpenSettings: noop,
+    onToggleFilesDrawer: noop, onToggleAllWork: noop, onOpenSettings: noop,
   } });
   expect(body).toContain('aria-label="WO 2 awaiting input, Expand sidebar"');
   expect(body).toContain('aria-label="⌘K Open command palette"');
@@ -25,7 +25,7 @@ it('uses singular wording for 1 changed file and leaves the open Canvas panel in
     hasMessages: true, hasWorkGroups: true, allWorkExpanded: false, isRunning: false,
     authRequired: false, connectionState: 'connected',
     onOpenMobileDrawer: noop, onToggleDesktopSidebar: noop, onOpenPalette: noop,
-    onFork: noop, onToggleFilesDrawer: noop, onToggleStage: noop,
+    onToggleFilesDrawer: noop, onToggleStage: noop,
     onToggleAllWork: noop, onOpenSettings: noop,
   } });
   expect(body).toContain('aria-label="1 changed file, toggle drawer"');
@@ -54,7 +54,7 @@ it('omits keyboard shortcut hints from visible text and accessible names on touc
       hasMessages: true, hasWorkGroups: true, allWorkExpanded: false, isRunning: false,
       authRequired: false, connectionState: 'connected',
       onOpenMobileDrawer: noop, onToggleDesktopSidebar: noop, onOpenPalette: noop,
-      onFork: noop, onToggleFilesDrawer: noop, onToggleStage: noop,
+      onToggleFilesDrawer: noop, onToggleStage: noop,
       onToggleAllWork: noop, onOpenSettings: noop,
     } });
     expect(body).toContain('aria-label="Open command palette"');
@@ -74,7 +74,7 @@ it('shows drawer badges in priority order (attention > unread > running) and omi
     changedFileCount: 0, hasMessages: true, hasWorkGroups: false,
     allWorkExpanded: false, isRunning: true, authRequired: false, connectionState: 'running' as const,
     onOpenMobileDrawer: noop, onToggleDesktopSidebar: noop, onOpenPalette: noop,
-    onFork: noop, onToggleFilesDrawer: noop, onToggleAllWork: noop, onOpenSettings: noop,
+    onToggleFilesDrawer: noop, onToggleAllWork: noop, onOpenSettings: noop,
   };
 
   // Active thread is running (isRunning: true), but no OTHER threads in the drawer -> no badge.
@@ -105,7 +105,7 @@ it('shows Chats, the active agent, and context without an ancestor Git branch', 
     sidebarCollapsed: false, changedFileCount: 1, hasMessages: true, hasWorkGroups: false,
     allWorkExpanded: false, isRunning: false, authRequired: false, connectionState: 'connected',
     onOpenMobileDrawer: noop, onToggleDesktopSidebar: noop, onOpenPalette: noop,
-    onFork: noop, onToggleFilesDrawer: noop, onToggleContext: noop, onToggleAllWork: noop,
+    onToggleFilesDrawer: noop, onToggleContext: noop, onToggleAllWork: noop,
     onOpenSettings: noop,
   } });
   expect(body).toContain('>Chats<');
@@ -122,7 +122,7 @@ it('renders a semantic desktop breadcrumb with workspace monogram and current th
     gitBranch: 'main', sidebarCollapsed: false, hasMessages: true, hasWorkGroups: false,
     allWorkExpanded: false, isRunning: false, authRequired: false, connectionState: 'connected',
     onOpenMobileDrawer: noop, onToggleDesktopSidebar: noop, onOpenPalette: noop,
-    onFork: noop, onToggleAllWork: noop, onOpenSettings: noop,
+    onToggleAllWork: noop, onOpenSettings: noop,
   } });
   expect(body).toContain('aria-label="Breadcrumb"');
   expect(body).toContain('aria-current="page"');
@@ -140,7 +140,7 @@ it('provides one reversible Canvas action in tab mode without repeating healthy 
       canvasTileCount: 2, canvasUnreadCount: 1, stageMode: 'tabs', stageMobileTab,
       hasMessages: false, hasWorkGroups: false, allWorkExpanded: false, isRunning: false,
       authRequired: false, connectionState: 'connected', onOpenMobileDrawer: noop,
-      onToggleDesktopSidebar: noop, onOpenPalette: noop, onFork: noop, onSelectStageTab: noop,
+      onToggleDesktopSidebar: noop, onOpenPalette: noop, onSelectStageTab: noop,
       onToggleAllWork: noop, onOpenSettings: noop,
     } });
     expect(body).not.toContain('mobile-dot');
