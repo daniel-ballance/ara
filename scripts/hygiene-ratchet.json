@@ -53,12 +53,6 @@
     "ara-tui/src/ara/tui/turn_controller.py::TurnController.start_run._consume": 7
   },
   "private_imports": {
-    "ara-core/src/ara/_shims/main/dynamic_workflow.py -> ara.agent_spec._ACTIVE_SPEC_BINDING_VAR": 1,
-    "ara-core/src/ara/_shims/main/dynamic_workflow.py -> ara.agent_spec._build_agent_from_spec": 1,
-    "ara-core/src/ara/_shims/main/skills.py -> ara.agent_spec._SPEC_READ_ONLY_VAR": 1,
-    "ara-core/src/ara/_shims/main/sub_agents.py -> ara.agent_spec._ACTIVE_SPEC_BINDING_VAR": 1,
-    "ara-core/src/ara/_shims/mcp/resources_prompts.py -> ara._shims.mcp._extract_mcp_text": 1,
-    "ara-core/src/ara/_shims/mcp/skills.py -> ara._shims.mcp._extract_mcp_text": 1,
     "ara-core/src/ara/cli/__init__.py -> ara.cli.app._start_tui": 1,
     "ara-core/src/ara/cli/__init__.py -> ara.cli.perf._perf_value": 1,
     "ara-core/src/ara/cli/evals.py -> ara.cli.perf._perf_value": 1,

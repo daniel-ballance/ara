@@ -8,10 +8,11 @@ import logging
 import time
 from contextvars import ContextVar
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import PositiveInt
+from pydantic import PositiveInt, StringConstraints, TypeAdapter
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 lazy from pydantic_ai import Agent
@@ -78,7 +79,14 @@ def spec_is_hard_read_only(spec: AgentSpec) -> bool:
     return has_ro_fs
 
 
-_spec_is_hard_read_only = spec_is_hard_read_only
+def active_spec_binding() -> WorkspaceSpecBinding | None:
+    """Workspace scope while constructing the current spec."""
+    return _ACTIVE_SPEC_BINDING_VAR.get()
+
+
+def active_spec_read_only() -> bool:
+    """Read-only policy while constructing the current spec."""
+    return _SPEC_READ_ONLY_VAR.get()
 
 
 def build_agent_from_spec(
@@ -126,13 +134,23 @@ def construct_agent_from_spec(
         )
 
 
-_build_agent_from_spec = construct_agent_from_spec
-
-
 def bind_agent_spec(spec: AgentSpec, *, binding: WorkspaceSpecBinding) -> AgentSpec:
     """Bind declared capabilities to the effective workspace without mutating the spec."""
     capabilities = [_bind_capability(cap, binding) for cap in spec.capabilities]
     return spec.model_copy(update={"capabilities": capabilities})
+
+
+_PROFILE_NAME = TypeAdapter(Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]{0,47}$")])
+
+
+def _browser_profile(binding: WorkspaceSpecBinding, name: str) -> str:
+    # Worktrees and chat threads may share state. Scope browser credentials to a workspace.
+    profile = _PROFILE_NAME.validate_python(name)
+    workspace = sha256(str(binding.workspace_dir.resolve()).encode()).hexdigest()
+    path = binding.state_dir.resolve() / "browser-profiles" / workspace / profile
+    if path.resolve() != path:
+        raise ValueError("CDPBrowser.profile cannot use symlinks")
+    return str(path)
 
 
 _STATE_DATABASES = {
@@ -148,6 +166,13 @@ def _bind_capability(cap: CapabilitySpec, binding: WorkspaceSpecBinding) -> Capa
     if cap.name == "PrefixTools" and "capability" in args:
         nested = CapabilitySpec.model_validate(args["capability"])
         args["capability"] = _bind_capability(nested, binding).model_dump(context={"use_short_form": True})
+    elif cap.name == "BedrockAgentCoreSandbox":
+        # The runtime passes an explicit local backend, which wins over workspace capabilities.
+        raise ValueError("BedrockAgentCoreSandbox conflicts with Ara's local workspace. Use an unbound agent.")
+    elif cap.name == "CDPBrowser" and "profile" in args:
+        if "user_data_dir" in args:
+            raise ValueError("Choose CDPBrowser.profile or user_data_dir")
+        args["user_data_dir"] = _browser_profile(binding, args.pop("profile"))
     elif cap.name in _STATE_DATABASES:
         database = args.get("database")
         backend = args.get("backend")
@@ -209,10 +234,8 @@ def _bind_workflow_entry(entry: dict[str, Any], binding: WorkspaceSpecBinding) -
 __all__ = [
     "AGENTS_DIR",
     "WorkspaceSpecBinding",
-    "_ACTIVE_SPEC_BINDING_VAR",
-    "_SPEC_READ_ONLY_VAR",
-    "_build_agent_from_spec",
-    "_spec_is_hard_read_only",
+    "active_spec_binding",
+    "active_spec_read_only",
     "bind_agent_spec",
     "build_agent_from_spec",
     "construct_agent_from_spec",

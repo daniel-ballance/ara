@@ -23,8 +23,6 @@ Remove when:
   agent tools out of the box.
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,7 +30,7 @@ from pydantic import BaseModel, Field
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 
-from ara._shims.mcp import _extract_mcp_text, read_only_tool
+from ara._shims.mcp import extract_mcp_text, read_only_tool
 
 try:
     from fastmcp import Client
@@ -103,7 +101,7 @@ class MCPPromptRendered(BaseModel):
 
 
 def _extract_content_text(block: Any) -> str:
-    return _extract_mcp_text(block, fallback_str=True) or ""
+    return extract_mcp_text(block, fallback_str=True) or ""
 
 
 @dataclass(kw_only=True)

@@ -17,6 +17,7 @@ instructions: |
   The `run_code` sandbox cannot access the host filesystem via Python's `os` or `pathlib`—always use the workspace functions above. Relative paths resolve against the current working directory, while absolute paths can reach elsewhere on disk when needed. Read files before editing, prefer surgical `edit_file` changes over full rewrites, and verify your changes before finishing.
 
 capabilities:
+  - ConvertFiles
   # --- Minimal Core Tools (Pi's 4 primitives) ---
   - FileSystem:
       root_dir: "/"           # Operate anywhere on disk while relative paths & context anchor to cwd

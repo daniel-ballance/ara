@@ -15,6 +15,8 @@ lazy import pydantic_ai_harness as harness
 lazy from pydantic_ai.agent.spec import CapabilityNamespace
 lazy from pydantic_ai.capabilities import CAPABILITY_TYPES, AbstractCapability
 
+lazy from ara._shims.main.browser import SpecCDPBrowser
+lazy from ara._shims.main.installed import installed_targets
 lazy from ara._shims.main.code_mode import build_code_mode_type
 lazy from ara._shims.main.compaction import SpecClearToolResults, SpecCompactionThreshold
 lazy from ara._shims.main.conversation_search import build_conversation_search_type
@@ -33,6 +35,7 @@ lazy from ara._shims.main.sub_agents import build_sub_agents_type
 # Lambdas keep the PEP 810 `lazy from` bindings deferred until a capability is requested.
 _SHIM_BUILDERS: dict[str, Callable[[], type[AbstractCapability[Any]]]] = {
     "Advisor": lambda: build_advisor_type(),
+    "CDPBrowser": lambda: SpecCDPBrowser,
     "CodeMode": lambda: build_code_mode_type(),
     "CompactionThreshold": lambda: SpecCompactionThreshold,
     "ClearToolResults": lambda: SpecClearToolResults,
@@ -56,7 +59,7 @@ def __getattr__(name: str) -> type[AbstractCapability[Any]]:
 
 
 @cache
-def capability_namespace() -> CapabilityNamespace:
+def _application_namespace() -> CapabilityNamespace:
     """Allow only application-owned targets. Specs cannot import arbitrary modules."""
     names = {
         name: f"pydantic_ai_harness:{name}"
@@ -65,3 +68,10 @@ def capability_namespace() -> CapabilityNamespace:
     }
     names.update({name: f"{__name__}:{name}" for name in _SHIM_BUILDERS})
     return CapabilityNamespace(names=names)
+
+
+def capability_namespace() -> CapabilityNamespace:
+    """Keep entry points lazy and authorize each installed target by name and distribution."""
+    namespace = _application_namespace()
+    additional = installed_targets(set(namespace.names) | set(CAPABILITY_TYPES))
+    return CapabilityNamespace(names={**namespace.names, **additional}) if additional else namespace

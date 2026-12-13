@@ -26,23 +26,25 @@ Remove when:
   subscriptions and non-blocking task handoff natively.
 """
 
-from __future__ import annotations
-
 import asyncio
 import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from contextlib import suppress
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from typing import Any, Literal
 
+import anyio
 from pydantic import BaseModel
+from pydantic_ai.exceptions import UserError
 from pydantic_ai.external_events import (
     fail_external_event,
     resolve_external_event,
     wait_for_external_event,
 )
-from pydantic_ai.tools import RunContext
+from pydantic_ai.in_flight import InFlightRegistry, InFlightWork
+from pydantic_ai.tools import RunContext, ToolAnnotations
 from pydantic_ai.toolsets import ToolsetTool, WrapperToolset
 
 try:
@@ -176,6 +178,42 @@ class MCPEventSubscriber:
         await self.stop()
 
 
+@dataclass
+class _Job:
+    pending: PendingMCPTask
+    registry: InFlightRegistry | None = None
+    work: InFlightWork[None] | None = None
+    token: str | None = None
+
+    def register(self, ctx: RunContext[Any], *, detached: bool) -> None:
+        if ctx.run_id is None:  # Direct Canvas calls have no agent run.
+            return
+        self.registry = ctx.in_flight
+        self.work = self.registry.register(
+            kind="mcp_task", name=self.pending.tool_name,
+            id=f"mcp:{ctx.tool_call_id or self.pending.correlation_id}:{self.pending.correlation_id}",
+            on_end="detach" if detached else "cancel",
+            cancel=None if detached else self.cancel_wait,
+        )
+
+    def cancel_wait(self) -> None:
+        if self.token is not None:
+            with suppress(UserError):  # The external wait may already have timed out.
+                fail_external_event(self.token, "MCP wait cancelled.")
+
+    def settle(self, status: str, error: BaseException | None = None) -> None:
+        self.pending.status = status if status in ("failed", "cancelled") else "completed"
+        if self.work is None or self.registry is None:
+            return
+        self.token = None
+        if status == "cancelled":
+            self.work.cancel()
+        else:
+            if status == "failed" and error is None:
+                error = RuntimeError("Remote MCP task failed.")
+            self.registry.settle(self.work, error=error)
+
+
 @dataclass(kw_only=True)
 class MCPTaskEventBridge(WrapperToolset[Any]):
     """Marries `fastmcp[tasks]` execution with `fastmcp[events]` push completion.
@@ -198,50 +236,38 @@ class MCPTaskEventBridge(WrapperToolset[Any]):
     wait_timeout: float = 300.0
     on_wake: EventCallback | None = None
 
-    _pending: dict[str, PendingMCPTask] = field(default_factory=dict, init=False, repr=False)
-    _tasks: dict[str, ToolTask] = field(default_factory=dict, init=False, repr=False)
-    _wait_tokens: dict[str, str] = field(default_factory=dict, init=False, repr=False)
-    _buffered_events: dict[str, EventOccurrence] = field(
-        default_factory=dict, init=False, repr=False
-    )
-    _hooked: bool = field(default=False, init=False, repr=False)
+    _pending: dict[str, _Job] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self) -> None:
-        self._ensure_hooked()
-
-    def _ensure_hooked(self) -> None:
-        if not self._hooked:
-            self.subscriber.add_callback(self._handle_event)
-            self._hooked = True
+        self.subscriber.add_callback(self._handle_event)
 
     @property
     def pending_tasks(self) -> list[PendingMCPTask]:
-        return [t for t in self._pending.values() if t.status == "running"]
+        return [job.pending for job in self._pending.values()]
 
     async def _handle_event(self, occ: EventOccurrence) -> None:
-        corr_raw = occ.data.get(self.correlation_event_key)
-        if not isinstance(corr_raw, str) or not corr_raw:
-            return
-
-        pending = self._pending.get(corr_raw)
-        if pending is not None:
-            status = str(occ.data.get("status", "completed"))
-            pending.status = status if status in ("failed", "cancelled") else "completed"
-
-        # Case 1: a `mode="wait"` call is suspended on `wait_for_external_event`.
-        token = self._wait_tokens.pop(corr_raw, None)
-        if token is not None:
-            resolve_external_event(token, occ.data)
-            return
-
-        # If the push arrived before `wait_for_external_event` registered, buffer it.
+        corr = occ.data.get(self.correlation_event_key)
+        if not isinstance(corr, str) or (job := self._pending.get(corr)) is None:
+            return  # Unrelated or duplicate event.
         if self.mode == "wait":
-            self._buffered_events[corr_raw] = occ
+            if job.token is not None:
+                resolve_external_event(job.token, occ.data)
+                job.token = None
             return
 
-        # Case 2: `mode="fire_and_wake"` — notify host immediately without polling.
-        if self.on_wake is not None and pending is not None:
+        del self._pending[corr]
+        job.settle(str(occ.data.get("status", "completed")))
+        if self.on_wake is not None:
             await _invoke_callback(self.on_wake, occ)
+
+    async def get_tools(self, ctx: RunContext[Any]) -> dict[str, ToolsetTool[Any]]:
+        tools = dict(await super().get_tools(ctx))
+        for name, tool in tools.items():
+            if self._resolve_tool_name(name) is not None:
+                definition = tool.tool_def
+                hints = replace(definition.annotations or ToolAnnotations(), long_running=True)
+                tools[name] = replace(tool, tool_def=replace(definition, annotations=hints))
+        return tools
 
     def _resolve_tool_name(self, name: str) -> str | None:
         """Match bare tool name or prefixed `<prefix>_<tool>` against `task_tools`."""
@@ -263,7 +289,6 @@ class MCPTaskEventBridge(WrapperToolset[Any]):
         if remote_name is None:
             return await super().call_tool(name, tool_args, ctx, tool)
 
-        self._ensure_hooked()
         if not self.subscriber.running:
             await self.subscriber.start()
 
@@ -271,56 +296,47 @@ class MCPTaskEventBridge(WrapperToolset[Any]):
         corr_id = str(args.get(self.correlation_arg) or f"job-{uuid.uuid4().hex[:10]}")
         args[self.correlation_arg] = corr_id
 
-        if self.mode == "fire_and_wake":
-            # Register BEFORE submitting so an instant push event during submission
-            # still matches `self._pending[corr_id]` and fires `on_wake`.
-            pending_entry = PendingMCPTask(
-                task_id="submitting",
-                correlation_id=corr_id,
-                tool_name=remote_name,
-                event_name=self.subscriber.event_name,
-            )
-            self._pending[corr_id] = pending_entry
-            try:
-                task = await call_tool_task(self.client, remote_name, args)
-            except BaseException:
-                self._pending.pop(corr_id, None)
-                raise
-            self._tasks[corr_id] = task
-            pending_entry.task_id = task.task_id
-            return SubmittedTaskHandle(
-                task_id=task.task_id,
-                correlation_id=corr_id,
-                tool_name=remote_name,
-                event_name=self.subscriber.event_name,
-            ).model_dump()
+        # Install one record before submitting. An instant push can arrive inside
+        # call_tool_task(), and the external waiter already accepts replies then.
+        if corr_id in self._pending:
+            raise ValueError(f"MCP job {corr_id!r} is already pending.")
+        job = _Job(PendingMCPTask(
+            task_id="submitting", correlation_id=corr_id, tool_name=remote_name,
+            event_name=self.subscriber.event_name,
+        ))
+        detached = self.mode == "fire_and_wake"
+        job.register(ctx, detached=detached)
+        self._pending[corr_id] = job
+        task: ToolTask | None = None
 
-        # `mode="wait"`: zero-poll wait via `pydantic_ai.external_events`.
-        async def _submit_and_bind(token: str) -> dict[str, Any] | None:
-            # Register token BEFORE submitting so even an instant push resolves it.
-            self._wait_tokens[corr_id] = token
+        async def submit(token: str) -> None:
+            nonlocal task
+            job.token = token
             task = await call_tool_task(self.client, remote_name, args)
-            self._tasks[corr_id] = task
-            self._pending[corr_id] = PendingMCPTask(
-                task_id=task.task_id,
-                correlation_id=corr_id,
-                tool_name=remote_name,
-                event_name=self.subscriber.event_name,
-            )
-            buffered = self._buffered_events.pop(corr_id, None)
-            if buffered is not None:
-                self._wait_tokens.pop(corr_id, None)
-                return dict(buffered.data)
-            return None
+            job.pending.task_id = task.task_id
 
         try:
-            return await wait_for_external_event(
-                f"mcp_task:{corr_id}",
-                ask=_submit_and_bind,
-                timeout=timedelta(seconds=self.wait_timeout),
+            if detached:
+                task = await call_tool_task(self.client, remote_name, args)
+                job.pending.task_id = task.task_id
+                return SubmittedTaskHandle(
+                    task_id=task.task_id, correlation_id=corr_id,
+                    tool_name=remote_name, event_name=self.subscriber.event_name,
+                ).model_dump()
+
+            result = await wait_for_external_event(
+                f"mcp_task:{corr_id}", ask=submit, timeout=timedelta(seconds=self.wait_timeout),
             )
-        except Exception as exc:
-            token = self._wait_tokens.pop(corr_id, None)
-            if token is not None:
-                fail_external_event(token, exc)
+            job.settle(str(result.get("status", "completed")))
+            return result
+        except BaseException as exc:
+            job.settle("cancelled" if isinstance(exc, asyncio.CancelledError) else "failed", exc)
+            if task is not None and not detached:
+                # The run owns this wait. Ask the server to stop, preserving the
+                # caller's cancellation or timeout if cancellation is unsupported.
+                with suppress(Exception), anyio.move_on_after(2, shield=True):
+                    await task.cancel()
             raise
+        finally:
+            if (not detached or task is None) and self._pending.get(corr_id) is job:
+                del self._pending[corr_id]

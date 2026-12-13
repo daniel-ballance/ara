@@ -57,3 +57,9 @@ review["count"]
 ```
 
 Harness validates each result and can ask the child to retry an invalid answer. Omitting `output_schema` uses the child’s ordinary output type. Supplying it replaces that type for the call. Leave the option disabled for children whose declared output contract must always apply.
+
+## Combine reviews
+
+Ask the bundled Ara agent to use its [parallel-review skill](../ara-core/src/ara/skills/parallel-review/SKILL.md) on a named diff. Two read-only reviewers inspect correctness and failure handling concurrently. The workflow validates findings, combines exact location and normalized text matches, keeps both suggested tests, and sorts by priority. It returns a Canvas table for clients that advertise one. The agent verifies findings before presenting them. A single reviewer failure leaves the review incomplete.
+
+The [live effort and recall benchmark](../benchmarks/compaction.md#live-provider-sample) includes the commands, raw measurements and limitations.

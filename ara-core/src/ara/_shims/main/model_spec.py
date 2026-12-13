@@ -16,7 +16,7 @@ import pydantic_ai.capabilities as core_caps
 lazy import pydantic_ai_harness as harness
 from pydantic_ai.capabilities import AbstractCapability
 
-from ara._shims.main._models import resolve_model_spec
+from ara._shims.main._models import ModelSpec, resolve_model_spec
 
 
 def build_model_fallback_type() -> type[AbstractCapability[Any]]:
@@ -34,27 +34,22 @@ def build_model_fallback_type() -> type[AbstractCapability[Any]]:
             models: str | dict[str, Any] | list[str | dict[str, Any]],
             *,
             settings: dict[str, Any] | None = None,
-            fallback_on: str | list[str] | tuple[str, ...] = (
-                "ModelAPIError",
-                "ContentFilterError",
-                "OutputTokenLimitExceeded",
-            ),
-            sticky: bool = False,
+            **kwargs: Any,
         ) -> core_caps.ModelFallback:
-            # SHIM(pydantic-ai): `_SPEC_FALLBACK_ERRORS` is private to `pydantic_ai.capabilities.model_fallback`
-            # because `ModelFallback.from_spec` only accepts bare model name strings and rejects `{model, settings}` dicts.
-            # Remove when: `ModelFallback.from_spec` accepts `Model` objects or `{model, settings}` entries natively.
-            from pydantic_ai.capabilities.model_fallback import (
-                _SPEC_FALLBACK_ERRORS,
-                spec_exception_types,
-            )
-
-            items = [models] if isinstance(models, (str, dict)) else list(models)
-            resolved = [resolve_model_spec(item, settings=settings) for item in items]
-            error_types = spec_exception_types(
-                fallback_on, _SPEC_FALLBACK_ERRORS, owner="ModelFallback", param="fallback_on"
-            )
-            return core_caps.ModelFallback(*resolved, fallback_on=error_types, sticky=sticky)
+            # Keep upstream validation, retry policy and lazy model aliases. Only
+            # models with Ara settings need to become concrete objects here.
+            items = [models] if isinstance(models, (str, dict)) else models
+            options = [
+                ModelSpec(model=item) if isinstance(item, str) else ModelSpec.model_validate(item)
+                for item in items
+            ]
+            fallback = core_caps.ModelFallback.from_spec([option.model for option in options], **kwargs)
+            fallback.models = [
+                resolve_model_spec(option, settings=settings)
+                if settings or option.settings else option.model
+                for option in options
+            ]
+            return fallback
 
     return _SpecModelFallback
 

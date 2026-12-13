@@ -8,13 +8,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+from types import SimpleNamespace
 from typing import Any
+
+import pytest
 
 from fastmcp import Client
 from fastmcp.skills.client import SkillsClientExtension
 from fastmcp_events import EventsClientExtension
 from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.capabilities import IncludeToolReturnSchemas
+from pydantic_ai.in_flight import InFlightRegistry
 from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 from pydantic_ai_harness import CodeMode
@@ -92,8 +96,25 @@ def test_workbench_integrates_with_pydantic_ai_codemode_and_return_schemas() -> 
     asyncio.run(_run())
 
 
-def test_shim_tasks_plus_events_zero_poll_wait_and_failure() -> None:
+@pytest.fixture
+def mcp_work(monkeypatch):
+    """Capture the real run's handles without keeping a second registry in production."""
+    handles = []
+    register = InFlightRegistry.register
+
+    def record(registry, **kwargs):
+        handle = register(registry, **kwargs)
+        if handle.kind == "mcp_task":
+            handles.append(handle)
+        return handle
+
+    monkeypatch.setattr(InFlightRegistry, "register", record)
+    return handles
+
+
+def test_shim_tasks_plus_events_zero_poll_wait_and_failure(mcp_work) -> None:
     """Verify `MCPTaskEventBridge(mode='wait')` resolves via SEP-3415 push with zero polling."""
+    from ara.core.mcp_toolset import make_direct_run_ctx
 
     async def _run() -> None:
         mcp = _fresh_server()
@@ -108,6 +129,13 @@ def test_shim_tasks_plus_events_zero_poll_wait_and_failure() -> None:
                 task_tools=frozenset({"run_job"}),
                 mode="wait",
             )
+
+            async with bridged:
+                tools = await bridged.get_tools(make_direct_run_ctx())
+                hints = tools["run_job"].tool_def.annotations
+                assert hints.long_running is True
+                assert hints.read_only is False and hints.destructive is False
+                assert tools["list_notes"].tool_def.annotations.long_running is None
 
             # Happy path: task completes and push event resolves `wait_for_external_event`.
             agent = Agent(
@@ -150,11 +178,15 @@ def test_shim_tasks_plus_events_zero_poll_wait_and_failure() -> None:
             assert fail_payload["job_id"] == "wait-fail-1"
             assert fail_payload["status"] == "failed"
             assert fail_payload["steps_completed"] == 1
+            assert [(work.on_end, work.state) for work in mcp_work] == [
+                ("cancel", "succeeded"), ("cancel", "failed"),
+            ]
+            assert not bridged.pending_tasks
 
     asyncio.run(_run())
 
 
-def test_shim_tasks_plus_events_fire_and_wake() -> None:
+def test_shim_tasks_plus_events_fire_and_wake(mcp_work) -> None:
     """Verify `MCPTaskEventBridge(mode='fire_and_wake')` returns immediately & wakes via push."""
 
     async def _run() -> None:
@@ -204,6 +236,8 @@ def test_shim_tasks_plus_events_fire_and_wake() -> None:
             assert len(woken) == 1
             assert woken[0]["job_id"] == "fire-1"
             assert woken[0]["status"] == "completed"
+            work, = mcp_work
+            assert (work.on_end, work.state) == ("detach", "succeeded")
             assert bridged.pending_tasks == []
 
     asyncio.run(_run())
@@ -343,3 +377,90 @@ def test_shim_mcp_skills_and_resources_prompts_capabilities() -> None:
             assert summary["rendered_has_roadmap"] is True
 
     asyncio.run(_run())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["wait", "fire_and_wake"])
+async def test_mcp_run_end_and_late_push(monkeypatch, mcp_work, mode):
+    from ara._shims.mcp import events
+
+    submitted, cancelled = asyncio.Event(), asyncio.Event()
+    wakes = []
+
+    async def cancel():
+        cancelled.set()
+
+    async def submit(client, name, args):
+        submitted.set()
+        return SimpleNamespace(task_id="remote", cancel=cancel)
+
+    monkeypatch.setattr(events, "call_tool_task", submit)
+    async with Client(_fresh_server(), extensions=[EventsClientExtension()]) as client, MCPEventSubscriber(
+        client, event_name="job.completed",
+    ) as subscriber:
+        bridge = MCPTaskEventBridge(
+            wrapped=MCPToolset(client, id="test"), client=client, subscriber=subscriber,
+            mode=mode, on_wake=wakes.append,
+        )
+        agent = Agent(
+            _single_tool_call_model("run_job", {"name": "slow", "job_id": "gate"}), toolsets=[bridge],
+        )
+        async with asyncio.timeout(5), agent:
+            runner = asyncio.create_task(agent.run("Start"))
+            await submitted.wait()
+            work, = mcp_work
+            assert work.state == "running"
+            if mode == "wait":
+                runner.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await runner
+                assert cancelled.is_set()
+                assert work.state == "cancelled"
+            else:
+                await runner
+                assert work.state == "running"
+                assert not cancelled.is_set()
+
+            event = SimpleNamespace(data={"job_id": "gate", "status": "completed"})
+            await bridge._handle_event(event)
+            await bridge._handle_event(event)
+            assert wakes == ([event] if mode == "fire_and_wake" else [])
+            assert work.state == ("succeeded" if mode == "fire_and_wake" else "cancelled")
+            assert bridge.pending_tasks == []
+
+
+@pytest.mark.anyio
+async def test_direct_mcp_wait_ignores_foreign_events_and_cleans_up_on_timeout(monkeypatch):
+    from pydantic_ai.external_events import ExternalEventError
+
+    from ara._shims.mcp import events
+    from ara.core.mcp_toolset import make_direct_run_ctx
+
+    cancelled = asyncio.Event()
+
+    async def cancel():
+        cancelled.set()
+
+    async def submit(client, name, args):
+        if args["job_id"] == "immediate":
+            await bridge._handle_event(SimpleNamespace(data={"job_id": "immediate", "status": "completed"}))
+        return SimpleNamespace(task_id="remote", cancel=cancel)
+
+    monkeypatch.setattr(events, "call_tool_task", submit)
+    async with Client(_fresh_server(), extensions=[EventsClientExtension()]) as client, MCPEventSubscriber(
+        client, event_name="job.completed",
+    ) as subscriber:
+        bridge = MCPTaskEventBridge(wrapped=MCPToolset(client), client=client, subscriber=subscriber)
+        ctx = make_direct_run_ctx()
+        async with bridge:
+            tool = (await bridge.get_tools(ctx))["run_job"]
+            result = await bridge.call_tool("run_job", {"job_id": "immediate"}, ctx, tool)
+            assert result == {"job_id": "immediate", "status": "completed"}
+            assert not bridge.pending_tasks and not cancelled.is_set()
+            # Stale completions must never resolve a later wait using the same correlation ID.
+            await bridge._handle_event(SimpleNamespace(data={"job_id": "stale", "status": "completed"}))
+            bridge.wait_timeout = 0.02
+            with pytest.raises(ExternalEventError, match="No resolution"):
+                await bridge.call_tool("run_job", {"job_id": "stale"}, ctx, tool)
+            assert cancelled.is_set()
+            assert not bridge.pending_tasks

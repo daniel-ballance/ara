@@ -13,6 +13,7 @@ Run `make examples` for steps 1–4 or `make reference` to include their contrac
 ## Configure and observe an agent
 
 - [Agent construction](agent-construction.md) covers tool concurrency, capability names and nested workspace policies.
+- [Browser, file and model capabilities](agent-capabilities.md) covers isolated profiles, fallback, installed capabilities, direct Gemini caching and remote workspaces.
 - [Agent intelligence](agent-intelligence.md) covers Adaptive effort, model-specific instructions and structured workflow results.
 - [Conversation recall and compaction](../benchmarks/compaction.md) describes SQLite indexing, the scan fallback and an offline benchmark.
 

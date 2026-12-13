@@ -83,7 +83,7 @@ def test_review_runtime_never_loads_mutating_workspace_plugins(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ara_config_dir: Path
 ) -> None:
     """The hard read-only `review` agent runs with only the core `ara` extension, ignoring `.ara/plugins/`."""
-    from ara._shims.main._spec import AGENTS_DIR
+    from ara.agent_spec import AGENTS_DIR
     from ara.core.session import AraRuntime
     from ara.main import load_agent
 

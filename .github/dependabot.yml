@@ -1,0 +1,26 @@
+version: 2
+updates:
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    # Keep the workspace's supported floors independent of lockfile refreshes.
+    versioning-strategy: lockfile-only
+    allow:
+      - dependency-type: all
+    groups:
+      agent-stack:
+        patterns:
+          - "pydantic*"
+          - "fastmcp*"
+          - "mcp"
+          - "ag-ui-protocol"
+          - "a2ui-*"
+          - "anthropic"
+          - "claude-agent-sdk"
+          - "agent-client-protocol"
+          - "google-genai"
+          - "openai"
+      python:
+        patterns: ["*"]

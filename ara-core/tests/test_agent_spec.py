@@ -17,7 +17,7 @@ from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 
-from ara._shims.main._spec import AGENTS_DIR
+from ara.agent_spec import AGENTS_DIR
 from ara.main import load_agent
 
 # Tools that must never be tagged `read_only: true` for `CodeMode(speculate: declared)`.
@@ -123,6 +123,7 @@ def test_ara_streaming_run_workflow_background_tools_and_lazy_cdp(
     async def fake_stream(messages: list[object], info: AgentInfo):
         tool_map = {t.name: t for t in info.function_tools}
         if "run_workflow" in tool_map:
+            assert tool_map["run_workflow"].annotations.long_running is True
             if not top_tools:
                 for name, td in tool_map.items():
                     top_tools[name] = list(
@@ -495,7 +496,7 @@ def test_file_and_in_memory_agent_load_each_emit_one_span(tmp_path) -> None:
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
     from pydantic_ai.agent.spec import AgentSpec
 
-    from ara._shims.main._spec import build_agent_from_spec
+    from ara.agent_spec import build_agent_from_spec
     from ara.perf import TurnTiming
     from ara.settings import TelemetrySettings
     from ara.telemetry import configure_telemetry, read_recent_logs, shutdown_telemetry

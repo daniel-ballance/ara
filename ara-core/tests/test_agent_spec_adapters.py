@@ -103,7 +103,7 @@ def test_compaction_thresholds_and_manual_strategy(name, tmp_path, monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_unknown_window_uses_scoped_threshold_without_changing_model_defaults():
+async def test_unknown_window_uses_scoped_threshold_without_changing_model_defaults(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import Mock
 
@@ -112,10 +112,16 @@ async def test_unknown_window_uses_scoped_threshold_without_changing_model_defau
     from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
     from pydantic_ai.models.test import TestModel
 
-    from ara._shims.main.compaction import SpecClearToolResults, SpecCompactionThreshold
+    from pydantic_ai.capabilities import CompactionThreshold
+    from pydantic_ai_harness import ClearToolResults
 
-    early, clear = SpecClearToolResults.from_spec(max_fraction=0.7).capabilities
-    full = SpecCompactionThreshold(fraction=0.85)
+    from ara.main import AGENTS_DIR, load_agent
+
+    monkeypatch.chdir(tmp_path)
+    agent = load_agent(AGENTS_DIR / "ara.yaml", model=TestModel())
+    caps = agent.root_capability.capabilities
+    early, full = [cap for cap in caps if isinstance(cap, CompactionThreshold)]
+    clear = next(cap for cap in caps if isinstance(cap, ClearToolResults))
     ctx = SimpleNamespace(request_compaction=Mock(), in_durable_context=False)
     request = ModelRequestContext(
         model=TestModel(),
@@ -127,4 +133,8 @@ async def test_unknown_window_uses_scoped_threshold_without_changing_model_defau
     await early.prepare_model_request(ctx, request)
     await full.prepare_model_request(ctx, request)
     ctx.request_compaction.assert_called_once_with(reason="threshold", capability=clear, fallback=False)
+    ctx.request_compaction.reset_mock()
+    request.messages = [ModelResponse(parts=[], usage=RequestUsage(input_tokens=180_000))]
+    await full.prepare_model_request(ctx, request)
+    ctx.request_compaction.assert_called_once_with(reason="threshold", capability=None, fallback=False)
     assert early.context_window is full.context_window is None

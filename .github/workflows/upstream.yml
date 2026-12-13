@@ -1,0 +1,40 @@
+name: Python compatibility
+
+on:
+  schedule:
+    - cron: "23 6 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "**/pyproject.toml"
+      - "uv.lock"
+      - "scripts/deps/**"
+      - ".github/workflows/upstream.yml"
+      - "ara-core/src/ara/_shims/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        resolution: [minimum, latest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv python install 3.15
+      - name: Resolve dependencies and run Python tests
+        run: scripts/deps/test-upstream.sh --${{ matrix.resolution }}

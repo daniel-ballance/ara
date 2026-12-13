@@ -16,18 +16,14 @@ from pydantic import BaseModel
 from pydantic_ai import Agent
 from pydantic_ai.agent.spec import AgentSpec
 from pydantic_ai.capabilities import AbstractCapability, CombinedCapability
-from pydantic_ai.tools import RunContext
+from pydantic_ai.tools import RunContext, ToolAnnotations
 from pydantic_ai.toolsets import ToolsetTool, WrapperToolset
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.workspaces import ReadOnlyWorkspace, Workspace
 
 from ara._shims.main._models import ModelSpec, resolve_model_spec
 from ara._shims.main._spec import load_agent_spec
-from ara.agent_spec import (
-    _ACTIVE_SPEC_BINDING_VAR,
-    _build_agent_from_spec,
-    bind_agent_spec,
-)
+from ara.agent_spec import active_spec_binding, bind_agent_spec, construct_agent_from_spec
 
 _EMPTY_CAPABILITY: CombinedCapability[Any] = CombinedCapability([])
 
@@ -49,12 +45,15 @@ class _WorkflowToolset(WrapperToolset[Any]):
     async def get_tools(self, ctx: RunContext[Any]) -> dict[str, ToolsetTool[Any]]:
         # SHIM(pydantic-ai-harness): run_workflow returns dynamic script output with no static schema.
         # Remove when: DynamicWorkflow opts out of IncludeToolReturnSchemas for this tool.
-        tools = await super().get_tools(ctx)
-        return {
-            name: replace(tool, tool_def=replace(tool.tool_def, include_return_schema=False))
-            if tool.tool_def.include_return_schema is None else tool
-            for name, tool in tools.items()
-        }
+        tools = dict(await super().get_tools(ctx))
+        for name, tool in tools.items():
+            definition = tool.tool_def
+            tools[name] = replace(tool, tool_def=replace(
+                definition,
+                include_return_schema=definition.include_return_schema or False,
+                annotations=replace(definition.annotations or ToolAnnotations(), long_running=True),
+            ))
+        return tools
 
 
 class _LazyWorkflowAgent:
@@ -71,7 +70,7 @@ class _LazyWorkflowAgent:
         model_settings: dict[str, Any] | None = None,
     ) -> None:
         self._read_only = read_only
-        self._binding = _ACTIVE_SPEC_BINDING_VAR.get()
+        self._binding = active_spec_binding()
         self._spec = spec
         self._model_spec = model_spec
         self._model_settings = model_settings
@@ -90,7 +89,7 @@ class _LazyWorkflowAgent:
                 if self._model_spec is not None
                 else None
             )
-            self._agent = _build_agent_from_spec(self._spec, model=resolved_model, binding=self._binding)
+            self._agent = construct_agent_from_spec(self._spec, model=resolved_model, binding=self._binding)
         return self._agent
 
     @property
@@ -136,7 +135,7 @@ def _build_workflow_agent(entry: dict[str, Any]) -> Any:
     if options.spec is not None:
         from ara.packages import resolve_agent_spec
 
-        binding = _ACTIVE_SPEC_BINDING_VAR.get()
+        binding = active_spec_binding()
         spec_path = resolve_agent_spec(options.spec, workspace_dir=binding.workspace_dir if binding else Path.cwd())
         spec = load_agent_spec(spec_path)
         if binding is not None:

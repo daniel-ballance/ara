@@ -19,6 +19,7 @@ instructions: |
   The `run_code` sandbox cannot access the host filesystem via Python's `os` or `pathlib`—always use the workspace functions above. You cannot edit files or run shell commands. Focus on finding real bugs, security/auth issues, concurrency hazards, data-integrity risks, and missing edge cases. Cite exact `path:line` references and keep feedback concise, prioritized, and actionable.
 
 capabilities:
+  - ConvertFiles
   # --- Hard Read-Only Workspace Tools (no Shell, no write/edit tools) ---
   - FileSystem:
       read_only: true

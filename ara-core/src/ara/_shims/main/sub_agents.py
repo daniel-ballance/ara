@@ -98,9 +98,9 @@ def build_sub_agents_type() -> type[AbstractCapability[Any]]:
             if not any(isinstance(cap, AraModelResolver) for cap in shared):
                 shared.append(AraModelResolver())
 
-            from ara.agent_spec import _ACTIVE_SPEC_BINDING_VAR
+            from ara.agent_spec import active_spec_binding
 
-            binding = _ACTIVE_SPEC_BINDING_VAR.get()
+            binding = active_spec_binding()
             if expanded_folders and binding is not None and binding.mode == "chat":
                 shared.append(_upload_write_guard(binding))
 

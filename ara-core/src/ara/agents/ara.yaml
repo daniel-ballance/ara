@@ -22,6 +22,7 @@ instructions: |
 # Workspace-backed capabilities (FileSystem, Shell, RepoContext, Skills) use the
 # `LocalWorkspace` attached by `ara-core` for your launch directory.
 capabilities:
+  - ConvertFiles
   # --- Tools ---
   - FileSystem:
       root_dir: "/"           # Mirror Coder(unrestricted_filesystem=True) / Pi: operate anywhere on disk while relative paths & context anchor to cwd
@@ -255,6 +256,7 @@ capabilities:
 
   # --- Resilience (demonstrative YAML config using Claude Sonnet 5.5 at medium effort; shimmed via `_shims/main/model_spec.py`) ---
   - ModelFallback:            # Falls back automatically on transient ModelAPIError / ContentFilterError / OutputTokenLimitExceeded
+      passes: 2              # Retry the full chain once after transient failures
       models:
         - model: claude:claude-sonnet-5-5
           settings:

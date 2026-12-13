@@ -63,11 +63,11 @@
     },
     {
       "name": "extensions",
-      "sync_commit": "5fa9d17",
+      "sync_commit": "8148727",
       "tla_dir": "extension_reload",
       "commands": [
         "./verification/run-tla.sh extension_reload",
-        "uv run pytest -q ara-core/tests/test_extension_reload_verification.py ara-core/tests/test_extensions_properties.py ara-core/tests/test_mcp_managed_credentials.py"
+        "uv run pytest -q ara-core/tests/test_extension_reload_verification.py ara-core/tests/test_extensions_properties.py ara-core/tests/test_mcp_managed_credentials.py ara-core/tests/test_canvas_capability.py"
       ],
       "covered": [
         "ara-core/src/ara/core/session.py",
@@ -108,15 +108,18 @@
     },
     {
       "name": "invariants",
-      "sync_commit": "8d3a22d",
+      "sync_commit": "8148727",
       "tla_dir": null,
       "commands": [
-        "uv run pytest -q ara-core/tests/test_sessions_properties.py ara-core/tests/test_sessions_and_headless.py ara-core/tests/test_canvas.py ara-core/tests/test_canvas_persistence.py ara-core/tests/test_canvas_http.py ara-core/tests/test_canvas_capability.py ara-core/tests/test_canvas_codrive_properties.py ara-core/tests/test_canvas_template_properties.py ara-core/tests/test_canvas_template_storage.py ara-core/tests/test_canvas_template_integration.py ara-core/tests/test_canvas_console_contracts.py",
+        "uv run pytest -q ara-core/tests/test_sessions_properties.py ara-core/tests/test_step_retention.py ara-core/tests/test_sessions_and_headless.py ara-core/tests/test_canvas.py ara-core/tests/test_canvas_persistence.py ara-core/tests/test_canvas_http.py ara-core/tests/test_canvas_capability.py ara-core/tests/test_canvas_codrive_properties.py ara-core/tests/test_canvas_template_properties.py ara-core/tests/test_canvas_template_storage.py ara-core/tests/test_canvas_template_integration.py ara-core/tests/test_canvas_console_contracts.py",
         "pnpm --filter ara-web test -- src/lib/stores/reducer.property.test.ts src/lib/stores/usage.property.test.ts src/lib/stores/canvasCoDrive.property.test.ts src/lib/stores/canvasDraftRecovery.test.ts src/lib/stores/canvasConfirmation.test.ts src/lib/threadLifecycle.property.test.ts"
       ],
       "covered": [
         "ara-core/src/ara/core/sessions.py",
         "ara-core/src/ara/core/session_transforms.py",
+        "ara-core/src/ara/_shims/ag_ui.py",
+        "ara-core/src/ara/core/step_retention.py",
+        "ara-core/src/ara/cli/sessions.py",
         "ara-core/src/ara/core/runtime/session_ops.py",
         "ara-core/src/ara/core/runtime/surface_actions.py",
         "ara-core/src/ara/core/canvas/models.py",

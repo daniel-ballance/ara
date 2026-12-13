@@ -6,7 +6,8 @@ import pytest
 from pydantic_ai import Agent
 from pydantic_ai.models.test import TestModel
 
-from ara._shims.main._spec import AGENTS_DIR, WorkspaceSpecBinding, bind_agent_spec, load_agent_spec
+from ara._shims.main._spec import load_agent_spec
+from ara.agent_spec import AGENTS_DIR, WorkspaceSpecBinding, bind_agent_spec
 from ara.core.context_store import MAX_FILE_BYTES, sync_uploads_mirror
 from ara.core.server import create_agui_app
 from ara.core.session import AraRuntime
@@ -141,7 +142,7 @@ async def test_delegate_upload_guards_cover_inline_referenced_and_disk_agents(tm
     from pydantic_ai.tools import ToolDefinition
     from pydantic_ai_harness.file_system._access import AccessPatterns
 
-    from ara._shims.main._spec import _build_agent_from_spec
+    from ara.agent_spec import construct_agent_from_spec
     from ara._shims.main.dynamic_workflow import _LazyWorkflowAgent
 
     binding = WorkspaceSpecBinding("chat", tmp_path / "workspace", tmp_path / "state")
@@ -157,7 +158,7 @@ async def test_delegate_upload_guards_cover_inline_referenced_and_disk_agents(tm
             {"SubAgents": {"agent_folders": [str(tmp_path / "agents")]}},
         ],
     })
-    agent = _build_agent_from_spec(bind_agent_spec(spec, binding=binding), model=TestModel(), binding=binding)
+    agent = construct_agent_from_spec(bind_agent_spec(spec, binding=binding), model=TestModel(), binding=binding)
     from pydantic_ai_harness.dynamic_workflow import DynamicWorkflow
     from pydantic_ai_harness.sub_agents import SubAgents
 

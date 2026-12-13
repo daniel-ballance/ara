@@ -12,7 +12,7 @@ Ara's [connection owner](../ara-core/src/ara/core/mcp_connection.py) sets `keep_
 
 ## Reproduce the dependency checks
 
-[The probe](../scripts/deps/test-upstream.sh) exports committed HEAD to a temporary directory, resolves the requested packages, runs Workbench and exercises the Python MCP, agent spec, import, Canvas and A2UI tests. Local edits are excluded. Run `make check` before adopting an upgrade.
+[The probe](../scripts/deps/test-upstream.sh) clones committed HEAD and its history into a temporary directory. It resolves the requested packages, runs Workbench and exercises the Python integration tests. The [dependency guide](../scripts/deps/README.md) describes scheduled checks, minimum and latest installations, update PRs and the native capability report. Local edits are excluded. Run `make check` before adopting an upgrade.
 
 ```bash
 scripts/deps/test-upstream.sh
@@ -22,22 +22,30 @@ scripts/deps/test-upstream.sh pydantic-ai-slim==2.81.0 pydantic-ai-harness==0.81
 
 ## What can be removed?
 
-Run `make shims` to locate adapters. To check native behavior, drop one entry from the [YAML capability registry](../ara-core/src/ara/_shims/main/__init__.py) in a disposable checkout and run the relevant tests **in that checkout**. The probe above always starts from committed code.
+Run `make shims` to locate adapters and `uv run python scripts/deps/native_report.py` to probe individual YAML overrides in isolated subprocesses. The current stack failed a focused test for each of the 14 overrides when disabled separately. Inspect the specific failure before deciding whether an upstream change replaces an adapter.
 
-| Capability | Evidence and removal criterion |
+| YAML adapter | What failed without it on Harness 0.81 and Pydantic AI 2.81 |
 |---|---|
-| DynamicWorkflow | Harness 0.80 added an argument to the private child runner. Ara now delegates execution to Harness through [WrapperToolset](../ara-core/src/ara/_shims/main/dynamic_workflow.py). Keep YAML construction and per-call workspace policy until native runs pass the [isolation and cancellation tests](../ara-core/tests/test_workflow_workspace.py) and the streaming workflow in [test_agent_spec.py](../ara-core/tests/test_agent_spec.py). |
-| ClearToolResults and CompactionThreshold | YAML cannot refer to a strategy by object identity. The [adapter](../ara-core/src/ara/_shims/main/compaction.py) scopes the 70% threshold to clearing tool results and preserves the 200k fallback for models with unknown windows. The general threshold remains at 85%. |
-| RepairToolArguments | Harness 0.80 exports a spec-loadable class, but resolving it eagerly imported `json_repair`. Keep until [the first-run import test](../ara-core/tests/test_import_boundaries.py) passes with the native class. |
-| CodeMode | Native 0.77 and 0.80 both exposed `read_tool_result` inside `run_code` despite FileSystem providing `read_file`. Keep the filter until the tool catalog and spill test passes. Ara now imports `RunContext` from the public API. |
+| Advisor, FileUnderstanding | Both rejected per-model `settings`. Ara also resolves custom provider names for their child agents. |
+| ModelFallback | Native YAML accepted model names only. Ara delegates retry policy to the native parser and binds per-model settings separately. |
+| CDPBrowser | A YAML driver mapping stayed a dictionary. Ara constructs a `CDPDriver` and leaves browser startup and shutdown to Harness. |
+| ClearToolResults | The native strategy rejected `max_fraction`. Ara attaches a separate 70% threshold scoped to this strategy by object identity. |
+| CompactionThreshold | A model with no known window skipped general compaction at 180k tokens. Ara falls back to a 200k window at an 85% threshold. |
+| FallbackCompaction | A nested summary strategy remained a mapping. Ara uses Pydantic AI's nested spec loader to build the chain. |
+| CodeMode | The native catalog exposed `read_tool_result` even with `read_file` available. Filtering must happen before catalog construction. |
+| ConversationSearch | Native construction rejected `backend`. Ara builds a live history source and selects indexed lookup where supported. |
+| DynamicWorkflow, SubAgents | Neither had a native serialization name. Keep workspace isolation, cancellation, model menus and task controls covered when retesting. |
+| Memory | The native YAML loader rejected `scanner`. |
+| Skills | Local home paths remained unexpanded. Check package discovery, hard read-only profiles and artifact scanning too. |
+| RepairToolArguments | Native construction imported `json_repair` before the first run. |
 
-Harness 0.81 handles deferred CDP browser startup and model-requested compaction directly. Custom profiles should rename `CurrentTime` to `AnnounceCurrentTime`, remove `strategy` from `CompactOnRequest` and move the summarizer's `max_fraction` into a sibling `CompactionThreshold.fraction`. With background compaction, keep `FallbackCompaction.max_fraction` for sizing the background job. See the [main profile](../ara-core/src/ara/agents/ara.yaml).
+Harness handles deferred browser startup and model-requested compaction directly. Custom profiles should rename `CurrentTime` to `AnnounceCurrentTime`, remove `strategy` from `CompactOnRequest` and move the summarizer's `max_fraction` into a sibling `CompactionThreshold.fraction`. With background compaction, keep `FallbackCompaction.max_fraction` for sizing the background job. See the [main profile](../ara-core/src/ara/agents/ara.yaml).
 
-The remaining registry entries need behavior checks before removal. These are findings from code review.
+## Who owns outstanding work?
 
-- **Advisor, FileUnderstanding, ModelFallback and SubAgents** need Ara provider resolution and nested model settings. SubAgents also builds task controls. Exercise custom providers and child permissions before switching to native YAML.
-- **Memory and Skills** construct artifact scanners. Skills also resolves local directories and bundled content. Check both workspace and package discovery.
-- **FallbackCompaction and ConversationSearch** turn YAML into live strategies and history sources. Verify a nested fallback and a persisted-history lookup. Successful parsing alone misses these behaviors.
+The [MCP event bridge](../ara-core/src/ara/_shims/mcp/events.py) registers server tasks with `RunContext.in_flight`. A waiting tool belongs to its run. On timeout or cancellation it requests cooperative cancellation from the server if submission returned a task handle. A detached task survives the turn, settles when its completion arrives and wakes its original session. Direct Canvas actions have no agent run. The connection owns their push subscription along with the other cross-turn subscriptions. Duplicate and unrelated events are ignored.
+
+Canvas tools declare read and mutation hints through `ToolAnnotations`. Workflow execution, query recipes and configured MCP tasks declare `long_running`. Harness 0.81 CodeMode still uses `metadata.read_only` or MCP's `readOnlyHint` for speculation. Keep these synchronized on eligible tools. Ara's permission and approval checks remain authoritative.
 
 ## Where can the renderer integration get simpler?
 
@@ -49,4 +57,4 @@ The remaining registry entries need behavior checks before removal. These are fi
 
 1. **Keep MCP portable.** [Workbench](../ara-mcp/src/ara/mcp/workbench.py) should run on FastMCP alone. The [Pydantic AI MCP client](https://ai.pydantic.dev/mcp/client/) supplies transport and client operations. Ara's [integration tests](../ara-core/tests/test_mcp_shims.py) cover the additional agent behavior required to retire each bridge — push-based task completion and wakeups, AskUser elicitation, agent-visible resources and prompts, and skill discovery. Preserve suspended provider tool calls so Pydantic AI owns execution and approval.
 2. **Share Canvas confirmations.** Web threads, bot boards and desktop now use [one request builder and response decoder](../ara-ui/src/protocol/surfaceActions.ts). Each client owns its transport and navigation. The [web](../ara-web/src/lib/stores/canvasConfirmation.test.ts) and [desktop](../ara-app/tests/surfaceActions.test.ts) tests cover edited forms, stale tokens and malformed replies.
-3. **Limit private AG-UI dependencies.** Put the private conversions in [attachments](../ara-core/src/ara/core/attachments.py), [history snapshots](../ara-core/src/ara/core/session_transforms.py) and [prompt withdrawal](../ara-core/src/ara/core/runtime/agui.py) behind one adapter. Test attachment round trips and stable message IDs. Keep [A2UI client capability discovery](../ara-core/src/ara/core/a2ui/client_catalog.py) explicit so each client can advertise what it renders.
+3. **Limit private AG-UI dependencies.** One [adapter](../ara-core/src/ara/_shims/ag_ui.py) supplies media conversion and message identity to attachments, history snapshots and prompt withdrawal. The [session properties](../ara-core/tests/test_sessions_properties.py) check media types, identifiers and stable snapshot IDs. Keep [A2UI client capability discovery](../ara-core/src/ara/core/a2ui/client_catalog.py) explicit so each client can advertise what it renders.

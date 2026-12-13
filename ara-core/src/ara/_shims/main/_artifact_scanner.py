@@ -6,8 +6,6 @@ Remove when: `pydantic_ai_harness.Memory` and `Skills` support `scanner:` in
 `from_spec()` natively.
 """
 
-from __future__ import annotations
-
 from typing import Any
 
 lazy import pydantic_ai_harness as harness

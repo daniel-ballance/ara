@@ -22,7 +22,7 @@ from pydantic_ai import Agent, ModelMessage, ModelResponse, TextPart, ToolCallPa
 from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, DeltaToolCalls, FunctionModel
 
-from ara._shims.main._spec import AGENTS_DIR
+from ara.agent_spec import AGENTS_DIR
 from ara.cli import app as cli_app
 from ara.core.plugins import PluginRegistry
 from ara.core.session import AraRuntime

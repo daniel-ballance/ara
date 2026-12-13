@@ -34,7 +34,7 @@ def build_skills_type() -> type[AbstractCapability[Any]]:
             scanner: bool | dict[str, Any] | None = None,
             **kwargs: Any,
         ) -> harness.Skills:
-            from ara.agent_spec import _SPEC_READ_ONLY_VAR
+            from ara.agent_spec import active_spec_read_only
             from ara.packages import discover_resource_subdirs
 
             if isinstance(directories, (str, Path)):
@@ -45,7 +45,7 @@ def build_skills_type() -> type[AbstractCapability[Any]]:
             base = harness.Skills(directories=expanded, scanner=parsed_scanner, **kwargs)
 
             # Hard read-only specs (e.g. `review.yaml`) do not pull external package skills.
-            if _SPEC_READ_ONLY_VAR.get():
+            if active_spec_read_only():
                 return base
 
             extra_dirs = [str(d) for _pkg, d in discover_resource_subdirs("skills")]

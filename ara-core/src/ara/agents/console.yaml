@@ -15,6 +15,7 @@ instructions: |
   - Never fabricate missing source data when an MCP server is disconnected or degraded; surface source errors transparently.
 
 capabilities:
+  - ConvertFiles
   - CodeMode:
       tools: all
       max_retries: 5

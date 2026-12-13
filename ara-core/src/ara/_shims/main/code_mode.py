@@ -10,8 +10,6 @@ step aside for `FileSystem`'s `read_file`) still appear inside `run_code` even
 though `ToolOutputLimits` directs the model to `read_file(path=...)`.
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from typing import Any
 

@@ -11,8 +11,6 @@ ships native support:
 - `resources_prompts.py` — MCP resources & prompts -> `read_only` tools for `CodeMode`
 """
 
-from __future__ import annotations
-
 from typing import Any
 
 lazy from pydantic_ai.tools import ToolAnnotations
@@ -34,7 +32,7 @@ def read_only_tool(toolset: FunctionToolset[Any]):
     return toolset.tool_plain(annotations=annotations, metadata={"read_only": annotations.read_only})
 
 
-def _extract_mcp_text(block: Any, *, fallback_str: bool = True) -> str | None:
+def extract_mcp_text(block: Any, *, fallback_str: bool = True) -> str | None:
     """Decode one FastMCP resource/prompt content block to UTF-8 text."""
     if isinstance(block, str):
         return block
@@ -53,6 +51,6 @@ __all__ = [
     "MCPSkillsCapability",
     "MCPTaskEventBridge",
     "PendingMCPTask",
-    "_extract_mcp_text",
+    "extract_mcp_text",
     "make_ask_user_elicitation_handler",
 ]

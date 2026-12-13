@@ -19,8 +19,6 @@ Remove when:
   connected `MCPToolset` servers (`io.modelcontextprotocol/skills`) directly.
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -29,7 +27,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.tools import RunContext
 from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
 
-from ara._shims.mcp import _extract_mcp_text, read_only_tool
+from ara._shims.mcp import extract_mcp_text, read_only_tool
 
 try:
     from fastmcp import Client
@@ -62,7 +60,7 @@ class MCPSkillContent(BaseModel):
 
 def _extract_resource_text(contents: Any) -> str:
     """Normalize FastMCP `read_resource` return blocks into a single UTF-8 string."""
-    parts = [text for item in (contents or ()) if (text := _extract_mcp_text(item, fallback_str=False)) is not None]
+    parts = [text for item in (contents or ()) if (text := extract_mcp_text(item, fallback_str=False)) is not None]
     return "\n".join(parts)
 
 

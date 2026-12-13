@@ -12,7 +12,7 @@ dependencies = [
     "fastmcp-slim[client]>=4.2.6",
     "httpx2>=2.0.0",
     "pydantic>=2.14.4",
-    "pydantic-ai-harness[cdp-browser,code-mode,coder,dynamic-workflow,prompt-injection-defender,researcher,skills]>=0.81.0",
+    "pydantic-ai-harness[cdp-browser,code-mode,coder,convert-files,dynamic-workflow,prompt-injection-defender,researcher,skills]>=0.81.0",
     "pydantic-ai-slim[ag-ui,anthropic,google,openai]>=2.81.0",
     "pydantic-settings>=2.16.4",
     "python-dotenv>=1.2.0",
@@ -42,11 +42,11 @@ x = [
     "openai>=3.0.0",
 ]
 claude = [
-    "claude-agent-sdk>=0.1.0",
+    "claude-agent-sdk>=0.2.158",
     "fastmcp>=2.0.0",
 ]
 google-ai = [
-    "agent-client-protocol>=0.1.0",
+    "agent-client-protocol>=1.1.0",
     "fastmcp>=2.0.0",
 ]
 mcp = [

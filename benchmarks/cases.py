@@ -125,7 +125,7 @@ def timed(operation: Callable[[], Any]) -> tuple[float, Any]:
 def agent_worker(spec: str, repeat: int, *, warm: bool) -> dict[str, Any]:
     from pydantic_ai.models.test import TestModel
 
-    from ara._shims.main._spec import AGENTS_DIR
+    from ara.agent_spec import AGENTS_DIR
     from ara.main import load_agent
 
     expected = {
@@ -140,11 +140,11 @@ def agent_worker(spec: str, repeat: int, *, warm: bool) -> dict[str, Any]:
     correct = True
     for _ in range(repeat):
         model = TestModel()
-        elapsed, agent = timed(lambda: load_agent(path, model=model))
+        elapsed, agent = timed(lambda model=model: load_agent(path, model=model))
         values.append(elapsed)
         capabilities = {
             cap.get_serialization_name() or type(cap).__name__
-            for cap in agent._root_capability.capabilities
+            for cap in agent.root_capability.capabilities
         }
         correct &= expected <= capabilities and (spec != "review" or "Shell" not in capabilities)
     return {"values": values, "correct": correct}
@@ -176,12 +176,12 @@ def session_cases(directory: Path, repeat: int) -> tuple[list[Case], list[Check]
         messages.append(ModelResponse(parts=[ToolCallPart("sample", {}, tool_call_id="dangling")]))
 
         operations = {
-            "save": lambda: store.save(
+            "save": lambda messages=messages: store.save(
                 session_id="benchmark", workspace_dir=directory, agent_name="benchmark",
                 model="test", messages=messages,
             ),
             "load": lambda: store.load("benchmark", sanitize=False),
-            "sanitize": lambda: sanitize_resumed_messages(messages),
+            "sanitize": lambda messages=messages: sanitize_resumed_messages(messages),
         }
         for operation, call in operations.items():
             values = []
