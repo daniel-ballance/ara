@@ -3,7 +3,7 @@
   "areas": [
     {
       "name": "bridge",
-      "sync_commit": "8d3a22d",
+      "sync_commit": "f23bdbd",
       "tla_dir": "mcp_bridge",
       "commands": [
         "./verification/run-tla.sh mcp_bridge",
