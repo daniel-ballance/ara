@@ -264,3 +264,14 @@ def test_extended_ara_catalog_validation_promotion_and_discovery(tmp_path: Path)
     skills_cap = build_skills_type().from_spec(directories=[str(tmp_path / "empty-skills")], missing_directories="skip")
     assert skills_cap is not None
     assert (Path(__file__).resolve().parents[1] / "src" / "ara" / "skills" / "a2ui-visualizations" / "SKILL.md").is_file()
+
+
+def test_canvas_annotations_match_tool_side_effects() -> None:
+    from ara.core.a2ui.canvas_capability import CanvasCapability
+
+    tools = CanvasCapability(thread_id="catalog", backend=object()).get_toolset().tools
+    for name, tool in tools.items():
+        assert tool.annotations.read_only is ((tool.metadata or {}).get("read_only") is True), name
+    for name in ("update_surface", "remove_surface", "manage_canvas_pages", "apply_canvas_template", "save_canvas_template"):
+        assert tools[name].annotations.destructive is True, name
+    assert tools["run_query_recipe"].annotations.long_running is True

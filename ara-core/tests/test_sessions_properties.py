@@ -293,3 +293,29 @@ def test_load_preserves_meaning_of_legacy_retries(tool_feedback, response_feedba
         )
         assert isinstance(feedback, RetryFeedbackPart)
         assert feedback.content == response_feedback
+
+
+@bounded
+@given(session_id, st.sampled_from(["image", "audio", "video", "document"]))
+def test_snapshot_media_round_trip_preserves_identity(identifier, kind):
+    from pydantic_ai.messages import AudioUrl, DocumentUrl, ImageUrl, VideoUrl
+    from pydantic_ai.ui.ag_ui import AGUIAdapter
+
+    from ara._shims.ag_ui import get_ui_message_id
+    from ara.core.attachments import agui_content_to_user_content
+
+    cls, extension = {
+        "image": (ImageUrl, "png"), "audio": (AudioUrl, "wav"),
+        "video": (VideoUrl, "mp4"), "document": (DocumentUrl, "pdf"),
+    }[kind]
+    media = cls(url=f"https://example.invalid/file.{extension}", identifier=identifier)
+    request = ModelRequest(parts=[UserPromptPart(["inspect", media])])
+    snapshot = messages_to_agui_snapshot([request]).messages
+    user, = snapshot
+    text, restored = agui_content_to_user_content(user.content)
+    assert text == "inspect"
+    assert isinstance(restored, cls)
+    assert (restored.url, restored.identifier) == (media.url, identifier)
+    loaded, = AGUIAdapter.load_messages(snapshot)
+    assert get_ui_message_id(loaded) == user.id
+    assert messages_to_agui_snapshot([loaded]).messages == snapshot

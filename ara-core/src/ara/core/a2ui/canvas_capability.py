@@ -1,7 +1,5 @@
 """Per-run Dynamic Canvas `CanvasCapability` and its typed tool result schemas."""
 
-from __future__ import annotations
-
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -9,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import InstructionPart
+from pydantic_ai.tools import ToolAnnotations
 from pydantic_ai.toolsets import FunctionToolset
 
 from ara.core.a2ui.events import CanvasCommitEvent
@@ -195,13 +194,8 @@ class CanvasCapability(AbstractCapability[Any]):
         # Capture the outer top-level tool_call_id (especially `run_code`) so nested
         # CodeMode calls anchor onto the persisted `ToolCallPart.tool_call_id`.
         if _OUTER_TOOL_CALL_ID_VAR.get() is None and getattr(call, "tool_call_id", None):
-            t1 = _OUTER_TOOL_CALL_ID_VAR.set(call.tool_call_id)
-            t2 = _OUTER_CALL_ORDINAL_VAR.set([0])
-            try:
+            with _OUTER_TOOL_CALL_ID_VAR.set(call.tool_call_id), _OUTER_CALL_ORDINAL_VAR.set([0]):
                 return await handler(args)
-            finally:
-                _OUTER_TOOL_CALL_ID_VAR.reset(t1)
-                _OUTER_CALL_ORDINAL_VAR.reset(t2)
         return await handler(args)
 
     def __post_init__(self) -> None:
@@ -212,7 +206,7 @@ class CanvasCapability(AbstractCapability[Any]):
         self._toolset = toolset
 
     def _register_surface_and_layout_tools(self, toolset: FunctionToolset[Any]) -> None:
-        @toolset.tool
+        @toolset.tool(annotations=ToolAnnotations(read_only=False, destructive=False))
         async def render_surface(
             ctx: RunContext[Any],
             surface_id: str,
@@ -251,7 +245,7 @@ class CanvasCapability(AbstractCapability[Any]):
                 await ctx.emit(CanvasCommitEvent(commit=commit, already_journaled=True))
             return res
 
-        @toolset.tool
+        @toolset.tool(annotations=ToolAnnotations(read_only=False, destructive=True))
         async def update_surface(
             ctx: RunContext[Any],
             surface_id: str,
@@ -288,7 +282,7 @@ class CanvasCapability(AbstractCapability[Any]):
                 await ctx.emit(CanvasCommitEvent(commit=commit, already_journaled=True))
             return res
 
-        @toolset.tool
+        @toolset.tool(annotations=ToolAnnotations(read_only=False))
         async def promote_surface(
             ctx: RunContext[Any],
             surface_id: str,
@@ -311,7 +305,7 @@ class CanvasCapability(AbstractCapability[Any]):
                 await ctx.emit(CanvasCommitEvent(commit=commit, already_journaled=True))
             return res
 
-        @toolset.tool
+        @toolset.tool(annotations=ToolAnnotations(read_only=False))
         async def arrange_canvas(
             ctx: RunContext[Any],
             expected_layout_rev: int,
@@ -333,7 +327,7 @@ class CanvasCapability(AbstractCapability[Any]):
             return res
 
     def _register_page_and_inspection_tools(self, toolset: FunctionToolset[Any]) -> None:
-        @toolset.tool
+        @toolset.tool(annotations=ToolAnnotations(read_only=False, destructive=True))
         async def manage_canvas_pages(
             ctx: RunContext[Any],
             action: Literal["create", "rename", "reorder", "remove", "move_tile"],
@@ -362,7 +356,7 @@ class CanvasCapability(AbstractCapability[Any]):
                 await ctx.emit(CanvasCommitEvent(commit=commit, already_journaled=True))
             return res
 
-        @toolset.tool
+        @toolset.tool(annotations=ToolAnnotations(read_only=False, destructive=True))
         async def remove_surface(
             ctx: RunContext[Any],
             surface_id: str,
@@ -373,7 +367,7 @@ class CanvasCapability(AbstractCapability[Any]):
                 await ctx.emit(CanvasCommitEvent(commit=commit, already_journaled=True))
             return res
 
-        @toolset.tool(metadata={"read_only": True})
+        @toolset.tool(annotations=ToolAnnotations(read_only=True), metadata={"read_only": True})
         async def read_canvas(
             ctx: RunContext[Any],
             surface_id: str | None = None,
@@ -383,7 +377,7 @@ class CanvasCapability(AbstractCapability[Any]):
             """Inspect the Canvas inventory or full component details of one surface (read-only)."""
             return await self.backend.read(surface_id=surface_id, offset=offset, limit=limit)
 
-        @toolset.tool(metadata={"read_only": True})
+        @toolset.tool(annotations=ToolAnnotations(read_only=True), metadata={"read_only": True})
         async def test_surface_action(
             ctx: RunContext[Any],
             surface_id: str,
@@ -400,7 +394,7 @@ class CanvasCapability(AbstractCapability[Any]):
                 context=context,
             )
 
-        @toolset.tool(name="search_ui_components", metadata={"read_only": True})
+        @toolset.tool(name="search_ui_components", annotations=ToolAnnotations(read_only=True), metadata={"read_only": True})
         async def _search_ui_components(
             ctx: RunContext[Any],
             query: str = "",
@@ -410,7 +404,7 @@ class CanvasCapability(AbstractCapability[Any]):
             del ctx
             return search_ui_components(query=query, category=category)
 
-        @toolset.tool(name="describe_ui_components", metadata={"read_only": True})
+        @toolset.tool(name="describe_ui_components", annotations=ToolAnnotations(read_only=True), metadata={"read_only": True})
         async def _describe_ui_components(
             ctx: RunContext[Any],
             names: list[str],
@@ -420,7 +414,7 @@ class CanvasCapability(AbstractCapability[Any]):
             return describe_ui_components(names)
 
     def _register_template_tools(self, toolset: FunctionToolset[Any]) -> None:
-        @toolset.tool(metadata={"read_only": True})
+        @toolset.tool(annotations=ToolAnnotations(read_only=True), metadata={"read_only": True})
         async def search_canvas_templates(
             ctx: RunContext[Any],
             query: str = "",
@@ -430,7 +424,7 @@ class CanvasCapability(AbstractCapability[Any]):
             del ctx
             return await self.backend.search_templates(query=query, tag=tag)
 
-        @toolset.tool(metadata={"read_only": True})
+        @toolset.tool(annotations=ToolAnnotations(read_only=True), metadata={"read_only": True})
         async def describe_canvas_template(
             ctx: RunContext[Any],
             name: str,
@@ -439,7 +433,7 @@ class CanvasCapability(AbstractCapability[Any]):
             del ctx
             return await self.backend.describe_template(name=name)
 
-        @toolset.tool
+        @toolset.tool(annotations=ToolAnnotations(read_only=False, destructive=True))
         async def apply_canvas_template(
             ctx: RunContext[Any],
             name: str,
@@ -464,7 +458,7 @@ class CanvasCapability(AbstractCapability[Any]):
 
         if self.allow_save_templates:
 
-            @toolset.tool
+            @toolset.tool(annotations=ToolAnnotations(read_only=False, destructive=True))
             async def save_canvas_template(
                 ctx: RunContext[Any],
                 name: str,
@@ -499,7 +493,7 @@ class CanvasCapability(AbstractCapability[Any]):
                     overwrite=overwrite,
                 )
 
-        @toolset.tool
+        @toolset.tool(annotations=ToolAnnotations(read_only=False, long_running=True))
         async def run_query_recipe(
             ctx: RunContext[Any],
             name: str,

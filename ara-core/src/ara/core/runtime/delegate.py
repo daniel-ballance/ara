@@ -9,13 +9,8 @@ still overrides it per instance; collaborators therefore call patchable seams th
 the runtime (`rt._produce_turn(...)`) rather than on themselves.
 """
 
-from __future__ import annotations
-
 from collections.abc import Callable
-from typing import Any, Concatenate, ParamSpec, TypeVar, overload
-
-P = ParamSpec("P")
-R = TypeVar("R")
+from typing import Any, Concatenate, overload
 
 
 class delegate[**P, R]:

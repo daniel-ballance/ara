@@ -1,10 +1,9 @@
 """Slash commands, extension handler streaming, status chips, and plugin descriptions."""
 
-from __future__ import annotations
-
 import asyncio
 import inspect
 from collections.abc import AsyncIterator, Callable
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -23,7 +22,7 @@ from ara.core.plugins import (
 )
 from ara.core.protocol import NOTICE_EVENT_NAME
 from ara.core.runtime.types import _ACTIVE_STREAM_VAR
-from ara.telemetry import reset_thread_id_context, set_thread_id_context
+from ara.telemetry import set_thread_id_context
 
 if TYPE_CHECKING:
     from ara.core.session import AraRuntime
@@ -91,10 +90,10 @@ class Commands:
         err_box = err_out if err_out is not None else []
 
         async def _worker() -> None:
-            t_tok = set_thread_id_context(thread_id) if thread_id is not None else None
-            s_tok = _ACTIVE_STREAM_VAR.set((thread_id, queue))
             try:
                 with (
+                    set_thread_id_context(thread_id) if thread_id is not None else nullcontext(),
+                    _ACTIVE_STREAM_VAR.set((thread_id, queue)),
                     bind_active_hosts(generation.hosts_map()),
                     active_custom_ui_components(generation.custom_ui_components),
                     active_surface_store(rt._canvas.surface_store(thread_id or rt._thread_id)),
@@ -105,9 +104,6 @@ class Commands:
             except BaseException as exc:
                 err_box.append(exc)
             finally:
-                _ACTIVE_STREAM_VAR.reset(s_tok)
-                if t_tok is not None:
-                    reset_thread_id_context(t_tok)
                 queue.put_nowait(None)
 
         task = asyncio.create_task(_worker(), name="ara-ext-handler")

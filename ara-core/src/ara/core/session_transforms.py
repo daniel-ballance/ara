@@ -149,10 +149,8 @@ def messages_to_agui_snapshot(messages: Sequence[ModelMessage]) -> MessagesSnaps
         UserPromptPart,
         VideoUrl,
     )
-    # SHIM(pydantic-ai): `media_url_to_multimodal` is only exposed in private `pydantic_ai.ui.ag_ui._multimodal`.
-    # Remove when: `pydantic_ai.ui.ag_ui` exports a public media-URL-to-AG-UI converter.
-    from pydantic_ai.ui.ag_ui._multimodal import media_url_to_multimodal
 
+    from ara._shims.ag_ui import media_url_to_multimodal
     from ara.core.attachments import binary_content_to_agui_part
 
     agui_messages: list[Any] = []

@@ -1,7 +1,5 @@
 """`ara sessions` CLI subcommands (list, show, fork, delete)."""
 
-from __future__ import annotations
-
 from pathlib import Path
 from typing import Annotated
 
@@ -162,7 +160,27 @@ def delete_saved_session(
     from ara.core.sessions import SessionStore
 
     store = SessionStore()
-    if not store.delete(session_id):
+    from ara.core.step_retention import idle_session, purge_steps
+    from ara.state_paths import resolve_project_state_layout
+
+    try:
+        sid = store.resolve_session_id(session_id)
+        with idle_session(store, sid):
+            meta = store.load_meta(sid, exact=True)
+            if meta.thread_workspace_dir:
+                from ara.core.context_store import chat_location
+
+                layout = chat_location(sid).layout
+            else:
+                layout = resolve_project_state_layout(Path(meta.workspace_dir))
+            purge_steps(layout.steps_db, sid)
+            deleted = store.delete(sid, exact=True)
+    except FileNotFoundError:
+        deleted = False
+    except ValueError as exc:
+        console.print(f"[bold red]{escape(str(exc))}[/bold red]")
+        raise typer.Exit(code=1) from None
+    if not deleted:
         console.print(
             f"[bold red]Session not found (or ambiguous prefix):[/bold red] {escape(session_id)}"
         )

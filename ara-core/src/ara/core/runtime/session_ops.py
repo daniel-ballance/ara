@@ -1,7 +1,5 @@
 """Persisted session CRUD, lifecycle metadata, fork/resume, snapshots, and canonical history."""
 
-from __future__ import annotations
-
 import logging
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
@@ -25,6 +23,7 @@ from ara.core.sessions import (
     list_user_turns,
     slice_messages_through_turn,
 )
+from ara.core.step_retention import idle_session, purge_steps
 from ara.perf import should_measure_op
 from ara.providers import format_model_display_name
 from ara.telemetry import log_event
@@ -341,12 +340,15 @@ class SessionOps:
         store = rt._session_store or SessionStore()
         if not exact:
             try:
-                cleaned = store._resolve_path(cleaned).stem
+                cleaned = store.resolve_session_id(cleaned)
             except FileNotFoundError:
                 return False
             if rt._runs.is_thread_running(cleaned):
                 raise ValueError("Cannot delete a session while a turn is actively running.")
-        return self.delete_idle_session(cleaned, store)
+        with idle_session(store, cleaned):
+            if rt.owned_session(cleaned) is not None:
+                purge_steps(rt._profiles.state_for(cleaned).steps_db, cleaned)
+            return self.delete_idle_session(cleaned, store)
 
     def delete_idle_session(self, cleaned: str, store: SessionStore) -> bool:
         rt = self._rt
@@ -379,23 +381,24 @@ class SessionOps:
         lock = rt._lock_for_thread(session_id)
         if lock.locked() or rt._runs.is_thread_running(session_id) or session_id in rt._detached_run_tasks:
             raise ValueError("Cannot delete a session while a turn is actively running.")
+        store = rt._session_store or SessionStore()
         async with lock:
-            location = rt.context_location(session_id) if rt.is_chats_worker and meta.thread_workspace_dir else None
-            if location is not None:
-                from ara.core.context_store import _remove_readonly
+            with idle_session(store, session_id):
+                return await self._remove_session(session_id, meta, store)
 
-                await anyio.to_thread.run_sync(_remove_readonly, location.workspace)
-                await anyio.to_thread.run_sync(_remove_readonly, location.layout.state_dir)
-                for key in tuple(rt._profile_cache):
-                    if key[2] == str(location.layout.state_dir):
-                        del rt._profile_cache[key]
-            lock_path = rt._recovery.session_run_lock_path(session_id)
-            if lock_path is not None:
-                try:
-                    lock_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            return self.delete_idle_session(session_id, rt._session_store or SessionStore())
+    async def _remove_session(self, session_id: str, meta: SessionSummary, store: SessionStore) -> bool:
+        rt = self._rt
+        location = rt.context_location(session_id) if rt.is_chats_worker and meta.thread_workspace_dir else None
+        if location is not None:
+            from ara.core.context_store import _remove_readonly
+            await anyio.to_thread.run_sync(_remove_readonly, location.workspace)
+            await anyio.to_thread.run_sync(_remove_readonly, location.layout.state_dir)
+            for key in tuple(rt._profile_cache):
+                if key[2] == str(location.layout.state_dir):
+                    del rt._profile_cache[key]
+        else:
+            await anyio.to_thread.run_sync(purge_steps, rt._profiles.state_for(session_id).steps_db, session_id)
+        return self.delete_idle_session(session_id, store)
 
     def list_turns(self, thread_id: str | None = None) -> list[TurnNode]:
         """List user prompt turns for `/tree` navigation and turn-level forking."""

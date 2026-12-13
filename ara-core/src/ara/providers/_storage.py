@@ -6,11 +6,9 @@ JSON files under `$XDG_CONFIG_HOME/ara/` (or `~/.config/ara/`) for headless
 Linux/SSH/container environments where no keyring daemon is running.
 """
 
-from __future__ import annotations
-
 import logging
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any
 
 from pydantic import TypeAdapter
 from pydantic_core import from_json, to_json
@@ -20,7 +18,6 @@ from ara.settings import get_settings
 
 _SERVICE = "ara"
 _logger = logging.getLogger(__name__)
-_T = TypeVar("_T")
 
 
 def config_dir() -> Path:
@@ -123,14 +120,14 @@ class JsonCredentialStore:
             return
         _write_private(self._path(account), payload)
 
-    def load_model(self, account: str, adapter: TypeAdapter[_T]) -> _T | None:
+    def load_model[T](self, account: str, adapter: TypeAdapter[T]) -> T | None:
         """Load and validate a Pydantic-typed credential payload for `account`."""
         raw = self.load_raw(account)
         if raw is None:
             return None
         return adapter.validate_json(raw)
 
-    def save_model(self, account: str, value: _T, adapter: TypeAdapter[_T]) -> None:
+    def save_model[T](self, account: str, value: T, adapter: TypeAdapter[T]) -> None:
         """Serialize a Pydantic-typed credential payload and persist it securely."""
         payload = adapter.dump_json(value, indent=2).decode("utf-8")
         self.save_raw(account, payload)

@@ -10,8 +10,6 @@ Handles:
   API MIME-type rejections.
 """
 
-from __future__ import annotations
-
 import base64
 import binascii
 import mimetypes
@@ -385,9 +383,7 @@ def agui_content_to_user_content(content: UserMessageContent) -> list[Any]:
             raw = _decode_base64_bounded(source.value)
             items.append(BinaryContent(data=raw, media_type=mime))
         elif isinstance(source, InputContentUrlSource):
-            # SHIM(pydantic-ai): `multimodal_input_to_content` is only exposed in private `pydantic_ai.ui.ag_ui._multimodal`.
-            # Remove when: `pydantic_ai.ui.ag_ui` exports a public AG-UI multimodal-to-content converter.
-            from pydantic_ai.ui.ag_ui._multimodal import multimodal_input_to_content
+            from ara._shims.ag_ui import multimodal_input_to_content
 
             converted = multimodal_input_to_content(part)
             if converted is not None:

@@ -1,8 +1,6 @@
 """AG-UI 1.0 adapter/stream subclasses, cancelled-run history repair, resume entries,
 run-error classification, and per-turn telemetry finalization (`_finish_turn`)."""
 
-from __future__ import annotations
-
 import logging
 import re
 from collections.abc import AsyncIterator, Sequence
@@ -112,10 +110,7 @@ def cancelled_run_history(run: RunCancelled, *, prompt_id: str | None) -> list[M
 
     from pydantic_ai.messages import ModelRequest, ToolCallPart, UserPromptPart
 
-    # SHIM(pydantic-ai): The adapter supplies the UI prompt in message_history,
-    # so RunCancelled.new_messages() can omit the prompt actually being cancelled.
-    # Remove when: RunCancelled or the UI adapter exposes the submitted request.
-    from pydantic_ai.ui._utils import get_ui_message_id
+    from ara._shims.ag_ui import get_ui_message_id
 
     messages = list(run.all_messages())
     new = run.new_messages()
