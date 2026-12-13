@@ -3,9 +3,11 @@
   import { lazyCanvasStage } from '../lib/lazyComponents';
   import LazyMount from './LazyMount.svelte';
 
-  let { stageRenderMode, withScrollAnchorPreserved }: {
-    stageRenderMode: 'split' | 'tabs' | 'app';
-    withScrollAnchorPreserved: (fn: () => void) => void;
+  let { stageRenderMode, chatVisible = true, onToggleChat, onClose }: {
+    stageRenderMode: 'split' | 'tabs';
+    chatVisible?: boolean;
+    onToggleChat?: () => void;
+    onClose: () => void;
   } = $props();
 </script>
 
@@ -19,8 +21,8 @@
       unreadByPage={store.canvasUnreadByPage}
       activityByInstance={store.canvasActivityByInstance}
       followAgent={store.followAgent}
-      isAppLayout={store.webLayout === 'canvas-first'}
-      copilotOpen={store.copilotOpen}
+      {chatVisible}
+      {onToggleChat}
       focusedId={store.stageFocusedId}
       highlightedId={store.stageHighlightedId}
       mode={stageRenderMode}
@@ -28,10 +30,7 @@
       hasSaveableTiles={store.hasSaveableCanvasTiles}
       getCustomRenderer={(kind) => store.customizations.getRenderer(kind)}
       customVersion={store.customizations.componentVersion}
-      onClose={() =>
-        stageRenderMode === 'tabs'
-          ? store.setStageMobileTab('chat')
-          : withScrollAnchorPreserved(() => store.closeStage())}
+      {onClose}
       onFocusTile={(id) => store.focusCanvasTile(id)}
       onReorder={(order) => void store.arrangeCanvas(order, undefined, store.activeCanvasPageId)}
       onResizeTile={(id, size) => void store.arrangeCanvas(undefined, { [id]: size })}
@@ -53,8 +52,6 @@
       }}
       onRefreshTemplates={() => void store.refreshCanvasTemplates()}
       onToggleFollowAgent={() => store.toggleFollowAgent()}
-      onToggleAppLayout={() => store.toggleWebLayout({ compactViewport: stageRenderMode === 'tabs' })}
-      onToggleCopilot={() => store.toggleCopilot()}
       onCopied={(msg) => store.announce(msg)}
     />
   {/snippet}

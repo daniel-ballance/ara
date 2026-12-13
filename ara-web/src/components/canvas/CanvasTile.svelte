@@ -177,12 +177,14 @@
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
       class="stage-tile-header"
-      draggable="true"
+      draggable={tileCount > 1}
       ondragstart={(e) => handleDragStart?.(tile.instanceId, e)}
     >
-      <span class="stage-drag-handle" aria-hidden="true" title="Drag to reorder">
-        <Icon name="grip-vertical" size={12} />
-      </span>
+      {#if tileCount > 1}
+        <span class="stage-drag-handle" aria-hidden="true" title="Drag to reorder">
+          <Icon name="grip-vertical" size={12} />
+        </span>
+      {/if}
       <h3 class="stage-tile-title">{@render titleButton()}</h3>
       {#if tileAct}
         <span
@@ -319,6 +321,7 @@
   }
   @container stage (inline-size >= 36rem) {
 
+    .stage-tile:only-child,
     .stage-tile[data-size='wide'] {
       grid-column: 1 / -1;
     }

@@ -1,5 +1,6 @@
 <script lang="ts">
   import CollapsedProjectRail from './components/CollapsedProjectRail.svelte';
+  import { createCanvasView } from './lib/canvasView.svelte';
   import ShellCanvasStage from './components/ShellCanvasStage.svelte';
   import ShellNotifications from './components/ShellNotifications.svelte';
   import ShellOverlays from './components/ShellOverlays.svelte';
@@ -14,7 +15,7 @@
   import ComposerHost from './components/ComposerHost.svelte';
   import Icon from './components/Icon.svelte';
   import LazyMount from './components/LazyMount.svelte';
-  import { lazyCanvasAppShell, lazyFilesDrawer, lazyProjectContextDrawer } from './lib/lazyComponents';
+  import { lazyFilesDrawer, lazyProjectContextDrawer } from './lib/lazyComponents';
   import { createTimelineView } from './lib/timelineView.svelte';
   import ThreadStatusLine from './components/ThreadStatusLine.svelte';
   import SplitDivider from './components/SplitDivider.svelte';
@@ -44,21 +45,10 @@
   let transcriptInnerEl: HTMLElement | undefined = $state();
   let composerRef: ComposerHost | undefined = $state();
 
-  // Dynamic Canvas responsive geometry (`>= 58rem` / 928px enables side-by-side split)
   let workspaceBodyWidth = $state(1280);
-  const stageMode = $derived<'split' | 'tabs'>(workspaceBodyWidth >= 928 ? 'split' : 'tabs');
-  const stageHasTiles = $derived(store.canvasTiles.length > 0);
-  const splitStageActive = $derived(stageMode === 'split' && store.stageOpen && stageHasTiles);
-  const tabStageActive = $derived(stageMode === 'tabs' && store.stageMobileTab === 'canvas' && (stageHasTiles || store.stageOpen));
-  const skipToCanvas = $derived(store.webLayout === 'canvas-first' && !store.copilotOpen);
-  // Entering Canvas-first on a compact workspace (server/URL default or toggle): keep the modal
-  // copilot sheet closed so it never immediately covers the Canvas.
-  let lastWebLayout: string | null = null;
-  $effect(() => {
-    const layout = store.webLayout;
-    if (layout === 'canvas-first' && lastWebLayout !== layout && stageMode === 'tabs') store.copilotOpen = false;
-    lastWebLayout = layout;
-  });
+  const canvas = createCanvasView(store, () => workspaceBodyWidth);
+  const tabStageActive = $derived(canvas.tabActive);
+  const skipToCanvas = $derived(canvas.canvasOnly || tabStageActive);
 
   // Smart follow-bottom scroll state owned strictly by .timeline-viewport
   let isFollowingBottom = $state(true);
@@ -83,7 +73,6 @@
   const hasMessages = $derived(store.items.length > 0);
   const turnMeta = $derived(timeline.turnMeta);
   let activeTurnId = $state<string | null>(null);
-  const stagePinnedOpen = $derived(store.stageOpen && stageHasTiles);
   const activeTitle = $derived(store.activeSessionTitle || (store.activeProject?.is_scratch ? 'New chat' : 'New thread'));
   const isActiveScratch = $derived(Boolean(store.activeProject?.is_scratch));
   const isEmptyLanding = $derived(
@@ -92,7 +81,7 @@
       !store.authRequired &&
       !store.isRunning &&
       !tabStageActive &&
-      !splitStageActive &&
+      !canvas.split &&
       store.pendingInterrupts.length === 0 &&
       !store.pendingAskUser &&
       !mobileKeyboardOpen &&
@@ -214,12 +203,12 @@
   function isPersistentSidebarViewport(): boolean {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
     if (window.matchMedia('(min-width: 60rem)').matches) return true;
-    return !stagePinnedOpen && window.matchMedia('(min-width: 56rem)').matches;
+    return !canvas.pinned && window.matchMedia('(min-width: 56rem)').matches;
   }
 
   // Close the slide-over mobile drawer if Canvas closes on Duo landscape (56rem..60rem) and the desktop rail appears.
   $effect(() => {
-    void stagePinnedOpen;
+    void canvas.pinned;
     if (isPersistentSidebarViewport()) closeMobileDrawer();
   });
 
@@ -368,13 +357,13 @@
   onblur={events.resetWorkspaceDrag}
 />
 
-<a href="#main-content" class="skip-link">{skipToCanvas ? 'Skip to Canvas' : 'Skip to conversation'}</a>
+<a href={tabStageActive ? '#canvas-tab' : '#main-content'} class="skip-link">{skipToCanvas ? 'Skip to Canvas' : 'Skip to conversation'}</a>
 
 <div
   class="app-shell"
   data-sidebar-collapsed={store.sidebarCollapsed}
   data-has-rail={store.sidebarCollapsed && store.projects.length > 1}
-  data-stage-open={stagePinnedOpen ? 'true' : 'false'}
+  data-stage-open={canvas.pinned ? 'true' : 'false'}
   data-booting={revealed ? undefined : 'true'}
   data-vv-pinned={vvPinned}
   data-keyboard-open={mobileKeyboardOpen}
@@ -391,10 +380,6 @@
   >
     <ShellSidebar placement="desktop" {connectionState} {closeMobileDrawer} {focusComposer} {openAddProject} {openSettings} {openBots} />
   </aside>
-
-  {#snippet appCanvasSlot()}
-    <ShellCanvasStage stageRenderMode="app" {withScrollAnchorPreserved} />
-  {/snippet}
 
   {#snippet conversationColumn()}
   <div
@@ -442,9 +427,9 @@
       filesDrawerOpen={store.filesDrawerOpen}
       canvasTileCount={store.canvasTiles.length}
       canvasUnreadCount={store.canvasUnreadCount}
-      stageOpen={store.stageOpen}
-      {stageMode}
-      stageMobileTab={store.stageMobileTab}
+      stageOpen={canvas.mode === 'tabs' ? canvas.available : canvas.split}
+      stageMode={canvas.mode}
+      stageMobileTab={tabStageActive ? 'canvas' : 'chat'}
       {hasMessages}
       {hasWorkGroups}
       {allWorkExpanded}
@@ -458,8 +443,8 @@
       onToggleFilesDrawer={() => {
         store.toggleFilesDrawer();
       }}
-      onToggleStage={() => withScrollAnchorPreserved(() => store.toggleStage())}
-      onSelectStageTab={(tab) => store.setStageMobileTab(tab)}
+      onToggleStage={() => withScrollAnchorPreserved(() => store.openStage())}
+      onSelectStageTab={canvas.selectTab}
       onIsolateWorktree={() => void store.isolateActiveThreadWorktree()}
       onToggleAllWork={toggleAllWork}
       onOpenSettings={openSettings}
@@ -474,9 +459,9 @@
       {jumpToTurn} {jumpToLatest} onSignIn={() => { overlays.settingsDialogOpen = true; }}
     />
 
-    {#if store.webLayout !== 'canvas-first' && stageMode === 'tabs' && (stageHasTiles || store.stageOpen)}
-      <div class="stage-tab-slot" hidden={!tabStageActive}>
-        <ShellCanvasStage stageRenderMode="tabs" {withScrollAnchorPreserved} />
+    {#if canvas.mode === 'tabs' && canvas.available}
+      <div id="canvas-tab" tabindex="-1" class="stage-tab-slot" hidden={!tabStageActive}>
+        <ShellCanvasStage stageRenderMode="tabs" onClose={() => canvas.selectTab('chat')} />
       </div>
     {/if}
 
@@ -551,36 +536,27 @@
   <div
     bind:this={workspaceBodyEl}
     class="workspace-body"
-    data-stage-open={splitStageActive}
-    data-stage-mode={stageMode}
+    data-stage-open={canvas.split}
+    data-stage-mode={canvas.mode}
     data-web-layout={store.webLayout}
     style:--stage-width={`${Math.round(store.stageSplitRatio * 1000) / 10}%`}
   >
-    {#if store.webLayout === 'canvas-first'}
-      <LazyMount component={lazyCanvasAppShell}>
-        {#snippet children(CanvasAppShell)}
-          <CanvasAppShell
-            copilotOpen={store.copilotOpen}
-            compactViewport={stageMode === 'tabs'}
-            onCloseCopilot={() => {
-              store.copilotOpen = false;
-            }}
-            canvas={appCanvasSlot}
-            copilot={conversationColumn}
-          />
-        {/snippet}
-      </LazyMount>
-    {:else}
-      {#if splitStageActive}
-        <div class="stage-split-slot">
-          <ShellCanvasStage stageRenderMode="split" {withScrollAnchorPreserved} />
-        </div>
-        <SplitDivider
-          ratio={store.stageSplitRatio}
-          containerEl={workspaceBodyEl}
-          onChangeRatio={(next, persist = true) => store.setStageSplitRatio(next, persist)}
+    {#if canvas.split || canvas.canvasOnly}
+      <div class="stage-split-slot" class:solo={canvas.canvasOnly} id={canvas.canvasOnly ? 'main-content' : undefined} tabindex="-1">
+        <ShellCanvasStage
+          stageRenderMode="split" chatVisible={canvas.split} onToggleChat={canvas.toggleChat}
+          onClose={() => withScrollAnchorPreserved(canvas.close)}
         />
-      {/if}
+      </div>
+    {/if}
+    {#if canvas.split}
+      <SplitDivider
+        ratio={store.stageSplitRatio}
+        containerEl={workspaceBodyEl}
+        onChangeRatio={(next, persist = true) => store.setStageSplitRatio(next, persist)}
+      />
+    {/if}
+    {#if !canvas.canvasOnly}
       {@render conversationColumn()}
     {/if}
 
@@ -605,7 +581,7 @@
     {#snippet children(FilesDrawer)}
       <FilesDrawer
         open={store.filesDrawerOpen}
-        overlay={splitStageActive}
+        overlay={canvas.split}
         edits={cumulativeEdits}
         branch={store.gitBranch}
         worktreePath={store.activeWorktreePath}

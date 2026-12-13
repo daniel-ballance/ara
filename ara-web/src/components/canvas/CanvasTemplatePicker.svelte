@@ -3,7 +3,7 @@
   import type { CanvasTemplateSummary } from '../../lib/types';
 
   interface Props {
-    mode: 'split' | 'tabs' | 'app';
+    mode: 'split' | 'tabs';
     templates: CanvasTemplateSummary[];
     totalTileCount: number;
     onApplyTemplate?: (name: string, mode?: 'replace' | 'append' | 'new_page') => void;
@@ -23,12 +23,12 @@
 {#if templates.length > 0 && onApplyTemplate}
   <button
     type="button"
-    class="stage-chip-btn"
+    class="template-trigger"
     popovertarget={templatePopoverId}
     onclick={() => onRefreshTemplates?.()}
     title="Open a saved Canvas template"
   >
-    <Icon name="app-window" size={12} />
+    <Icon name="app-window" size={15} />
     <span>Templates</span>
   </button>
   <div
@@ -117,33 +117,6 @@
   .template-new-page-btn:hover {
     background: var(--surface-raised);
     color: var(--text);
-  }
-
-  .stage-chip-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.3rem;
-    padding: 0.2rem 0.5rem;
-    border-radius: var(--r-md);
-    border: 1px solid var(--border-faint);
-    background: var(--surface);
-    color: var(--text-muted);
-    font-size: var(--text-xs);
-    font-weight: 500;
-    cursor: pointer;
-  }
-
-  @media (hover: hover) {
-    .stage-chip-btn:hover {
-      color: var(--text);
-      border-color: var(--border);
-    }
-  }
-
-  .stage-chip-btn:active {
-    background: var(--wash-press);
-    color: var(--text);
-    border-color: var(--border);
   }
 
   .template-popover {
@@ -267,12 +240,5 @@
   .template-item-hint {
     font-size: var(--text-xs);
     color: var(--accent);
-  }
-
-  @media (pointer: coarse) {
-
-    .stage-chip-btn {
-      min-block-size: var(--target-size);
-    }
   }
 </style>

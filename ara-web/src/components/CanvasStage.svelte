@@ -14,8 +14,7 @@
   } from '../lib/types';
   import CanvasPageTabs from './canvas/CanvasPageTabs.svelte';
   import CanvasTile from './canvas/CanvasTile.svelte';
-  import CanvasTemplatePicker from './canvas/CanvasTemplatePicker.svelte';
-  import CanvasToolsToggle from './canvas/CanvasToolsToggle.svelte';
+  import CanvasToolbar from './canvas/CanvasToolbar.svelte';
   import Icon from './Icon.svelte';
 
   interface Props {
@@ -26,11 +25,10 @@
     unreadByPage?: Record<string, number>;
     activityByInstance?: Record<string, CanvasActivityEntry>;
     followAgent?: boolean;
-    isAppLayout?: boolean;
-    copilotOpen?: boolean;
+    chatVisible?: boolean;
     focusedId: string | null;
     highlightedId: string | null;
-    mode: 'split' | 'tabs' | 'app';
+    mode: 'split' | 'tabs';
     templates?: CanvasTemplateSummary[];
     hasSaveableTiles?: boolean;
     getCustomRenderer?: (kind: string) => CustomA2UIRenderer | undefined;
@@ -53,8 +51,7 @@
     onOpenSaveTemplate?: () => void;
     onRefreshTemplates?: () => void;
     onToggleFollowAgent?: () => void;
-    onToggleAppLayout?: () => void;
-    onToggleCopilot?: () => void;
+    onToggleChat?: () => void;
     onCopied?: (msg: string) => void;
   }
 
@@ -66,8 +63,7 @@
     unreadByPage = {},
     activityByInstance = {},
     followAgent = true,
-    isAppLayout = false,
-    copilotOpen = true,
+    chatVisible = true,
     focusedId,
     highlightedId,
     mode,
@@ -93,8 +89,7 @@
     onOpenSaveTemplate,
     onRefreshTemplates,
     onToggleFollowAgent,
-    onToggleAppLayout,
-    onToggleCopilot,
+    onToggleChat,
     onCopied,
   }: Props = $props();
 
@@ -129,7 +124,6 @@
   const readyTemplates = $derived(templates.filter((t) => t.readyOutOfBox));
   const showStageHeader = $derived(
     mode === 'split' ||
-      mode === 'app' ||
       focusedTile !== null ||
       layout.userArranged ||
       hasSaveableTiles ||
@@ -305,114 +299,14 @@
   tabindex="-1"
 >
   {#if showStageHeader}
-  <header class="stage-header">
-    <div class="stage-header-left">
-      <Icon name="layout-dashboard" size={14} />
-      <h2 class="stage-title">Canvas</h2>
-      <span class="stage-count">{totalTileCount}</span>
-      {#if layout.userArranged}
-        <button
-          type="button"
-          class="stage-chip-btn"
-          onclick={onResetLayout}
-          title="You arranged these tiles. Click to let the agent arrange Canvas again."
-        >
-          <Icon name="refresh-cw" size={11} />
-          <span>Auto-arrange</span>
-        </button>
-      {/if}
-    </div>
-
-    {#if mode === 'tabs'}<CanvasToolsToggle label="Canvas tools" />{/if}
-    <div class="stage-header-right">
-      {#if !showPageBar && onCreatePage}
-        <button
-          type="button"
-          class="stage-chip-btn"
-          onclick={() => pageTabs?.startCreatePage()}
-          title="Add another page to this Canvas"
-        >
-          <Icon name="plus" size={12} />
-          <span>Page</span>
-        </button>
-      {/if}
-      <CanvasTemplatePicker {mode} {templates} {totalTileCount} {onApplyTemplate} {onRefreshTemplates} />
-      {#if hasSaveableTiles && onOpenSaveTemplate}
-        <button
-          type="button"
-          class="stage-chip-btn"
-          onclick={onOpenSaveTemplate}
-          title="Save current Canvas as a reusable template"
-        >
-          <Icon name="download" size={12} />
-          <span>Save</span>
-        </button>
-      {/if}
-      {#if focusedTile}
-        <button
-          type="button"
-          class="stage-chip-btn"
-          onclick={() => setFocusedTile(null)}
-          aria-label="Exit focused tile view"
-        >
-          <Icon name="minimize-2" size={12} />
-          <span>All tiles</span>
-        </button>
-      {/if}
-      {#if onToggleFollowAgent}
-        <button
-          type="button"
-          class="stage-chip-btn"
-          data-active={followAgent ? 'true' : undefined}
-          aria-pressed={followAgent}
-          onclick={onToggleFollowAgent}
-          title={followAgent
-            ? 'Following agent across Canvas pages (click to pause)'
-            : 'Click to follow the agent across Canvas pages'}
-        >
-          <span class="follow-dot" data-active={followAgent ? 'true' : undefined} aria-hidden="true"></span>
-          <span>Follow</span>
-        </button>
-      {/if}
-      {#if onToggleAppLayout}
-        <button
-          type="button"
-          class="stage-chip-btn"
-          data-active={isAppLayout ? 'true' : undefined}
-          aria-pressed={isAppLayout}
-          onclick={onToggleAppLayout}
-          title={isAppLayout ? 'Switch back to chat-first layout' : 'Switch to Canvas-first App mode'}
-        >
-          <Icon name={isAppLayout ? 'panel-right' : 'maximize-2'} size={12} />
-          <span>{isAppLayout ? 'Chat mode' : 'App mode'}</span>
-        </button>
-      {/if}
-      {#if mode === 'app' && onToggleCopilot}
-        <button
-          type="button"
-          class="stage-chip-btn"
-          data-active={copilotOpen ? 'true' : undefined}
-          aria-expanded={copilotOpen}
-          onclick={onToggleCopilot}
-          title={copilotOpen ? 'Hide Ara copilot rail' : 'Open Ara copilot rail'}
-        >
-          <Icon name="sparkles" size={12} />
-          <span>Copilot</span>
-        </button>
-      {/if}
-      {#if mode === 'split'}
-        <button
-          type="button"
-          class="icon-btn stage-close-btn"
-          onclick={onClose}
-          title="Collapse Canvas"
-          aria-label="Collapse Canvas"
-        >
-          <Icon name="x" size={15} />
-        </button>
-      {/if}
-    </div>
-  </header>
+    <CanvasToolbar
+      {mode} {totalTileCount} {templates} {chatVisible} {onToggleChat} {onClose}
+      {followAgent} onToggleFollowAgent={effectivePages.length > 1 ? onToggleFollowAgent : undefined} {onApplyTemplate} {onRefreshTemplates}
+      onCreatePage={!showPageBar && onCreatePage ? () => pageTabs?.startCreatePage() : undefined}
+      onResetLayout={layout.userArranged ? onResetLayout : undefined}
+      onOpenSaveTemplate={hasSaveableTiles ? onOpenSaveTemplate : undefined}
+      onExitFocus={focusedTile ? () => setFocusedTile(null) : undefined}
+    />
   {/if}
 
   <CanvasPageTabs
@@ -501,43 +395,6 @@
       opacity: 1;
       transform: translateX(0);
     }
-  }
-
-  .stage-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--sp-2);
-    min-block-size: var(--h-topbar);
-    padding-inline: max(var(--sp-3), env(safe-area-inset-left, 0px))
-      max(var(--sp-3), env(safe-area-inset-right, 0px));
-    border-block-end: 1px solid var(--border-faint);
-    background: var(--canvas);
-  }
-
-  .stage-header-left,
-  .stage-header-right {
-    display: flex;
-    align-items: center;
-    gap: var(--sp-2);
-    min-inline-size: 0;
-  }
-
-  .stage-title {
-    margin: 0;
-    font-size: var(--text-sm);
-    font-weight: 600;
-    color: var(--text);
-  }
-
-  .stage-count {
-    font-size: var(--text-2xs);
-    font-weight: 600;
-    padding: 0.08rem 0.42rem;
-    border-radius: var(--r-full);
-    background: var(--surface-raised);
-    border: 1px solid var(--border-faint);
-    color: var(--text-muted);
   }
 
   .stage-chip-btn {
@@ -630,29 +487,6 @@
   }
 
   @container stage (inline-size < 40rem) {
-    /* Narrow (phone / coarse-pointer) stages: title and controls wrap onto separate rows when
-     * needed, and the control row scrolls horizontally instead of overflowing the pane. */
-    .stage-header {
-      min-block-size: 2.35rem;
-      flex-wrap: wrap;
-      row-gap: var(--sp-1);
-      padding-block: 0;
-    }
-
-    /* Controls always take their own row, flush-left with the "Canvas" heading above it. */
-    .stage-header-right {
-      flex: 1 1 100%;
-      justify-content: flex-start;
-      overflow-x: auto;
-      overscroll-behavior-inline: contain;
-      scrollbar-width: none;
-      max-inline-size: 100%;
-    }
-
-    .stage-header-right::-webkit-scrollbar {
-      display: none;
-    }
-
     .stage-scroll {
       padding-block: var(--sp-2);
       padding-inline: max(var(--sp-2h), env(safe-area-inset-left, 0px))
@@ -666,34 +500,8 @@
 
   @media (pointer: coarse) {
 
-    .stage-close-btn {
-      inline-size: var(--target-size);
-      block-size: var(--target-size);
-      min-inline-size: var(--target-size);
-      min-block-size: var(--target-size);
-    }
-
     .stage-chip-btn {
       min-block-size: var(--target-size);
     }
-  }
-
-  .stage-chip-btn[data-active='true'] {
-    border-color: color-mix(in srgb, var(--accent) 60%, var(--border));
-    background: color-mix(in srgb, var(--accent) 14%, transparent);
-    color: var(--text);
-  }
-
-  .follow-dot {
-    inline-size: 6px;
-    block-size: 6px;
-    border-radius: 999px;
-    background: var(--text-muted);
-    opacity: 0.45;
-  }
-
-  .follow-dot[data-active='true'] {
-    background: var(--accent);
-    opacity: 1;
   }
 </style>

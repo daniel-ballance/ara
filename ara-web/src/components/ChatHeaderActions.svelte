@@ -35,21 +35,9 @@
   }: Props = $props();
 
   const changedFilesWord = $derived(changedFileCount === 1 ? 'file' : 'files');
-  const canvasAccessibleName = $derived(
-    canvasTileCount > 0
-      ? `Canvas ${canvasTileCount}, ${stageOpen ? 'hide' : 'show'} panel`
-      : `Canvas, ${stageOpen ? 'hide' : 'show'} panel`,
-  );
   const canvasTabLabel = $derived(
     `Show Canvas, ${canvasTileCount} ${canvasTileCount === 1 ? 'tile' : 'tiles'}` +
     (canvasUnreadCount ? `, ${canvasUnreadCount} unread` : ''),
-  );
-  const canvasTitle = $derived(
-    stageOpen
-      ? 'Hide Canvas'
-      : canvasTileCount > 0
-        ? `Show Canvas (${canvasTileCount} ${canvasTileCount === 1 ? 'tile' : 'tiles'})`
-        : 'Show Canvas',
   );
 </script>
 
@@ -69,22 +57,20 @@
           <span class="stage-unread-dot" aria-hidden="true"></span>
         {/if}
       </button>
-    {:else if onToggleStage}
+    {:else if stageMode === 'split' && !stageOpen && onToggleStage}
       <button
         type="button"
         class="canvas-trigger badge-anchor"
-        data-active={stageOpen}
         onclick={onToggleStage}
-        aria-pressed={stageOpen}
-        aria-label={canvasAccessibleName}
-        title={canvasTitle}
+        aria-label={canvasTabLabel}
+        title="Show Canvas beside chat"
       >
         <Icon name="layout-dashboard" size={14} />
         <span class="canvas-trigger-label">Canvas</span>
         {#if canvasTileCount > 0}
           <span class="files-count">{canvasTileCount}</span>
         {/if}
-        {#if canvasUnreadCount > 0 && !stageOpen}
+        {#if canvasUnreadCount > 0}
           <span class="stage-unread-dot" aria-hidden="true"></span>
         {/if}
       </button>
@@ -214,12 +200,6 @@
     flex-shrink: 0;
     cursor: pointer;
     transition: color var(--dur-1), border-color var(--dur-1), background var(--dur-1);
-  }
-
-  .canvas-trigger[data-active='true'] {
-    color: var(--text);
-    border-color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 10%, var(--surface));
   }
 
   @media (hover: hover) {

@@ -38,3 +38,22 @@ it('renders the maximized tile header as a pressed, focusable toggle back to the
   expect(found[0][0]).toContain('tabindex="0"');
   expect(found[0][0]).not.toContain('data-tile-index');
 });
+
+it('keeps view actions outside the tools popover and limits page following to multiple pages', () => {
+  const stage = (multiple: boolean) => render(CanvasStage, { props: {
+    tiles: [tile('sf_a', 'Alpha')],
+    layout: { order: ['sf_a'], layoutRev: 1, userArranged: false },
+    pages: multiple ? [{ id: 'main', title: 'Main', order: ['sf_a'] }, { id: 'b', title: 'Other', order: [] }] : [],
+    focusedId: null, highlightedId: null, mode: 'split' as const,
+    onClose: noop, onFocusTile: noop, onReorder: noop, onResizeTile: noop, onResetLayout: noop,
+    onDismissTile: noop, onAction: noop, onDataChange: noop,
+    onToggleChat: noop, onToggleFollowAgent: noop, onOpenSaveTemplate: noop, hasSaveableTiles: true,
+  } }).body;
+  const body = stage(true);
+  expect(body).toContain('aria-label="Hide chat"');
+  expect(body).toContain('aria-label="Close Canvas"');
+  expect(body).toContain('Save as template');
+  expect(body).toContain('Follow Ara across pages');
+  expect(body).not.toContain('Drag to reorder');
+  expect(stage(false)).not.toContain('Follow Ara across pages');
+});

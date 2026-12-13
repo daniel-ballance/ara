@@ -4,7 +4,7 @@
   import type { CanvasPage } from '../../lib/types';
 
   interface Props {
-    mode: 'split' | 'tabs' | 'app';
+    mode: 'split' | 'tabs';
     effectivePages: CanvasPage[];
     activePage: CanvasPage | undefined;
     unreadByPage: Record<string, number>;
@@ -172,7 +172,7 @@
         ondragend={handlePageDragEnd}
       >
         <span class="page-tab-label">{page.title}</span>
-        <span class="page-tab-count">{page.order.length}</span>
+        {#if page.order.length > 0}<span class="page-tab-count">{page.order.length}</span>{/if}
         {#if unread > 0 && !isSelected}
           <span class="page-tab-unread" aria-label="{unread} unread updates"></span>
         {/if}

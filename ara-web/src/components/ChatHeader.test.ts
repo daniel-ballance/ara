@@ -17,7 +17,7 @@ it('includes the visible shortcut and counts in header button names', () => {
   expect(body).toContain('aria-label="Open projects and threads, 2 awaiting input"');
 });
 
-it('uses singular wording for 1 changed file and aligns Canvas accessible name with visible text', () => {
+it('uses singular wording for 1 changed file and leaves the open Canvas panel in charge of its own controls', () => {
   const noop = () => {};
   const { body } = render(ChatHeader, { props: {
     title: 'Thread', workspaceName: 'Workspace', gitBranch: 'master', sidebarCollapsed: false,
@@ -30,7 +30,7 @@ it('uses singular wording for 1 changed file and aligns Canvas accessible name w
   } });
   expect(body).toContain('aria-label="1 changed file, toggle drawer"');
   expect(body).not.toContain('1 changed files');
-  expect(body).toContain('aria-label="Canvas 1, hide panel"');
+  expect(body).not.toContain('canvas-trigger');
 });
 
 it('omits keyboard shortcut hints from visible text and accessible names on touch-only devices', () => {

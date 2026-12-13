@@ -30,7 +30,6 @@ export const lazyProjectContextDrawer = lazyImport(
 );
 
 // Canvas & A2UI
-export const lazyCanvasAppShell = lazyImport(() => canvas().then((m) => m.CanvasAppShell));
 export const lazyCanvasStage = lazyImport(() => canvas().then((m) => m.CanvasStage));
 export const lazyA2UISurface = lazyImport(() => canvas().then((m) => m.A2UISurface));
 

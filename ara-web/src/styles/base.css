@@ -218,6 +218,12 @@
     overflow: clip;
   }
 
+  .stage-split-slot.solo {
+    flex: 1;
+    min-inline-size: 0;
+    max-inline-size: none;
+  }
+
   .stage-tab-slot {
     min-block-size: 0;
     min-inline-size: 0;

@@ -22,23 +22,23 @@
   <div class="footer-actions" data-auth-required={authRequired || undefined}>
     {#if hubEnabled}
       <button type="button" class="footer-row" onclick={onAddProject}>
-        <Icon name="folder-plus" size={14} />
-        <span>Add project…</span>
+        <Icon name="folder-plus" size={16} />
+        <span>Add project</span>
       </button>
       {#if onOpenBots}
         <button type="button" class="footer-row" onclick={onOpenBots}>
-          <Icon name="sparkles" size={14} />
+          <Icon name="sparkles" size={16} />
           <span>Bots</span>
         </button>
       {/if}
     {/if}
     <button
       type="button"
-      class="footer-row footer-settings-btn"
+      class="footer-row"
       data-attention={authRequired}
       onclick={onOpenSettings}
     >
-      <Icon name={authRequired ? 'key-round' : 'settings'} size={14} />
+      <Icon name={authRequired ? 'key-round' : 'settings'} size={16} />
       <span>{authRequired ? 'Sign in with token' : 'Settings'}</span>
     </button>
   </div>
@@ -100,7 +100,7 @@
 
   .footer-actions {
     display: flex;
-    align-items: center;
+    flex-wrap: wrap;
     gap: var(--sp-1);
   }
 
@@ -114,10 +114,10 @@
     display: flex;
     align-items: center;
     gap: var(--sp-1h);
-    flex: 1;
-    min-inline-size: 0;
+    flex: 1 0 auto;
+    justify-content: center;
     min-block-size: max(1.85rem, var(--target-size));
-    padding-inline: var(--sp-2);
+    padding-inline: var(--sp-1);
     border-radius: var(--r-md);
     font-size: var(--text-xs);
     color: var(--text-muted);
@@ -129,12 +129,11 @@
       color var(--dur-1) var(--ease-out);
   }
 
-  .footer-settings-btn {
-    flex: 0 0 auto;
-  }
-
-  .footer-actions[data-auth-required='true'] .footer-settings-btn {
-    flex: 1;
+  .footer-actions:not([data-auth-required]) .footer-row:not(:only-child) {
+    flex-direction: column;
+    gap: var(--sp-1);
+    padding-block: var(--sp-2);
+    min-inline-size: max-content;
   }
 
   @media (hover: hover) {
