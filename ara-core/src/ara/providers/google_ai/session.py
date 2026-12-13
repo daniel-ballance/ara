@@ -21,6 +21,7 @@ from pydantic_ai.settings import ModelSettings
 
 from ara.perf import measure_startup, measure_step
 from ara.providers._common import (
+    bridge_tool_definitions,
     extract_instructions,
     extract_latest_tool_returns,
     extract_latest_user_attachments,
@@ -28,9 +29,23 @@ from ara.providers._common import (
     serialize_history_seed,
 )
 from ara.providers._mcp_bridge import FastMCPToolBridge
-from ara.providers.google_ai.acp_config import acp_command_args, extract_model_options
+from ara.providers.google_ai.acp_config import (
+    ACPThinkingOption,
+    acp_command_args,
+    extract_model_options,
+    extract_thinking_option,
+    resolve_acp_thinking_value,
+)
 from ara.providers.google_ai.auth import PROVIDER_NAME, subprocess_env
-from ara.providers.google_ai.events import AntigravityACPClient, QueueItem, StepBoundary, UsageEvent, usage_from_acp
+from ara.providers.google_ai.events import (
+    AntigravityACPClient,
+    QueueItem,
+    StepBoundary,
+    StreamCancelled,
+    UsageEvent,
+    map_stop_reason,
+    usage_from_acp,
+)
 from ara.providers.google_ai.provider import GoogleAIProvider
 
 logger = logging.getLogger("ara.providers.google_ai.model")
@@ -52,7 +67,7 @@ class AntigravityACPSession:
         self._conn: Any = None
         self._has_connected = False
         self._acp_session_id: str | None = None
-        self._thinking_config_id: str | None = None
+        self._thinking_option: ACPThinkingOption | None = None
         self._client: AntigravityACPClient | None = None
         self._instructions: str | None = None
         self._effective_instructions: str = ""
@@ -131,6 +146,7 @@ class AntigravityACPSession:
             self._sandbox_dir = None
         self._conn = None
         self._acp_session_id = None
+        self._thinking_option = None
 
         await self.bridge.stop()
         self._instructions = None
@@ -139,32 +155,59 @@ class AntigravityACPSession:
         self._seen_message_count = 0
         self._needs_reconnect = False
 
+    async def cancel_stream(self) -> None:
+        """Cooperatively cancel the active ACP prompt and wake any waiting stream consumer."""
+        self._needs_reconnect = True
+        self.bridge.cancel_pending("Antigravity stream cancelled.")
+        conn = self._conn
+        session_id = self._acp_session_id
+        try:
+            if conn is not None and session_id is not None:
+                cancel_fn = getattr(conn, "cancel", None)
+                if callable(cancel_fn):
+                    try:
+                        async with asyncio.timeout(1.0):
+                            await cancel_fn(session_id=session_id)
+                    except Exception:
+                        pass
+        finally:
+            self._queue.put_nowait(StreamCancelled())
+
     async def _apply_model_settings(self, model_settings: ModelSettings | None) -> None:
         """Forward supported per-turn `ModelSettings` (e.g. `thinking`) via ACP config options."""
         if not model_settings or self._conn is None or self._acp_session_id is None:
             return
         thinking = model_settings.get("thinking")
-        if thinking is None or self._thinking_config_id is None:
+        if thinking is None or self._thinking_option is None:
             return
-        value: str | bool = thinking if isinstance(thinking, (str, bool)) else bool(thinking)
+        value = resolve_acp_thinking_value(thinking, self._thinking_option)
+        if value is None:
+            return
         try:
             await self._conn.set_config_option(
-                config_id=self._thinking_config_id,
+                config_id=self._thinking_option.config_id,
                 session_id=self._acp_session_id,
                 value=value,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(
+                "Antigravity rejected config option %s=%r: %s",
+                self._thinking_option.config_id,
+                value,
+                exc,
+            )
 
-    def _set_request_tools(self, model_request_parameters: ModelRequestParameters) -> None:
-        self.registered_tool_names = {td.name for td in model_request_parameters.function_tools}
+    def _set_request_tools(self, model_request_parameters: ModelRequestParameters) -> list[Any]:
+        active_tools = bridge_tool_definitions(model_request_parameters)
+        self.registered_tool_names = {td.name for td in active_tools}
         self.registered_tool_properties = {
             td.name: set((td.parameters_json_schema or {}).get("properties", {}).keys())
-            for td in model_request_parameters.function_tools
+            for td in active_tools
         }
         self.allow_native_web_search = any(
             isinstance(t, WebSearchTool) for t in model_request_parameters.native_tools
         )
+        return active_tools
 
     def _instructions_for_acp(self, instructions: str) -> str:
         if not self.registered_tool_names:
@@ -197,9 +240,9 @@ class AntigravityACPSession:
         instructions: str,
         model_request_parameters: ModelRequestParameters,
     ) -> bool:
-        self._set_request_tools(model_request_parameters)
+        active_tools = self._set_request_tools(model_request_parameters)
         if not self.needs_reset(messages, instructions):
-            self.bridge.sync_tools(model_request_parameters.function_tools)
+            self.bridge.sync_tools(active_tools)
             return False
 
         restart = self._has_connected
@@ -209,12 +252,12 @@ class AntigravityACPSession:
             provider=PROVIDER_NAME, restart=restart,
         ) as span:
             await self.reset()
-            self._set_request_tools(model_request_parameters)
+            active_tools = self._set_request_tools(model_request_parameters)
             binary = self._provider.binary
             stack = self._stack = AsyncExitStack()
             client = AntigravityACPClient(session=self)
             try:
-                self.bridge.sync_tools(model_request_parameters.function_tools)
+                self.bridge.sync_tools(active_tools)
                 with measure_step(span, "bridge_start", attribute="ara.bridge.start_ms"):
                     await self.bridge.start()
                 # Keep bridged workspace tools under the control of Pydantic AI.
@@ -231,6 +274,9 @@ class AntigravityACPSession:
                             *acp_command_args(self._provider),
                             env=subprocess_env(),
                             cwd=acp_cwd,
+                            # Discard stderr rather than leaving `PIPE` undrained (which can
+                            # deadlock `agy acp` once the 64 KiB OS pipe buffer fills).
+                            transport_kwargs={"stderr": asyncio.subprocess.DEVNULL},
                         )
                     )
                 with measure_step(span, "initialize"):
@@ -264,18 +310,7 @@ class AntigravityACPSession:
                         system_prompt=sys_prompt,
                     )
                 model_cfg_id, _ = extract_model_options(session_resp.config_options)
-                # SHIM(agy-acp): 1.5.20 advertises thought_level. Accept other effort IDs
-                # for manually installed ACP builds.
-                # Remove when: all supported agy builds advertise the same effort option.
-                self._thinking_config_id = next(
-                    (
-                        str(getattr(opt, "id", None) or getattr(opt, "config_id", ""))
-                        for opt in (session_resp.config_options or ())
-                        if (getattr(opt, "id", None) or getattr(opt, "config_id", None))
-                        in ("thinking", "thought_level", "reasoning_effort", "effort")
-                    ),
-                    None,
-                )
+                self._thinking_option = extract_thinking_option(session_resp.config_options)
                 if model_cfg_id is not None:
                     try:
                         await conn.set_config_option(
@@ -283,9 +318,14 @@ class AntigravityACPSession:
                             session_id=session_resp.session_id,
                             value=self._model_name,
                         )
-                    except Exception:
-                        # Leave Antigravity on its default if it rejects an alias; surface on prompt if needed.
-                        pass
+                    except Exception as exc:
+                        # Leave Antigravity on its default if it rejects an alias; log clearly.
+                        logger.warning(
+                            "Antigravity rejected model %r via %s (falling back to default): %s",
+                            self._model_name,
+                            model_cfg_id,
+                            exc,
+                        )
             except BaseException as exc:
                 await self.reset()
                 if not isinstance(exc, Exception):
@@ -312,11 +352,14 @@ class AntigravityACPSession:
         messages: Sequence[ModelMessage],
         model_settings: ModelSettings | None,
         model_request_parameters: ModelRequestParameters,
+        instructions: str | None = None,
     ) -> None:
-        instructions = extract_instructions(messages)
+        resolved_instructions = (
+            extract_instructions(messages) if instructions is None else instructions
+        )
         newly_started = await self.ensure_connected(
             messages=messages,
-            instructions=instructions,
+            instructions=resolved_instructions,
             model_request_parameters=model_request_parameters,
         )
         self._seen_message_count = len(messages)
@@ -330,7 +373,7 @@ class AntigravityACPSession:
             await self.reset()
             await self.ensure_connected(
                 messages=messages,
-                instructions=instructions,
+                instructions=resolved_instructions,
                 model_request_parameters=model_request_parameters,
             )
             newly_started = True
@@ -410,7 +453,8 @@ class AntigravityACPSession:
                 await self._queue.put(UsageEvent(usage=usage_from_acp(resp.usage)))
             self._turn_in_progress = False
             self._needs_reconnect = not self.bridge.finish_turn()
-            await self._queue.put(StepBoundary(turn_complete=True, finish_reason="stop"))
+            finish_reason = map_stop_reason(getattr(resp, "stop_reason", None))
+            await self._queue.put(StepBoundary(turn_complete=True, finish_reason=finish_reason))
         except asyncio.CancelledError:
             self._turn_in_progress = False
             self._needs_reconnect = True

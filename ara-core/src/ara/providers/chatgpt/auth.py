@@ -10,7 +10,7 @@ from __future__ import annotations
 import webbrowser
 
 import anyio
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from pydantic_core import from_json
 from rich.console import Console
 
@@ -70,9 +70,15 @@ class ChatGPTCredentialSource(OpenAICodexCredentialSource):
         self._store = store or JsonCredentialStore()
 
     async def load(self) -> OpenAICodexCredentials:
-        creds = await anyio.to_thread.run_sync(
-            self._store.load_model, self._account, _CREDENTIALS_TA
-        )
+        try:
+            creds = await anyio.to_thread.run_sync(
+                self._store.load_model, self._account, _CREDENTIALS_TA
+            )
+        except ValidationError as exc:
+            raise UserError(
+                f"Stored `{self._account}` credentials are malformed. "
+                f"Run `uv run ara login {self._account}` to sign in again."
+            ) from exc
         if creds is not None:
             return creds
 

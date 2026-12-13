@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, cast
 
+import anyio
 from ag_ui.core import CustomEvent
 from pydantic_ai.agent import AgentModelSettings
 from pydantic_ai.models import Model, infer_model, infer_model_profile
@@ -62,7 +63,9 @@ async def discover_available_models(
         prov = active_model.partition(":")[0].partition("@")[0]
         _add(active_model, prov, "active")
 
-    for prefix in signed_in_providers():
+    # `signed_in_providers()` may probe local CLI auth (`claude auth status`),
+    # so keep subprocess/keyring checks off the asyncio event loop.
+    for prefix in await anyio.to_thread.run_sync(signed_in_providers):
         try:
             refs = await discover_provider_models(prefix)
         except Exception:
@@ -91,8 +94,6 @@ def _resolve_context_window(model: Model | None, model_ref: str) -> int | None:
     if parsed is not None:
         provider, _, name = parsed
         canonical = PROVIDER_SETTINGS_FAMILY.get(provider, provider)
-        if provider == "x":
-            canonical = "xai"
         found = lookup_context_window(canonical, name)
         if found:
             return found

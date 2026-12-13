@@ -133,7 +133,7 @@ async def test_provider_cold_start_only_on_connect_and_restart(tmp_path, monkeyp
     kwargs = {"messages": [], "model_request_parameters": ModelRequestParameters()}
     if provider_name == "claude":
         pytest.importorskip("claude_agent_sdk")
-        from ara.providers.claude import model
+        from ara.providers.claude import session as claude_session
 
         class Client:
             def __init__(self, **kwargs):
@@ -145,9 +145,9 @@ async def test_provider_cold_start_only_on_connect_and_restart(tmp_path, monkeyp
             async def disconnect(self):
                 pass
 
-        monkeypatch.setattr(model, "FastMCPToolBridge", Bridge)
-        monkeypatch.setattr(model, "ClaudeSDKClient", Client)
-        session = model._ClaudeSession(model_name="claude-test", provider=provider)
+        monkeypatch.setattr(claude_session, "FastMCPToolBridge", Bridge)
+        monkeypatch.setattr(claude_session, "ClaudeSDKClient", Client)
+        session = claude_session.ClaudeSession(model_name="claude-test", provider=provider)
         kwargs["model_settings"] = None
         expected = ["bridge_start", "sdk_connect"]
     else:
@@ -418,3 +418,216 @@ def test_missing_optional_provider_extra_mentions_uv_sync_command(
         monkeypatch.setitem(sys.modules, pkg, None)
         with pytest.raises(UserError, match=rf"uv sync --extra {spec.extra}"):
             resolve_model(f"{prefix}:demo-model")
+
+
+@pytest.mark.anyio
+async def test_credential_store_corrupt_json_and_chatgpt_load_error(tmp_path: Path) -> None:
+    """`JsonCredentialStore.has()` tolerates corrupt JSON; `ChatGPTCredentialSource.load()` surfaces `UserError`."""
+    from pydantic_ai.exceptions import UserError
+    from ara.providers.chatgpt.auth import ChatGPTCredentialSource
+
+    store = JsonCredentialStore(fallback_dir=tmp_path, use_keyring=False)
+    (tmp_path / "credentials-x.json").write_text("{corrupt", encoding="utf-8")
+    assert not store.has("x")
+
+    (tmp_path / "credentials-chatgpt.json").write_text('{"access_token": 123}', encoding="utf-8")
+    source = ChatGPTCredentialSource(store=store)
+    with pytest.raises(UserError, match="malformed"):
+        await source.load()
+
+
+@pytest.mark.anyio
+async def test_chatgpt_sanitizing_stream_close_and_profile() -> None:
+    """`_SanitizingResponseEventStream` delegates `close()`/`__aexit__` and `ChatGPTProvider` disables image output."""
+    from ara.providers.chatgpt.model import _SanitizingResponseEventStream
+    from ara.providers.chatgpt.provider import ChatGPTProvider
+
+    closed = False
+
+    class _ClosableStream:
+        def __aiter__(self):
+            async def _gen():
+                if False:
+                    yield None
+
+            return _gen()
+
+        async def close(self) -> None:
+            nonlocal closed
+            closed = True
+
+    proxy = _SanitizingResponseEventStream(_ClosableStream())
+    await proxy.close()
+    assert closed
+
+    closed = False
+    async with _SanitizingResponseEventStream(_ClosableStream()):
+        pass
+    assert closed
+
+    profile = ChatGPTProvider.model_profile("gpt-6.2-sol")
+    assert profile is not None
+    assert profile.get("supports_image_output") is False
+
+
+def test_x_provider_profile_reasoning_and_native_tool_restrictions() -> None:
+    """`XProvider`/`XModel` enforce Grok effort clamping, encrypted reasoning, sealed blocks, and web restrictions."""
+    from datetime import UTC, datetime
+    from pydantic_ai.models import ModelRequestParameters
+    from pydantic_ai.native_tools import WebSearchTool, XSearchTool
+    from pydantic_ai.settings import ModelSettings
+    from ara.providers.x.model import XModel
+    from ara.providers.x.provider import XProvider
+
+    creds = XCredentials(access_token="tok", refresh_token="ref")
+    grok47 = XModel("grok-4.7", provider=XProvider(credentials=creds))
+    grok43 = XModel("grok-4.3", provider=XProvider(credentials=creds))
+    grok_nr = XModel("grok-4.20-non-reasoning", provider=XProvider(credentials=creds))
+
+    assert grok47.tool_addition_mode is None
+    assert grok47.tool_deferral_mode is None
+    assert grok47.profile.get("supports_inline_system_prompts") is False
+    assert grok47.profile.get("needs_sealed_system_blocks") is True
+    assert grok47.profile.get("openai_supports_batch_api") is False
+    assert grok47.profile.get("openai_supports_input_token_counting") is False
+    assert grok47.profile.get("openai_supports_encrypted_reasoning_content") is True
+    assert grok_nr.profile.get("openai_supports_encrypted_reasoning_content") is False
+
+    for model, level, expected in (
+        (grok47, "minimal", "low"),
+        (grok47, "xhigh", "high"),
+        (grok47, "max", "high"),
+        (grok47, False, "low"),
+        (grok43, False, "none"),
+        (grok43, "minimal", "low"),
+    ):
+        settings, params = model.prepare_request(ModelSettings(thinking=level), ModelRequestParameters())
+        reasoning = model._translate_thinking(settings or {}, params)
+        assert isinstance(reasoning, dict) and reasoning["effort"] == expected
+        assert "reasoning.encrypted_content" in model._build_include(settings or {})
+
+    assert grok47.unsupported_native_tool_settings(WebSearchTool(allowed_domains=["x.ai"])) == frozenset()
+    assert grok47.unsupported_native_tool_settings(WebSearchTool(blocked_domains=["spam.test"])) == {"blocked_domains"}
+    assert grok47.unsupported_native_tool_settings(WebSearchTool(external_web_access=False)) == {"external_web_access"}
+
+    dt = datetime(2026, 6, 1, 12, 30, tzinfo=UTC)
+    tools = grok47._get_native_tools(
+        ModelRequestParameters(native_tools=[XSearchTool(from_date=dt, enable_image_understanding=True)])
+    )
+    assert tools == [
+        {"type": "x_search", "from_date": "2026-06-01T12:30:00+00:00", "enable_image_understanding": True}
+    ]
+
+
+def test_claude_usage_tracker_settings_and_bridged_profiles() -> None:
+    """Claude SSE usage merges cumulatively per pass, thinking maps idiomatically, and bridged profiles stay honest."""
+    from ara.providers.claude.events import ClaudeUsageTracker, map_stop_reason, resolve_claude_settings
+    from ara.providers.claude.provider import ClaudeProvider
+    from ara.providers.google_ai.provider import GoogleAIProvider
+
+    tracker = ClaudeUsageTracker()
+    # Same API pass: `message_delta` replaces cumulative totals rather than double-counting.
+    tracker.update(1, {"input_tokens": 100, "cache_read_input_tokens": 50, "output_tokens": 3})
+    total = tracker.update(
+        1,
+        {
+            "input_tokens": 100,
+            "cache_read_input_tokens": 50,
+            "output_tokens": 42,
+            "output_tokens_details": {"thinking_tokens": 15},
+            "server_tool_use": {"web_search_requests": 1},
+        },
+    )
+    assert total.input_tokens == 100
+    assert total.cache_read_tokens == 50
+    assert total.output_tokens == 42
+    assert total.output_reasoning_tokens == 15
+    assert total.details == {"thinking_tokens": 15, "web_search_requests": 1}
+
+    # Second API pass inside the same step sums cleanly onto pass 1.
+    total2 = tracker.update(2, {"input_tokens": 20, "output_tokens": 10})
+    assert total2.input_tokens == 120
+    assert total2.output_tokens == 52
+    assert map_stop_reason("max_tokens") == "length"
+    assert map_stop_reason("refusal") == "content_filter"
+
+    sonnet_profile = ClaudeProvider.model_profile("claude-sonnet-5-5")
+    opus_profile = ClaudeProvider.model_profile("claude-opus-5-5")
+    gemini_profile = GoogleAIProvider.model_profile("gemini-4-neon")
+    assert sonnet_profile is not None and opus_profile is not None and gemini_profile is not None
+    for prof in (sonnet_profile, gemini_profile):
+        assert prof.get("supports_json_schema_output") is False
+        assert prof.get("supports_json_object_output") is False
+        assert prof.get("supports_tool_return_schema") is False
+
+    assert resolve_claude_settings({"thinking": "minimal"}, default_effort=None, profile=sonnet_profile) == (
+        "low",
+        {"type": "adaptive", "display": "summarized"},
+    )
+    assert resolve_claude_settings(
+        {"thinking": "high", "thinking_summary": False}, default_effort=None, profile=sonnet_profile
+    ) == ("high", {"type": "adaptive", "display": "omitted"})
+    # `claude-opus-5-5` has `thinking_always_enabled=True`: never send `disabled`, drop to low effort.
+    assert resolve_claude_settings({"thinking": False}, default_effort=None, profile=opus_profile) == (
+        "low",
+        {"type": "adaptive"},
+    )
+
+
+def test_google_ai_acp_thinking_usage_stop_reason_and_common_helpers() -> None:
+    """ACP thinking resolution, thought tokens, stop reasons, output tools, and `RetryFeedbackPart` work end-to-end."""
+    from types import SimpleNamespace
+    from pydantic_ai.messages import InstructionPart, ModelRequest, RetryFeedbackPart, RetryInfo, SystemPromptPart, UserPromptPart
+    from pydantic_ai.models import ModelRequestParameters
+    from pydantic_ai.tools import ToolDefinition
+    from ara.providers._common import (
+        bridge_tool_definitions,
+        extract_instructions,
+        extract_latest_user_prompt,
+        serialize_history_seed,
+    )
+    from ara.providers.google_ai.acp_config import extract_thinking_option, resolve_acp_thinking_value
+    from ara.providers.google_ai.events import map_stop_reason, usage_from_acp
+
+    select_opt = extract_thinking_option([
+        SimpleNamespace(
+            id="thought_level",
+            type="select",
+            options=[SimpleNamespace(value="low"), SimpleNamespace(value="medium"), SimpleNamespace(value="high")],
+        )
+    ])
+    assert select_opt is not None
+    assert resolve_acp_thinking_value("minimal", select_opt) == "low"
+    assert resolve_acp_thinking_value("xhigh", select_opt) == "high"
+    assert resolve_acp_thinking_value(False, select_opt) == "low"
+    assert resolve_acp_thinking_value(True, select_opt) == "medium"
+
+    bool_opt = extract_thinking_option([SimpleNamespace(id="thinking", type="boolean")])
+    assert bool_opt is not None
+    assert resolve_acp_thinking_value(False, bool_opt) is False
+    assert resolve_acp_thinking_value("high", bool_opt) is True
+
+    acp_usage = usage_from_acp(
+        SimpleNamespace(input_tokens=50, output_tokens=20, thought_tokens=12, cached_read_tokens=5, cached_write_tokens=0)
+    )
+    assert acp_usage.output_reasoning_tokens == 12
+    assert acp_usage.details == {"thoughts_tokens": 12}
+    assert map_stop_reason("max_tokens") == "length"
+    assert map_stop_reason("refusal") == "content_filter"
+
+    params = ModelRequestParameters(
+        function_tools=[ToolDefinition(name="run_code"), ToolDefinition(name="hidden_tool", defer_loading=True)],
+        tool_visibility={"run_code": "visible", "hidden_tool": "withheld"},
+        output_tools=[ToolDefinition(name="final_result")],
+    )
+    assert [td.name for td in bridge_tool_definitions(params)] == ["run_code", "final_result"]
+
+    feedback = RetryFeedbackPart("Fix JSON shape", retry=RetryInfo(cause="validation_error"))
+    msgs = [
+        ModelRequest(parts=[SystemPromptPart("Stand"), UserPromptPart("Hi")], instructions="Base"),
+        ModelRequest(parts=[feedback], instructions="Base"),
+    ]
+    instr = extract_instructions(msgs, [InstructionPart(content="Base"), InstructionPart(content="Prompted schema")])
+    assert instr == "Base\n\nPrompted schema\n\nStand"
+    assert "Fix JSON shape" in extract_latest_user_prompt(msgs)
+    assert "Fix JSON shape" in serialize_history_seed(msgs)

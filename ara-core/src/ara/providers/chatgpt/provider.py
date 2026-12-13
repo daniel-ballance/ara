@@ -36,10 +36,15 @@ class ChatGPTProvider(OpenAICodexProvider):
     @staticmethod
     def model_profile(model_name: str) -> ModelProfile | None:
         base = OpenAICodexProvider.model_profile(model_name)
+        override = ModelProfile(
+            # `ChatGPTModel.supported_native_tools()` excludes `ImageGenerationTool`
+            # (unsupported on the Codex backend), so reject `allow_image_output` upfront.
+            supports_image_output=False,
+        )
         window = lookup_context_window("openai", model_name)
         if window is not None:
-            return merge_profile(base, ModelProfile(context_window=window))
-        return base
+            override["context_window"] = window
+        return merge_profile(base, override)
 
     def __init__(
         self,

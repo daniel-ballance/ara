@@ -234,7 +234,7 @@ def format_model_display_name(
 # `genai-prices` context-window lookup and model profile resolution).
 PROVIDER_SETTINGS_FAMILY: dict[str, str] = {
     "chatgpt": "openai",
-    "x": "openai",
+    "x": "xai",
     "claude": "anthropic",
     "google-ai": "google",
 }
@@ -357,7 +357,8 @@ async def discover_provider_models(
         from ara.providers.chatgpt import ChatGPTProvider, DEFAULT_MODELS, discover_models
 
         try:
-            slugs = await discover_models(ChatGPTProvider(profile=profile))
+            async with ChatGPTProvider(profile=profile) as prov:
+                slugs = await discover_models(prov)
         except Exception:
             slugs = list(DEFAULT_MODELS)
         return [f"{qualifier}:{slug}" for slug in slugs]
@@ -366,7 +367,8 @@ async def discover_provider_models(
         from ara.providers.x import DEFAULT_MODELS, XProvider, discover_models
 
         try:
-            raw = await discover_models(XProvider(profile=profile))
+            async with XProvider(profile=profile) as prov:
+                raw = await discover_models(prov)
             # Filter out non-chat image/video/embedding endpoints if returned by /v1/models.
             slugs = [
                 m
@@ -433,7 +435,7 @@ def check_provider_status(prefix: str, *, store: object | None = None) -> Provid
             from ara.providers.claude import is_claude_authenticated, resolve_claude_binary
 
             binary = resolve_claude_binary()
-            ok = is_claude_authenticated()
+            ok = is_claude_authenticated(cli_path=binary.path)
         except ImportError:
             return ProviderStatus(prefix=prefix, installed=False, signed_in=False)
         except Exception as exc:

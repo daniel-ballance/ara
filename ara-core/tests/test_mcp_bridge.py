@@ -8,9 +8,10 @@ from contextvars import copy_context
 from types import SimpleNamespace
 
 import pytest
-from pydantic_ai.exceptions import UserError
+from pydantic_ai.exceptions import ModelHTTPError, UserError
 from pydantic_ai.messages import ModelRequest, ToolReturnPart, UserPromptPart
-from pydantic_ai.models import ModelProfile, ModelRequestParameters
+from pydantic_ai.models import ModelProfile, ModelRequestParameters, override_allow_model_requests
+from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.tools import ToolDefinition
 
 from ara.providers._common import extract_latest_tool_returns
@@ -167,90 +168,195 @@ def _provider(name):
     )
 
 
-def _mock_backend(monkeypatch, name, *, block_start=False, complete_prompt=False, cancel_gate=None):
+def _mock_claude_backend(
+    monkeypatch,
+    events,
+    callbacks,
+    *,
+    block_start=False,
+    complete_prompt=False,
+    cancel_gate=None,
+    http_error_status: int | None = None,
+):
+    started, closed, prompt, reply, failed = events
+    sdk = pytest.importorskip("claude_agent_sdk")
+    from ara.providers.claude import model, session as claude_session
+
+    class Backend:
+        def __init__(self, **kwargs):
+            self.options = kwargs.get("options")
+            self.interrupted = False
+            self._prompt_text = ""
+
+        async def connect(self):
+            started.set()
+            if block_start:
+                await asyncio.Future()
+
+        async def disconnect(self):
+            closed.set()
+
+        async def interrupt(self):
+            self.interrupted = True
+
+        async def query(self, text):
+            self._prompt_text = text if isinstance(text, str) else ""
+            prompt.set()
+
+        async def receive_response(self):
+            try:
+                await reply.wait()
+            except asyncio.CancelledError:
+                if cancel_gate is not None:
+                    entered, release = cancel_gate
+                    entered.set()
+                    await release.wait()
+                raise
+            if http_error_status is not None:
+                yield sdk.ResultMessage(
+                    subtype="success",
+                    duration_ms=1,
+                    duration_api_ms=1,
+                    is_error=True,
+                    num_turns=1,
+                    session_id="s",
+                    result="rate limited",
+                    api_error_status=http_error_status,
+                )
+                return
+            if complete_prompt:
+                yield sdk.AssistantMessage([sdk.TextBlock(self._prompt_text)], "test")
+                yield sdk.ResultMessage(
+                    subtype="success",
+                    duration_ms=1,
+                    duration_api_ms=1,
+                    is_error=False,
+                    num_turns=1,
+                    session_id="s",
+                )
+                return
+            yield sdk.AssistantMessage(
+                [sdk.ToolUseBlock("a", "mcp__ara__run", {"n": 1})], "test"
+            )
+            await failed.wait()
+            raise RuntimeError("backend prompt failed")
+
+    def _make_client(**kwargs):
+        client = Backend(**kwargs)
+        callbacks.append(client)
+        return client
+
+    monkeypatch.setattr(claude_session, "ClaudeSDKClient", _make_client)
+    return model.ClaudeModel(
+        "test",
+        provider=_provider("claude"),
+        profile=ModelProfile(supports_tools=True, supports_thinking=True),
+    )
+
+
+def _mock_acp_backend(
+    monkeypatch,
+    events,
+    callbacks,
+    *,
+    block_start=False,
+    complete_prompt=False,
+    cancel_gate=None,
+):
+    started, closed, prompt, reply, failed = events
+    schema = pytest.importorskip("acp").schema
+    from ara.providers.google_ai import model
+
+    class Backend:
+        def __init__(self):
+            self.cancelled = False
+
+        async def initialize(self, **kwargs):
+            started.set()
+            if block_start:
+                await asyncio.Future()
+
+        async def new_session(self, **kwargs):
+            return SimpleNamespace(session_id="session", config_options=[SimpleNamespace(id="thought_level")])
+
+        async def set_config_option(self, *, config_id, session_id, value):
+            self.efforts = [*getattr(self, "efforts", []), value]
+
+        async def cancel(self, *, session_id):
+            self.cancelled = True
+
+        async def prompt(self, **kwargs):
+            prompt.set()
+            try:
+                await reply.wait()
+            except asyncio.CancelledError:
+                if cancel_gate is not None:
+                    entered, release = cancel_gate
+                    entered.set()
+                    await release.wait()
+                raise
+            if complete_prompt:
+                await callbacks[-1].session_update(
+                    "session", schema.AgentMessageChunk(content=kwargs["prompt"][-1]),
+                )
+                return SimpleNamespace(usage=None)
+            await callbacks[-1].session_update(
+                "session",
+                schema.ToolCallStart(
+                    toolCallId="a", title="run", rawInput={"n": 1, "toolSummary": "synthetic"}
+                ),
+            )
+            await failed.wait()
+            raise RuntimeError("backend prompt failed")
+
+    @asynccontextmanager
+    async def spawn(client, *args, **kwargs):
+        callbacks.append(client)
+        try:
+            yield Backend(), None
+        finally:
+            closed.set()
+
+    monkeypatch.setattr(model.acp, "spawn_agent_process", spawn)
+    return model.GoogleAIModel(
+        "test",
+        provider=_provider("google-ai"),
+        profile=ModelProfile(supports_tools=True, supports_thinking=True),
+    )
+
+
+def _mock_backend(
+    monkeypatch,
+    name,
+    *,
+    block_start=False,
+    complete_prompt=False,
+    cancel_gate=None,
+    http_error_status: int | None = None,
+):
     """Replace the subprocess transport while keeping the real session, queue and bridge."""
-    started, closed, prompt, reply, failed = (asyncio.Event() for _ in range(5))
+    events = tuple(asyncio.Event() for _ in range(5))
     callbacks = []
     if name == "claude":
-        sdk = pytest.importorskip("claude_agent_sdk")
-        from ara.providers.claude import model
-
-        class Backend:
-            def __init__(self, **kwargs):
-                pass
-
-            async def connect(self):
-                started.set()
-                if block_start:
-                    await asyncio.Future()
-
-            async def disconnect(self):
-                closed.set()
-
-            async def query(self, text):
-                prompt.set()
-
-            async def receive_response(self):
-                await reply.wait()
-                yield sdk.AssistantMessage(
-                    [sdk.ToolUseBlock("a", "mcp__ara__run", {"n": 1})], "test"
-                )
-                await failed.wait()
-                raise RuntimeError("backend prompt failed")
-
-        monkeypatch.setattr(model, "ClaudeSDKClient", Backend)
-        instance = model.ClaudeModel("test", provider=_provider(name), profile=ModelProfile(supports_tools=True, supports_thinking=True))
+        instance = _mock_claude_backend(
+            monkeypatch,
+            events,
+            callbacks,
+            block_start=block_start,
+            complete_prompt=complete_prompt,
+            cancel_gate=cancel_gate,
+            http_error_status=http_error_status,
+        )
     else:
-        schema = pytest.importorskip("acp").schema
-        from ara.providers.google_ai import model
-
-        class Backend:
-            async def initialize(self, **kwargs):
-                started.set()
-                if block_start:
-                    await asyncio.Future()
-
-            async def new_session(self, **kwargs):
-                return SimpleNamespace(session_id="session", config_options=[SimpleNamespace(id="thought_level")])
-
-            async def set_config_option(self, *, config_id, session_id, value):
-                self.efforts = [*getattr(self, "efforts", []), value]
-
-            async def prompt(self, **kwargs):
-                prompt.set()
-                try:
-                    await reply.wait()
-                except asyncio.CancelledError:
-                    if cancel_gate is not None:
-                        entered, release = cancel_gate
-                        entered.set()
-                        await release.wait()
-                    raise
-                if complete_prompt:
-                    await callbacks[-1].session_update(
-                        "session", schema.AgentMessageChunk(content=kwargs["prompt"][-1]),
-                    )
-                    return SimpleNamespace(usage=None)
-                await callbacks[-1].session_update(
-                    "session",
-                    schema.ToolCallStart(
-                        toolCallId="a", title="run", rawInput={"n": 1, "toolSummary": "synthetic"}
-                    ),
-                )
-                await failed.wait()
-                raise RuntimeError("backend prompt failed")
-
-        @asynccontextmanager
-        async def spawn(client, *args, **kwargs):
-            callbacks.append(client)
-            try:
-                yield Backend(), None
-            finally:
-                closed.set()
-
-        monkeypatch.setattr(model.acp, "spawn_agent_process", spawn)
-        instance = model.GoogleAIModel("test", provider=_provider(name), profile=ModelProfile(supports_tools=True, supports_thinking=True))
-    return instance, started, closed, prompt, reply, failed, callbacks
+        instance = _mock_acp_backend(
+            monkeypatch,
+            events,
+            callbacks,
+            block_start=block_start,
+            complete_prompt=complete_prompt,
+            cancel_gate=cancel_gate,
+        )
+    return instance, *events, callbacks
 
 
 @pytest.mark.parametrize("name", ["claude", "google-ai"])
@@ -276,7 +382,7 @@ async def test_failed_provider_prompt_drops_buffered_result_and_reconnects(monke
             await session.start_or_resume_step(messages=messages, **kwargs)
             assert closed.is_set()
             assert old_headers != session.bridge.headers
-            if callbacks:
+            if name == "google-ai" and callbacks:
                 # A callback from the detached connection reuses the same ACP session ID.
                 from acp import schema
 
@@ -318,9 +424,10 @@ async def test_abandoned_stream_resets_running_provider(monkeypatch, name):
     assert model._session.bridge._serve_task is None
 
 
-async def test_acp_reset_propagates_caller_cancellation_after_cleanup(monkeypatch):
+@pytest.mark.parametrize("name", ["claude", "google-ai"])
+async def test_bridged_reset_propagates_caller_cancellation_after_cleanup(monkeypatch, name):
     pending, release = asyncio.Event(), asyncio.Event()
-    model, _, closed, prompt, *_ = _mock_backend(monkeypatch, "google-ai", cancel_gate=(pending, release))
+    model, _, closed, prompt, *_ = _mock_backend(monkeypatch, name, cancel_gate=(pending, release))
     session = model._session
     async with asyncio.timeout(5):
         await session.start_or_resume_step(
@@ -344,8 +451,9 @@ async def test_acp_reset_propagates_caller_cancellation_after_cleanup(monkeypatc
     assert session._queue.empty()
 
 
-async def test_acp_model_serializes_concurrent_conversation_streams(monkeypatch):
-    model, _, _, prompt, reply, _, callbacks = _mock_backend(monkeypatch, "google-ai", complete_prompt=True)
+@pytest.mark.parametrize("name", ["claude", "google-ai"])
+async def test_bridged_model_serializes_concurrent_conversation_streams(monkeypatch, name):
+    model, _, _, prompt, reply, _, callbacks = _mock_backend(monkeypatch, name, complete_prompt=True)
     second_entered = asyncio.Event()
 
     async def run(text, entered=None):
@@ -370,8 +478,9 @@ async def test_acp_model_serializes_concurrent_conversation_streams(monkeypatch)
             await model.__aexit__()
 
 
-async def test_acp_model_keeps_suspended_tool_call_with_its_run(monkeypatch):
-    model, _, closed, _, reply, _, callbacks = _mock_backend(monkeypatch, "google-ai")
+@pytest.mark.parametrize("name", ["claude", "google-ai"])
+async def test_bridged_model_keeps_suspended_tool_call_with_its_run(monkeypatch, name):
+    model, _, closed, _, reply, _, callbacks = _mock_backend(monkeypatch, name)
     first = ModelRequest(parts=[UserPromptPart("first")], conversation_id="first", run_id="first")
     second = ModelRequest(parts=[UserPromptPart("second")], conversation_id="second", run_id="second")
     async with asyncio.timeout(5):
@@ -390,14 +499,14 @@ async def test_acp_model_keeps_suspended_tool_call_with_its_run(monkeypatch):
 
 async def test_claude_eof_publishes_error_instead_of_leaving_the_stream_waiting():
     pytest.importorskip("claude_agent_sdk")
-    from ara.providers.claude.model import _ClaudeSession
+    from ara.providers.claude.session import ClaudeSession
 
     class Backend:
         async def receive_response(self):
             for item in ():
                 yield item
 
-    session = _ClaudeSession(model_name="test", provider=_provider("claude"))
+    session = ClaudeSession(model_name="test", provider=_provider("claude"))
     session._client = Backend()
     session._turn_in_progress = True
     session.bridge.begin_turn()
@@ -407,6 +516,51 @@ async def test_claude_eof_publishes_error_instead_of_leaving_the_stream_waiting(
     assert isinstance(error, RuntimeError)
     assert "before a result message" in str(error)
     assert session.bridge._turn is None
+
+
+@pytest.mark.parametrize("name", ["claude", "google-ai"])
+async def test_bridged_stream_cancel_interrupts_and_resets_cleanly(monkeypatch, name):
+    model, _, closed, prompt, *_ = _mock_backend(monkeypatch, name)
+    session = model._session
+    async with asyncio.timeout(5):
+        async with model.request_stream(
+            [ModelRequest(parts=[UserPromptPart("first")])], None, PARAMETERS
+        ) as stream:
+            await prompt.wait()
+            backend = session._client if name == "claude" else session._conn
+
+            async def _consume():
+                return [event async for event in stream]
+
+            consumer = asyncio.create_task(_consume())
+            await asyncio.sleep(0)
+            await stream.cancel()
+            events = await consumer
+            assert events == []
+            assert stream.cancelled
+            assert not getattr(stream, "_step_complete", False)
+            if name == "claude":
+                assert backend.interrupted
+            else:
+                assert backend.cancelled
+    assert closed.is_set()
+    assert session.bridge._serve_task is None
+
+
+async def test_claude_http_error_status_and_bridged_model_guards(monkeypatch):
+    model, _, _, _, reply, *_ = _mock_backend(monkeypatch, "claude", http_error_status=429)
+    reply.set()
+    with override_allow_model_requests(False), pytest.raises(RuntimeError, match="ALLOW_MODEL_REQUESTS"):
+        await model.request([ModelRequest(parts=[UserPromptPart("hi")])], None, PARAMETERS)
+    assert model.unsupported_native_tool_settings(WebSearchTool(allowed_domains=["example.com"])) == {
+        "allowed_domains"
+    }
+    try:
+        with pytest.raises(ModelHTTPError) as exc_info:
+            await model.request([ModelRequest(parts=[UserPromptPart("hi")])], None, PARAMETERS)
+        assert exc_info.value.status_code == 429
+    finally:
+        await model.__aexit__()
 
 
 @pytest.mark.parametrize("name", ["claude", "google-ai"])

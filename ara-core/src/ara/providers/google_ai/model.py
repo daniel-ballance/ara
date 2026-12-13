@@ -23,21 +23,19 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 import acp
 from acp import Client, schema
-from pydantic_ai.exceptions import ModelAPIError, UserError
-from pydantic_ai.messages import ModelMessage, ModelResponseStreamEvent, NativeToolCallPart, NativeToolReturnPart
+from pydantic_ai.exceptions import ModelAPIError
+from pydantic_ai.messages import ModelResponseStreamEvent, NativeToolCallPart, NativeToolReturnPart
 from pydantic_ai.models import ModelRequestParameters, StreamedResponse
 from pydantic_ai.native_tools import AbstractNativeTool, WebSearchTool
 from pydantic_ai.profiles import ModelProfileSpec
 from pydantic_ai.settings import ModelSettings
-from pydantic_ai.tools import RunContext
 
 from ara.providers._bridged_model import BridgedAgentModel
 from ara.providers.google_ai.acp_config import acp_command_args, extract_model_options
@@ -46,6 +44,7 @@ from ara.providers.google_ai.events import (
     NativeToolCallEvent,
     NativeToolReturnEvent,
     StepBoundary,
+    StreamCancelled,
     TextChunkEvent,
     ThoughtChunkEvent,
     ToolCallEvent,
@@ -92,19 +91,27 @@ class _GoogleAIStreamedResponse(StreamedResponse):
 
     _step_complete: bool = field(default=False, init=False)
 
+    async def close_stream(self) -> None:
+        await self._session.cancel_stream()
+
     async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
         segment = 0
         while True:
             item = await self._session.next_event()
 
+            if isinstance(item, StreamCancelled):
+                return
+
             if isinstance(item, Exception):
                 raise ModelAPIError(model_name=self._model_name, message=str(item)) from item
 
             if isinstance(item, StepBoundary):
+                if self.cancelled:
+                    return
                 if item.error:
                     raise ModelAPIError(model_name=self._model_name, message=item.error)
                 self._step_complete = True
-                self.finish_reason = item.finish_reason  # type: ignore[assignment]
+                self.finish_reason = item.finish_reason
                 return
 
             if isinstance(item, ThoughtChunkEvent):
@@ -177,43 +184,6 @@ class GoogleAIModel(BridgedAgentModel):
             profile=profile,
             settings=settings,
         )
-        self._step_lock = asyncio.Lock()
-        self._prompt_owner: asyncio.Task[Any] | None = None
-        self._prompt_run_id: str | None = None
-
-    @asynccontextmanager
-    async def request_stream(
-        self,
-        messages: list[ModelMessage],
-        model_settings: ModelSettings | None,
-        model_request_parameters: ModelRequestParameters,
-        run_context: RunContext[Any] | None = None,
-    ) -> AsyncIterator[StreamedResponse]:
-        owner = asyncio.current_task()
-        run_id = run_context.run_id if run_context is not None else (messages[-1].run_id if messages else None)
-        async with self._step_lock:
-            # A stream can yield a tool call while ACP is still waiting for its return.
-            previous = self._prompt_owner
-            same_run = run_id is not None and run_id == self._prompt_run_id
-            if (
-                self._session.prompt_pending and previous is not None and previous is not owner
-                and not previous.done() and not same_run
-            ):
-                raise UserError("Google Antigravity is waiting for tools from another run.")
-            try:
-                async with super().request_stream(messages, model_settings, model_request_parameters, run_context) as stream:
-                    yield stream
-            finally:
-                self._prompt_owner = owner if self._session.prompt_pending else None
-                self._prompt_run_id = run_id if self._session.prompt_pending else None
-
-    async def __aexit__(self, *exc: object) -> None:
-        async with self._step_lock:
-            try:
-                await super().__aexit__(*exc)
-            finally:
-                self._prompt_owner = None
-                self._prompt_run_id = None
 
     def _build_streamed_response(
         self, model_request_parameters: ModelRequestParameters
@@ -227,7 +197,11 @@ class GoogleAIModel(BridgedAgentModel):
         )
 
 
-async def discover_models(provider: GoogleAIProvider | None = None) -> list[str]:
+async def discover_models(
+    provider: GoogleAIProvider | None = None,
+    *,
+    timeout: float = 20.0,
+) -> list[str]:
     """Discover available Antigravity models from `agy acp` `session/new` `config_options`.
 
     Falls back to `DEFAULT_MODELS` when `agy` isn't signed in or doesn't expose
@@ -236,20 +210,22 @@ async def discover_models(provider: GoogleAIProvider | None = None) -> list[str]
     prov = provider or GoogleAIProvider()
     try:
         binary = prov.binary
-        async with acp.spawn_agent_process(
-            Client(),
-            str(binary.path),
-            *acp_command_args(prov),
-            env=subprocess_env(),
-            cwd=str(Path.cwd()),
-        ) as (conn, _proc):
-            await conn.initialize(
-                protocol_version=acp.PROTOCOL_VERSION,
-                client_capabilities=schema.ClientCapabilities(),
-                client_info=schema.Implementation(name="ara", version="0.1.0"),
-            )
-            session_resp = await conn.new_session(cwd=str(Path.cwd()), mcp_servers=[])
-            _, models = extract_model_options(session_resp.config_options)
-            return models or list(DEFAULT_MODELS)
+        async with asyncio.timeout(timeout):
+            async with acp.spawn_agent_process(
+                Client(),
+                str(binary.path),
+                *acp_command_args(prov),
+                env=subprocess_env(),
+                cwd=str(Path.cwd()),
+                transport_kwargs={"stderr": asyncio.subprocess.DEVNULL},
+            ) as (conn, _proc):
+                await conn.initialize(
+                    protocol_version=acp.PROTOCOL_VERSION,
+                    client_capabilities=schema.ClientCapabilities(),
+                    client_info=schema.Implementation(name="ara", version="0.1.0"),
+                )
+                session_resp = await conn.new_session(cwd=str(Path.cwd()), mcp_servers=[])
+                _, models = extract_model_options(session_resp.config_options)
+                return models or list(DEFAULT_MODELS)
     except Exception:
         return list(DEFAULT_MODELS)

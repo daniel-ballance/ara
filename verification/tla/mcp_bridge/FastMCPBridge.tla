@@ -174,6 +174,14 @@ FailTurn ==
     /\ Revoke
     /\ UNCHANGED <<backend, turn, stream>>
 
+\* close_stream() synchronously marks _needs_reconnect and revokes the active turn
+\* before awaiting cooperative interrupt/cancel and enqueueing StreamCancelled.
+CancelStream ==
+    /\ phase \in {"submitting", "running"}
+    /\ phase' = "dirty"
+    /\ Revoke
+    /\ UNCHANGED <<backend, turn, stream>>
+
 \* reset on abandonment, startup cancellation, prompt submission error, or close.
 \* cancel_pending is synchronous, then reset joins the cancelled pump if present.
 BeginReset ==
@@ -211,7 +219,7 @@ TerminalStutter ==
 
 Next ==
     \/ StartServer \/ ServerReady \/ ConnectBackend \/ SubmitPrompt \/ StartPump
-    \/ ReadTool \/ Deliver \/ CompleteTurn \/ FailTurn
+    \/ ReadTool \/ Deliver \/ CompleteTurn \/ FailTurn \/ CancelStream
     \/ \E onEvent \in BOOLEAN : RejectAmbiguous(onEvent)
     \/ BeginReset \/ JoinPump \/ BeginStop \/ FinishStop \/ TerminalStutter
     \/ \E batch \in SUBSET Calls : EmitTool(batch)

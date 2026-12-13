@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import inspect
 import re
 from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Self
 
 from pydantic import BaseModel, Field
 from pydantic_ai.messages import ModelResponse, TextPart
@@ -121,6 +123,26 @@ class _SanitizingResponseEventStream:
     def __init__(self, inner: AsyncStream[responses.ResponseStreamEvent] | Any) -> None:
         self._inner = inner
         self._sanitizers: dict[tuple[str, int], _ChatGPTPuaStreamSanitizer] = {}
+
+    async def close(self) -> None:
+        close_fn = getattr(self._inner, "close", None)
+        if callable(close_fn):
+            result = close_fn()
+            if inspect.isawaitable(result):
+                await result
+
+    async def __aenter__(self) -> Self:
+        aenter = getattr(self._inner, "__aenter__", None)
+        if callable(aenter):
+            await aenter()
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        aexit = getattr(self._inner, "__aexit__", None)
+        if callable(aexit):
+            await aexit(*exc)
+            return
+        await self.close()
 
     def __aiter__(self) -> AsyncIterator[responses.ResponseStreamEvent]:
         return self._iterate()
@@ -245,26 +267,31 @@ async def discover_models(
     timeout: float = 15.0,
 ) -> list[str]:
     """Discover models from the ChatGPT/Codex backend catalog, falling back to `DEFAULT_MODELS`."""
-    prov = provider or ChatGPTProvider()
-    try:
-        raw = await prov.client.with_options(max_retries=0, timeout=timeout).get(
-            "/models",
-            cast_to=bytes,
-            options={"params": {"client_version": "0.1.0"}},
+    async with AsyncExitStack() as stack:
+        prov = (
+            provider
+            if provider is not None
+            else await stack.enter_async_context(ChatGPTProvider())
         )
-        catalog = _CatalogResponse.model_validate_json(raw)
-        pretty_map: dict[str, str] = {}
-        slugs: list[str] = []
-        for entry in catalog.models:
-            if entry.slug and (entry.visibility is None or entry.visibility == "list"):
-                slugs.append(entry.slug)
-                label = entry.display_name or entry.title
-                if label and label.strip():
-                    pretty_map[entry.slug] = label.strip()
-        if pretty_map:
-            from ara.providers import register_model_display_names
+        try:
+            raw = await prov.client.with_options(max_retries=0, timeout=timeout).get(
+                "/models",
+                cast_to=bytes,
+                options={"params": {"client_version": "0.1.0"}},
+            )
+            catalog = _CatalogResponse.model_validate_json(raw)
+            pretty_map: dict[str, str] = {}
+            slugs: list[str] = []
+            for entry in catalog.models:
+                if entry.slug and (entry.visibility is None or entry.visibility == "list"):
+                    slugs.append(entry.slug)
+                    label = entry.display_name or entry.title
+                    if label and label.strip():
+                        pretty_map[entry.slug] = label.strip()
+            if pretty_map:
+                from ara.providers import register_model_display_names
 
-            register_model_display_names("chatgpt", pretty_map)
-        return slugs or list(DEFAULT_MODELS)
-    except Exception:
-        return list(DEFAULT_MODELS)
+                register_model_display_names("chatgpt", pretty_map)
+            return slugs or list(DEFAULT_MODELS)
+        except Exception:
+            return list(DEFAULT_MODELS)

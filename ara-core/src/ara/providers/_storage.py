@@ -151,5 +151,8 @@ class JsonCredentialStore:
         self._path(account).unlink(missing_ok=True)
 
     def has(self, account: str) -> bool:
-        """Return True if credentials exist for `account`."""
-        return self.load_json(account) is not None
+        """Return True if valid JSON credentials exist for `account`."""
+        try:
+            return self.load_json(account) is not None
+        except ValueError:
+            return False

@@ -12,17 +12,21 @@ Modeled directly on `pydantic_ai.providers.openai_codex.OpenAICodexProvider`:
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import httpx2
 
 from pydantic_ai.profiles import ModelProfile, merge_profile
 from pydantic_ai.profiles.grok import grok_model_profile
+from pydantic_ai.profiles.openai import (
+    OpenAIJsonSchemaTransformer,
+    OpenAIModelProfile,
+    OpenAIReasoningEffort,
+)
 # SHIM(pydantic-ai): Subclass Pydantic AI's internal `OAuthCredentialsProvider`.
 # Remove when: `pydantic_ai.providers` exports `OAuthCredentialsProvider` publicly.
 from pydantic_ai.providers import AsyncHTTPClient
 from pydantic_ai.providers._oauth_provider import OAuthCredentialsProvider, jwt_expires_at
-from pydantic_ai.providers.openai import OpenAIProvider
 
 from ara.providers import lookup_context_window
 from ara.providers.x.auth import (
@@ -59,16 +63,51 @@ class XProvider(OAuthCredentialsProvider[XCredentials]):
 
     @staticmethod
     def model_profile(model_name: str) -> ModelProfile | None:
-        # Combine OpenAI Responses wire defaults with Grok-specific capabilities
-        # (reasoning efforts, sealed system blocks, stop-sequence rules, etc.).
-        base = merge_profile(
-            OpenAIProvider.model_profile(model_name),
-            grok_model_profile(model_name),
+        # Layer xAI's `/v1/responses` wire dialect onto `grok_model_profile`
+        # without inheriting OpenAI first-party flags (batch API, `additional_tools`,
+        # native `tool_search`, inline system prompts, or OpenAI reasoning efforts).
+        grok_profile = grok_model_profile(model_name)
+        grok_efforts = frozenset(
+            cast(
+                frozenset[OpenAIReasoningEffort],
+                grok_profile.get("grok_reasoning_efforts", frozenset()) if grok_profile else frozenset(),
+            )
         )
+        unsupported_settings: tuple[str, ...] = ("presence_penalty", "frequency_penalty")
+        if not (grok_profile and grok_profile.get("grok_supports_stop_sequences", True)):
+            unsupported_settings = (*unsupported_settings, "stop_sequences")
+
+        responses_profile = OpenAIModelProfile(
+            json_schema_transformer=OpenAIJsonSchemaTransformer,
+            # Keep `openai_supports_reasoning=False` so Grok retains sampling params
+            # and never receives OpenAI-only `reasoning.context` fields, while
+            # `openai_reasoning_efforts` drives exact effort clamping (`minimal -> low`,
+            # `xhigh/max -> high`, `False -> none|low`).
+            openai_supports_reasoning=False,
+            openai_supports_minimal_reasoning_effort=False,
+            openai_supports_reasoning_effort_none="none" in grok_efforts,
+            openai_supports_encrypted_reasoning_content=bool(grok_efforts),
+            openai_unsupported_model_settings=unsupported_settings,
+            openai_supports_batch_api=False,
+            openai_supports_input_token_counting=False,
+            openai_responses_supports_websocket=False,
+            openai_responses_rejects_cut_off_reasoning=False,
+            openai_chat_supports_allowed_tools=False,
+            # Honor `grok_model_profile`'s `needs_sealed_system_blocks=True` for
+            # mid-conversation system blocks instead of OpenAI's inline system role.
+            supports_inline_system_prompts=False,
+            supports_compaction_on_demand=True,
+            compaction_instructions="system_prompt",
+            rejects_unpaired_tool_calls=True,
+            tool_addition_mode=None,
+            tool_deferral_mode=None,
+        )
+        if grok_efforts:
+            responses_profile["openai_reasoning_efforts"] = grok_efforts
         window = lookup_context_window("xai", model_name)
         if window is not None:
-            return merge_profile(base, ModelProfile(context_window=window))
-        return base
+            responses_profile["context_window"] = window
+        return merge_profile(grok_profile, responses_profile)
 
     def __init__(
         self,

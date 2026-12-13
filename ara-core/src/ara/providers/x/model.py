@@ -9,6 +9,8 @@ Modeled on `pydantic_ai.models.openai_codex.OpenAICodexModel`:
 
 from __future__ import annotations
 
+from contextlib import AsyncExitStack
+from datetime import date, datetime
 from functools import cached_property
 from typing import TYPE_CHECKING, Literal, cast
 
@@ -88,6 +90,12 @@ class XModel(OpenAIResponsesModel):
         # and `code_interpreter` all execute natively (alongside `/responses/compact`).
         return frozenset({WebSearchTool, XSearchTool, CodeExecutionTool})
 
+    def unsupported_native_tool_settings(self, native_tool: AbstractNativeTool) -> frozenset[str]:
+        """Only `allowed_domains` is forwarded on xAI Responses `web_search`."""
+        if isinstance(native_tool, WebSearchTool):
+            return native_tool.restricting_settings - {"allowed_domains"}
+        return frozenset()
+
     def _get_native_tools(
         self, model_request_parameters: ModelRequestParameters
     ) -> list[responses.ToolParam]:
@@ -109,14 +117,26 @@ class XModel(OpenAIResponsesModel):
                 tools.append(cast("responses.ToolParam", w_param))
             elif isinstance(tool, XSearchTool):
                 x_param: dict[str, object] = {"type": "x_search"}
-                if getattr(tool, "allowed_x_handles", None):
-                    x_param["allowed_x_handles"] = list(tool.allowed_x_handles)  # type: ignore[arg-type]
-                if getattr(tool, "excluded_x_handles", None):
-                    x_param["excluded_x_handles"] = list(tool.excluded_x_handles)  # type: ignore[arg-type]
-                if getattr(tool, "from_date", None):
-                    x_param["from_date"] = str(tool.from_date)
-                if getattr(tool, "to_date", None):
-                    x_param["to_date"] = str(tool.to_date)
+                if tool.allowed_x_handles:
+                    x_param["allowed_x_handles"] = list(tool.allowed_x_handles)
+                if tool.excluded_x_handles:
+                    x_param["excluded_x_handles"] = list(tool.excluded_x_handles)
+                if tool.from_date is not None:
+                    x_param["from_date"] = (
+                        tool.from_date.isoformat()
+                        if isinstance(tool.from_date, (date, datetime))
+                        else str(tool.from_date)
+                    )
+                if tool.to_date is not None:
+                    x_param["to_date"] = (
+                        tool.to_date.isoformat()
+                        if isinstance(tool.to_date, (date, datetime))
+                        else str(tool.to_date)
+                    )
+                if tool.enable_image_understanding:
+                    x_param["enable_image_understanding"] = True
+                if tool.enable_video_understanding:
+                    x_param["enable_video_understanding"] = True
                 tools.append(cast("responses.ToolParam", x_param))
             elif isinstance(tool, CodeExecutionTool):
                 # xAI accepts bare `{"type": "code_interpreter"}` (no OpenAI `container` field).
@@ -159,15 +179,21 @@ class _ModelsList(BaseModel):
     data: list[_ModelEntry] = []
 
 
-async def discover_models(provider: XProvider) -> list[str]:
+async def discover_models(provider: XProvider | None = None) -> list[str]:
     """Query `GET /models` on the X subscription endpoint, falling back to `DEFAULT_MODELS`."""
     from openai import APIError
 
-    client = provider.client.with_options(max_retries=0, timeout=20)
-    try:
-        body = await client.get("/models", cast_to=bytes)
-        parsed = _ModelsList.model_validate_json(body)
-    except (APIError, ModelAPIError, ValidationError) as exc:
-        raise UserError(f"X model discovery failed: {exc}") from None
-    names = list(dict.fromkeys(entry.id for entry in parsed.data))
-    return names or list(DEFAULT_MODELS)
+    async with AsyncExitStack() as stack:
+        prov = (
+            provider
+            if provider is not None
+            else await stack.enter_async_context(XProvider())
+        )
+        client = prov.client.with_options(max_retries=0, timeout=20)
+        try:
+            body = await client.get("/models", cast_to=bytes)
+            parsed = _ModelsList.model_validate_json(body)
+        except (APIError, ModelAPIError, ValidationError) as exc:
+            raise UserError(f"X model discovery failed: {exc}") from None
+        names = list(dict.fromkeys(entry.id for entry in parsed.data))
+        return names or list(DEFAULT_MODELS)

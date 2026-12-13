@@ -13,6 +13,8 @@
         "ara-core/src/ara/providers/_mcp_bridge.py",
         "ara-core/src/ara/providers/_bridged_model.py",
         "ara-core/src/ara/providers/claude/model.py",
+        "ara-core/src/ara/providers/claude/session.py",
+        "ara-core/src/ara/providers/claude/events.py",
         "ara-core/src/ara/providers/google_ai/session.py",
         "ara-core/src/ara/providers/google_ai/model.py",
         "ara-core/src/ara/providers/google_ai/events.py",

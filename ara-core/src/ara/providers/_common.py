@@ -14,9 +14,11 @@ from dataclasses import dataclass
 
 lazy from pydantic_ai.messages import (
     BinaryContent,
+    InstructionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
+    RetryFeedbackPart,
     RetryPromptPart,
     SystemPromptPart,
     TextPart,
@@ -24,6 +26,8 @@ lazy from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+lazy from pydantic_ai.models import ModelRequestParameters
+lazy from pydantic_ai.tools import ToolDefinition
 
 
 def strip_env_vars(keys: Iterable[str]) -> dict[str, str]:
@@ -70,19 +74,49 @@ def serialize_tool_return(part: ToolReturnPart | RetryPromptPart) -> ToolResultP
     )
 
 
-def extract_instructions(messages: Sequence[ModelMessage]) -> str:
-    """Collect and deduplicate Pydantic AI system instructions/prompts from `messages`."""
+def bridge_tool_definitions(
+    model_request_parameters: ModelRequestParameters,
+) -> list[ToolDefinition]:
+    """Return active tool definitions for a bridged provider (`declared_function_tools + output_tools`)."""
+    return [
+        *model_request_parameters.declared_function_tools,
+        *model_request_parameters.output_tools,
+    ]
+
+
+def extract_instructions(
+    messages: Sequence[ModelMessage],
+    instruction_parts: Sequence[InstructionPart] | None = None,
+) -> str:
+    """Collect and deduplicate Pydantic AI system instructions/prompts for a request.
+
+    Prefers structured `instruction_parts` (from `Model._get_instruction_parts`,
+    which includes dynamic/capability instructions and `prompted_output_instructions`)
+    alongside any standing `SystemPromptPart`s in `messages`.
+    """
     chunks: list[str] = []
-    for msg in messages:
-        if isinstance(msg, ModelRequest):
-            if msg.instructions:
-                chunks.append(msg.instructions)
-            for part in msg.parts:
-                if isinstance(part, SystemPromptPart) and part.content:
-                    chunks.append(part.content)
+    if instruction_parts is not None:
+        for ipart in instruction_parts:
+            if ipart.content:
+                chunks.append(ipart.content)
+        for msg in messages:
+            if isinstance(msg, ModelRequest):
+                for part in msg.parts:
+                    if isinstance(part, SystemPromptPart) and part.content:
+                        chunks.append(part.content)
+    else:
+        for msg in messages:
+            if isinstance(msg, ModelRequest):
+                if msg.instructions:
+                    chunks.append(msg.instructions)
+                for part in msg.parts:
+                    if isinstance(part, SystemPromptPart) and part.content:
+                        chunks.append(part.content)
+    seen: set[str] = set()
     deduped: list[str] = []
     for chunk in chunks:
-        if not deduped or deduped[-1] != chunk:
+        if chunk not in seen:
+            seen.add(chunk)
             deduped.append(chunk)
     return "\n\n".join(deduped)
 
@@ -135,7 +169,7 @@ def extract_latest_user_prompt(messages: Sequence[ModelMessage]) -> str:
     for part in messages[-1].parts:
         if isinstance(part, UserPromptPart):
             texts.append(format_user_part(part))
-        elif isinstance(part, RetryPromptPart):
+        elif isinstance(part, (RetryPromptPart, RetryFeedbackPart)):
             texts.append(part.model_response())
     return "\n\n".join(t for t in texts if t)
 
@@ -158,6 +192,8 @@ def serialize_history_seed(messages: Sequence[ModelMessage]) -> str:
                 elif isinstance(part, (ToolReturnPart, RetryPromptPart)):
                     payload = serialize_tool_return(part)
                     lines.append(f"ToolResult({payload.tool_name}): {payload.content}")
+                elif isinstance(part, RetryFeedbackPart):
+                    lines.append(f"Feedback: {part.model_response()}")
         elif isinstance(msg, ModelResponse):
             for part in msg.parts:
                 if isinstance(part, TextPart) and part.content:

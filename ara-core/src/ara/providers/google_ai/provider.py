@@ -46,13 +46,21 @@ class GoogleAIProvider(Provider[None]):
     @staticmethod
     def model_profile(model_name: str) -> ModelProfile | None:
         base = google_model_profile(model_name)
-        window = lookup_context_window("google", model_name)
         override = ModelProfile(
-            context_window=window,
             # `agy acp` does not advertise an ACP compaction endpoint;
             # let `NativeCompaction` fall through cleanly to `FallbackCompaction`.
             supports_compaction_on_demand=False,
+            # Bridged MCP sessions do not expose Gemini native JSON-schema output
+            # or `FunctionDeclaration.response` return schemas; route structured
+            # outputs via bridged output tools / prompted output and let
+            # `IncludeToolReturnSchemas` inject return schemas into descriptions.
+            supports_json_schema_output=False,
+            supports_json_object_output=False,
+            supports_tool_return_schema=False,
         )
+        window = lookup_context_window("google", model_name)
+        if window is not None:
+            override["context_window"] = window
         return merge_profile(base, override)
 
     def __init__(

@@ -46,13 +46,21 @@ class ClaudeProvider(Provider[None]):
     @staticmethod
     def model_profile(model_name: str) -> ModelProfile | None:
         base = anthropic_model_profile(model_name)
-        window = lookup_context_window("anthropic", model_name)
         override = ModelProfile(
-            context_window=window,
             # Claude Code has no stateless `/compact` returning a portable CompactionPart;
             # let `NativeCompaction` fall through cleanly to `FallbackCompaction`.
             supports_compaction_on_demand=False,
+            # Bridged MCP sessions do not expose raw Messages API `output_config.format`
+            # or native tool-return schemas; route structured outputs via bridged output
+            # tools / prompted output and inject return schemas into tool descriptions.
+            supports_json_schema_output=False,
+            supports_json_object_output=False,
+            supports_tool_return_schema=False,
+            tool_deferral_mode=None,
         )
+        window = lookup_context_window("anthropic", model_name)
+        if window is not None:
+            override["context_window"] = window
         return merge_profile(base, override)
 
     def __init__(

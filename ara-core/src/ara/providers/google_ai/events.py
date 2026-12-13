@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 from acp import Client, schema
+from pydantic_ai.messages import FinishReason
 from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.usage import RequestUsage
 
@@ -57,8 +58,13 @@ class UsageEvent:
 @dataclass(frozen=True)
 class StepBoundary:
     turn_complete: bool
-    finish_reason: Literal["stop", "tool_call", "length", "error"] = "stop"
+    finish_reason: FinishReason = "stop"
     error: str | None = None
+
+
+@dataclass(frozen=True)
+class StreamCancelled:
+    """Sentinel enqueued by `close_stream()` to wake a cancelled stream iterator cleanly."""
 
 
 QueueItem = (
@@ -69,8 +75,23 @@ QueueItem = (
     | NativeToolReturnEvent
     | UsageEvent
     | StepBoundary
+    | StreamCancelled
     | Exception
 )
+
+_ACP_STOP_REASON_MAP: dict[str, FinishReason] = {
+    "end_turn": "stop",
+    "max_tokens": "length",
+    "max_turn_requests": "length",
+    "refusal": "content_filter",
+    "cancelled": "stop",
+}
+
+
+def map_stop_reason(stop_reason: str | None) -> FinishReason:
+    if not stop_reason:
+        return "stop"
+    return _ACP_STOP_REASON_MAP.get(str(stop_reason), "stop")
 
 
 def _match_ara_tool_name(
@@ -102,11 +123,15 @@ def _match_ara_tool_name(
 def usage_from_acp(usage: Any | None) -> RequestUsage:
     if usage is None:
         return RequestUsage()
+    thought_tokens = int(getattr(usage, "thought_tokens", 0) or 0)
+    details = {"thoughts_tokens": thought_tokens} if thought_tokens > 0 else {}
     return RequestUsage(
         input_tokens=int(getattr(usage, "input_tokens", 0) or 0),
         output_tokens=int(getattr(usage, "output_tokens", 0) or 0),
         cache_read_tokens=int(getattr(usage, "cached_read_tokens", 0) or 0),
         cache_write_tokens=int(getattr(usage, "cached_write_tokens", 0) or 0),
+        output_reasoning_tokens=thought_tokens,
+        details=details,
     )
 
 
@@ -158,7 +183,7 @@ class AntigravityACPClient(Client):
             if ara_tool is None:
                 # Translate Antigravity's native `search_web` updates into Pydantic AI
                 # `NativeToolCallPart` / `NativeToolReturnPart` without pausing the turn.
-                if self._is_allowed_native_web_search(update.name):
+                if self._is_allowed_native_web_search(update.name or update.title):
                     raw_input = update.raw_input
                     args = (
                         raw_input
@@ -238,9 +263,7 @@ class AntigravityACPClient(Client):
             server_name=self._session.bridge.server_name,
             registered=self._session.registered_tool_names,
         )
-        if ara_tool is not None or self._is_allowed_native_web_search(
-            getattr(tool_call, "name", None)
-        ):
+        if ara_tool is not None or self._is_allowed_native_web_search(candidate):
             allow_opt = next(
                 (o for o in options if getattr(o, "kind", "") in ("allow_once", "allow_always")),
                 options[0] if options else None,

@@ -120,6 +120,7 @@ class FastMCPToolBridge:
         self._token = secrets.token_urlsafe(32)
         self._mcp = FastMCP(server_name)
         self._registered_tools: set[str] = set()
+        self._tool_signatures: dict[str, tuple[str, str]] = {}
 
         self._ignore_tool_summary = ignore_tool_summary
         self._tool_properties: dict[str, set[str]] = {}
@@ -172,22 +173,28 @@ class FastMCPToolBridge:
                 self._mcp.local_provider.remove_tool(obsolete)
             except KeyError:
                 pass
+            self._tool_signatures.pop(obsolete, None)
 
         for name, td in desired.items():
+            schema = td.parameters_json_schema or {"type": "object", "properties": {}}
+            description = td.description or ""
+            signature = (description, json.dumps(schema, sort_keys=True, ensure_ascii=False, default=str))
+            if name in self._registered_tools and self._tool_signatures.get(name) == signature:
+                continue
             if name in self._registered_tools:
                 try:
                     self._mcp.local_provider.remove_tool(name)
                 except KeyError:
                     pass
-            schema = td.parameters_json_schema or {"type": "object", "properties": {}}
             self._mcp.add_tool(
                 _BridgedTool(
                     name=name,
-                    description=td.description or "",
+                    description=description,
                     parameters=schema,
                     bridge=self,
                 )
             )
+            self._tool_signatures[name] = signature
 
         self._registered_tools = set(desired)
         self._tool_properties = {
@@ -248,7 +255,9 @@ class FastMCPToolBridge:
             if self._serve_task is not None:
                 await asyncio.wait_for(self._serve_task, timeout=3.0)
         except TimeoutError:
-            pass
+            if self._serve_task is not None and not self._serve_task.done():
+                self._serve_task.cancel()
+                await asyncio.gather(self._serve_task, return_exceptions=True)
         finally:
             if self._socket is not None:
                 self._socket.close()
@@ -281,7 +290,7 @@ class FastMCPToolBridge:
             and "toolSummary" not in self._tool_properties.get(tool_name, ())
         ):
             arguments = {name: value for name, value in arguments.items() if name != "toolSummary"}
-        return tool_name, json.dumps(arguments, sort_keys=True, ensure_ascii=False)
+        return tool_name, json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str)
 
     def expect_call(self, call_id: str, tool_name: str, arguments: dict[str, Any]) -> None:
         """Register the provider-side call ID before exposing it to Pydantic AI."""
