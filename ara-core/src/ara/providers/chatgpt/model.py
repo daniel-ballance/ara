@@ -9,6 +9,7 @@ from contextlib import AsyncExitStack
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal, Self
 
+import openai
 from pydantic import BaseModel, Field
 from pydantic_ai.messages import ModelResponse, TextPart
 from pydantic_ai.models.openai_codex import OpenAICodexModel
@@ -175,6 +176,7 @@ class _SanitizingResponseEventStream:
 
 # Fallback model list when live catalog discovery is offline.
 DEFAULT_MODELS: tuple[str, ...] = (
+    "gpt-6.3-astra",
     "gpt-6.2-sol",
     "gpt-6.2-astra",
     "gpt-6.1-sol",
@@ -277,7 +279,8 @@ async def discover_models(
             raw = await prov.client.with_options(max_retries=0, timeout=timeout).get(
                 "/models",
                 cast_to=bytes,
-                options={"params": {"client_version": "0.1.0"}},
+                # The catalog filters models by client version. Report the SDK making the request.
+                options={"params": {"client_version": openai.__version__}},
             )
             catalog = _CatalogResponse.model_validate_json(raw)
             pretty_map: dict[str, str] = {}

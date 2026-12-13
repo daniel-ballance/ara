@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 _API_KEY_MODEL_SUGGESTIONS: tuple[tuple[str, str], ...] = (
     ("anthropic:claude-opus-5-5", "anthropic"),
     ("anthropic:claude-sonnet-5-5", "anthropic"),
+    ("openai:gpt-6.3-astra", "openai"),
     ("openai:gpt-6.2-sol", "openai"),
     ("openai:gpt-6.2-astra", "openai"),
     ("google:gemini-4-neon", "google"),

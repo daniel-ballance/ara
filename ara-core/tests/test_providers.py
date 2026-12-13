@@ -57,7 +57,11 @@ def test_credential_store_falls_back_when_keyring_unimportable(
 
 
 def test_chatgpt_discover_models_parses_catalog_and_falls_back() -> None:
+    import openai
+
     from ara.providers.chatgpt.model import DEFAULT_MODELS, discover_models
+
+    requests: list[object] = []
 
     class _FakeClient:
         def __init__(self, payload: bytes | Exception) -> None:
@@ -67,6 +71,7 @@ def test_chatgpt_discover_models_parses_catalog_and_falls_back() -> None:
             return self
 
         async def get(self, _path: str, **_kwargs: object) -> bytes:
+            requests.append(_kwargs.get("options"))
             if isinstance(self._payload, Exception):
                 raise self._payload
             return self._payload
@@ -83,7 +88,12 @@ def test_chatgpt_discover_models_parses_catalog_and_falls_back() -> None:
         b"]}"
     )
     found = asyncio.run(discover_models(_FakeProvider(catalog_bytes)))  # type: ignore[arg-type]
+    assert requests == [{"params": {"client_version": openai.__version__}}]
     assert found == ["gpt-6.2-sol", "gpt-6.2-astra"]
+
+    empty = asyncio.run(discover_models(_FakeProvider(b'{"models":[]}')))  # type: ignore[arg-type]
+    assert empty == list(DEFAULT_MODELS)
+    assert "gpt-6.3-astra" in empty
 
     fallback = asyncio.run(discover_models(_FakeProvider(RuntimeError("offline"))))  # type: ignore[arg-type]
     assert fallback == list(DEFAULT_MODELS)

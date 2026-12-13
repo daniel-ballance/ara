@@ -201,3 +201,8 @@ export function makeMonogram(name: string | null | undefined): string {
   }
   return clean.slice(0, 2).toUpperCase() || 'AR';
 }
+
+/** Provider labels and model IDs can use different separators for the same name. */
+export function modelSearchKey(value: string): string {
+  return value.toLowerCase().replace(/[\s_\u2010-\u2015-]+/g, ' ').trim();
+}

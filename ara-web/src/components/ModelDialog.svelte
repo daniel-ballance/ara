@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { formatPrettyModel, formatTokens } from '../lib/format';
+  import { formatPrettyModel, formatTokens, modelSearchKey } from '../lib/format';
   import {
     COARSE_POINTER_MEDIA_QUERY,
     captureOpener,
@@ -59,17 +59,12 @@
   });
 
   const filteredModels = $derived.by(() => {
-    const q = filterText.trim().toLowerCase();
+    const q = modelSearchKey(filterText);
     if (!q) return models;
-    return models.filter((m) => {
-      const pretty = formatPrettyModel(m.model_ref, m.display_name).toLowerCase();
-      return (
-        pretty.includes(q) ||
-        m.model_ref.toLowerCase().includes(q) ||
-        m.provider.toLowerCase().includes(q) ||
-        (m.source ?? '').toLowerCase().includes(q)
-      );
-    });
+    return models.filter((m) =>
+      [formatPrettyModel(m.model_ref, m.display_name), m.model_ref, m.provider, m.source ?? '']
+        .some(value => modelSearchKey(value).includes(q))
+    );
   });
 
   function handleClose() {
