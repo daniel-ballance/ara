@@ -3,7 +3,7 @@
   "areas": [
     {
       "name": "bridge",
-      "sync_commit": "f23bdbd",
+      "sync_commit": "fb1a81c",
       "tla_dir": "mcp_bridge",
       "commands": [
         "./verification/run-tla.sh mcp_bridge",
@@ -23,7 +23,7 @@
     },
     {
       "name": "canvas-codrive",
-      "sync_commit": "5fa9d17",
+      "sync_commit": "fb1a81c",
       "tla_dir": "canvas_codrive",
       "commands": [
         "./verification/run-tla.sh canvas_codrive",
@@ -65,7 +65,7 @@
     },
     {
       "name": "extensions",
-      "sync_commit": "8148727",
+      "sync_commit": "fb1a81c",
       "tla_dir": "extension_reload",
       "commands": [
         "./verification/run-tla.sh extension_reload",
@@ -95,7 +95,7 @@
     },
     {
       "name": "hub",
-      "sync_commit": "5fa9d17",
+      "sync_commit": "fb1a81c",
       "tla_dir": "hub_workers",
       "commands": [
         "./verification/run-tla.sh hub_workers",
@@ -110,7 +110,7 @@
     },
     {
       "name": "invariants",
-      "sync_commit": "8148727",
+      "sync_commit": "fb1a81c",
       "tla_dir": null,
       "commands": [
         "uv run pytest -q ara-core/tests/test_sessions_properties.py ara-core/tests/test_step_retention.py ara-core/tests/test_sessions_and_headless.py ara-core/tests/test_canvas.py ara-core/tests/test_canvas_persistence.py ara-core/tests/test_canvas_http.py ara-core/tests/test_canvas_capability.py ara-core/tests/test_canvas_codrive_properties.py ara-core/tests/test_canvas_template_properties.py ara-core/tests/test_canvas_template_storage.py ara-core/tests/test_canvas_template_integration.py ara-core/tests/test_canvas_console_contracts.py",
@@ -152,7 +152,7 @@
     },
     {
       "name": "module-ops",
-      "sync_commit": "3802d8c",
+      "sync_commit": "fb1a81c",
       "tla_dir": "module_ops",
       "commands": [
         "./verification/run-tla.sh module_ops",
@@ -178,7 +178,7 @@
     },
     {
       "name": "bots-wake",
-      "sync_commit": "b8d9061",
+      "sync_commit": "fb1a81c",
       "tla_dir": "bots_wake",
       "commands": [
         "./verification/run-tla.sh bots_wake",
