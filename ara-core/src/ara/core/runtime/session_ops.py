@@ -390,9 +390,9 @@ class SessionOps:
         rt = self._rt
         location = rt.context_location(session_id) if rt.is_chats_worker and meta.thread_workspace_dir else None
         if location is not None:
-            from ara.core.context_store import _remove_readonly
-            await anyio.to_thread.run_sync(_remove_readonly, location.workspace)
-            await anyio.to_thread.run_sync(_remove_readonly, location.layout.state_dir)
+            from ara.core.context_store import remove_readonly_tree
+            await anyio.to_thread.run_sync(remove_readonly_tree, location.workspace)
+            await anyio.to_thread.run_sync(remove_readonly_tree, location.layout.state_dir)
             for key in tuple(rt._profile_cache):
                 if key[2] == str(location.layout.state_dir):
                     del rt._profile_cache[key]
@@ -472,15 +472,15 @@ class SessionOps:
             )
         chat_dir = None
         if rt.is_chats_worker:
-            from ara.core.context_store import _remove_readonly, allocate_chat, copy_chat_context
+            from ara.core.context_store import remove_readonly_tree, allocate_chat, copy_chat_context
 
             target = allocate_chat(new_id)
             try:
                 if meta is not None and meta.thread_workspace_dir:
                     copy_chat_context(rt.context_location(meta.session_id), target)
             except BaseException:
-                _remove_readonly(target.workspace)
-                _remove_readonly(target.layout.state_dir)
+                remove_readonly_tree(target.workspace)
+                remove_readonly_tree(target.layout.state_dir)
                 raise
             chat_dir = str(target.workspace)
         summary = store.save(

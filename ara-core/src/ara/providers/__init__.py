@@ -17,7 +17,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 lazy from pydantic_ai.exceptions import UserError
 
@@ -476,7 +476,7 @@ async def login_provider(
     prefix: str,
     *,
     profile: str | None = None,
-    console: object | None = None,
+    console: Any = None,
     device_code: bool = False,
 ) -> str:
     """Run interactive login for `prefix`, lazily importing only that provider's extra."""
@@ -493,24 +493,23 @@ async def login_provider(
 
     try:
         if prefix == "chatgpt":
-            from ara.providers.chatgpt import login_interactive
-        elif prefix == "x":
-            from ara.providers.x import login_interactive
-        elif prefix == "claude":
-            from ara.providers.claude import login_interactive
-        elif prefix == "google-ai":
-            from ara.providers.google_ai import login_interactive
-        else:
-            raise UserError(f"Provider `{prefix}` does not support `login`.")
+            from ara.providers.chatgpt import login_interactive as chatgpt_login
+
+            return await chatgpt_login(profile=profile, console=console, device_code=device_code)
+        if prefix == "x":
+            from ara.providers.x import login_interactive as x_login
+
+            return await x_login(profile=profile, console=console)
+        if prefix == "claude":
+            from ara.providers.claude import login_interactive as claude_login
+
+            return await claude_login(console=console)
+        if prefix == "google-ai":
+            from ara.providers.google_ai import login_interactive as google_ai_login
+
+            return await google_ai_login(console=console)
+        raise UserError(f"Provider `{prefix}` does not support `login`.")
     except ImportError as exc:
         raise UserError(
             f"Missing `{spec.extra}` extra. Run `uv sync --extra {spec.extra}` first."
         ) from exc
-
-    if prefix == "chatgpt":
-        return await login_interactive(
-            profile=profile, console=console, device_code=device_code  # type: ignore[arg-type,call-arg]
-        )
-    if spec.supports_profiles:
-        return await login_interactive(profile=profile, console=console)  # type: ignore[arg-type]
-    return await login_interactive(console=console)  # type: ignore[arg-type]

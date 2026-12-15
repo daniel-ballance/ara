@@ -76,7 +76,7 @@ class _LazyWorkflowAgent:
         self._model_settings = model_settings
         self._agent: Agent[None, str] | None = None
         self.name: str | None = spec.name
-        self.description: str | None = spec.description
+        self.description: str | None = spec.description if isinstance(spec.description, str) else None
         self._has_durability = any(
             cap.name.endswith("Durability") for cap in spec.capabilities
         )
@@ -171,7 +171,7 @@ def build_dynamic_workflow_type() -> type[AbstractCapability[Any]]:
         def get_serialization_name(cls) -> str:
             return "DynamicWorkflow"
 
-        def get_toolset(self) -> _WorkflowToolset:
+        def get_toolset(self) -> Any:
             return _WorkflowToolset(super().get_toolset())
 
         @classmethod

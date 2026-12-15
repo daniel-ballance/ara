@@ -70,10 +70,13 @@ jobs:
             fi
           fi
           uv run -- python3 scripts/hygiene-check.py "${ratchet_args[@]}"
-          uv run ruff check ara-core ara-tui ara-mcp examples
+          uv run ruff check ara-core ara-tui ara-mcp examples scripts benchmarks
+          uv run ty check ara-core/src ara-tui/src ara-mcp/src --error-on-warning
+          pnpm --filter @ara/ui run lint
           pnpm --filter ara-web run lint
           pnpm --filter ara-web run deadcode
           pnpm --filter ara-app run lint
+          pnpm --filter ara-app run deadcode
           ./verification/check-sync.sh
 
       - name: Set up Java for TLA+ checks
@@ -90,6 +93,9 @@ jobs:
 
       - name: Run TLA+ formal verification models
         run: ./verification/run-tla.sh
+
+      - name: Verify ara-web and ara-app live against scripted demo
+        run: node scripts/qa/verify-ui.mjs --target all --flow smoke
 
       - name: CLI smoke checks
         run: |

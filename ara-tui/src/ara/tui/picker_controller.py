@@ -97,7 +97,7 @@ class PickerController:
                 except Exception:
                     return
                 self._cached_files = files
-                if self._app.is_mounted and not self._app._unmounting:
+                if self._app.is_running and not self._app._unmounting:
                     self.refresh_suggestions(editor, force=True)
 
             self._files_task = asyncio.create_task(_walk(), name="ara-tui-workspace-files")
@@ -116,7 +116,7 @@ class PickerController:
             composers.first().editor.suggestions_open = False
 
     def refresh_suggestions(self, editor: PromptTextArea, *, force: bool = False) -> None:
-        if not self._app.is_mounted:
+        if not self._app.is_running:
             return
         text = editor.text
         cursor = editor.cursor_location

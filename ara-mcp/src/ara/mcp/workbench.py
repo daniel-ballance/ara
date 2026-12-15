@@ -33,7 +33,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal
 
@@ -177,7 +177,7 @@ def build_workbench_server(
     store = WorkbenchStore(cfg.database)
 
     @asynccontextmanager
-    async def _lifespan(_server: FastMCP) -> AsyncIterator[dict[str, Any]]:
+    async def _lifespan(_server: FastMCP) -> AsyncGenerator[dict[str, Any]]:
         store.open()
         try:
             yield {"store": store, "settings": cfg}

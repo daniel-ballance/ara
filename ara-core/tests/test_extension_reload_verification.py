@@ -278,7 +278,7 @@ def test_losing_concurrent_reload_never_clobbers_reused_host_generation(
                 await r1_resume.wait()
             return await orig_start_gen(gen)
 
-        rt._start_generation = gated_start_gen  # type: ignore[method-assign]
+        rt._start_generation = gated_start_gen
         t_r1 = asyncio.create_task(rt.request_reload())
         await r1_paused.wait()
 

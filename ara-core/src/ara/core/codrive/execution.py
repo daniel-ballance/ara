@@ -77,7 +77,7 @@ class CanvasToolBindingExecutor:
         is_open: Callable[[], bool],
         run_monty_handler: Callable[..., Awaitable[Any]] | None = None,
         record_user_event: Callable[[str, str, str], None] | None = None,
-        spawn_bg_task: Callable[[Awaitable[Any]], None] | None = None,
+        spawn_bg_task: Callable[[Awaitable[Any]], Any] | None = None,
         confirmations: ConfirmationStore | None = None,
         page_states: PageStateStore | None = None,
         autonomy: AutonomyPolicyController | None = None,
@@ -237,14 +237,15 @@ class CanvasToolBindingExecutor:
         preview_digest: str = "",
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         assert isinstance(record.payload, A2UIPayload)
-        template_trusted = record.payload.trusted_template and workspace_trusted
+        payload = record.payload
+        template_trusted = payload.trusted_template and workspace_trusted
         page_data, page_rev, taint_fn = self._page_context(click.thread_id, click.view_id)
 
         def resolve_args_with_taint() -> tuple[dict[str, Any], bool]:
             return resolve_binding_args_with_taint(
                 binding,
                 event_context=click.event_context,
-                data_model=record.payload.data_model if click.client_data_model is None else click.client_data_model,
+                data_model=payload.data_model if click.client_data_model is None else click.client_data_model,
                 page_state=page_data,
                 is_page_tainted=taint_fn,
             )

@@ -7,7 +7,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import TextIO, cast
+from typing import TextIO
 
 from ag_ui.core import (
     ActivitySnapshotEvent,
@@ -252,7 +252,7 @@ async def run_headless(
             agent,
             model=selected_model,
             workspace_dir=ws_root,
-            permission_mode=cast(PermissionMode, raw_mode),
+            permission_mode=raw_mode,
             session_store=session_store,
             enable_persistence=True,
             project_mode=project_mode, state_dir=layout.state_dir,

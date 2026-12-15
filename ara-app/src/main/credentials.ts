@@ -67,7 +67,7 @@ export interface StorageCapability {
   backend: string;
 }
 
-export function normalizeEnvName(raw: string): string {
+function normalizeEnvName(raw: string): string {
   const cleaned = String(raw || '').trim().toLowerCase();
   if (!ENV_NAME_RE.test(cleaned)) {
     throw new Error(`Invalid environment name: ${raw}`);

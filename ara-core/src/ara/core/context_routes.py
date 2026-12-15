@@ -21,13 +21,13 @@ from ara.core.context_store import (
     MAX_INSTRUCTIONS,
     MAX_TOTAL_BYTES,
     ContextLocation,
-    _entry,
-    _instructions,
-    _inventory,
-    _open_directory,
-    _open_file,
-    _safe_filename,
-    _write_lock,
+    context_file_entry,
+    read_context_instructions,
+    list_context_inventory,
+    open_context_directory,
+    open_context_file,
+    safe_context_filename,
+    CONTEXT_WRITE_LOCK,
 )
 from ara.state_paths import StateLayout
 
@@ -51,15 +51,15 @@ def _patch_instructions(layout: StateLayout, patch: _InstructionsPatch) -> Respo
     raw = patch.content.encode("utf-8")
     if len(raw) > MAX_INSTRUCTIONS:
         return JSONResponse({"detail": "Instructions exceed 256 KiB."}, status_code=413)
-    with _write_lock:
-        content, revision = _instructions(layout)
+    with CONTEXT_WRITE_LOCK:
+        content, revision = read_context_instructions(layout)
         if patch.expectedRevision is not None and revision != patch.expectedRevision:
             return JSONResponse(
                 {"detail": "Instructions changed.", "currentRevision": revision, "content": content},
                 status_code=409,
             )
         layout.ensure()
-        with _open_directory(layout.state_dir) as directory:
+        with open_context_directory(layout.state_dir) as directory:
             tmp = f".instructions-{uuid4().hex}"
             fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory)
             try:
@@ -75,8 +75,8 @@ def _patch_instructions(layout: StateLayout, patch: _InstructionsPatch) -> Respo
 
 
 def _commit_upload(directory: Path, temporary: str, name: str, size: int, conflict: str, fd: int) -> Response:
-    with _write_lock:
-        files = {file.name: file.size_bytes for file in _inventory(directory)}
+    with CONTEXT_WRITE_LOCK:
+        files = {file.name: file.size_bytes for file in list_context_inventory(directory)}
         try:
             existing = os.stat(name, dir_fd=fd, follow_symlinks=False)
         except FileNotFoundError:
@@ -92,7 +92,7 @@ def _commit_upload(directory: Path, temporary: str, name: str, size: int, confli
                     if room <= 0:
                         stem, tail, room = name, f" ({index})", 230
                     clipped = os.fsencode(stem)[:room].decode(errors="ignore")
-                    name = _safe_filename(clipped + tail)
+                    name = safe_context_filename(clipped + tail)
                     try:
                         os.stat(name, dir_fd=fd, follow_symlinks=False)
                     except FileNotFoundError:
@@ -103,11 +103,11 @@ def _commit_upload(directory: Path, temporary: str, name: str, size: int, confli
             return JSONResponse({"detail": "Upload storage limit exceeded."}, status_code=413)
         os.replace(temporary, name, src_dir_fd=fd, dst_dir_fd=fd)
         info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-        return JSONResponse(_entry(name, info).model_dump(mode="json"), status_code=201)
+        return JSONResponse(context_file_entry(name, info).model_dump(mode="json"), status_code=201)
 
 
 async def _upload(request: Request, layout: StateLayout) -> Response:
-    name = _safe_filename(request.query_params.get("filename", ""))
+    name = safe_context_filename(request.query_params.get("filename", ""))
     conflict = request.query_params.get("onConflict", "rename")
     if conflict not in {"rename", "replace", "error"}:
         raise ValueError("Invalid upload conflict policy.")
@@ -116,7 +116,7 @@ async def _upload(request: Request, layout: StateLayout) -> Response:
     layout.ensure()
     directory = layout.canonical_uploads_dir
     directory.mkdir(mode=0o700, exist_ok=True)
-    with _open_directory(directory) as dir_fd:
+    with open_context_directory(directory) as dir_fd:
         tmp = f".upload-{uuid4().hex}"
         fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=dir_fd)
         try:
@@ -138,7 +138,7 @@ async def _upload(request: Request, layout: StateLayout) -> Response:
 
 def _download(root: Path, name: str, *, nested: bool) -> Response:
     try:
-        fd, info = _open_file(root, name, nested=nested)
+        fd, info = open_context_file(root, name, nested=nested)
     except (OSError, ValueError):
         raise FileNotFoundError(name) from None
     file = os.fdopen(fd, "rb")
@@ -152,7 +152,7 @@ def _download(root: Path, name: str, *, nested: bool) -> Response:
             file.close()
 
     return StreamingResponse(
-        stream(), media_type=_entry(name, info).mime_type, headers={
+        stream(), media_type=context_file_entry(name, info).mime_type, headers={
             "X-Content-Type-Options": "nosniff",
             "Content-Security-Policy": "default-src 'none'; sandbox",
             "Cache-Control": "no-store",
@@ -174,11 +174,11 @@ async def context_response(request: Request, suffix: str, resolve) -> Response:
         artifact_dir = location.workspace / "artifacts"
         if request.method == "GET":
             if suffix in {"", "instructions"}:
-                content, revision = await asyncio.to_thread(_instructions, layout)
+                content, revision = await asyncio.to_thread(read_context_instructions, layout)
                 if suffix == "instructions":
                     return JSONResponse({"content": content, "revision": revision})
             if suffix in {"", "uploads"}:
-                uploads = await asyncio.to_thread(_inventory, layout.canonical_uploads_dir)
+                uploads = await asyncio.to_thread(list_context_inventory, layout.canonical_uploads_dir)
                 upload_entries = [e.model_dump(mode="json") for e in uploads]
                 if suffix == "uploads":
                     return JSONResponse({
@@ -186,7 +186,7 @@ async def context_response(request: Request, suffix: str, resolve) -> Response:
                         "maxFileBytes": MAX_FILE_BYTES, "maxFiles": MAX_FILES,
                     })
             if suffix in {"", "artifacts"}:
-                artifacts = await asyncio.to_thread(_inventory, artifact_dir, depth=8)
+                artifacts = await asyncio.to_thread(list_context_inventory, artifact_dir, depth=8)
                 artifact_entries = [e.model_dump(mode="json") for e in artifacts]
                 if suffix == "artifacts":
                     return JSONResponse({"artifacts": artifact_entries})
@@ -206,8 +206,8 @@ async def context_response(request: Request, suffix: str, resolve) -> Response:
         if suffix == "uploads" and request.method == "POST":
             return await _upload(request, layout)
         if suffix.startswith("uploads/") and request.method == "DELETE":
-            name = _safe_filename(suffix[8:])
-            with _write_lock, _open_directory(layout.canonical_uploads_dir) as fd:
+            name = safe_context_filename(suffix[8:])
+            with CONTEXT_WRITE_LOCK, open_context_directory(layout.canonical_uploads_dir) as fd:
                 info = os.stat(name, dir_fd=fd, follow_symlinks=False)
                 if not stat.S_ISREG(info.st_mode):
                     raise FileNotFoundError(name)

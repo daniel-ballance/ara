@@ -7,6 +7,7 @@ Remove when: `pydantic_ai_harness.Skills` supports `expand_user` (or local `~`
 expansion) and serializable `scanner:` in `from_spec()`.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -29,8 +30,8 @@ def build_skills_type() -> type[AbstractCapability[Any]]:
         @classmethod
         def from_spec(
             cls,
+            directories: str | Path | Sequence[str | Path],
             *,
-            directories: str | Path | list[str | Path],
             scanner: bool | dict[str, Any] | None = None,
             **kwargs: Any,
         ) -> harness.Skills:
@@ -61,6 +62,8 @@ def build_skills_type() -> type[AbstractCapability[Any]]:
                 missing_directories="skip",
                 duplicate_names="keep_first",
             )
-            return harness.Skills.combine([base, extra_skills])  # type: ignore[return-value]
+            combined = harness.Skills.combine([base, extra_skills])
+            assert isinstance(combined, harness.Skills)
+            return combined
 
     return _SpecSkills

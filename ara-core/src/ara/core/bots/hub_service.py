@@ -15,6 +15,7 @@ from ara.core.bots.models import BotProfile, RoutineSpec
 from ara.core.bots.peers import HubPeerBus
 from ara.core.bots.registry import BotRegistry, UserRegistry
 from ara.core.bots.routines import RoutineScheduler, RoutineStore
+from ara.core.http.responses import extract_surfaces_projection
 from ara.core.projects import Project
 from ara.core.slack.bridge import SlackBridgeManager, SlackTurnBackend
 from ara.providers._http import create_async_http_client
@@ -91,8 +92,9 @@ class HubSlackBackend(SlackTurnBackend):
         path = f"/modules/{board_id}/surfaces" if board_id else f"/threads/{thread_id or bot.home_thread_id}/surfaces"
         try:
             data = await self._service.worker_json(bot, "GET", path)
-            if isinstance(data, dict):
-                return data.get("surfaces") if isinstance(data.get("surfaces"), dict) else data
+            extracted = extract_surfaces_projection(data)
+            if extracted is not None:
+                return extracted
         except Exception as exc:
             logger.debug("Surface fetch %s for bot %s failed: %s", path, bot.id, exc)
         return {}

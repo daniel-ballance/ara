@@ -171,7 +171,7 @@ def query_pypi_package(item: dict[str, Any], locked_version: str | None) -> dict
     }
     try:
         data = fetch_json(f"https://pypi.org/pypi/{name}/json")
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         result["error"] = str(exc)
         return result
 
@@ -208,7 +208,7 @@ def query_pypi_package(item: dict[str, Any], locked_version: str | None) -> dict
                     for d in (ver_info.get("requires_dist") or [])
                     if any(k in d.lower() for k in KEY_DEP_KEYWORDS)
                 ]
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
 
     return result
@@ -255,7 +255,7 @@ def query_npm_package(item: dict[str, Any], locked_version: str | None) -> dict[
     }
     try:
         data = fetch_json(f"https://registry.npmjs.org/{name}")
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         result["error"] = str(exc)
         return result
 
@@ -320,12 +320,12 @@ def query_osv_vulnerabilities(
             )
             with urllib.request.urlopen(req, timeout=20.0) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
-            for m, item in zip(batch_m, body.get("results") or []):
+            for m, item in zip(batch_m, body.get("results") or [], strict=False):
                 for vuln in item.get("vulns") or []:
                     vid = vuln.get("id")
                     if vid:
                         hits.append((m[0], m[1], m[2], vid))
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return {"scanned": len(queries), "vulnerabilities": [], "error": str(exc)}
 
     # Enrich unique vulnerability IDs with summary, severity, and fixed version
@@ -349,7 +349,7 @@ def query_osv_vulnerabilities(
                 "severity": sev,
                 "fixed": sorted(set(fixed))[:3],
             }
-        except Exception:  # noqa: BLE001
+        except Exception:
             return vid, {"summary": "", "aliases": [], "severity": "", "fixed": []}
 
     if unique_ids:
@@ -380,7 +380,7 @@ def run_uv_dry_run(root: Path) -> dict[str, Any]:
             timeout=60,
             check=False,
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return {"ok": False, "exit_code": -1, "lines": [], "warnings": [str(exc)]}
 
     combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()

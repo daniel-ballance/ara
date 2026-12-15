@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -20,8 +20,6 @@ from ara.tui.launch import VALID_PERMISSION_MODES
 from ara.tui.widgets import Composer, StatusFooter, SuggestionItem
 
 if TYPE_CHECKING:
-    from pydantic_ai_harness.permissions import PermissionMode
-
     from ara.tui.app import AraTuiApp
 
 
@@ -76,7 +74,7 @@ BUILTIN_COMMANDS: tuple[BuiltinCommand, ...] = (
     BuiltinCommand("/quit", "Exit Ara TUI"),
 )
 
-def render_slash_help(extra_cmds: list[object] = (), keymap: Keymap | None = None) -> str:  # type: ignore[assignment]
+def render_slash_help(extra_cmds: Sequence[object] = (), keymap: Keymap | None = None) -> str:
     lines = ["Commands:"]
     for spec in BUILTIN_COMMANDS:
         if spec.in_help:
@@ -480,9 +478,8 @@ async def _cmd_mode(app: AraTuiApp, arg: str) -> None:
             app.state.add_notice("Expected /mode full | auto | read-only", level="error")
         )
         return
-    mode = cast("PermissionMode", arg)
     try:
-        mode = await app.transport.switch_permission_mode(mode)
+        mode = await app.transport.switch_permission_mode(arg)
     except NotImplementedError:
         await app._apply_actions(
             app.state.add_notice("Permission mode is not supported by this transport", level="warning")

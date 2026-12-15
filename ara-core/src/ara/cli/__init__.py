@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from ara.cli.app import (
     AGENTS_DIR,
-    _start_tui,
+    start_tui,
     app,
     console,
     launch,
@@ -19,7 +19,7 @@ from ara.cli.app import (
 )
 from ara.cli.bots import bots_app
 from ara.cli.evals import run_evals
-from ara.cli.perf import _perf_value, show_perf
+from ara.cli.perf import perf_value, show_perf
 from ara.cli.pkg import (
     pkg_app,
     pkg_check,
@@ -40,8 +40,8 @@ from ara.cli.sessions import (
 
 __all__ = [
     "AGENTS_DIR",
-    "_perf_value",
-    "_start_tui",
+    "perf_value",
+    "start_tui",
     "app",
     "bots_app",
     "console",

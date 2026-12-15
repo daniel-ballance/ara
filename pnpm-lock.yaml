@@ -31,6 +31,9 @@ importers:
       happy-dom:
         specifier: ^21.0.4
         version: 21.0.4
+      knip:
+        specifier: ^6.52.0
+        version: 6.52.0
       oxlint:
         specifier: ^1.96.0
         version: 1.96.0
@@ -98,6 +101,9 @@ importers:
       '@types/topojson-specification':
         specifier: ^1.0.5
         version: 1.0.5
+      oxlint:
+        specifier: ^1.96.0
+        version: 1.96.0
 
   ara-web:
     dependencies:
@@ -131,7 +137,7 @@ importers:
         version: 8.4.1(@types/node@24.19.4)(jiti@2.7.0)(yaml@2.9.1)
       vitest:
         specifier: ^5.1.2
-        version: 5.1.2(@types/node@24.19.4)(vite@8.4.1(@types/node@24.19.4)(jiti@2.7.0)(yaml@2.9.1))
+        version: 5.1.2(@types/node@24.19.4)(happy-dom@21.0.4)(vite@8.4.1(@types/node@24.19.4)(jiti@2.7.0)(yaml@2.9.1))
 
 packages:
 
@@ -5524,7 +5530,7 @@ snapshots:
     transitivePeerDependencies:
       - msw
 
-  vitest@5.1.2(@types/node@24.19.4)(vite@8.4.1(@types/node@24.19.4)(jiti@2.7.0)(yaml@2.9.1)):
+  vitest@5.1.2(@types/node@24.19.4)(happy-dom@21.0.4)(vite@8.4.1(@types/node@24.19.4)(jiti@2.7.0)(yaml@2.9.1)):
     dependencies:
       '@types/chai': 5.2.3
       '@vitest/mocker': 5.1.2(vite@8.4.1(@types/node@24.19.4)(jiti@2.7.0)(yaml@2.9.1))
@@ -5542,6 +5548,7 @@ snapshots:
       why-is-node-running: 3.2.1
     optionalDependencies:
       '@types/node': 24.19.4
+      happy-dom: 21.0.4
     transitivePeerDependencies:
       - msw
 

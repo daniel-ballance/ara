@@ -7,7 +7,7 @@ import inspect
 import sys
 import threading
 import types
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -56,19 +56,19 @@ def load_source_module(path: Path) -> tuple[types.ModuleType, str]:
             exec(compiled, module.__dict__)
         except BaseException:
             if sys.modules.get(mod_name) is module:
-                if had_prev:
-                    sys.modules[mod_name] = prev  # type: ignore[assignment]
+                if had_prev and prev is not None:
+                    sys.modules[mod_name] = prev
                 else:
                     sys.modules.pop(mod_name, None)
             raise
     return module, content_hash
 
 
-def _validate_capability_instance(cap: AbstractCapability[Any]) -> None:
+def validate_capability_instance(cap: AbstractCapability[Any]) -> None:
     """Run Harness-aligned static getter validation on a bare `AbstractCapability`."""
     inst = cap.get_instructions()
     if inst is not None:
-        items = [inst] if isinstance(inst, str) or callable(inst) else list(inst)
+        items = list(inst) if isinstance(inst, Sequence) and not isinstance(inst, str) else [inst]
         for item in items:
             if not isinstance(item, str) and not callable(item) and not hasattr(item, "content"):
                 raise TypeError(f"Invalid get_instructions() item: {type(item).__name__}")
@@ -80,12 +80,12 @@ def _validate_capability_instance(cap: AbstractCapability[Any]) -> None:
         raise TypeError(f"get_model_settings() returned invalid type {type(ms).__name__}")
 
 
-def _coerce_extension(obj: Any, *, name: str) -> Extension[Any]:
+def coerce_extension(obj: Any, *, name: str) -> Extension[Any]:
     """Normalize an exported `Extension`, factory, or bare `AbstractCapability` into an `Extension`."""
     if isinstance(obj, Extension):
         return obj
     if isinstance(obj, AbstractCapability):
-        _validate_capability_instance(obj)
+        validate_capability_instance(obj)
         wrapped: Extension[Any] = Extension(
             description=getattr(obj, "description", None) or f"Capability: {type(obj).__name__}"
         )
@@ -93,9 +93,9 @@ def _coerce_extension(obj: Any, *, name: str) -> Extension[Any]:
         return wrapped
     if isinstance(obj, type) and issubclass(obj, AbstractCapability):
         instance = obj()
-        return _coerce_extension(instance, name=name)
+        return coerce_extension(instance, name=name)
     if callable(obj):
-        return _coerce_extension(obj(), name=name)
+        return coerce_extension(obj(), name=name)
     raise TypeError(
         f"Extension {name!r} must export `ext = Extension(...)`, `create_extension()`, "
         f"or an `AbstractCapability` subclass; got {type(obj).__name__}"
@@ -107,9 +107,9 @@ def load_extension_from_file(path: Path, *, name: str) -> tuple[Extension[Any], 
     module, content_hash = load_source_module(path)
     try:
         if hasattr(module, "ext"):
-            return _coerce_extension(module.ext, name=name), content_hash
+            return coerce_extension(module.ext, name=name), content_hash
         if hasattr(module, "create_extension") and callable(module.create_extension):
-            return _coerce_extension(module.create_extension(), name=name), content_hash
+            return coerce_extension(module.create_extension(), name=name), content_hash
 
         # Fallback: single bare `AbstractCapability` subclass defined in this file.
         caps: list[type[AbstractCapability[Any]]] = []
@@ -121,7 +121,7 @@ def load_extension_from_file(path: Path, *, name: str) -> tuple[Extension[Any], 
             ):
                 caps.append(obj)
         if len(caps) == 1:
-            return _coerce_extension(caps[0], name=name), content_hash
+            return coerce_extension(caps[0], name=name), content_hash
         if len(caps) > 1:
             names = ", ".join(sorted(c.__name__ for c in caps))
             raise ValueError(f"Expected one AbstractCapability subclass or `ext`, found: {names}")
@@ -136,10 +136,9 @@ def load_extension_from_file(path: Path, *, name: str) -> tuple[Extension[Any], 
         raise
 
 
-_load_extension_from_file = load_extension_from_file
 
 
-def _load_prompt_template(path: Path, *, source: str = "prompt") -> PromptTemplate:
+def load_prompt_template(path: Path, *, source: str = "prompt") -> PromptTemplate:
     text = path.read_text(encoding="utf-8").strip()
     description = ""
     body = text
@@ -157,7 +156,7 @@ def _load_prompt_template(path: Path, *, source: str = "prompt") -> PromptTempla
     return PromptTemplate(name=path.stem, description=description, body=body, source=source)
 
 
-def _config_fingerprint(raw_cfg: dict[str, Any], ext: Extension[Any]) -> str:
+def config_fingerprint(raw_cfg: dict[str, Any], ext: Extension[Any]) -> str:
     extra = ""
     if ext._config_fingerprint_fn is not None:
         try:
@@ -168,7 +167,7 @@ def _config_fingerprint(raw_cfg: dict[str, Any], ext: Extension[Any]) -> str:
     return hashlib.sha256(payload).hexdigest()[:16]
 
 
-def _validate_extension_config(
+def validate_extension_config(
     ext: Extension[Any], raw_cfg: dict[str, Any]
 ) -> BaseModel:
     model = ext.config_model or EmptyConfig

@@ -118,10 +118,12 @@ interface WireToolCall {
 
 export interface WireMessage {
   id: string;
-  role: 'user' | 'assistant' | 'tool' | 'system' | 'developer';
-  content?: string | UserContentPart[] | null;
+  role: 'user' | 'assistant' | 'tool' | 'system' | 'developer' | 'activity';
+  content?: string | UserContentPart[] | Record<string, unknown> | null;
   toolCalls?: WireToolCall[];
   toolCallId?: string;
+  activityType?: string;
+  activity_type?: string;
 }
 
 export interface AGUIEvent {

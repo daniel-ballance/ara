@@ -445,7 +445,7 @@ class CanvasTemplateService:
 
 def _template_tile_inputs(
     loaded: Any,
-    resolved_groups: Sequence[tuple[str, str, Sequence[tuple[Any, Any]]]],
+    resolved_groups: Sequence[tuple[str | None, str | None, Sequence[tuple[Any, Any]]]],
     tile_input: Callable[[Any, Any], dict[str, Any]],
 ) -> tuple[list[dict[str, Any]] | None, list[dict[str, Any]]]:
     """Shape resolved template tiles as `(pages_spec, tile_inputs)` for `ThreadSurfaceState.apply_template`.
@@ -548,7 +548,7 @@ class ThreadTemplateTools:
                 ok=True,
                 template_name=loaded.spec.name,
                 mode=mode or loaded.spec.default_mode,
-                layout_rev=commit.layout.layout_rev,
+                layout_rev=commit.layout.layout_rev if commit is not None else 0,
                 tiles=[
                     {
                         "instance_id": r.instance_id,

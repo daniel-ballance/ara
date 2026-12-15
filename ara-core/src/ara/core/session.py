@@ -74,14 +74,14 @@ from ara.core.runtime.canvas_tools import CanvasTools
 from ara.core.runtime.codriver import CoDriver
 from ara.core.runtime.commands import Commands
 from ara.core.runtime.delegate import delegate
-from ara.core.runtime.host import RuntimeHost, _CanvasMCPToolObserver, _RuntimeHost  # noqa: F401
+from ara.core.runtime.host import CanvasMCPToolObserver, RuntimeHost
 from ara.core.runtime.journal import EventJournal
 from ara.core.runtime.model_select import ModelSelector, discover_available_models
 from ara.core.runtime.profiles import (  # noqa: F401 - private helpers re-exported for callers
     ThreadProfiles,
-    _collect_agent_tool_names,
-    _is_hard_read_only_agent,
-    _iter_capabilities_recursive,
+    collect_agent_tool_names,
+    is_hard_read_only_agent,
+    iter_capabilities_recursive,
 )
 from ara.core.runtime.queue import PromptQueue
 from ara.core.runtime.recovery import RunRecovery
@@ -218,7 +218,7 @@ class AraRuntime:
         self._step_durability = state_dir is not None or is_chats_worker
         self._profile_model = model
         self._draining = False
-        self._profile_cache: OrderedDict[tuple[str, str, int], AgentProfile] = OrderedDict()
+        self._profile_cache: OrderedDict[tuple[str, str, str, int], AgentProfile] = OrderedDict()
         self._permission_mode: PermissionMode = permission_mode
         self._enable_workspace = enable_workspace
         self._enable_permissions = enable_permissions
@@ -237,11 +237,11 @@ class AraRuntime:
         self._reload_listeners: list[Callable[[ReloadResult], Any]] = []
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._thread_locks: dict[str, asyncio.Lock] = {}
-        self._is_read_only_agent = _is_hard_read_only_agent(agent)
+        self._is_read_only_agent = is_hard_read_only_agent(agent)
         self._allow_extensions = (
             allow_extensions if allow_extensions is not None else (not self._is_read_only_agent)
         )
-        self._base_agent_tool_names = _collect_agent_tool_names(agent)
+        self._base_agent_tool_names = collect_agent_tool_names(agent)
         self._default_profile = self._profiles.make_profile(
             default_agent_name or agent.name or "ara", default_agent_spec_path, agent,
             allow_extensions=self._allow_extensions,
@@ -309,7 +309,7 @@ class AraRuntime:
         ) = create_canvas_codrive(self)
         self.codriver = CoDriver(self._modules.mounted, self._modules.page_states)
         self.ui_capabilities = ClientCapabilityRegistry()
-        self._mcp_tool_observer = _CanvasMCPToolObserver(self._canvas_bindings)
+        self._mcp_tool_observer = CanvasMCPToolObserver(self._canvas_bindings)
         self._deprecated_inline_replace_warned: set[str] = set()
         self._surface_issue_seq: int = 0
         self._a2ui_stores: dict[str, ThreadSurfaceStore] = {}

@@ -4,7 +4,7 @@ turns, compaction, export, and Git worktrees (`/threads/*`)."""
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING
 
 from pydantic_core import to_json
 from starlette.requests import Request
@@ -199,9 +199,7 @@ def build_thread_routes(ctx: ServerContext) -> list[Route]:
         if raw_fmt not in ("html", "jsonl"):
             raise ApiError.detail(400, f"Unsupported export format: {raw_fmt}")
         with map_errors((FileNotFoundError, 404)):
-            content, media_type, filename = runtime.export_thread(
-                thread_id, fmt=cast(Literal["html", "jsonl"], raw_fmt)
-            )
+            content, media_type, filename = runtime.export_thread(thread_id, fmt=raw_fmt)
         return Response(
             content=content,
             media_type=media_type,

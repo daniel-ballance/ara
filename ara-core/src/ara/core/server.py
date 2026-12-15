@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import sys
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
@@ -22,8 +22,8 @@ from starlette.routing import BaseRoute
 
 from ara.core.http.common import ServerContext
 from ara.core.http.middleware import (
-    _BearerAuthMiddleware,
-    _PrimaryProjectPrefixStripper,
+    BearerAuthMiddleware,
+    PrimaryProjectPrefixStripper,
     drain_admission_middleware,
     owned_threads_middleware,
 )
@@ -34,7 +34,7 @@ from ara.core.http.routes_runtime import build_drain_route, build_runtime_routes
 from ara.core.http.routes_sessions import build_session_routes
 from ara.core.http.routes_threads import build_thread_routes
 from ara.core.http.routes_ui import build_ui_capability_routes
-from ara.core.http.web_shell import _resolve_web_dir, build_web_shell_routes, resolve_web_dir
+from ara.core.http.web_shell import build_web_shell_routes, resolve_web_dir
 from ara.core.session import AraRuntime
 from ara.telemetry import (
     OTelASGIMiddleware,
@@ -44,7 +44,6 @@ from ara.telemetry import (
 )
 
 __all__ = [
-    "_resolve_web_dir",
     "create_agui_app",
     "resolve_web_dir",
     "serve_agui",
@@ -96,7 +95,7 @@ def create_agui_app(
     runtime.add_reload_listener(_refresh_assets)
 
     @asynccontextmanager
-    async def _lifespan(_app: Starlette) -> AsyncIterator[None]:
+    async def _lifespan(_app: Starlette) -> AsyncGenerator[None]:
         await runtime.start()
         if hub is not None:
             hub.start()
@@ -141,20 +140,22 @@ def create_agui_app(
     # -> primary-project prefix stripper -> thread ownership -> Starlette routes.
     app: Any = owned_threads_middleware(Starlette(lifespan=_lifespan, routes=routes), ctx)
     if hub is not None:
-        app = _PrimaryProjectPrefixStripper(app, hub.primary_id)
+        app = PrimaryProjectPrefixStripper(app, hub.primary_id)
     if child_worker:
         app = drain_admission_middleware(app, ctx)
     resolved_origins = [o.strip() for o in (cors_origins or ()) if o.strip()]
     if auth_token:
-        app = _BearerAuthMiddleware(
+        app = BearerAuthMiddleware(
             app,
             token=auth_token,
             allow_cors_preflight=bool(resolved_origins),
             allow_public_web_shell=resolved_web_dir is not None,
         )
     if resolved_origins:
+        from typing import cast
+
         app = CORSMiddleware(
-            app,
+            cast(Any, app),
             allow_origins=resolved_origins,
             allow_credentials=False,
             allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
@@ -224,8 +225,6 @@ def serve_agui(
     """Load an Ara agent into `AraRuntime` and serve it via Uvicorn on `http://host:port/ag-ui`."""
     import os
     import uvicorn
-    from typing import cast
-    from pydantic_ai_harness.permissions import PermissionMode
 
     from ara.main import load_bound_agent
     from ara.core.projects import ProjectRegistry
@@ -282,7 +281,7 @@ def serve_agui(
             agent,
             model=selected_model,
             workspace_dir=workspace_root,
-            permission_mode=cast(PermissionMode, raw_mode),
+            permission_mode=raw_mode,
             enable_persistence=True,
             project_mode=effective_mode, state_dir=layout.state_dir, is_chats_worker=chats_worker,
             default_agent_spec_path=spec_path, default_agent_name=spec_path.stem,

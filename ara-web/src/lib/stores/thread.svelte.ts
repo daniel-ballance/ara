@@ -1,3 +1,4 @@
+import { isCanvasCommitValue } from '@ara/ui/protocol/canvas';
 import { ASK_USER_EVENT_NAME, ASK_USER_RESOLVED_EVENT_NAME, CANVAS_COMMIT_EVENT_NAME, QUEUE_UPDATED_EVENT_NAME, STEER_DELIVERED_EVENT_NAME, THREAD_STATUS_EVENT_NAME, USER_SUBMITTED_EVENT_NAME } from '../protocol';
 import { parseWireUserContent } from '../attachments';
 import {
@@ -227,10 +228,10 @@ export class ThreadStore implements ReducerState, CanvasSliceState {
       const val = (ev.value as Record<string, unknown> | undefined) ?? {};
 
       if (name === CANVAS_COMMIT_EVENT_NAME) {
-        const commit = val as unknown as CanvasCommitValue;
-        const status = applyCanvasCommit(this, commit);
+        if (!isCanvasCommitValue(val)) return;
+        const status = applyCanvasCommit(this, val);
         if (status !== 'duplicate') {
-          opts?.onCanvasCommit?.(commit, status);
+          opts?.onCanvasCommit?.(val, status);
         }
         return;
       }

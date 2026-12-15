@@ -1,6 +1,6 @@
 """Translate Ara model options to the native CDP driver. Harness owns Chrome's lifetime."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict
@@ -41,4 +41,4 @@ class SpecCDPBrowser(CDPBrowser):
         if driver is None:
             return CDPBrowser.from_spec(**kwargs)
         options = _DriverOptions.model_validate({"model": driver} if isinstance(driver, str) else driver)
-        return CDPBrowser.from_spec(driver=options.build(), **kwargs)
+        return replace(CDPBrowser.from_spec(**kwargs), driver=options.build())

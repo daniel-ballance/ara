@@ -29,7 +29,7 @@ lazy from a2ui.core.schema.v1_0 import (
 
 from ara.core.a2ui.client_catalog import current_client_ui_capabilities
 from ara.core.a2ui.validation import (
-    _assert_canonical_components,
+    assert_canonical_components,
     validate_a2ui_messages,
     validate_surface_topology,
 )
@@ -171,7 +171,7 @@ def normalize_components(
             raise TypeError(
                 f"Expected A2UI v1.0 component dict or ComponentBuilderNode, got {type(item).__name__}"
             )
-    _assert_canonical_components(out)
+    assert_canonical_components(out)
     return out
 
 

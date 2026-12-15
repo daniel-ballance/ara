@@ -131,7 +131,8 @@ def summarize_schema_props(schema: Mapping[str, Any]) -> dict[str, Any]:
     props = schema.get("properties")
     if not isinstance(props, Mapping):
         return {}
-    defs = schema.get("$defs") if isinstance(schema.get("$defs"), Mapping) else {}
+    raw_defs = schema.get("$defs")
+    defs: Mapping[str, Any] = raw_defs if isinstance(raw_defs, Mapping) else {}
     required = set(schema.get("required") or [])
     out: dict[str, Any] = {}
     for prop_name, raw_spec in props.items():

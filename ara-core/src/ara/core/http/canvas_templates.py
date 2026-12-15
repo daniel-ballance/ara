@@ -54,9 +54,12 @@ async def get_canvas_template(request: Request, *, runtime: AraRuntime) -> JSONR
 async def delete_canvas_template(request: Request, *, runtime: AraRuntime) -> JSONResponse:
     name = request.path_params["name"]
     raw_scope = (request.query_params.get("scope") or "workspace").strip().lower()
-    if raw_scope not in ("workspace", "user"):
+    if raw_scope == "workspace":
+        scope: Literal["workspace", "user"] = "workspace"
+    elif raw_scope == "user":
+        scope = "user"
+    else:
         raise ApiError.detail(400, "scope must be 'workspace' or 'user'.")
-    scope: Literal["workspace", "user"] = raw_scope  # type: ignore[assignment]
     with canvas_errors(default=400):
         deleted_path = await asyncio.to_thread(runtime.delete_canvas_template, name=name, scope=scope)
     return JSONResponse({"ok": True, "deleted": True, "name": name, "scope": scope, "path": str(deleted_path)})

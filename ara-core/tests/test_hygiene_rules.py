@@ -141,3 +141,34 @@ def test_hygiene_bans_closedby_spread_cast_and_makefile_preserves_extras() -> No
     assert "$(UV) run --extra $(EXTRAS) pytest" in makefile
     assert "$(UV) run --extra $(EXTRAS) -- python3 scripts/hygiene-check.py" in makefile
     assert "$(UV) run --extra $(EXTRAS) ruff check" in makefile
+
+
+def test_hygiene_catches_http_response_contract_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hygiene = _load_hygiene_module()
+    monkeypatch.setattr(hygiene, "ROOT", tmp_path)
+    (tmp_path / "ara-core/src/ara/core/http").mkdir(parents=True)
+    (tmp_path / "ara-ui/src/protocol").mkdir(parents=True)
+    (tmp_path / "ara-core/src/ara/core/http/responses.py").write_text(
+        'from pydantic import BaseModel, Field\n'
+        'class ThreadSurfacesProjectionResponse(BaseModel):\n'
+        '    thread_id: str = Field(alias="threadId")\n'
+        '    surfaces: list[dict]\n'
+        'class ModuleSurfacesResponse(BaseModel):\n'
+        '    ok: bool\n'
+        '    surfaces: dict\n'
+        'class MountModuleResponse(BaseModel):\n'
+        '    ok: bool\n'
+        '    surfaces: dict\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "ara-ui/src/protocol/canvas.ts").write_text(
+        'export interface ThreadSurfacesProjection { threadId: string; surfaces: unknown[]; }\n'
+        'export interface ModuleSurfacesResponse { ok: true; driftedKey: unknown; }\n'
+        'export interface MountModuleResponse { ok: true; surfaces: unknown; }\n',
+        encoding="utf-8",
+    )
+    scan = hygiene.Scan()
+    hygiene.check_response_contracts(scan)
+    assert any("ModuleSurfacesResponse" in issue and "drift" in issue for issue in scan.issues)

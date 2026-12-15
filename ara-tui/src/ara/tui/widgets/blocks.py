@@ -36,19 +36,19 @@ from ara.tui.models import (
     ReasoningItem,
     ToolCallItem,
     UserPromptItem,
-    _truncate,
+    truncate_text,
 )
 from ara.tui.terminal import sanitize_terminal
 from ara.tui.widgets.tool_format import (
-    _MAX_EXPANDED_LINES,
-    _MAX_RESULT_CHARS,
-    _build_edit_file_diff,
-    _clamp_lines,
-    _looks_like_json,
-    _looks_like_unified_diff,
-    _render_unified_diff,
-    _tool_arg_preview,
-    _tool_result_peek,
+    MAX_EXPANDED_LINES,
+    MAX_RESULT_CHARS,
+    build_edit_file_diff,
+    clamp_lines,
+    looks_like_json,
+    looks_like_unified_diff,
+    render_unified_diff,
+    tool_arg_preview,
+    tool_result_peek,
 )
 
 if TYPE_CHECKING:
@@ -63,9 +63,9 @@ __all__ = [
     "UserPromptBlock",
     "WelcomeBlock",
     "_MeasuredMarkdown",
-    "_build_edit_file_diff",
-    "_looks_like_unified_diff",
-    "_tool_arg_preview",
+    "build_edit_file_diff",
+    "looks_like_unified_diff",
+    "tool_arg_preview",
 ]
 
 
@@ -363,13 +363,13 @@ class ReasoningBlock(_DisclosureBlock):
                 "",
             )
             if last_line:
-                peek = f"  [dim italic]{escape(_truncate(sanitize_terminal(last_line), 64))}[/dim italic]"
+                peek = f"  [dim italic]{escape(truncate_text(sanitize_terminal(last_line), 64))}[/dim italic]"
         left = f"[dim]∴[/dim] [dim italic]{label}[/dim italic]{peek}"
         return left, ""
 
     def _render_body(self) -> Text:
         text = self._item.text.strip() or "(empty)"
-        return Text(_clamp_lines(sanitize_terminal(text), _MAX_EXPANDED_LINES), style="dim italic")
+        return Text(clamp_lines(sanitize_terminal(text), MAX_EXPANDED_LINES), style="dim italic")
 
 
 class ToolCallBlock(_DisclosureBlock):
@@ -424,7 +424,7 @@ class ToolCallBlock(_DisclosureBlock):
             "done": ("✓", "#7fb685"),
             "error": ("✗", "#d7706f"),
         }[self._item.status]
-        arg_preview = _tool_arg_preview(self._item)
+        arg_preview = tool_arg_preview(self._item)
         left = Text()
         left.append(glyph, style=glyph_style)
         left.append(" ")
@@ -435,7 +435,7 @@ class ToolCallBlock(_DisclosureBlock):
 
         right = Text()
         if self._item.result and not self._expanded:
-            peek = _tool_result_peek(sanitize_terminal(self._item.result))
+            peek = tool_result_peek(sanitize_terminal(self._item.result))
             if peek:
                 right.append(
                     peek,
@@ -447,19 +447,19 @@ class ToolCallBlock(_DisclosureBlock):
         parts: list[Any] = []
         parsed = self._item.parsed_args
         if self._item.name == "run_code" and parsed and isinstance(parsed.get("code"), str):
-            code = _clamp_lines(sanitize_terminal(parsed["code"]).rstrip(), _MAX_EXPANDED_LINES)
+            code = clamp_lines(sanitize_terminal(parsed["code"]).rstrip(), MAX_EXPANDED_LINES)
             parts.append(
                 Syntax(code, "python", word_wrap=True, theme="ansi_dark", background_color="default")
             )
-        elif self._item.name == "edit_file" and parsed and (diff_lines := _build_edit_file_diff(parsed)):
+        elif self._item.name == "edit_file" and parsed and (diff_lines := build_edit_file_diff(parsed)):
             path_label = str(parsed.get("path") or parsed.get("file_path") or "")
             if path_label:
                 parts.append(Text(sanitize_terminal(path_label), style="bold"))
             parts.append(
-                _render_unified_diff(_clamp_lines(sanitize_terminal("\n".join(diff_lines)), _MAX_EXPANDED_LINES))
+                render_unified_diff(clamp_lines(sanitize_terminal("\n".join(diff_lines)), MAX_EXPANDED_LINES))
             )
         elif self._item.name == "shell" and parsed and isinstance(parsed.get("command"), str):
-            cmd = _clamp_lines(sanitize_terminal(f"$ {parsed['command'].strip()}"), _MAX_EXPANDED_LINES)
+            cmd = clamp_lines(sanitize_terminal(f"$ {parsed['command'].strip()}"), MAX_EXPANDED_LINES)
             parts.append(Text(cmd, style="bold"))
         elif self._item.args_raw.strip():
             formatted_args = (
@@ -467,7 +467,7 @@ class ToolCallBlock(_DisclosureBlock):
             )
             parts.append(
                 Syntax(
-                    _clamp_lines(sanitize_terminal(formatted_args), _MAX_EXPANDED_LINES),
+                    clamp_lines(sanitize_terminal(formatted_args), MAX_EXPANDED_LINES),
                     "json",
                     word_wrap=True,
                     theme="ansi_dark",
@@ -477,20 +477,20 @@ class ToolCallBlock(_DisclosureBlock):
 
         if self._item.result:
             raw_result = self._item.result.strip()
-            is_json_result = len(raw_result) <= _MAX_RESULT_CHARS and _looks_like_json(raw_result)
+            is_json_result = len(raw_result) <= MAX_RESULT_CHARS and looks_like_json(raw_result)
             result_text = raw_result
-            if len(result_text) > _MAX_RESULT_CHARS:
+            if len(result_text) > MAX_RESULT_CHARS:
                 result_text = (
-                    f"{result_text[:_MAX_RESULT_CHARS]}\n… "
-                    f"({len(self._item.result) - _MAX_RESULT_CHARS:,} chars truncated)"
+                    f"{result_text[:MAX_RESULT_CHARS]}\n… "
+                    f"({len(self._item.result) - MAX_RESULT_CHARS:,} chars truncated)"
                 )
             if parts:
                 parts.append(Text("╌" * 24, style="dim"))
             clamped_result = sanitize_terminal(
-                _clamp_lines(result_text, _MAX_EXPANDED_LINES), allow_sgr=True
+                clamp_lines(result_text, MAX_EXPANDED_LINES), allow_sgr=True
             )
-            if _looks_like_unified_diff(result_text):
-                parts.append(_render_unified_diff(clamped_result))
+            if looks_like_unified_diff(result_text):
+                parts.append(render_unified_diff(clamped_result))
             elif is_json_result:
                 parts.append(
                     Syntax(
@@ -550,7 +550,7 @@ class McpAppBlock(_DisclosureBlock):
         return Group(
             Text("Interactive HTML MCP App payload (full UI renders in a web host).", style="dim italic"),
             Syntax(
-                _clamp_lines(to_json(payload, indent=2).decode("utf-8"), _MAX_EXPANDED_LINES),
+                clamp_lines(to_json(payload, indent=2).decode("utf-8"), MAX_EXPANDED_LINES),
                 "json",
                 word_wrap=True,
                 theme="ansi_dark",

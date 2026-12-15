@@ -28,7 +28,7 @@ ARA_SERVE_FLAGS := \
 	--port "$(PORT)" \
 	$(if $(TOKEN),--token "$(TOKEN)")
 
-.PHONY: help setup sync web-install web-build web-check web-test app-check app-test app-build web serve dev tui providers list test check hygiene shims clean laminar-up laminar-down laminar-status reference examples demo
+.PHONY: help setup sync web-install web-build web-check web-test app-check app-test app-build web serve dev tui providers list test check hygiene shims clean laminar-up laminar-down laminar-status reference examples demo deploy-verify verify-ui
 
 ##@ General
 help: ## Show this help message
@@ -104,13 +104,22 @@ list: ## List available YAML agent specs
 test: ## Run pytest suite across all workspace packages (override via PYTEST_ARGS="-k ...")
 	$(UV) run --extra $(EXTRAS) pytest $(PYTEST_ARGS)
 
-hygiene: node_modules/.pnpm/lock.yaml ## Check architecture, lint, dead code and verification sync
+hygiene: node_modules/.pnpm/lock.yaml ## Check architecture, types, lint, dead code and verification sync
 	$(UV) run --extra $(EXTRAS) -- python3 scripts/hygiene-check.py
-	$(UV) run --extra $(EXTRAS) ruff check ara-core ara-tui ara-mcp examples
+	$(UV) run --extra $(EXTRAS) ruff check ara-core ara-tui ara-mcp examples scripts benchmarks
+	$(UV) run --extra $(EXTRAS) ty check ara-core/src ara-tui/src ara-mcp/src --error-on-warning
+	$(PNPM) --filter @ara/ui run lint
 	$(PNPM) --filter ara-web run lint
 	$(PNPM) --filter ara-web run deadcode
 	$(PNPM) --filter ara-app run lint
+	$(PNPM) --filter ara-app run deadcode
 	./verification/check-sync.sh
+
+deploy-verify: ## Trigger isolated release deploy (if installed) and assert ara-revision + /health
+	./scripts/deploy/verify-deploy.sh
+
+verify-ui: node_modules/.pnpm/lock.yaml ## Credential-free Playwright verification of ara-web & ara-app against demo.py
+	node scripts/qa/verify-ui.mjs --target all --flow smoke
 
 check: hygiene web-check web-test web-build app-check app-test app-build test ## Run hygiene, web/app checks, pytest and git diff checks
 	git diff --check

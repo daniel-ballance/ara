@@ -8,19 +8,19 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Iterator, Mapping, MutableMapping
+from collections.abc import Generator, Mapping, MutableMapping
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 from pydantic_core import to_json
 
 from ara.settings import TelemetrySettings, get_settings
 from ara.telemetry.logging import (
-    _OTEL_DIAGNOSTIC_LOGGERS,
-    _STATE,
-    _JsonlFormatter,
-    _resolve_log_path,
-    _SanitizingLogFilter,
-    _SecureRotatingFileHandler,
+    OTEL_DIAGNOSTIC_LOGGERS,
+    STATE,
+    JsonlFormatter,
+    resolve_log_path,
+    SanitizingLogFilter,
+    SecureRotatingFileHandler,
     log_event,
     sanitize_text,
 )
@@ -41,49 +41,48 @@ _TURN_HISTOGRAMS = {
 
 
 parse_otlp_headers = TelemetrySettings.parse_headers
-_parse_otlp_headers = parse_otlp_headers
 
 
 def perf_enabled() -> bool:
-    return _STATE.otel_active or _STATE.perf_local
+    return STATE.otel_active or STATE.perf_local
 
 
 def perf_metrics_enabled() -> bool:
-    return bool(_STATE.perf_metrics)
+    return bool(STATE.perf_metrics)
 
 
 def loop_lag_interval_ms() -> int:
-    return _STATE.loop_lag_interval_ms
+    return STATE.loop_lag_interval_ms
 
 
 def otel_active() -> bool:
-    return _STATE.otel_active
+    return STATE.otel_active
 
 
 def client_perf_enabled() -> bool:
-    return _STATE.client_perf
+    return STATE.client_perf
 
 
 def content_enabled() -> bool:
-    return _STATE.include_content
+    return STATE.include_content
 
 
 def telemetry_status() -> dict[str, Any]:
     """Return compact runtime telemetry status for `/trace` and diagnostics."""
     return {
-        "configured": _STATE.configured,
-        "otel_active": _STATE.otel_active,
-        "include_content": _STATE.include_content,
-        "service_name": _STATE.service_name,
-        "project_name": _STATE.project_name,
-        "viewer_url": _STATE.viewer_url,
-        "log_file": str(_STATE.log_file) if _STATE.log_file else None,
+        "configured": STATE.configured,
+        "otel_active": STATE.otel_active,
+        "include_content": STATE.include_content,
+        "service_name": STATE.service_name,
+        "project_name": STATE.project_name,
+        "viewer_url": STATE.viewer_url,
+        "log_file": str(STATE.log_file) if STATE.log_file else None,
     }
 
 
 def emit_client_turn_span(sample: ClientPerfSample) -> bool:
-    processor, provider = _STATE.span_processor, _STATE.tracer_provider
-    if not _STATE.otel_active or processor is None or provider is None:
+    processor, provider = STATE.span_processor, STATE.tracer_provider
+    if not STATE.otel_active or processor is None or provider is None:
         return False
     now_ms = time.time() * 1000
     end_epoch_ms = sample.request_epoch_ms + sample.duration_ms
@@ -137,7 +136,7 @@ def _perf_instruments(meter: Any) -> dict[str, Any]:
 
 
 def record_turn_metrics(sample: Any) -> None:
-    instruments = _STATE.perf_metrics
+    instruments = STATE.perf_metrics
     if not instruments:
         return
     attrs = {"outcome": sample.outcome}
@@ -150,7 +149,7 @@ def record_turn_metrics(sample: Any) -> None:
 
 def record_turn_active_delta(delta: int, *, instrument: Any | None = None) -> Any | None:
     active = instrument if instrument is not None else (
-        _STATE.perf_metrics["active"] if _STATE.perf_metrics else None
+        STATE.perf_metrics["active"] if STATE.perf_metrics else None
     )
     if active is not None:
         active.add(delta)
@@ -158,13 +157,13 @@ def record_turn_active_delta(delta: int, *, instrument: Any | None = None) -> An
 
 
 def record_loop_lag_ms(ms: float) -> None:
-    if instruments := _STATE.perf_metrics:
+    if instruments := STATE.perf_metrics:
         instruments["loop_lag"].record(ms)
 
 
 @contextmanager
-def root_trace_context() -> Iterator[None]:
-    if not _STATE.otel_active:
+def root_trace_context() -> Generator[None]:
+    if not STATE.otel_active:
         yield
         return
     from opentelemetry.context import Context, attach, detach
@@ -177,7 +176,7 @@ def root_trace_context() -> Iterator[None]:
 
 
 def set_current_span_attributes(attributes: Mapping[str, Any]) -> None:
-    if _STATE.otel_active:
+    if STATE.otel_active:
         from opentelemetry.trace import get_current_span
 
         span = get_current_span()
@@ -187,7 +186,7 @@ def set_current_span_attributes(attributes: Mapping[str, Any]) -> None:
 
 def current_trace_id() -> str | None:
     """Return the 32-hex active OTel trace ID, or None if no valid span is active."""
-    if not _STATE.otel_active:
+    if not STATE.otel_active:
         return None
     try:
         from opentelemetry import trace
@@ -202,7 +201,7 @@ def current_trace_id() -> str | None:
 
 def current_span_id() -> str | None:
     """Return the 16-hex active OTel span ID, or None if no valid span is active."""
-    if not _STATE.otel_active:
+    if not STATE.otel_active:
         return None
     try:
         from opentelemetry import trace
@@ -217,14 +216,14 @@ def current_span_id() -> str | None:
 
 def get_tracer(name: str = "ara") -> Any | None:
     """Return an OTel `Tracer` when telemetry is active, or None (zero-cost no-op)."""
-    if not _STATE.otel_active or _STATE.tracer_provider is None:
+    if not STATE.otel_active or STATE.tracer_provider is None:
         return None
-    return _STATE.tracer_provider.get_tracer(name)
+    return STATE.tracer_provider.get_tracer(name)
 
 
 def inject_trace_headers(headers: MutableMapping[str, str]) -> None:
     """Inject W3C `traceparent`/`tracestate` into outgoing HTTP headers when OTel is active."""
-    if not _STATE.otel_active:
+    if not STATE.otel_active:
         return
     try:
         from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
@@ -236,7 +235,7 @@ def inject_trace_headers(headers: MutableMapping[str, str]) -> None:
 
 def extract_trace_context(headers: Mapping[str, str]) -> Any | None:
     """Extract W3C parent trace context from incoming HTTP headers when OTel is active."""
-    if not _STATE.otel_active:
+    if not STATE.otel_active:
         return None
     try:
         from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
@@ -263,7 +262,7 @@ def record_span_ok(span: Any | None) -> None:
 
 
 def _record_span_content(span: Any | None, attribute: str, text: str | None) -> None:
-    if span is None or not _STATE.include_content or not text:
+    if span is None or not STATE.include_content or not text:
         return
     cleaned = sanitize_text(text.strip(), max_chars=4000)
     if not cleaned:
@@ -293,7 +292,7 @@ def record_span_error(span: Any | None, message: str, *, error_type: str | None 
 
         desc = (
             sanitize_text(message, max_chars=300)
-            if _STATE.include_content
+            if STATE.include_content
             else (error_type or "error")
         )
         span.set_status(Status(StatusCode.ERROR, desc))
@@ -345,15 +344,15 @@ def configure_telemetry(
     Intended to be called once per process entrypoint (`ara`, `ara run`, `ara serve`).
     Calling again after `shutdown_telemetry()` cleanly reinitializes Ara's providers.
     """
-    if _STATE.configured:
+    if STATE.configured:
         shutdown_telemetry()
 
     cfg = settings or get_settings().telemetry
     resolved_service = cfg.service_name or service_name
-    log_path = _resolve_log_path(resolved_service, cfg)
+    log_path = resolve_log_path(resolved_service, cfg)
 
     ara_logger = logging.getLogger("ara")
-    _STATE._saved_ara_logger = (
+    STATE._saved_ara_logger = (
         list(ara_logger.handlers),
         list(ara_logger.filters),
         ara_logger.propagate,
@@ -361,16 +360,16 @@ def configure_telemetry(
     )
 
     # 1. Configure local rotating JSONL logging (best-effort on unwritable paths; never stderr).
-    sanitizing_filter = _SanitizingLogFilter(service_name=resolved_service)
+    sanitizing_filter = SanitizingLogFilter(service_name=resolved_service)
     file_handler: logging.Handler | None = None
     try:
-        file_handler = _SecureRotatingFileHandler(
+        file_handler = SecureRotatingFileHandler(
             str(log_path),
             maxBytes=5 * 1024 * 1024,
             backupCount=3,
             encoding="utf-8",
         )
-        file_handler.setFormatter(_JsonlFormatter(service_name=resolved_service))
+        file_handler.setFormatter(JsonlFormatter(service_name=resolved_service))
         file_handler.addFilter(sanitizing_filter)
     except OSError:
         file_handler = logging.NullHandler()
@@ -381,23 +380,23 @@ def configure_telemetry(
     ara_logger.addFilter(sanitizing_filter)
     ara_logger.addHandler(file_handler)
 
-    _STATE.configured = True
-    _STATE.include_content = cfg.include_content
-    _STATE.perf_local = cfg.perf_local
-    _STATE.client_perf = cfg.client_perf
-    _STATE.loop_lag_interval_ms = cfg.loop_lag_interval_ms
-    _STATE.service_name = resolved_service
-    _STATE.project_name = cfg.project_name
-    _STATE.log_file = log_path
-    _STATE.file_handler = file_handler
-    _STATE.log_filter = sanitizing_filter
-    _STATE.viewer_url = cfg.resolved_viewer_url
+    STATE.configured = True
+    STATE.include_content = cfg.include_content
+    STATE.perf_local = cfg.perf_local
+    STATE.client_perf = cfg.client_perf
+    STATE.loop_lag_interval_ms = cfg.loop_lag_interval_ms
+    STATE.service_name = resolved_service
+    STATE.project_name = cfg.project_name
+    STATE.log_file = log_path
+    STATE.file_handler = file_handler
+    STATE.log_filter = sanitizing_filter
+    STATE.viewer_url = cfg.resolved_viewer_url
 
     # Route OTel/urllib3 diagnostic loggers to local file ONLY (never stderr, never OTLP logs).
     if silence_otel_stderr:
-        for diag_name in _OTEL_DIAGNOSTIC_LOGGERS:
+        for diag_name in OTEL_DIAGNOSTIC_LOGGERS:
             dl = logging.getLogger(diag_name)
-            _STATE._saved_diag_loggers[diag_name] = (
+            STATE._saved_diag_loggers[diag_name] = (
                 list(dl.handlers),
                 dl.propagate,
                 dl.level,
@@ -440,14 +439,14 @@ def configure_telemetry(
                 metric_reader = PeriodicExportingMetricReader(
                     OTLPMetricExporter(endpoint=cfg.resolved_metrics_endpoint, headers=headers, timeout=2)
                 )
-            _STATE.meter_provider = MeterProvider(resource=resource, metric_readers=[metric_reader])
-            _STATE.perf_metrics = _perf_instruments(_STATE.meter_provider.get_meter("ara.core.perf"))
+            STATE.meter_provider = MeterProvider(resource=resource, metric_readers=[metric_reader])
+            STATE.perf_metrics = _perf_instruments(STATE.meter_provider.get_meter("ara.core.perf"))
         except Exception as exc:
-            if _STATE.meter_provider is not None:
-                _shutdown_failed_provider(_STATE.meter_provider)
+            if STATE.meter_provider is not None:
+                _shutdown_failed_provider(STATE.meter_provider)
             elif reader_owned:
                 _shutdown_failed_provider(metric_reader)
-            _STATE.meter_provider = None
+            STATE.meter_provider = None
             ara_logger.warning("Could not initialize OTel metrics: %s", type(exc).__name__)
 
     if traces:
@@ -456,7 +455,7 @@ def configure_telemetry(
             from pydantic_ai import Agent
             from pydantic_ai.models.instrumented import InstrumentationSettings
 
-            _STATE.tracer_provider = tracer_provider = TracerProvider(resource=resource)
+            STATE.tracer_provider = tracer_provider = TracerProvider(resource=resource)
             if span_processor is None:
                 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
                 from opentelemetry.sdk.trace.export import BatchSpanProcessor
@@ -469,7 +468,7 @@ def configure_telemetry(
             Agent.instrument_all(
                 InstrumentationSettings(
                     tracer_provider=tracer_provider,
-                    meter_provider=_STATE.meter_provider,
+                    meter_provider=STATE.meter_provider,
                     include_content=cfg.include_content,
                     include_binary_content=cfg.include_binary_content,
                     version=cfg.genai_version,
@@ -477,11 +476,11 @@ def configure_telemetry(
                 )
             )
             _set_global_tracer_provider_if_unset(tracer_provider)
-            _STATE.span_processor = span_processor
-            _STATE.otel_active = True
+            STATE.span_processor = span_processor
+            STATE.otel_active = True
         except Exception as exc:
-            _shutdown_failed_provider(_STATE.tracer_provider)
-            _STATE.tracer_provider = None
+            _shutdown_failed_provider(STATE.tracer_provider)
+            STATE.tracer_provider = None
             ara_logger.warning("Could not initialize OTel traces: %s", type(exc).__name__)
 
     if logs:
@@ -495,13 +494,13 @@ def configure_telemetry(
                 headers=headers,
                 log_record_processor=log_record_processor,
             )
-            _STATE.logger_provider = logger_provider
+            STATE.logger_provider = logger_provider
             otel_handler.addFilter(sanitizing_filter)
             ara_logger.addHandler(otel_handler)
-            _STATE.otel_log_handler = otel_handler
+            STATE.otel_log_handler = otel_handler
         except Exception as exc:
-            _shutdown_failed_provider(_STATE.logger_provider)
-            _STATE.logger_provider = None
+            _shutdown_failed_provider(STATE.logger_provider)
+            STATE.logger_provider = None
             ara_logger.warning("Could not initialize OTel logs: %s", type(exc).__name__)
 
     log_event(
@@ -516,10 +515,10 @@ def configure_telemetry(
 
 def flush_telemetry(*, timeout_ms: int = 1500) -> None:
     """Force-flush active OTel providers without shutting them down."""
-    if not _STATE.configured:
+    if not STATE.configured:
         return
     deadline = time.monotonic() + (timeout_ms / 1000.0)
-    for provider in (_STATE.tracer_provider, _STATE.logger_provider, _STATE.meter_provider):
+    for provider in (STATE.tracer_provider, STATE.logger_provider, STATE.meter_provider):
         if provider is None or not hasattr(provider, "force_flush"):
             continue
         remaining_ms = max(50, int((deadline - time.monotonic()) * 1000))
@@ -531,10 +530,10 @@ def flush_telemetry(*, timeout_ms: int = 1500) -> None:
 
 def shutdown_telemetry(*, timeout_ms: int = 2000) -> None:
     """Flush and close all OTel providers within one bounded deadline and restore loggers."""
-    if not _STATE.configured:
+    if not STATE.configured:
         return
 
-    if _STATE.otel_active:
+    if STATE.otel_active:
         try:
             from pydantic_ai import Agent
 
@@ -543,7 +542,7 @@ def shutdown_telemetry(*, timeout_ms: int = 2000) -> None:
             pass
 
     deadline = time.monotonic() + (timeout_ms / 1000.0)
-    for provider in (_STATE.tracer_provider, _STATE.logger_provider, _STATE.meter_provider):
+    for provider in (STATE.tracer_provider, STATE.logger_provider, STATE.meter_provider):
         if provider is None:
             continue
         remaining_ms = max(50, int((deadline - time.monotonic()) * 1000))
@@ -558,18 +557,18 @@ def shutdown_telemetry(*, timeout_ms: int = 2000) -> None:
             pass
 
     # Restore diagnostic loggers
-    for diag_name, (old_handlers, old_prop, old_level) in _STATE._saved_diag_loggers.items():
+    for diag_name, (old_handlers, old_prop, old_level) in STATE._saved_diag_loggers.items():
         dl = logging.getLogger(diag_name)
         dl.handlers.clear()
         for h in old_handlers:
             dl.addHandler(h)
         dl.propagate = old_prop
         dl.setLevel(old_level)
-    _STATE._saved_diag_loggers.clear()
+    STATE._saved_diag_loggers.clear()
 
     # Restore `ara` logger cleanly (so pytest `caplog` and subsequent callers aren't muted)
     ara_logger = logging.getLogger("ara")
-    for h in (_STATE.otel_log_handler, _STATE.file_handler):
+    for h in (STATE.otel_log_handler, STATE.file_handler):
         if h is not None:
             try:
                 ara_logger.removeHandler(h)
@@ -577,10 +576,10 @@ def shutdown_telemetry(*, timeout_ms: int = 2000) -> None:
                 h.close()
             except Exception:
                 pass
-    if _STATE.log_filter is not None:
-        ara_logger.removeFilter(_STATE.log_filter)
-    if _STATE._saved_ara_logger is not None:
-        old_handlers, old_filters, old_prop, old_level = _STATE._saved_ara_logger
+    if STATE.log_filter is not None:
+        ara_logger.removeFilter(STATE.log_filter)
+    if STATE._saved_ara_logger is not None:
+        old_handlers, old_filters, old_prop, old_level = STATE._saved_ara_logger
         ara_logger.handlers.clear()
         for h in old_handlers:
             ara_logger.addHandler(h)
@@ -589,23 +588,23 @@ def shutdown_telemetry(*, timeout_ms: int = 2000) -> None:
             ara_logger.addFilter(f)
         ara_logger.propagate = old_prop
         ara_logger.setLevel(old_level)
-        _STATE._saved_ara_logger = None
+        STATE._saved_ara_logger = None
 
-    _STATE.configured = False
-    _STATE.otel_active = False
-    _STATE.include_content = False
-    _STATE.perf_local = False
-    _STATE.client_perf = False
-    _STATE.span_processor = None
-    _STATE.loop_lag_interval_ms = 100
-    _STATE.perf_metrics.clear()
-    _STATE.tracer_provider = None
-    _STATE.logger_provider = None
-    _STATE.meter_provider = None
-    _STATE.file_handler = None
-    _STATE.log_file = None
-    _STATE.otel_log_handler = None
-    _STATE.log_filter = None
+    STATE.configured = False
+    STATE.otel_active = False
+    STATE.include_content = False
+    STATE.perf_local = False
+    STATE.client_perf = False
+    STATE.span_processor = None
+    STATE.loop_lag_interval_ms = 100
+    STATE.perf_metrics.clear()
+    STATE.tracer_provider = None
+    STATE.logger_provider = None
+    STATE.meter_provider = None
+    STATE.file_handler = None
+    STATE.log_file = None
+    STATE.otel_log_handler = None
+    STATE.log_filter = None
 
 
 @contextmanager
@@ -616,7 +615,7 @@ def start_active_span(
     kind: str = "internal",
     attributes: Mapping[str, Any] | None = None,
     parent_context: Any | None = None,
-) -> Iterator[Any | None]:
+) -> Generator[Any | None]:
     """Start and activate an OTel span inside one coroutine/task (never cross `async yield`)."""
     tracer = get_tracer(tracer_name)
     if tracer is None:
@@ -637,7 +636,7 @@ def start_active_span(
         context=parent_context,
         kind=span_kind,
         attributes=clean_attrs,
-        record_exception=_STATE.include_content,
+        record_exception=STATE.include_content,
         set_status_on_exception=False,
     ) as span:
         yield span

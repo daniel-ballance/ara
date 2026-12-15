@@ -53,7 +53,12 @@ def _inline_spec(catalog_id: str, name: str, schema: dict[str, Any]) -> ClientCo
         raise ValueError(f"Invalid schema for {name!r}: {exc.message}") from exc
     properties = schema.get("properties")
     tag = properties.get("component") if isinstance(properties, dict) else None
-    if schema.get("type") != "object" or not isinstance(tag, dict) or tag.get("const") != name:
+    if (
+        schema.get("type") != "object"
+        or not isinstance(properties, dict)
+        or not isinstance(tag, dict)
+        or tag.get("const") != name
+    ):
         raise ValueError(f"Inline component {name!r} must declare its component name as a constant.")
     examples = schema.get("examples")
     example = examples[0] if isinstance(examples, list) and examples else None

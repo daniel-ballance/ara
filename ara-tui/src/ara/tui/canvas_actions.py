@@ -112,7 +112,7 @@ class CanvasActions:
             token = details.get("confirmationToken") if isinstance(details, dict) else None
             if already_confirmed or not self._is_live(action):
                 await self._canvas.notice("This tool confirmation is no longer valid. Select the action again.")
-            elif not isinstance(token, str) or not token:
+            elif not isinstance(details, dict) or not isinstance(token, str) or not token:
                 await self._canvas.notice("The server returned an incomplete tool confirmation.")
             elif app._active_interrupt_card is not None:
                 await self._canvas.notice("Finish the pending interaction, then select the tool again.", level="warning")

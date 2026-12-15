@@ -9,7 +9,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Protocol, TypeVar, overload
+from typing import Any, Literal, Protocol, TypeVar, cast, overload
 
 from pydantic import BaseModel, Field
 from pydantic_ai.capabilities import AbstractCapability, Capability, Hooks
@@ -19,18 +19,19 @@ from ara.core.a2ui import ActionEvent, StatusChip
 from ara.core.a2ui.custom_components import CustomUIComponentSpec, UIComponentCategory
 
 ConfigT = TypeVar("ConfigT", bound=BaseModel)
+HostConfigT = TypeVar("HostConfigT", bound=BaseModel, covariant=True)
 
 ExtensionSource = Literal["builtin", "workspace", "user", "package"]
 
 # Per-turn / per-command / per-action active Host mapping (keyed by extension name).
-_ACTIVE_HOSTS_VAR: contextvars.ContextVar[Mapping[str, Host[Any]] | None] = (
+ACTIVE_HOSTS_VAR: contextvars.ContextVar[Mapping[str, Host[Any]] | None] = (
     contextvars.ContextVar("ara_active_hosts", default=None)
 )
 
 _CAP_ID_SAFE_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 
 
-def _safe_capability_id(prefix: str, name: str) -> str:
+def safe_capability_id(prefix: str, name: str) -> str:
     """Return a valid Pydantic AI capability id (guaranteed free of `:`)."""
     cleaned = _CAP_ID_SAFE_RE.sub("-", name).strip("-") or "ext"
     return f"{prefix}-{cleaned}"
@@ -38,15 +39,15 @@ def _safe_capability_id(prefix: str, name: str) -> str:
 
 def bind_active_hosts(hosts: Mapping[str, Host[Any]]) -> contextvars.Token[Mapping[str, Host[Any]] | None]:
     """Bind per-extension `Host` instances into the current execution context."""
-    return _ACTIVE_HOSTS_VAR.set(hosts)
+    return ACTIVE_HOSTS_VAR.set(hosts)
 
 
 def reset_active_hosts(token: contextvars.Token[Mapping[str, Host[Any]] | None]) -> None:
     """Restore previous active-hosts ContextVar binding."""
-    _ACTIVE_HOSTS_VAR.reset(token)
+    ACTIVE_HOSTS_VAR.reset(token)
 
 
-class Host(Protocol[ConfigT]):
+class Host(Protocol[HostConfigT]):
     """Public host facade passed to extension lifespans, commands, actions, and tools."""
 
     @property
@@ -62,7 +63,7 @@ class Host(Protocol[ConfigT]):
     def thread_id(self) -> str | None: ...
 
     @property
-    def config(self) -> ConfigT: ...
+    def config(self) -> HostConfigT: ...
 
     @property
     def state(self) -> Any: ...
@@ -397,25 +398,25 @@ class Extension[ConfigT: BaseModel]:
         if inspect.isasyncgenfunction(fn):
             self._lifespan_factory = asynccontextmanager(fn)
         else:
-            self._lifespan_factory = fn  # type: ignore[assignment]
+            self._lifespan_factory = cast(LifespanFactory, fn)
         return fn
 
     def host(self, ctx: Any = None) -> Host[ConfigT]:
         """Return the active `Host` bound to the current turn, command, or action context."""
         del ctx
-        hosts = _ACTIVE_HOSTS_VAR.get()
+        hosts = ACTIVE_HOSTS_VAR.get()
         key = self._bound_name or self.name
         if hosts is None or key is None or key not in hosts:
             raise RuntimeError(
                 f"Extension {key or '<unnamed>'!r} has no active Host in the current execution context."
             )
-        return hosts[key]  # type: ignore[return-value]
+        return cast(Host[ConfigT], hosts[key])
 
     def materialize_capability(self, resolved_name: str) -> Capability[Any] | None:
         """Build an upstream `Capability(id=...)` lazily once `resolved_name` is known."""
         if not self._tool_regs and not self._instruction_regs:
             return None
-        cap: Capability[Any] = Capability(id=_safe_capability_id("ext", resolved_name))
+        cap: Capability[Any] = Capability(id=safe_capability_id("ext", resolved_name))
         for reg in self._tool_regs:
             if reg.plain:
                 cap.tool_plain(**reg.kwargs)(reg.func)
@@ -436,5 +437,5 @@ class Extension[ConfigT: BaseModel]:
         """Return the extension's `Hooks` with its stable id if any hooks were accessed."""
         if self._hooks is None:
             return None
-        self._hooks.id = _safe_capability_id("ext", f"{resolved_name}-hooks")
+        self._hooks.id = safe_capability_id("ext", f"{resolved_name}-hooks")
         return self._hooks

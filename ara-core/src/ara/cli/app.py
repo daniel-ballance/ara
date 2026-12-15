@@ -26,7 +26,7 @@ app = typer.Typer(
 )
 
 
-def _start_tui(
+def start_tui(
     *,
     agent: str | None,
     model: str | None,
@@ -135,7 +135,7 @@ def launch(
     if ctx.invoked_subcommand is not None:
         return
 
-    _start_tui(
+    start_tui(
         agent=agent,
         model=model,
         url=url,
@@ -215,7 +215,7 @@ def run_tui(
     ] = None,
 ) -> None:
     """Alias for launching Ara's Textual AG-UI TUI."""
-    _start_tui(
+    start_tui(
         agent=agent,
         model=model,
         url=url,

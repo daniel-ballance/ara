@@ -21,7 +21,7 @@ from ara.core.plugins import (
     bind_active_hosts,
 )
 from ara.core.protocol import NOTICE_EVENT_NAME
-from ara.core.runtime.types import _ACTIVE_STREAM_VAR
+from ara.core.runtime.types import ACTIVE_STREAM_VAR
 from ara.telemetry import set_thread_id_context
 
 if TYPE_CHECKING:
@@ -47,8 +47,7 @@ class Commands:
             replace=True,
         )
 
-    @staticmethod
-    def resolve_command(raw: str) -> tuple[str, str]:
+    def resolve_command(self, raw: str) -> tuple[str, str]:
         parts = raw.strip().split(maxsplit=1)
         if not parts or parts[0] == "/":
             return "", ""
@@ -93,7 +92,7 @@ class Commands:
             try:
                 with (
                     set_thread_id_context(thread_id) if thread_id is not None else nullcontext(),
-                    _ACTIVE_STREAM_VAR.set((thread_id, queue)),
+                    ACTIVE_STREAM_VAR.set((thread_id, queue)),
                     bind_active_hosts(generation.hosts_map()),
                     active_custom_ui_components(generation.custom_ui_components),
                     active_surface_store(rt._canvas.surface_store(thread_id or rt._thread_id)),

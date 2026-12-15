@@ -224,9 +224,9 @@ def test_real_offline_uv_overlay_lifecycle_and_same_layer_skills(
 
         # 5. Same-layer `Skills.combine()` on `ara.yaml`, `py.yaml`, and isolation on `review.yaml`.
         def _find_skills_cap(agent_obj: Any) -> Any:
-            from ara.core.session import _iter_capabilities_recursive
+            from ara.core.session import iter_capabilities_recursive
 
-            for cap in _iter_capabilities_recursive(getattr(agent_obj, "_root_capability", None)):
+            for cap in iter_capabilities_recursive(getattr(agent_obj, "_root_capability", None)):
                 if type(cap).__name__ in ("Skills", "_SpecSkills"):
                     return cap
             return None

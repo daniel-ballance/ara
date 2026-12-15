@@ -36,7 +36,7 @@ logger = logging.getLogger("ara.core.server")
 _CLIENT_PERF_MAX_BYTES = 16_384
 
 
-def _agent_choices(workspace: Path | None) -> JSONResponse:
+def agent_choices(workspace: Path | None) -> JSONResponse:
     import yaml
     from pydantic_ai.exceptions import UserError
 
@@ -133,7 +133,7 @@ def build_runtime_routes(ctx: ServerContext, *, asset_index: Any) -> list[Route]
         if path and hub is not None:
             candidate = Path(path).expanduser().resolve()
             workspace = candidate if candidate.is_dir() else None
-        return await asyncio.to_thread(_agent_choices, workspace)
+        return await asyncio.to_thread(agent_choices, workspace)
 
     async def context_endpoint(request: Request) -> Response:
         return await context_response(

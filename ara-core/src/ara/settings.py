@@ -11,6 +11,7 @@ Precedence (highest to lowest):
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any, ClassVar, Literal
 
@@ -49,6 +50,14 @@ def _toml_config_files() -> tuple[Path, Path]:
     return (_HostEnvSettings().resolved_config_dir / "config.toml", Path(".ara.toml"))
 
 
+class _DictSettingsSource(PydanticBaseSettingsSource):
+    def __init__(self, settings_cls: type[BaseSettings], factory: Callable[[], dict[str, Any]]) -> None:
+        super().__init__(settings_cls)
+        self._factory = factory
+    def get_field_value(self, field: Any, field_name: str) -> tuple[Any, str, bool]: return None, field_name, False
+    def __call__(self) -> dict[str, Any]: return self._factory()
+
+
 class _AraBaseSettings(BaseSettings):
     """Shared `BaseSettings` with layered TOML config (`~/.config/ara/config.toml` + `.ara.toml`)."""
 
@@ -60,15 +69,11 @@ class _AraBaseSettings(BaseSettings):
 
     @classmethod
     def settings_customise_sources(
-        cls,
-        settings_cls: type[BaseSettings],
-        init_settings: PydanticBaseSettingsSource,
-        env_settings: PydanticBaseSettingsSource,
-        dotenv_settings: PydanticBaseSettingsSource,
+        cls, settings_cls: type[BaseSettings], init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource, dotenv_settings: PydanticBaseSettingsSource,
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
-        nested = cls._nested_sections
-        section = cls._toml_section
+        nested, section = cls._nested_sections, cls._toml_section
 
         class _LayeredTomlSource(TomlConfigSettingsSource):
             def __call__(self) -> dict[str, Any]:
@@ -76,8 +81,6 @@ class _AraBaseSettings(BaseSettings):
                 if section is not None:
                     scoped = data.get(section)
                     return dict(scoped) if isinstance(scoped, dict) else {}
-                # Sub-settings models read their own `[section]` so their own
-                # `env_settings` / `.env` still take precedence over TOML values.
                 for key in nested:
                     data.pop(key, None)
                 return data
@@ -90,35 +93,29 @@ class _AraBaseSettings(BaseSettings):
             init_values, env_values, secret_values = init_settings(), env_settings(), file_secret_settings()
             project_values = _LayeredTomlSource(settings_cls, toml_file=project_toml)()
             user_values = _LayeredTomlSource(settings_cls, toml_file=user_toml)()
-            # Select transport settings together to keep credentials with their configured destination.
             connection = next(
                 (values for source in (init_values, env_values, user_values, secret_values)
                  if (values := {key: value for key, value in source.items() if key.lower() in cls._connection_keys})),
                 {},
             )
-            return (
-                lambda: connection,
-                lambda: without(init_values, cls._connection_keys),
-                lambda: without(env_values, cls._connection_keys),
-                lambda: without(dotenv_settings(), cls._host_only_keys),
-                lambda: without(project_values, cls._host_only_keys),
-                lambda: without(user_values, cls._connection_keys),
-                lambda: without(secret_values, cls._connection_keys),
+            return tuple(
+                _DictSettingsSource(settings_cls, fn)
+                for fn in (
+                    lambda: connection,
+                    lambda: without(init_values, cls._connection_keys),
+                    lambda: without(env_values, cls._connection_keys),
+                    lambda: without(dotenv_settings(), cls._host_only_keys),
+                    lambda: without(project_values, cls._host_only_keys),
+                    lambda: without(user_values, cls._connection_keys),
+                    lambda: without(secret_values, cls._connection_keys),
+                )
             )
-        toml_source = _LayeredTomlSource(
+        toml_source = _LayeredTomlSource(settings_cls, toml_file=(user_toml, project_toml), deep_merge=True)
+        filtered_dotenv = _DictSettingsSource(
             settings_cls,
-            toml_file=(user_toml, project_toml),
-            deep_merge=True,
+            lambda: {k: v for k, v in dotenv_settings().items() if k.lower() not in cls._dotenv_excluded},
         )
-        return (
-            init_settings,
-            env_settings,
-            lambda: {
-                key: value for key, value in dotenv_settings().items() if key.lower() not in cls._dotenv_excluded
-            },
-            toml_source,
-            file_secret_settings,
-        )
+        return (init_settings, env_settings, filtered_dotenv, toml_source, file_secret_settings)
 
 
 class ChatGPTProviderSettings(_AraBaseSettings):

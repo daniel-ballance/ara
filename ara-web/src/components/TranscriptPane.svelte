@@ -68,14 +68,13 @@
   {/if}
 {/snippet}
 
-<div class="timeline-stage" hidden={tabStageActive}>
+<div class="timeline-stage" class:hydrating={hideWhileHydrating} hidden={tabStageActive}>
   <!-- svelte-ignore a11y_no_noninteractive_tabindex (keyboard access to the scroll container) -->
   <main
     bind:this={timelineEl}
     id="main-content"
     tabindex="0"
     class="timeline-viewport messages-timeline-scroll"
-    class:hydrating={hideWhileHydrating}
     onscroll={handleTimelineScroll}
   >
     <div bind:this={transcriptInnerEl} class="transcript-inner">

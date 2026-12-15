@@ -70,9 +70,9 @@ fi
 WEB_ARGS=()
 if [ -n "${ARA_QA_NO_WEB:-}" ]; then
   WEB_ARGS=(--no-web)
-elif [ ! -f "$REPO_ROOT/ara-web/dist/index.html" ] || [ -n "$(find "$REPO_ROOT/ara-web/src" -newer "$REPO_ROOT/ara-web/dist/index.html" -print -quit)" ]; then
+elif [ ! -f "$REPO_ROOT/ara-web/dist/index.html" ] || [ -n "$(find "$REPO_ROOT/ara-web/src" "$REPO_ROOT/ara-ui/src" -newer "$REPO_ROOT/ara-web/dist/index.html" -print -quit 2>/dev/null)" ]; then
   echo "Building ara-web..." >&2
-  (cd "$REPO_ROOT/ara-web" && { [ -d node_modules ] || npm ci; } && npm run build) >"$RUN_DIR/ara-web-build.log" 2>&1
+  (cd "$REPO_ROOT" && { [ -d node_modules/.pnpm ] || ELECTRON_SKIP_BINARY_DOWNLOAD=1 pnpm install --frozen-lockfile; } && pnpm --filter ara-web run build) >"$RUN_DIR/ara-web-build.log" 2>&1
 fi
 
 PORT="${ARA_QA_PORT:-$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')}"

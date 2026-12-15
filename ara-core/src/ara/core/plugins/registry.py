@@ -29,10 +29,10 @@ from ara.core.plugins.generation import (
     extract_static_tool_names,
 )
 from ara.core.plugins.loader import (
-    _coerce_extension,
-    _config_fingerprint,
-    _load_prompt_template,
-    _validate_extension_config,
+    coerce_extension,
+    config_fingerprint,
+    load_prompt_template,
+    validate_extension_config,
     load_extension_from_file,
 )
 from ara.plugin_config import is_plugin_enabled, plugin_raw_config, read_plugin_configs
@@ -190,7 +190,7 @@ class PluginRegistry:
                 and prev_loaded.started
             ):
                 fp_target = preloaded_ext if preloaded_ext is not None else prev_loaded.extension
-                cfg_fp = _config_fingerprint(raw_cfg, fp_target)
+                cfg_fp = config_fingerprint(raw_cfg, fp_target)
                 if prev_loaded.config_fingerprint == cfg_fp:
                     # Still verify no tool-name collision against newly added plugins.
                     new_tools = extract_static_tool_names(prev_loaded)
@@ -211,8 +211,8 @@ class PluginRegistry:
 
             try:
                 ext = preloaded_ext if preloaded_ext is not None else loader()
-                cfg_fp = _config_fingerprint(raw_cfg, ext)
-                cfg_val = _validate_extension_config(ext, raw_cfg)
+                cfg_fp = config_fingerprint(raw_cfg, ext)
+                cfg_val = validate_extension_config(ext, raw_cfg)
                 ext._bound_name = name
                 cap = ext.materialize_capability(name)
                 hooks = ext.materialize_hooks(name)
@@ -330,7 +330,7 @@ class PluginRegistry:
                     "package",
                     f"entrypoint:{ep_name}",
                     f"ep:{ep.value}",
-                    lambda _ep=ep, _n=ep_name: _coerce_extension(_ep.load(), name=_n),
+                    lambda _ep=ep, _n=ep_name: coerce_extension(_ep.load(), name=_n),
                 )
 
         # 4. Prompts: workspace `.ara/prompts/` > `~/.ara/prompts/` > package `prompts/`.
@@ -357,7 +357,7 @@ class PluginRegistry:
                 if path.name.startswith("_"):
                     continue
                 try:
-                    tpl = _load_prompt_template(path, source=psrc)
+                    tpl = load_prompt_template(path, source=psrc)
                 except Exception as exc:
                     errors.append(
                         PluginLoadError(source=str(path), error=f"{type(exc).__name__}: {exc}")

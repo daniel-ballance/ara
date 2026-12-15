@@ -1,7 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import type { A2UIActionMessage } from '@ara/ui/a2ui';
-import type { AraAppBridge, AraRequestInput, AraRequestResult } from '../src/shared/ipc';
+import type { AraRequestInput, AraRequestResult } from '../src/shared/ipc';
 import { AraAppStore } from '../src/renderer/src/lib/appStore.svelte';
+import { createMockAraBridge } from './testBridge';
 
 const challenge = (expiresAt?: string) => ({
   ok: false, code: 'confirmation_required', instanceId: 'sf1',
@@ -14,12 +15,12 @@ const reply = (data: unknown) => ({ ok: true, status: 200, data });
 
 function setup(...responses: Array<AraRequestResult | Promise<AraRequestResult>>) {
   const posts: AraRequestInput[] = [];
-  const request = vi.fn(async (req: AraRequestInput) => {
+  const request = vi.fn(async (req: AraRequestInput): Promise<AraRequestResult<unknown>> => {
     if (req.method !== 'POST') return reply({});
     posts.push(structuredClone(req));
-    return responses.shift();
+    return (await responses.shift()) ?? reply({});
   });
-  const store = new AraAppStore({ request } as unknown as AraAppBridge, 'win-a');
+  const store = new AraAppStore(createMockAraBridge({ request }), 'win-a');
   store.workspace = { kind: 'module', moduleId: 'notes' };
   store.tiles = [{
     instanceId: 'sf1', surfaceId: 'note', kind: 'a2ui', title: 'Note', role: 'detail', size: 'normal',

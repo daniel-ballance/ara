@@ -39,7 +39,7 @@ def installed_targets(reserved: set[str]) -> dict[str, str]:
         # A repository on sys.path can shadow either the distribution metadata or
         # the module. Inspect only the top-level spec to avoid importing any code.
         entry = matches[name]
-        root = Path(distribution.locate_file("")).resolve()
+        root = Path(str(distribution.locate_file(""))).resolve()
         if root not in roots:
             raise ValueError(f"Capability package {package!r} must be installed in site-packages")
         module = find_spec(entry.module.partition(".")[0])

@@ -40,7 +40,7 @@ class _ImmutableStaticFiles(StaticFiles):
         return response
 
 
-def _is_public_web_shell_path(path: str) -> bool:
+def is_public_web_shell_path(path: str) -> bool:
     """Static UI shell paths served before the browser submits a Bearer token."""
     return (
         path
@@ -59,7 +59,6 @@ def _is_public_web_shell_path(path: str) -> bool:
 
 
 # Backwards-compatible private alias.
-_resolve_web_dir = resolve_web_dir
 
 
 def _file_route(path: str, file: Path, *, media_type: str, headers: dict[str, str] | None = None) -> Route:

@@ -466,9 +466,9 @@ async def test_debug_perf_read_only_and_auth(tmp_path, monkeypatch, auth_token, 
     monkeypatch.setattr(runtime.perf, "subscribe", forbidden)
     monkeypatch.setattr(telemetry, "perf_enabled", lambda: False)
     monkeypatch.setattr(telemetry, "perf_metrics_enabled", lambda: False)
-    monkeypatch.setattr(telemetry._STATE, "otel_active", True)
+    monkeypatch.setattr(telemetry.STATE, "otel_active", True)
     monkeypatch.setattr(telemetry, "start_active_span", forbidden)
-    assert telemetry._skip_http_route(telemetry._normalize_http_route("/p/project/debug/perf"))
+    assert telemetry.skip_http_route(telemetry.normalize_http_route("/p/project/debug/perf"))
 
     try:
         async with asgi_client(create_agui_app(runtime, auth_token=auth_token, serve_web=False)) as client:

@@ -27,7 +27,8 @@ from ara.core.canvas import (
     TileSize,
     TranscriptAnchor,
 )
-from ara.core.runtime.types import _ACTIVE_STREAM_VAR
+from ara.core.canvas_presence import ClientKind
+from ara.core.runtime.types import ACTIVE_STREAM_VAR
 from ara.core.sessions import list_user_turns, messages_to_agui_snapshot
 
 if TYPE_CHECKING:
@@ -130,7 +131,7 @@ class CanvasService:
         rt._record_journal_event(thread_id, ev)
         if not publish_live:
             return ev
-        stream = _ACTIVE_STREAM_VAR.get() if via_active_stream else None
+        stream = ACTIVE_STREAM_VAR.get() if via_active_stream else None
         if stream is not None and (stream[0] is None or thread_id == stream[0]):
             # Side streams stay unsequenced so they never skip in-flight journal SSE events.
             stream[1].put_nowait(ev)
@@ -507,7 +508,7 @@ class CanvasService:
     def update_canvas_presence(
         self, thread_id: str, *, active_page_id: str | None = None,
         focused_instance_id: str | None = None, client_id: str | None = None,
-        client_kind: Literal["web", "tui", "other"] = "web", leaving: bool = False,
+        client_kind: ClientKind = "web", leaving: bool = False,
     ) -> dict[str, Any]:
         """Record one client lease after checking its page and tile references."""
         if self._rt._closed:

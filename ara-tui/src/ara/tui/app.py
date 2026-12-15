@@ -109,7 +109,7 @@ class AraTuiApp(App[None], inherit_bindings=False):
         self._turns = TurnController(self)
         self._pickers = PickerController(self)
         self._canvas = CanvasController(self, layout)
-        self._clipboard = ClipboardController(self)
+        self._clipboard_controller = ClipboardController(self)
         self._keys = KeymapController(self, loader=keymap_loader)
 
     # --- Controller forwarding properties ---
@@ -372,23 +372,23 @@ class AraTuiApp(App[None], inherit_bindings=False):
     async def on_prompt_submitted(self, message: w.PromptSubmitted) -> None:
         submitted = time.monotonic() if perf_enabled() else None
         self._pickers.hide_suggestions()
-        self._clipboard.close_context_menu()
+        self._clipboard_controller.close_context_menu()
         await self._submit_user_input(
             message.text, mode=message.mode, attachments=message.attachments, submitted=submitted
         )
-    def on_mouse_down(self, event: MouseDown) -> None: self._clipboard.handle_mouse_down(event)
+    def on_mouse_down(self, event: MouseDown) -> None: self._clipboard_controller.handle_mouse_down(event)
     @on(w.ComposerContextMenuRequested)
     def _on_context_menu_requested(self, message: w.ComposerContextMenuRequested) -> None:
-        self._clipboard.open_context_menu(message.screen_x, message.screen_y)
+        self._clipboard_controller.open_context_menu(message.screen_x, message.screen_y)
     @on(w.ContextMenuActionSelected)
     async def _on_context_menu_action(self, message: w.ContextMenuActionSelected) -> None:
-        await self._clipboard.handle_context_menu_action(message)
+        await self._clipboard_controller.handle_context_menu_action(message)
     @on(w.ClipboardPasteRequested)
     async def _on_clipboard_paste_requested(self, message: w.ClipboardPasteRequested) -> None:
-        await self._clipboard.paste_from_system_clipboard(allow_text_fallback=message.allow_text_fallback)
+        await self._clipboard_controller.paste_from_system_clipboard(allow_text_fallback=message.allow_text_fallback)
     @on(w.FilesPasted)
     async def _on_files_pasted(self, message: w.FilesPasted) -> None:
-        await self._clipboard.handle_files_pasted(message)
+        await self._clipboard_controller.handle_files_pasted(message)
     @on(w.A2UIPinRequested)
     async def _handle_a2ui_pin(self, message: w.A2UIPinRequested) -> None:
         await self._canvas.handle_pin(message.instance_id)
@@ -449,7 +449,7 @@ class AraTuiApp(App[None], inherit_bindings=False):
     # --- Transcript Action Application & Widget Factory ---
 
     async def _apply_actions(self, actions: list[m.UIAction]) -> None:
-        if not self.is_mounted:
+        if not self.is_running:
             return
         transcripts, footers = self.query("#transcript"), self.query(w.StatusFooter)
         if not transcripts or not footers:
@@ -462,29 +462,36 @@ class AraTuiApp(App[None], inherit_bindings=False):
                 case m.AppendItemAction(item=item, before_item_id=before_item_id):
                     widget = self._make_widget(item)
                     self._widgets_by_id[item.id] = widget
-                    if isinstance(widget, w.AssistantMarkdownBlock) and not item.done:
+                    if (
+                        isinstance(widget, w.AssistantMarkdownBlock)
+                        and isinstance(item, m.AssistantMessageItem)
+                        and not item.done
+                    ):
                         self._turns.track_markdown(widget)
                     before = self._widgets_by_id.get(before_item_id) if before_item_id else None
                     await transcript.mount(widget, before=before)
 
                 case m.UpdateItemAction(item_id=item_id, item=item, delta=delta, done=done, render_body=render_body):
                     widget = self._widgets_by_id.get(item_id)
-                    if isinstance(widget, w.AssistantMarkdownBlock):
-                        if delta:
-                            await widget.push_delta(delta)
-                        if done:
-                            await widget.finish()
-                            self._turns.untrack_markdown(widget)
-                    elif isinstance(widget, w.ToolCallBlock) and isinstance(item, m.ToolCallItem):
-                        widget.refresh_from_item(item, render_body=render_body)
-                    elif isinstance(widget, w.ReasoningBlock) and isinstance(item, m.ReasoningItem) or isinstance(widget, w.McpAppBlock) and isinstance(item, m.McpAppItem):
-                        widget.refresh_from_item(item)
-                    elif isinstance(widget, w.A2UISurfaceBlock) and isinstance(item, m.A2UISurfaceItem):
-                        await widget.refresh_from_item(
-                            item,
-                            custom_renderers=self.customizations.a2ui_components,
-                            custom_specs=tui_custom_component_specs(self.customizations),
-                        )
+                    match (widget, item):
+                        case (w.AssistantMarkdownBlock(), _):
+                            if delta:
+                                await widget.push_delta(delta)
+                            if done:
+                                await widget.finish()
+                                self._turns.untrack_markdown(widget)
+                        case (w.ToolCallBlock(), m.ToolCallItem()):
+                            widget.refresh_from_item(item, render_body=render_body)
+                        case (w.ReasoningBlock(), m.ReasoningItem()):
+                            widget.refresh_from_item(item)
+                        case (w.McpAppBlock(), m.McpAppItem()):
+                            widget.refresh_from_item(item)
+                        case (w.A2UISurfaceBlock(), m.A2UISurfaceItem()):
+                            await widget.refresh_from_item(
+                                item,
+                                custom_renderers=self.customizations.a2ui_components,
+                                custom_specs=tui_custom_component_specs(self.customizations),
+                            )
 
                 case m.RemoveItemAction(item_id=item_id):
                     if (widget := self._widgets_by_id.pop(item_id, None)) is not None:

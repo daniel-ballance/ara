@@ -1,4 +1,4 @@
-"""Persistent MCP toolset adapter and capability wrapper (`PersistentMCPToolset`, `_MCPCapability`).
+"""Persistent MCP toolset adapter and capability wrapper (`PersistentMCPToolset`, `MCPCapability`).
 
 Zero eager `fastmcp` imports.
 """
@@ -9,7 +9,7 @@ import asyncio
 import contextvars
 import logging
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
@@ -20,11 +20,11 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, ToolsetTool
 
 from ara.core.codrive.args import summarize_tool_result
-from ara.core.mcp_connection import _ServerConnection
+from ara.core.mcp_connection import ServerConnection
 from ara.telemetry import current_thread_id, otel_active, set_current_span_attributes
 
 if TYPE_CHECKING:
-    from ara.core.mcp_plugin import _MCPState
+    from ara.core.mcp_plugin import MCPState
 
 logger = logging.getLogger("ara.mcp.plugin")
 
@@ -93,7 +93,7 @@ MCP_POLICY_CONFIRM_DEFAULTS: contextvars.ContextVar[bool] = contextvars.ContextV
 
 
 @contextmanager
-def mcp_confirm_defaults(enabled: bool) -> Iterator[None]:
+def mcp_confirm_defaults(enabled: bool) -> Generator[None]:
     """Scope default-write MCP confirmation enforcement for one agent turn."""
     token = MCP_POLICY_CONFIRM_DEFAULTS.set(enabled)
     try:
@@ -111,7 +111,7 @@ def make_direct_run_ctx() -> Any:
     return RunContext(deps=None, model=TestModel(), usage=RunUsage())
 
 
-def _match_task_tool_name(name: str, task_tools: Sequence[str]) -> str | None:
+def match_task_tool_name(name: str, task_tools: Sequence[str]) -> str | None:
     if name in task_tools:
         return name
     for target in task_tools:
@@ -291,9 +291,9 @@ def _enforce_agent_mcp_policy(
 
 
 class PersistentMCPToolset(AbstractToolset[Any]):
-    """Delegates to a warm `_ServerConnection` without crashing turns on broken servers."""
+    """Delegates to a warm `ServerConnection` without crashing turns on broken servers."""
 
-    def __init__(self, conn: _ServerConnection, state: _MCPState) -> None:
+    def __init__(self, conn: ServerConnection, state: MCPState) -> None:
         self._conn = conn
         self._state = state
 
@@ -316,7 +316,7 @@ class PersistentMCPToolset(AbstractToolset[Any]):
         except asyncio.CancelledError:
             raise
         except Exception:
-            self._conn.last_error = "MCP tool discovery failed."
+            self._conn.record_failure("MCP tool discovery failed.")
             await self._conn.disconnect()
             self._state.schedule_status_refresh()
             return {}
@@ -395,7 +395,7 @@ class PersistentMCPToolset(AbstractToolset[Any]):
         ctx: Any, tool: ToolsetTool[Any],
     ) -> Any:
         """Dispatch the captured tool definition through its original connection toolset."""
-        matched_task_tool = _match_task_tool_name(name, self._conn.config.task_tools)
+        matched_task_tool = match_task_tool_name(name, self._conn.config.task_tools)
         if otel_active():
             set_current_span_attributes(
                 {
@@ -496,11 +496,11 @@ class PersistentMCPToolset(AbstractToolset[Any]):
 
 
 @dataclass(kw_only=True)
-class _MCPCapability(AbstractCapability[Any]):
+class MCPCapability(AbstractCapability[Any]):
     """Exposes all configured MCP 2.0 servers (tools + skill catalog instructions)."""
 
-    state: _MCPState
-    id: str = "ext-mcp-servers"
+    state: MCPState
+    id: str | None = "ext-mcp-servers"
     _toolset: AbstractToolset[Any] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -530,6 +530,5 @@ class _MCPCapability(AbstractCapability[Any]):
 
 
 # Compatibility exports for callers of the original MCP adapter.
-_PersistentMCPToolset = PersistentMCPToolset
 _DIRECT_CANVAS_MCP_CALL = DIRECT_CANVAS_MCP_CALL
 _make_direct_run_ctx = make_direct_run_ctx

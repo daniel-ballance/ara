@@ -7,7 +7,7 @@ import re
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Literal, Self
+from typing import TYPE_CHECKING, Any, Literal, Self, cast
 
 import openai
 from pydantic import BaseModel, Field
@@ -256,7 +256,7 @@ class ChatGPTModel(OpenAICodexModel):
         **kwargs: Any,
     ) -> OpenAIResponsesStreamedResponse:
         return await super()._process_streamed_response(
-            _SanitizingResponseEventStream(response),  # type: ignore[arg-type]
+            cast(Any, _SanitizingResponseEventStream(response)),
             model_settings,
             model_request_parameters,
             **kwargs,

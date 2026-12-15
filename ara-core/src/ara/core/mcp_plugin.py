@@ -25,21 +25,21 @@ from pydantic_core import to_json
 from ara.core.a2ui import ActionEvent, StatusChip, ui
 from ara.core.mcp_config import (
     MCPServerConfig,
-    _sanitize_mcp_target,
+    sanitize_mcp_target,
     has_untrusted_project_mcp,
     list_mcp_server_entries,
     load_mcp_server_configs,
     servers_fingerprint,
     set_mcp_server_enabled,
 )
-from ara.core.mcp_connection import _ServerConnection
+from ara.core.mcp_connection import ServerConnection
 from ara.core.mcp_toolset import (
     DIRECT_CANVAS_MCP_CALL as _DIRECT_CANVAS_MCP_CALL,
     PushEventMailbox,
     make_direct_run_ctx as _make_direct_run_ctx,
-    _match_task_tool_name,
-    _MCPCapability,
-    _PersistentMCPToolset,
+    match_task_tool_name,
+    MCPCapability,
+    PersistentMCPToolset,
 )
 from ara.core.plugins import Extension, Host
 from ara.trust import trust_project_mcp
@@ -71,7 +71,7 @@ def _task_surface_id(server_name: str, correlation_id: str) -> str:
     return f"task-{slug}"
 
 
-class _MCPState:
+class MCPState:
     """Runtime-scoped state held inside the MCP extension's `@ext.lifespan`."""
 
     def __init__(
@@ -85,8 +85,8 @@ class _MCPState:
         self.configs = list(servers)
         self.untrusted_project_file = untrusted_project_file
         prefix_tools = len(self.configs) > 1
-        self.connections: dict[str, _ServerConnection] = {
-            cfg.name: _ServerConnection(cfg, self, prefix_tools=prefix_tools)
+        self.connections: dict[str, ServerConnection] = {
+            cfg.name: ServerConnection(cfg, self, prefix_tools=prefix_tools)
             for cfg in self.configs
         }
         self.recent_events: deque[_RecentEventRecord] = deque(maxlen=50)
@@ -98,8 +98,8 @@ class _MCPState:
         self.autonomy_controller: Any = None
         self.audit_ledger: Any = None
         self._push_mailbox = PushEventMailbox(maxsize=256)
-        self.capability: _MCPCapability | None = (
-            _MCPCapability(state=self) if self.connections else None
+        self.capability: MCPCapability | None = (
+            MCPCapability(state=self) if self.connections else None
         )
 
     def set_push_listener(self, listener: Any) -> None:
@@ -131,7 +131,7 @@ class _MCPState:
         """Merge live connection status into the configured Settings entries."""
         for name, conn in self.connections.items():
             if name not in entries:
-                transport, target = _sanitize_mcp_target(
+                transport, target = sanitize_mcp_target(
                     url=conn.config.url,
                     command=conn.config.command,
                     in_process=conn.config.server is not None,
@@ -364,10 +364,10 @@ class _MCPState:
             )
 
 
-def get_mcp_runtime(host: Host[Any] | None) -> _MCPState | None:
+def get_mcp_runtime(host: Host[Any] | None) -> MCPState | None:
     """Return the running MCP extension's state, if its lifespan has started."""
     state = host.state if host is not None else None
-    return state if isinstance(state, _MCPState) else None
+    return state if isinstance(state, MCPState) else None
 
 
 def create_mcp_extension(
@@ -386,8 +386,8 @@ def create_mcp_extension(
     )
 
     @ext.lifespan
-    async def _lifespan(host: Host[Any]) -> AsyncIterator[_MCPState]:
-        state = _MCPState(
+    async def _lifespan(host: Host[Any]) -> AsyncIterator[MCPState]:
+        state = MCPState(
             host, server_list, untrusted_project_file=untrusted_project_file
         )
         try:
@@ -407,12 +407,12 @@ def create_mcp_extension(
 
 
 def _cap_factory(host: Host[Any]) -> AbstractCapability[Any] | None:
-    state: _MCPState | None = host.state
+    state: MCPState | None = host.state
     return state.capability if state is not None else None
 
 
 def _status_chips(host: Host[Any]) -> list[StatusChip]:
-    state: _MCPState | None = host.state
+    state: MCPState | None = host.state
     if state is None:
         return []
     chips: list[StatusChip] = []
@@ -444,7 +444,7 @@ def _status_chips(host: Host[Any]) -> list[StatusChip]:
     return chips
 
 async def _render_mcp_status(host: Host[Any]) -> None:
-    state: _MCPState | None = host.state
+    state: MCPState | None = host.state
     if state is None:
         await host.notify("MCP extension is not active.", level="warning")
         return
@@ -560,7 +560,7 @@ async def _cmd_mcp(host: Host[Any], _arg: str) -> None:
     await _render_mcp_status(host)
 
 async def _cmd_mcp_prompt(host: Host[Any], arg: str) -> None:
-    state: _MCPState | None = host.state
+    state: MCPState | None = host.state
     parts = arg.strip().split()
     if state is None or len(parts) < 2:
         await host.notify("Usage: /mcp-prompt <server> <prompt_name> [key=value ...]", level="warning")
@@ -614,7 +614,7 @@ async def _act_trust_mcp(host: Host[Any], _event: ActionEvent) -> None:
     await _trust_mcp(host)
 
 async def _act_reconnect(host: Host[Any], _event: ActionEvent) -> None:
-    state: _MCPState | None = host.state
+    state: MCPState | None = host.state
     if state is None:
         return
     for conn in state.connections.values():
@@ -630,15 +630,15 @@ __all__ = [
     "AraMCPPlugin",
     "MCPServerConfig",
     "_DIRECT_CANVAS_MCP_CALL",
-    "_MCPCapability",
-    "_MCPState",
-    "_PersistentMCPToolset",
+    "MCPCapability",
+    "MCPState",
+    "PersistentMCPToolset",
     "_RecentEventRecord",
-    "_ServerConnection",
+    "ServerConnection",
     "_make_direct_run_ctx",
-    "_match_task_tool_name",
+    "match_task_tool_name",
     "_md_escape_inline",
-    "_sanitize_mcp_target",
+    "sanitize_mcp_target",
     "_task_surface_id",
     "create_mcp_extension",
     "get_mcp_runtime",

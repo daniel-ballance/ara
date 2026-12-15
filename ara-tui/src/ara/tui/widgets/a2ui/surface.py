@@ -36,12 +36,12 @@ from ara.tui.models import A2UISurfaceItem
 from ara.tui.terminal import sanitize_terminal
 from ara.tui.widgets.a2ui.client_actions import CLIENT_ACTION_CALLS, apply_client_function_call
 from ara.tui.widgets.a2ui.icons import (
-    _SAFE_ID_RE,
-    _extract_node_text,
-    _plain_text,
-    _safe_float,
-    _safe_open_url,
-    _unwrap,
+    SAFE_ID_RE,
+    extract_node_text,
+    plain_text,
+    safe_float,
+    safe_open_url,
+    unwrap_value,
 )
 from ara.tui.widgets.a2ui.renderers import (
     COMPONENT_RENDERERS,
@@ -309,10 +309,10 @@ class A2UISurfaceBlock(Vertical):
     def _update_validation(widget: Static, node: ComponentNode) -> None:
         errors = node.validation_errors
         widget.display = bool(errors)
-        widget.update(_plain_text("\n".join(f"! {err}" for err in errors), style="red"))
+        widget.update(plain_text("\n".join(f"! {err}" for err in errors), style="red"))
 
     def _write_binding(self, binding: Any, value: Any) -> None:
-        if hasattr(binding, "set") and _unwrap(binding) != value:
+        if hasattr(binding, "set") and unwrap_value(binding) != value:
             if self._canvas_drafts is not None and self.instance_id is not None:
                 path = "/" + binding.path.lstrip("/")
                 self._canvas_drafts.stage(self.instance_id, {path: value})
@@ -337,9 +337,9 @@ class A2UISurfaceBlock(Vertical):
         """Update bound Text widgets, Button validity, and field errors without tearing down inputs."""
         for widget, node, is_caption in self._bound_text_widgets:
             try:
-                raw_text = sanitize_terminal(str(_unwrap(node.props.get("text")) or ""))
+                raw_text = sanitize_terminal(str(unwrap_value(node.props.get("text")) or ""))
                 if isinstance(widget, Static) and not isinstance(widget, Markdown):
-                    widget.update(_plain_text(raw_text, style="dim" if is_caption else ""))
+                    widget.update(plain_text(raw_text, style="dim" if is_caption else ""))
                 elif isinstance(widget, Markdown):
                     self.app.call_later(widget.update, raw_text)
             except Exception:
@@ -347,7 +347,7 @@ class A2UISurfaceBlock(Vertical):
         for btn, node in self._bound_buttons:
             try:
                 btn.disabled = self._item.stale or (not bool(node.is_valid))
-                btn.label = _plain_text(_extract_node_text(node.props.get("child")) or node.component_id)
+                btn.label = plain_text(extract_node_text(node.props.get("child")) or node.component_id)
             except Exception:
                 pass
         for widget, node in self._field_errors:
@@ -363,20 +363,20 @@ class A2UISurfaceBlock(Vertical):
 
     def _build_children(self) -> list[Widget]:
         self._clear_bindings()
-        safe_key = _SAFE_ID_RE.sub("-", self._item.instance_id or self._item.id).strip("-") or "sf"
+        safe_key = SAFE_ID_RE.sub("-", self._item.instance_id or self._item.id).strip("-") or "sf"
 
         if self._item.promoted:
             title = self._item.title or self._item.surface_id or self._item.id
             if self._item.placement == "canvas":
                 return [
                     Button(
-                        _plain_text(f"↗ {title} — Live on Canvas ({self._canvas_hint()})"),
+                        plain_text(f"↗ {title} — Live on Canvas ({self._canvas_hint()})"),
                         id=f"a2ui-jump-{safe_key}",
                         classes="a2ui-button chip-btn",
                         compact=True,
                     )
                 ]
-            return [Static(_plain_text(f"{title} · Removed", style="dim"), classes="a2ui-text")]
+            return [Static(plain_text(f"{title} · Removed", style="dim"), classes="a2ui-text")]
 
         widgets: list[Widget] = []
         header_bits: list[Widget] = []
@@ -384,7 +384,7 @@ class A2UISurfaceBlock(Vertical):
             (self._item.surface_id or self._item.id) if self._item.placement == "canvas" else ""
         )
         if title_str:
-            title_text = _plain_text(title_str, style="bold")
+            title_text = plain_text(title_str, style="bold")
             if self._item.stale:
                 title_text.append("  [Expired]", style="yellow")
             header_bits.append(Static(title_text, classes="a2ui-title"))
@@ -403,12 +403,12 @@ class A2UISurfaceBlock(Vertical):
             widgets.append(Horizontal(*header_bits, classes="a2ui-row"))
 
         if self._last_error:
-            widgets.append(Static(_plain_text(f"A2UI surface error: {self._last_error}", style="bold red"), classes="a2ui-fallback a2ui-custom-error"))
+            widgets.append(Static(plain_text(f"A2UI surface error: {self._last_error}", style="bold red"), classes="a2ui-fallback a2ui-custom-error"))
         elif self._resolver is not None and self._resolver.root is not None:
             try:
                 widgets.append(self._render_node(self._resolver.root, path="root", ancestors=frozenset(), depth=0, budget=[0]))
             except Exception as exc:
-                widgets.append(Static(_plain_text(f"A2UI render error ({type(exc).__name__}): {exc}", style="bold red"), classes="a2ui-fallback a2ui-custom-error"))
+                widgets.append(Static(plain_text(f"A2UI render error ({type(exc).__name__}): {exc}", style="bold red"), classes="a2ui-fallback a2ui-custom-error"))
         elif self._item.operations:
             widgets.append(
                 Static(
@@ -423,7 +423,7 @@ class A2UISurfaceBlock(Vertical):
         if self._item.last_interaction:
             lbl = str(self._item.last_interaction.get("label") or self._item.last_interaction.get("actionId") or "")
             st = str(self._item.last_interaction.get("status") or "sent")
-            widgets.append(Static(_plain_text(f"↳ {'Failed' if st == 'failed' else st}: {lbl}", style="dim"), classes="a2ui-text"))
+            widgets.append(Static(plain_text(f"↳ {'Failed' if st == 'failed' else st}: {lbl}", style="dim"), classes="a2ui-text"))
         return widgets
 
     def _raw_button_action(self, node: ComponentNode) -> Mapping[str, Any]:
@@ -440,9 +440,9 @@ class A2UISurfaceBlock(Vertical):
         fn_call = raw_action.get("functionCall")
         if isinstance(fn_call, Mapping) and fn_call.get("@call") == "openUrl":
             args = fn_call.get("args")
-            if isinstance(args, Mapping):
+            if isinstance(args, Mapping) and node.data_context is not None:
                 resolved = node.data_context.resolve_dynamic_value(args.get("url"))
-                return _safe_open_url(resolved)
+                return safe_open_url(resolved)
         return None
 
     def _apply_client_function_call(
@@ -482,9 +482,9 @@ class A2UISurfaceBlock(Vertical):
         self, node: ComponentNode, *, path: str, ancestors: frozenset[str], depth: int, budget: list[int]
     ) -> Widget:
         if node.component_id in ancestors:
-            return Static(_plain_text(f"[A2UI cycle detected at {node.component_id}]", style="dim"), classes="a2ui-fallback")
+            return Static(plain_text(f"[A2UI cycle detected at {node.component_id}]", style="dim"), classes="a2ui-fallback")
         if depth > MAX_SURFACE_DEPTH or budget[0] >= MAX_SURFACE_NODES:
-            return Static(_plain_text("[A2UI surface truncated: size limit reached]", style="dim"), classes="a2ui-fallback")
+            return Static(plain_text("[A2UI surface truncated: size limit reached]", style="dim"), classes="a2ui-fallback")
         budget[0] += 1
         next_anc = ancestors | {node.component_id}
         kind = node.type
@@ -492,14 +492,14 @@ class A2UISurfaceBlock(Vertical):
 
         if kind_lower in self._custom_renderers and kind_lower not in PROTECTED_A2UI_KINDS:
             try:
-                plain_props = {k: _unwrap(v) for k, v in node.props.items()}
+                plain_props = {k: unwrap_value(v) for k, v in node.props.items()}
                 rendered = self._custom_renderers[kind_lower](
                     {"id": node.component_id, "component": kind, **plain_props}
                 )
-                return rendered if isinstance(rendered, Widget) else Static(_plain_text(str(rendered)), classes="a2ui-custom")
+                return rendered if isinstance(rendered, Widget) else Static(plain_text(str(rendered)), classes="a2ui-custom")
             except Exception as exc:
                 return Static(
-                    _plain_text(f"[custom renderer {kind!r} failed: {type(exc).__name__}: {exc}]", style="dim"),
+                    plain_text(f"[custom renderer {kind!r} failed: {type(exc).__name__}: {exc}]", style="dim"),
                     classes="a2ui-fallback a2ui-custom-error",
                 )
 
@@ -583,7 +583,7 @@ class A2UISurfaceBlock(Vertical):
             event.stop()
             binding, variant, opt_val, group_entries = self._choice_meta[btn_id]
             if hasattr(binding, "set"):
-                cur = list(_unwrap(binding)) if isinstance(_unwrap(binding), list) else []
+                cur = list(unwrap_value(binding)) if isinstance(unwrap_value(binding), list) else []
                 if variant == "mutuallyExclusive":
                     next_val = [opt_val]
                 else:
@@ -600,7 +600,7 @@ class A2UISurfaceBlock(Vertical):
                             if (is_sel and variant == "mutuallyExclusive")
                             else ("✓ " if is_sel else "○ ")
                         )
-                        btn.label = _plain_text(f"{mark}{lbl}")
+                        btn.label = plain_text(f"{mark}{lbl}")
                         btn.set_class(is_sel, "a2ui-selected")
                     self._refresh_live_bindings_in_place()
             return
@@ -608,7 +608,7 @@ class A2UISurfaceBlock(Vertical):
             event.stop()
             binding, min_v, max_v, delta, bar_widget = self._slider_meta[btn_id]
             if hasattr(binding, "set"):
-                cur = _safe_float(_unwrap(binding), min_v)
+                cur = safe_float(unwrap_value(binding), min_v)
                 nxt = max(min_v, min(max_v, cur + delta))
                 self._write_binding(binding, int(nxt) if nxt.is_integer() else round(nxt, 6))
                 self._schedule_draft()

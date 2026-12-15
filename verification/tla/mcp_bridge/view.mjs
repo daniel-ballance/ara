@@ -36,45 +36,44 @@ export function state({ backend, turn, phase, active, http, early, waiters }) {
 // Reference map (not exported: /statechart only allows state, step, group, colors, title).
 // Line ranges by file under ara-core/src/ara/providers:
 const sourceLines = {
-  StartServer: { "_mcp_bridge.py": [[201, 243]] },
+  StartServer: { "_mcp_bridge.py": [[205, 248]] },
   ServerReady: {
-    "_mcp_bridge.py": [[238, 243]],
-    "claude/model.py": [[361, 390]],
-    "google_ai/model.py": [[503, 527]],
+    "_mcp_bridge.py": [[244, 248]],
+    "claude/session.py": [[215, 260]],
+    "google_ai/session.py": [[236, 290]],
   },
-  ConnectBackend: { "claude/model.py": [[388, 408]], "google_ai/model.py": [[517, 618]] },
+  ConnectBackend: { "claude/session.py": [[255, 301]], "google_ai/session.py": [[285, 348]] },
   SubmitPrompt: {
-    "_mcp_bridge.py": [[270, 271]], "claude/model.py": [[446, 459]], "google_ai/model.py": [[649, 676]],
+    "_mcp_bridge.py": [[276, 278]], "claude/session.py": [[302, 358]], "google_ai/session.py": [[349, 444]],
   },
-  StartPump: { "claude/model.py": [[457, 468]], "google_ai/model.py": [[674, 684]] },
-  EmitTool: { "claude/model.py": [[471, 483]], "google_ai/model.py": [[295, 322]] },
-  ReadTool: { "claude/model.py": [[522, 526], [563, 574]], "google_ai/model.py": [[701, 702], [736, 746]] },
-  EnterHttp: { "_mcp_bridge.py": [[80, 99]] },
-  WaitForResult: { "_mcp_bridge.py": [[303, 325]] },
+  StartPump: { "claude/session.py": [[340, 358], [403, 476]], "google_ai/session.py": [[445, 468]] },
+  EmitTool: { "claude/session.py": [[420, 460]], "google_ai/events.py": [[159, 250]] },
+  ReadTool: { "claude/model.py": [[176, 273]], "google_ai/model.py": [[97, 161]] },
+  EnterHttp: { "_mcp_bridge.py": [[80, 100]] },
+  WaitForResult: { "_mcp_bridge.py": [[309, 343]] },
   Deliver: {
-    "_common.py": [[30, 60], [90, 99]], "_mcp_bridge.py": [[338, 357]],
-    "claude/model.py": [[427, 431]], "google_ai/model.py": [[636, 640]],
+    "_common.py": [[51, 76], [153, 163]], "_mcp_bridge.py": [[344, 364]],
+    "claude/session.py": [[315, 330]], "google_ai/session.py": [[360, 378]],
   },
-  ReturnHttp: { "_mcp_bridge.py": [[106, 112], [322, 336]] },
-  CancelHttp: { "_mcp_bridge.py": [[327, 336], [359, 369]] },
+  ReturnHttp: { "_mcp_bridge.py": [[106, 113], [335, 343]] },
+  CancelHttp: { "_mcp_bridge.py": [[335, 343], [365, 376]] },
   RejectAmbiguous: {
-    "_mcp_bridge.py": [[289, 320]], "claude/model.py": [[516, 520]], "google_ai/model.py": [[311, 315]],
+    "_mcp_bridge.py": [[295, 330]], "claude/session.py": [[440, 460]], "google_ai/events.py": [[220, 250]],
   },
   CompleteTurn: {
-    "_mcp_bridge.py": [[273, 278]], "claude/model.py": [[489, 509]], "google_ai/model.py": [[680, 690]],
+    "_mcp_bridge.py": [[279, 285]], "claude/session.py": [[455, 476]], "google_ai/session.py": [[445, 468]],
   },
   FailTurn: {
-    "_mcp_bridge.py": [[359, 369]], "claude/model.py": [[497, 520]], "google_ai/model.py": [[687, 699]],
+    "_mcp_bridge.py": [[365, 376]], "claude/session.py": [[460, 476]], "google_ai/session.py": [[450, 468]],
   },
   BeginReset: {
-    "claude/model.py": [[295, 303], [391, 398], [433, 444], [456, 460], [808, 815]],
-    "google_ai/model.py": [[416, 424], [600, 607], [642, 650], [872, 879]],
+    "claude/session.py": [[145, 189]], "google_ai/session.py": [[111, 157]],
   },
-  JoinPump: { "claude/model.py": [[299, 314]], "google_ai/model.py": [[419, 444]] },
+  JoinPump: { "claude/session.py": [[159, 189]], "google_ai/session.py": [[125, 157]] },
   BeginStop: {
-    "_mcp_bridge.py": [[245, 252]], "claude/model.py": [[316, 321]], "google_ai/model.py": [[444, 451]],
+    "_mcp_bridge.py": [[249, 260]], "claude/session.py": [[170, 189]], "google_ai/session.py": [[140, 157]],
   },
-  FinishStop: { "_mcp_bridge.py": [[250, 262]] },
+  FinishStop: { "_mcp_bridge.py": [[258, 268]] },
   TerminalStutter: {},
 };
 

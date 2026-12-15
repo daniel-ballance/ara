@@ -7,7 +7,7 @@ Dynamic Canvas (`ara.core.a2ui.canvas_capability.CanvasCapability`) and `Host.su
 from __future__ import annotations
 
 import contextvars
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -30,7 +30,7 @@ from ara.core.a2ui.builders import (
 )
 from ara.core.a2ui.client_catalog import unsupported_client_features
 from ara.core.a2ui.events import A2UIOperationsEvent
-from ara.core.a2ui.instructions import _A2UI_DESIGN_AND_CATALOG_RULES
+from ara.core.a2ui.instructions import A2UI_DESIGN_AND_CATALOG_RULES
 from ara.core.a2ui.validation import validate_surface_topology
 from ara.core.a2ui_catalog import ARA_CATALOG_ID, get_supported_catalogs
 from ara.core.protocol import (
@@ -255,7 +255,7 @@ _ACTIVE_SURFACE_STORE_VAR: contextvars.ContextVar[ThreadSurfaceStore | None] = (
 
 
 @contextmanager
-def active_surface_store(store: ThreadSurfaceStore | None) -> Iterator[None]:
+def active_surface_store(store: ThreadSurfaceStore | None) -> Generator[None]:
     tok = _ACTIVE_SURFACE_STORE_VAR.set(store)
     try:
         yield
@@ -274,11 +274,11 @@ def _build_a2ui_instructions() -> str:
         "diagrams, or interactive controls make the answer clearer—without waiting for the user to "
         "name components.\n"
         "- `a2ui_update_data_model` requires explicit `value` (`null` deletes `path`).\n"
-        f"{_A2UI_DESIGN_AND_CATALOG_RULES}"
+        f"{A2UI_DESIGN_AND_CATALOG_RULES}"
     )
 
 
-_A2UI_INSTRUCTIONS = _build_a2ui_instructions()
+A2UI_INSTRUCTIONS = _build_a2ui_instructions()
 
 
 @dataclass(kw_only=True)
@@ -411,7 +411,7 @@ def _format_validation_error(exc: Exception) -> str:
 class A2UICapability(AbstractCapability[Any]):
     """Pydantic AI capability exposing official A2UI v1.0 surface lifecycle tools."""
 
-    id: str = "ara_a2ui"
+    id: str | None = "ara_a2ui"
     include_instructions: bool = True
     _toolset: FunctionToolset[Any] = field(init=False, repr=False)
 
@@ -499,7 +499,7 @@ class A2UICapability(AbstractCapability[Any]):
         self._toolset = toolset
 
     def get_instructions(self) -> str | None:
-        return _A2UI_INSTRUCTIONS if self.include_instructions else None
+        return A2UI_INSTRUCTIONS if self.include_instructions else None
 
     def get_toolset(self) -> FunctionToolset[Any]:
         return self._toolset

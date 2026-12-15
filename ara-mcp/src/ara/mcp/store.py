@@ -185,12 +185,21 @@ class WorkbenchStore:
 
     @staticmethod
     def _row_to_job(row: sqlite3.Row) -> JobRecord:
-        status = str(row["status"])
-        assert status in ("running", "completed", "failed", "cancelled")
+        raw_status = str(row["status"])
+        if raw_status == "running":
+            status: Literal["running", "completed", "failed", "cancelled"] = "running"
+        elif raw_status == "completed":
+            status = "completed"
+        elif raw_status == "failed":
+            status = "failed"
+        elif raw_status == "cancelled":
+            status = "cancelled"
+        else:
+            raise ValueError(f"Unexpected job status: {raw_status!r}")
         return JobRecord(
             job_id=str(row["job_id"]),
             name=str(row["name"]),
-            status=status,  # type: ignore[arg-type]
+            status=status,
             steps_completed=int(row["steps_completed"]),
             total_steps=int(row["total_steps"]),
             summary=str(row["summary"]),

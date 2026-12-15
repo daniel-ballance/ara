@@ -8,7 +8,7 @@ from typing import Any
 
 lazy from a2ui.core.state.data_model import DataModel
 
-from ara.tui.widgets.a2ui.icons import _safe_open_url
+from ara.tui.widgets.a2ui.icons import safe_open_url
 
 CLIENT_ACTION_CALLS: frozenset[str] = frozenset({
     "setData",
@@ -49,26 +49,27 @@ def apply_client_function_call(
 
     def _exec_one(call_obj: Mapping[str, Any]) -> tuple[bool, str | None]:
         name = call_obj.get("@call")
-        args = call_obj.get("args") if isinstance(call_obj.get("args"), Mapping) else {}
+        raw_args = call_obj.get("args")
+        args: Mapping[str, Any] = raw_args if isinstance(raw_args, Mapping) else {}
         if name == "openUrl":
-            return False, _safe_open_url(node.data_context.resolve_dynamic_value(args.get("url")))
-        if name == "setData" and isinstance(args.get("path"), str) and args["path"]:
-            ptr = _normalize_pointer(args["path"])
+            return False, safe_open_url(node.data_context.resolve_dynamic_value(args.get("url")))
+        if name == "setData" and isinstance(raw_path := args.get("path"), str) and raw_path:
+            ptr = _normalize_pointer(raw_path)
             val = node.data_context.resolve_dynamic_value(args.get("value"))
             surface.data_model.set(ptr, copy.deepcopy(val))
             drafts[ptr] = copy.deepcopy(val)
             return True, None
-        if name == "toggleData" and isinstance(args.get("path"), str) and args["path"]:
-            ptr = _normalize_pointer(args["path"])
+        if name == "toggleData" and isinstance(raw_path := args.get("path"), str) and raw_path:
+            ptr = _normalize_pointer(raw_path)
             cur = surface.data_model.get(ptr)
             nxt = not bool(cur)
             surface.data_model.set(ptr, nxt)
             drafts[ptr] = nxt
             return True, None
-        if name == "mergeData" and isinstance(args.get("values"), Mapping):
+        if name == "mergeData" and isinstance(raw_values := args.get("values"), Mapping):
             resolved_vals = {
                 str(k): copy.deepcopy(node.data_context.resolve_dynamic_value(v))
-                for k, v in args["values"].items()
+                for k, v in raw_values.items()
                 if k not in ("__proto__", "constructor", "prototype")
             }
             target_path = _normalize_pointer(str(args.get("path") or "/"))
@@ -82,9 +83,10 @@ def apply_client_function_call(
                 drafts[target_path] = copy.deepcopy(merged)
             return True, None
         if name == "resetData":
+            raw_reset_values = args.get("values")
             src = (
-                copy.deepcopy(dict(args["values"]))
-                if isinstance(args.get("values"), Mapping)
+                copy.deepcopy(dict(raw_reset_values))
+                if isinstance(raw_reset_values, Mapping)
                 else copy.deepcopy(initial_data_model or {})
             )
             paths = args.get("paths")
@@ -103,8 +105,10 @@ def apply_client_function_call(
         return False, None
 
     if fn_call.get("@call") == "batch":
-        args = fn_call.get("args") if isinstance(fn_call.get("args"), Mapping) else {}
-        calls = args.get("calls") if isinstance(args.get("calls"), list) else []
+        raw_batch_args = fn_call.get("args")
+        batch_args: Mapping[str, Any] = raw_batch_args if isinstance(raw_batch_args, Mapping) else {}
+        raw_calls = batch_args.get("calls")
+        calls: list[Any] = raw_calls if isinstance(raw_calls, list) else []
         changed = False
         open_url: str | None = None
         for sub in calls[:16]:

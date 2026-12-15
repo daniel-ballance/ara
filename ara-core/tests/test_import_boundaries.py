@@ -1,4 +1,4 @@
-"""Lazy-import and package-boundary invariants (AGENTS.md invariants 1 and 5), checked in fresh interpreters.
+"""Lazy-import and package-boundary invariants, checked in fresh interpreters.
 
 Every leaf module must import without eagerly loading heavy runtime/UI/provider/OTel dependencies
 or `ara.core` (whose `__init__` eagerly loads A2UI + plugins). Each probe needs its own

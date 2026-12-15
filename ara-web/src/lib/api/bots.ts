@@ -1,3 +1,4 @@
+import { extractSurfacesProjection } from '@ara/ui/protocol/canvas';
 import { buildSurfaceAction, decodeSurfaceAction, type DirectSurfaceAction } from '@ara/ui/protocol/surfaceActions';
 import type { A2UIComponentDef, A2UISurfaceState } from '../a2ui';
 import type { ToolConfirmationPayload } from '../types';
@@ -124,14 +125,20 @@ function asRecord(v: unknown): Record<string, unknown> | null {
   return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
 }
 
+function toComponentDef(rec: Record<string, unknown>, fallbackId: string): A2UIComponentDef | null {
+  if (typeof rec.component !== 'string' || !rec.component) return null;
+  const id = typeof rec.id === 'string' && rec.id ? rec.id : fallbackId;
+  return { ...rec, id, component: rec.component };
+}
+
 function normalizeComponents(raw: unknown): Record<string, A2UIComponentDef> {
   if (Array.isArray(raw)) {
     const out: Record<string, A2UIComponentDef> = {};
     for (let i = 0; i < raw.length; i += 1) {
       const item = asRecord(raw[i]);
       if (!item) continue;
-      const id = typeof item.id === 'string' && item.id ? item.id : i === 0 ? 'root' : `c-${i}`;
-      out[id] = item as unknown as A2UIComponentDef;
+      const comp = toComponentDef(item, i === 0 ? 'root' : `c-${i}`);
+      if (comp) out[comp.id] = comp;
     }
     return out;
   }
@@ -140,23 +147,23 @@ function normalizeComponents(raw: unknown): Record<string, A2UIComponentDef> {
   const out: Record<string, A2UIComponentDef> = {};
   for (const [k, v] of Object.entries(map)) {
     const rec = asRecord(v);
-    if (rec) out[k] = rec as unknown as A2UIComponentDef;
+    const comp = rec ? toComponentDef(rec, k) : null;
+    if (comp) out[k] = comp;
   }
   return out;
 }
 
-/** Unwrap `/modules/{id}/surfaces` or `/threads/{id}/surfaces` projections into A2UISurfaceState tiles. */
+/** Convert `/modules/{id}/surfaces` or `/threads/{id}/surfaces` projections into A2UISurfaceState tiles. */
 export function projectionToSurfaces(raw: unknown): NormalizedBoardTile[] {
   const top = asRecord(raw);
   if (!top) return [];
+  const canonical = extractSurfacesProjection(top);
   const inner = asRecord(top.surfaces) ?? top;
-  const rawList: unknown[] = Array.isArray(inner.tiles)
-    ? inner.tiles
-    : Array.isArray(inner.surfaces)
-      ? inner.surfaces
-      : Array.isArray(top.surfaces)
-        ? top.surfaces
-        : [];
+  const rawList: unknown[] = canonical
+    ? canonical.surfaces
+    : Array.isArray(inner.tiles)
+      ? inner.tiles
+      : [];
   const tiles: NormalizedBoardTile[] = [];
   for (let idx = 0; idx < rawList.length; idx += 1) {
     const entry = asRecord(rawList[idx]);

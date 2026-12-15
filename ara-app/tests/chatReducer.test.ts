@@ -1,10 +1,11 @@
 import { CANVAS_ACTIVITY_EVENT_NAME, CANVAS_COMMIT_EVENT_NAME, NOTICE_EVENT_NAME } from '@ara/ui/protocol';
 import type { AGUIEvent } from '@ara/ui/protocol/events';
 import { describe, expect, it, vi } from 'vitest';
-import type { AraAppBridge, AraStreamEvent } from '../src/shared/ipc';
+import type { AraStreamEvent } from '../src/shared/ipc';
 import { ActivityStore } from '../src/renderer/src/lib/activityStore.svelte';
 import { emptyTranscript, reduceChat } from '../src/renderer/src/lib/chatReducer';
 import { ChatSession } from '../src/renderer/src/lib/chatSession.svelte';
+import { createMockAraBridge } from './testBridge';
 
 describe('chat transcript reduction', () => {
   it('keeps one copy of a replayed context notice', () => {
@@ -58,9 +59,10 @@ describe('ChatSession and tile activity', () => {
     const streams: Array<{ body: Record<string, unknown>; emit: (event: AraStreamEvent) => void }> = [];
     const request = vi.fn(async () => ({ ok: true, status: 201, data: { summary: { session_id: 'thread' } } }));
     const onStaleCoDriver = vi.fn(async () => ({ ara: { coDriver: { pageRev: 2 } } }));
-    const session = new ChatSession({
-      request, streamChat: (body: Record<string, unknown>, emit: (event: AraStreamEvent) => void) => { streams.push({ body, emit }); return () => {}; },
-    } as unknown as AraAppBridge, { onStaleCoDriver });
+    const session = new ChatSession(createMockAraBridge({
+      request,
+      streamChat: (body: Record<string, unknown>, emit: (event: AraStreamEvent) => void) => { streams.push({ body, emit }); return () => {}; },
+    }), { onStaleCoDriver });
     await session.send('Check the view', { forwardedProps: { ara: { coDriver: { pageRev: 1 } } } });
     expect(session.threadId).toBe('thread');
     streams[0].emit({ streamId: '1', kind: 'error', status: 409, code: 'stale_page_rev' });
@@ -80,7 +82,7 @@ describe('ChatSession and tile activity', () => {
     vi.useFakeTimers();
     const activity = new ActivityStore();
     const commit = vi.fn();
-    const session = new ChatSession({} as AraAppBridge, {
+    const session = new ChatSession(createMockAraBridge(), {
       onCanvasActivity: (event) => activity.handle(event), onCanvasCommit: commit,
     });
     const base = {
@@ -110,7 +112,7 @@ describe('ChatSession and tile activity', () => {
 it('resumes an active run after snapshot hydration and observes a journal-delivered answer', async () => {
   const subscriptions = new Map<string, (event: AraStreamEvent) => void>();
   const unsubscribed = vi.fn();
-  const bridge = {
+  const bridge = createMockAraBridge({
     request: async () => ({ ok: true, status: 200, data: {
       threadId: 'active', activeRunId: 'turn', runtimeId: 'runtime', lastSeq: 10,
       snapshot: { type: 'MESSAGES_SNAPSHOT', messages: [{ id: 'u1', role: 'user', content: 'Earlier' }] },
@@ -121,7 +123,7 @@ it('resumes an active run after snapshot hydration and observes a journal-delive
       subscriptions.set(path, emit);
       return unsubscribed;
     },
-  } as unknown as AraAppBridge;
+  });
   const session = new ChatSession(bridge);
   await session.hydrateFromSnapshot('active');
   expect(session.items).toMatchObject([{ text: 'Earlier' }, { text: 'Current' }]);

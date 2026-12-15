@@ -537,7 +537,7 @@ export function applyAguiEvent(
       const msgs = Array.isArray(ev.messages) ? (ev.messages as WireMessage[]) : [];
       state.wireMessages = structuredClone(msgs);
       for (const msg of msgs) {
-        if (msg.role === 'user' && msg.content) {
+        if (msg.role === 'user' && (typeof msg.content === 'string' || Array.isArray(msg.content))) {
           const parsed = parseWireUserContent(msg.content);
           const parsedAction =
             parsed.attachments.length === 0 ? parseSurfaceActionPrompt(parsed.text) : null;
@@ -585,15 +585,19 @@ export function applyAguiEvent(
             existing.status = looksLikeToolError(res) ? 'error' : 'done';
           }
         } else {
-          const rec = msg as unknown as Record<string, unknown>;
-          const actType = rec.activityType ?? rec.activity_type;
-          if (actType === A2UI_ACTIVITY_TYPE && rec.content && typeof rec.content === 'object') {
-            const rawOps = (rec.content as Record<string, unknown>)[A2UI_OPERATIONS_KEY];
+          const actType = msg.activityType ?? msg.activity_type;
+          if (
+            actType === A2UI_ACTIVITY_TYPE &&
+            msg.content &&
+            typeof msg.content === 'object' &&
+            !Array.isArray(msg.content)
+          ) {
+            const rawOps = msg.content[A2UI_OPERATIONS_KEY];
             const ops = Array.isArray(rawOps)
               ? (rawOps.filter((op) => op && typeof op === 'object') as A2UIMessage[])
               : [];
             if (ops.length > 0) {
-              const sid = String(rec.id ?? '');
+              const sid = String(msg.id ?? '');
               const surface = applyA2UIOperations(null, sid, ops);
               if (!surface.deleted) {
                 state.items.push({ kind: 'a2ui', id: sid, surface, patchedAtMs: null });

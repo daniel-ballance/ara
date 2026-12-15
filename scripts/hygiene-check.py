@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import argparse  # noqa: TID251 - This standalone checker uses only the standard library.
+import argparse
 import ast
 import json
 import posixpath
@@ -253,7 +253,7 @@ class Scan:
             if project == "ara-core" and under(target, ("ara.tui", "textual")):
                 scope = enclosing_scopes(node, parents)
                 cli_dispatch = (
-                    path == CLI and scope == ["_start_tui"] and target == "ara.tui.app.launch_tui"
+                    path == CLI and scope == ["start_tui"] and target == "ara.tui.app.launch_tui"
                 )
                 if not cli_dispatch:
                     self.issue(path, node.lineno, f"core must stay UI-free ({target})")
@@ -694,6 +694,70 @@ def check_js_boundaries(scan: Scan, path: str, text: str) -> None:
             scan.issue(path, line, f"ara-web must lazy-load operational components instead of statically importing {target}")
 
 
+def _pydantic_response_wire_keys(tree: ast.Module) -> dict[str, set[str]]:
+    """Extract canonical JSON wire keys (alias or field name) for each response model."""
+    models: dict[str, set[str]] = {}
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef) or node.name.startswith("_"):
+            continue
+        keys: set[str] = set()
+        for stmt in node.body:
+            if not isinstance(stmt, ast.AnnAssign) or not isinstance(stmt.target, ast.Name):
+                continue
+            field_name = stmt.target.id
+            if field_name.startswith("_") or field_name == "model_config":
+                continue
+            wire = field_name
+            if isinstance(stmt.value, ast.Call):
+                for kw in stmt.value.keywords:
+                    if kw.arg == "alias" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                        wire = kw.value.value
+            keys.add(wire)
+        if keys:
+            models[node.name] = keys
+    return models
+
+
+def _ts_interface_keys(text: str) -> dict[str, set[str]]:
+    """Extract top-level property keys from exported TypeScript interfaces."""
+    interfaces: dict[str, set[str]] = {}
+    for match in re.finditer(r"export\s+interface\s+([A-Za-z_]\w*)\s*\{([^}]*)\}", text):
+        name, body = match.group(1), match.group(2)
+        keys = set(re.findall(r"^\s*([A-Za-z_]\w*)\??\s*:", body, re.MULTILINE))
+        interfaces[name] = keys
+    return interfaces
+
+
+def check_response_contracts(scan: Scan) -> None:
+    py_path = "ara-core/src/ara/core/http/responses.py"
+    ts_path = "ara-ui/src/protocol/canvas.ts"
+    py_file, ts_file = ROOT / py_path, ROOT / ts_path
+    if not py_file.is_file() or not ts_file.is_file():
+        return
+    py_models = _pydantic_response_wire_keys(ast.parse(py_file.read_text(encoding="utf-8"), filename=py_path))
+    ts_interfaces = _ts_interface_keys(ts_file.read_text(encoding="utf-8"))
+    pairs = (
+        ("ThreadSurfacesProjectionResponse", "ThreadSurfacesProjection"),
+        ("ModuleSurfacesResponse", "ModuleSurfacesResponse"),
+        ("MountModuleResponse", "MountModuleResponse"),
+    )
+    for py_name, ts_name in pairs:
+        py_keys = py_models.get(py_name)
+        ts_keys = ts_interfaces.get(ts_name)
+        if py_keys is None:
+            scan.issue(py_path, 1, f"missing response contract model {py_name}")
+            continue
+        if ts_keys is None:
+            scan.issue(ts_path, 1, f"missing TypeScript response interface {ts_name}")
+            continue
+        if py_keys != ts_keys:
+            scan.issue(
+                ts_path,
+                1,
+                f"response contract drift between {py_name} ({sorted(py_keys)}) and {ts_name} ({sorted(ts_keys)})",
+            )
+
+
 def check_tla_views(scan: Scan) -> None:
     tla_root = ROOT / "verification" / "tla"
     if not tla_root.is_dir():
@@ -733,6 +797,7 @@ def scan_sources(skip_tests: bool) -> Scan:
         elif web_test:
             scan.check_web_test(path, text)
     check_protocol(scan)
+    check_response_contracts(scan)
     check_tcss(scan)
     check_manifests(scan)
     check_tla_views(scan)

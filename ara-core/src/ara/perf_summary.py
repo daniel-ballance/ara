@@ -184,22 +184,22 @@ def from_log(entry: LogEntry) -> TurnRow | SpawnRow | None:
     try:
         if event == "turn.finish":
             metric_names = _TURN_METRICS if version == 1 else ("duration_ms",)
-            return TurnRow(
+            return TurnRow.model_validate({
                 **envelope,
-                agent=fields.get("agent"),
-                model=fields.get("model"),
-                thread_id=entry.thread_id,
-                run_id=fields.get("run_id"),
-                trace_id=entry.trace_id,
-                version=version,
+                "agent": fields.get("agent"),
+                "model": fields.get("model"),
+                "thread_id": entry.thread_id,
+                "run_id": fields.get("run_id"),
+                "trace_id": entry.trace_id,
+                "version": version,
                 **{name: fields[name] for name in metric_names if name in fields},
-            )
+            })
         if event == "hub.worker_spawn" and fields.get("outcome") in _OUTCOMES:
-            return SpawnRow(
+            return SpawnRow.model_validate({
                 **envelope,
-                worker_kind=fields.get("worker_kind"),
+                "worker_kind": fields.get("worker_kind"),
                 **{name: fields[name] for name in _SPAWN_METRICS if name in fields},
-            )
+            })
     except (ValidationError, OverflowError):
         pass
     return None
@@ -322,12 +322,18 @@ def read_log_perf(
                     if not _matches(row, query):
                         continue
                     serial += 1
-                    heap = turns if isinstance(row, TurnRow) else spawns
-                    item = (row.ended_at, serial, row)
-                    if len(heap) < query.limit:
-                        heapq.heappush(heap, item)
+                    if isinstance(row, TurnRow):
+                        turn_item = (row.ended_at, serial, row)
+                        if len(turns) < query.limit:
+                            heapq.heappush(turns, turn_item)
+                        else:
+                            heapq.heappushpop(turns, turn_item)
                     else:
-                        heapq.heappushpop(heap, item)
+                        spawn_item = (row.ended_at, serial, row)
+                        if len(spawns) < query.limit:
+                            heapq.heappush(spawns, spawn_item)
+                        else:
+                            heapq.heappushpop(spawns, spawn_item)
         except OSError:
             continue
 

@@ -12,7 +12,7 @@ import contextvars
 import hashlib
 import json
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any
 
@@ -137,7 +137,7 @@ def current_custom_ui_components() -> Mapping[str, CustomUIComponentSpec]:
 @contextmanager
 def active_custom_ui_components(
     components: Mapping[str, CustomUIComponentSpec] | None,
-) -> Iterator[None]:
+) -> Generator[None]:
     """Bind active plugin-registered custom A2UI components for validation and discovery."""
     token = _ACTIVE_CUSTOM_UI_COMPONENTS.set(dict(components) if components else {})
     try:

@@ -140,19 +140,23 @@ export class AraMainTransport {
       const resp = await this.fetchFn(url, init);
       const text = await resp.text();
       let data: T | null = null;
+      let parseFailed = false;
       if (text) {
         try {
           data = JSON.parse(text) as T;
         } catch {
-          data = text as unknown as T;
+          parseFailed = true;
         }
       }
       if (!resp.ok) {
         const detail =
           data && typeof data === 'object' && 'detail' in (data as Record<string, unknown>)
             ? String((data as Record<string, unknown>).detail)
-            : `HTTP ${resp.status}`;
+            : text.trim() || `HTTP ${resp.status}`;
         return { ok: false, status: resp.status, data, error: detail };
+      }
+      if (parseFailed) {
+        return { ok: false, status: resp.status, data: null, error: 'Non-JSON response' };
       }
       return { ok: true, status: resp.status, data };
     } catch (err) {

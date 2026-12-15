@@ -16,7 +16,7 @@ from ara.core.canvas import ExtensionBinding, RevealHint, TileSize
 from ara.core.plugins import LoadedExtension, ReloadResult
 from ara.core.protocol import NOTICE_EVENT_NAME
 from ara.core.runtime.codriver import codriver_activity_target
-from ara.core.runtime.types import _ACTIVE_STREAM_VAR
+from ara.core.runtime.types import ACTIVE_STREAM_VAR
 
 if TYPE_CHECKING:
     from ara.core.session import AraRuntime
@@ -49,12 +49,12 @@ class RuntimeHost:
 
     @property
     def thread_id(self) -> str | None:
-        from ara.telemetry import _THREAD_ID_VAR
+        from ara.telemetry import THREAD_ID_VAR
 
-        tid = _THREAD_ID_VAR.get()
+        tid = THREAD_ID_VAR.get()
         if tid:
             return tid
-        stream = _ACTIVE_STREAM_VAR.get()
+        stream = ACTIVE_STREAM_VAR.get()
         if stream is not None and stream[0] is not None:
             return stream[0]
         return None
@@ -85,11 +85,11 @@ class RuntimeHost:
         target_tid = thread_id if thread_id is not None else self.thread_id
         if target_tid is not None:
             self._runtime._record_journal_event(target_tid, event)
-        # Keep side-stream events (`_ACTIVE_STREAM_VAR`) unsequenced so an out-of-band
+        # Keep side-stream events (`ACTIVE_STREAM_VAR`) unsequenced so an out-of-band
         # command/action HTTP response never advances `ThreadStore.lastAppliedSeq` past
         # in-flight journal SSE events. (`ara.canvas.commit` dedupes by `canvasRev`,
         # and `ara.notice` dedupes by `id`.)
-        stream = _ACTIVE_STREAM_VAR.get()
+        stream = ACTIVE_STREAM_VAR.get()
         if stream is not None and (stream[0] is None or target_tid == stream[0]):
             stream[1].put_nowait(event)
             return
@@ -285,8 +285,8 @@ class RuntimeHost:
         return await self._runtime.request_reload()
 
 
-class _CanvasMCPToolObserver:
-    """Thin bridge from `_PersistentMCPToolset` calls to `CanvasToolBindingExecutor`."""
+class CanvasMCPToolObserver:
+    """Thin bridge from `PersistentMCPToolset` calls to `CanvasToolBindingExecutor`."""
 
     def __init__(self, executor: Any) -> None:
         self._executor = executor
@@ -301,4 +301,3 @@ class _CanvasMCPToolObserver:
 
 
 # Backwards-compatible private alias.
-_RuntimeHost = RuntimeHost

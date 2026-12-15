@@ -10,6 +10,7 @@ import pytest
 from pydantic_ai import Agent
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai_harness.permissions import PermissionMode
 from textual import events
 
 from ara.core.sessions import SessionStore
@@ -21,7 +22,7 @@ from ara.tui.widgets.composer import Composer, PromptSubmitted
 def _make_app(
     tmp_path: Path,
     *,
-    permission_mode: str = "auto",
+    permission_mode: PermissionMode = "auto",
     gate: asyncio.Event | None = None,
     started: asyncio.Event | None = None,
 ) -> tuple[AraTuiApp, list[str]]:
@@ -47,14 +48,14 @@ def _make_app(
     transport = InProcessAGUITransport(
         agent,
         workspace_dir=tmp_path,
-        permission_mode=permission_mode,  # type: ignore[arg-type]
+        permission_mode=permission_mode,
         session_store=SessionStore(tmp_path / "sessions"),
         enable_workspace=False,
         enable_permissions=False,
         enable_ask_user=False,
         enable_a2ui=False,
     )
-    app = AraTuiApp(transport, workspace_dir=tmp_path, permission_mode=permission_mode)  # type: ignore[arg-type]
+    app = AraTuiApp(transport, workspace_dir=tmp_path, permission_mode=permission_mode)
     return app, seen_prompts
 
 
@@ -66,13 +67,13 @@ async def test_paste_folding_and_expand(tmp_path: Path) -> None:
         editor.insert("Check: ")
         big = "\n".join(f"line {i}" for i in range(15))
         # First paste folds into a compact marker
-        editor._on_paste(events.Paste(big))
+        await editor._on_paste(events.Paste(big))
         await pilot.pause()
         assert editor.text == "Check: [Pasted #1 +15 lines]"
         assert editor.expand_text() == f"Check: {big}"
 
         # Pasting the same payload a second time unfolds it in place in the text field
-        editor._on_paste(events.Paste(big))
+        await editor._on_paste(events.Paste(big))
         await pilot.pause()
         assert editor.text == f"Check: {big}"
         assert "[Pasted #" not in editor.text

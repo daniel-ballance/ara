@@ -191,7 +191,7 @@ def load_mcp_server_configs(
     return list(merged.values())
 
 
-def _sanitize_mcp_target(
+def sanitize_mcp_target(
     *,
     url: str | None = None,
     command: str | None = None,
@@ -262,7 +262,7 @@ def list_mcp_server_entries(
             if not isinstance(name, str) or not isinstance(entry, dict):
                 continue
             disabled = entry.get("disabled") is True
-            transport, target = _sanitize_mcp_target(
+            transport, target = sanitize_mcp_target(
                 url=entry.get("url") if isinstance(entry.get("url"), str) else None,
                 command=entry.get("command") if isinstance(entry.get("command"), str) else None,
             )
@@ -345,7 +345,7 @@ def set_mcp_server_enabled(
     with file_lock(_config_lock_path(target_path)):
         doc = _read_doc(target_path)
         servers_map = doc.get("mcpServers") if doc is not None else None
-        if not isinstance(servers_map, dict) or not isinstance(servers_map.get(name), dict):
+        if doc is None or not isinstance(servers_map, dict) or not isinstance(servers_map.get(name), dict):
             raise KeyError(f"MCP server {name!r} not found in {target_path}.")
         entry = dict(servers_map[name])
         if enabled:

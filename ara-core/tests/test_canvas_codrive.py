@@ -361,7 +361,7 @@ async def test_agent_mcp_call_mirrors_live_onto_canvas_and_refreshes_tables(
         await asyncio.sleep(0.1)
         activity.clear()
 
-        # Simulate an agent calling `upsert_note` through the exact same `_PersistentMCPToolset`.
+        # Simulate an agent calling `upsert_note` through the exact same `PersistentMCPToolset`.
         mcp_state = runtime._active_mcp_state()
         assert mcp_state is not None
         conn, exposed_name, tool, _info = await mcp_state.resolve_tool("workbench:upsert_note")
@@ -369,27 +369,27 @@ async def test_agent_mcp_call_mirrors_live_onto_canvas_and_refreshes_tables(
 
         from pydantic_ai import ApprovalRequired
 
-        from ara.core.mcp_plugin import _PersistentMCPToolset, _make_direct_run_ctx
-        from ara.telemetry import _THREAD_ID_VAR
+        from ara.core.mcp_plugin import PersistentMCPToolset, _make_direct_run_ctx
+        from ara.telemetry import THREAD_ID_VAR
 
-        tok = _THREAD_ID_VAR.set(tid)
+        tok = THREAD_ID_VAR.set(tid)
         try:
             with pytest.raises(ApprovalRequired):
-                await _PersistentMCPToolset(conn, mcp_state).call_tool(
+                await PersistentMCPToolset(conn, mcp_state).call_tool(
                     exposed_name,
                     {"note_id": "agent-1", "title": "From Agent", "body": "Live mirrored!"},
                     _make_direct_run_ctx(),
                     tool,
                 )
             approved_ctx = replace(_make_direct_run_ctx(), tool_call_approved=True)
-            await _PersistentMCPToolset(conn, mcp_state).call_tool(
+            await PersistentMCPToolset(conn, mcp_state).call_tool(
                 exposed_name,
                 {"note_id": "agent-1", "title": "From Agent", "body": "Live mirrored!"},
                 approved_ctx,
                 tool,
             )
         finally:
-            _THREAD_ID_VAR.reset(tok)
+            THREAD_ID_VAR.reset(tok)
 
         await asyncio.sleep(0.15)
         state = runtime.get_surface_state(tid)

@@ -257,7 +257,7 @@ class KeymapController:
         """Dismiss exactly one layer: popup/picker -> interrupt card -> Canvas -> shell/run."""
         app = self._app
         editor = self._composer().editor
-        if app._clipboard.close_context_menu():
+        if app._clipboard_controller.close_context_menu():
             editor.focus()
             return True
         if app.query_one(SuggestionPopup).is_open:

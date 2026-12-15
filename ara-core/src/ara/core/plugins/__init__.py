@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from ara.core.a2ui.custom_components import CustomUIComponentSpec
 from ara.core.plugins.contract import (
-    _ACTIVE_HOSTS_VAR,
+    ACTIVE_HOSTS_VAR,
     ActionHandler,
     CapabilityFactory,
     CommandHandler,
@@ -36,31 +36,30 @@ from ara.core.plugins.contract import (
     ReloadResult,
     SlashCommand,
     StatusHandler,
-    _safe_capability_id,
     bind_active_hosts,
     reset_active_hosts,
+    safe_capability_id,
 )
 from ara.core.plugins.generation import (
     LoadedExtension,
     PluginGeneration,
-    _extract_static_tool_names,
-    _toolset_static_names,
     extract_static_tool_names,
+    toolset_static_names,
 )
 from ara.core.plugins.lifespan import LifespanHandle
 from ara.core.plugins.loader import (
-    _coerce_extension,
-    _config_fingerprint,
-    _load_extension_from_file,
-    _load_prompt_template,
-    _validate_capability_instance,
-    _validate_extension_config,
+    coerce_extension,
+    config_fingerprint,
     load_extension_from_file,
+    load_prompt_template,
     load_source_module,
+    validate_capability_instance,
+    validate_extension_config,
 )
 from ara.core.plugins.registry import PluginRegistry
 
 __all__ = [
+    "ACTIVE_HOSTS_VAR",
     "ActionHandler",
     "CapabilityFactory",
     "CommandHandler",
@@ -82,19 +81,16 @@ __all__ = [
     "ReloadResult",
     "SlashCommand",
     "StatusHandler",
-    "_ACTIVE_HOSTS_VAR",
-    "_coerce_extension",
-    "_config_fingerprint",
-    "_extract_static_tool_names",
-    "_load_extension_from_file",
-    "_load_prompt_template",
-    "_safe_capability_id",
-    "_toolset_static_names",
-    "_validate_capability_instance",
-    "_validate_extension_config",
     "bind_active_hosts",
+    "coerce_extension",
+    "config_fingerprint",
     "extract_static_tool_names",
     "load_extension_from_file",
+    "load_prompt_template",
     "load_source_module",
     "reset_active_hosts",
+    "safe_capability_id",
+    "toolset_static_names",
+    "validate_capability_instance",
+    "validate_extension_config",
 ]

@@ -27,7 +27,7 @@ from pydantic_core import to_json
 
 from ara.core.attachments import UserMessageContent
 from ara.core.plugins import PluginGeneration
-from ara.core.runtime.agui import _classify_run_error
+from ara.core.runtime.agui import classify_run_error
 from ara.core.runtime.types import AgentProfile, InterruptDecision
 from ara.core.sessions import RunOutcome
 from ara.telemetry import content_enabled, log_event, record_span_error
@@ -160,7 +160,7 @@ def observe_text(t: TurnState, agui_event: BaseEvent) -> None:
 
 
 def report_run_error(t: TurnState, agui_event: RunErrorEvent) -> None:
-    err_type, err_code, http_status = _classify_run_error(agui_event.message, code=agui_event.code)
+    err_type, err_code, http_status = classify_run_error(agui_event.message, code=agui_event.code)
     record_span_error(t.span, agui_event.message, error_type=err_type or "RunError")
     if content_enabled():
         err_msg = f"Core turn error: {agui_event.message}"

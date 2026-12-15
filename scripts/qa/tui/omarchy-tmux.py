@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -181,7 +182,7 @@ def run_tmux(
         cmd = ["ssh", *SSH_OPTS, host, remote_cmd]
     else:
         cmd = ["tmux", "-L", sock, *args]
-    return subprocess.run(cmd, input=input_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=check)
+    return subprocess.run(cmd, input=input_bytes, capture_output=True, check=check)
 
 
 def _set_winsize(fd: int, cols: int, rows: int) -> None:
@@ -217,8 +218,8 @@ def _drain_fd_bg(mfd: int, stop_event: threading.Event, log_path: Path | None = 
     def _worker() -> None:
         max_bytes = 256 * 1024
         written = 0
-        log_f = open(log_path, "wb") if log_path else None
-        try:
+        with contextlib.ExitStack() as stack:
+            log_f = stack.enter_context(open(log_path, "wb")) if log_path else None
             while not stop_event.is_set():
                 try:
                     chunk = os.read(mfd, 4096)
@@ -231,9 +232,6 @@ def _drain_fd_bg(mfd: int, stop_event: threading.Event, log_path: Path | None = 
                     log_f.write(take)
                     log_f.flush()
                     written += len(take)
-        finally:
-            if log_f:
-                log_f.close()
 
     t = threading.Thread(target=_worker, daemon=True)
     t.start()
@@ -401,7 +399,7 @@ def _read_exit_file(meta: dict[str, Any]) -> int | None:
             return None
         res = subprocess.run(
             ["ssh", *SSH_OPTS, meta["host"], f"cat {shlex.quote(rfile)} 2>/dev/null || true"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            capture_output=True,
         )
         txt = res.stdout.decode("utf-8", errors="replace").strip()
         return int(txt) if txt.lstrip("-").isdigit() else None
@@ -430,23 +428,23 @@ def cmd_verify_root_table(args: argparse.Namespace) -> int:
     try:
         # Query tmux version
         if mode == "ssh":
-            v_res = subprocess.run(["ssh", *SSH_OPTS, host, "tmux -V"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            v_res = subprocess.run(["ssh", *SSH_OPTS, host, "tmux -V"], capture_output=True)
             tmux_ver = v_res.stdout.decode("utf-8", errors="replace").strip()
             new_cmd = (
                 f'tmux -L {shlex.quote(sock)} -f "$HOME/.config/tmux/tmux.conf" '
                 f'new-session -d -s {shlex.quote(session)} -x 100 -y 30 "sleep 60"'
             )
-            subprocess.run(["ssh", *SSH_OPTS, host, new_cmd], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            subprocess.run(["ssh", *SSH_OPTS, host, new_cmd], check=True, capture_output=True)
             attach_cmd = [
                 "ssh", "-tt", *SSH_OPTS, host,
                 f"TERM=xterm-256color tmux -L {shlex.quote(sock)} attach-session -t {shlex.quote(session)}",
             ]
         else:
-            v_res = subprocess.run(["tmux", "-V"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            v_res = subprocess.run(["tmux", "-V"], capture_output=True)
             tmux_ver = v_res.stdout.decode("utf-8", errors="replace").strip()
             subprocess.run(
                 ["tmux", "-L", sock, "-f", str(FIXTURE_CONF), "new-session", "-d", "-s", session, "-x", "100", "-y", "30", "sleep 60"],
-                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                check=True, capture_output=True,
             )
             attach_cmd = ["tmux", "-L", sock, "attach-session", "-t", session]
 
@@ -783,7 +781,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             f"tmux -L {shlex.quote(sock)} set-option -t \"$SID\" remain-on-exit on >/dev/null && "
             f"printf '%s\\n' \"$SID\""
         )
-        res = subprocess.run(["ssh", *SSH_OPTS, host, remote_new], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        res = subprocess.run(["ssh", *SSH_OPTS, host, remote_new], capture_output=True)
         if res.returncode != 0:
             sys.stderr.write(res.stderr.decode("utf-8", errors="replace"))
             return res.returncode
@@ -797,7 +795,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         res = subprocess.run(
             ["tmux", "-L", sock, "-f", conf_arg, "new-session", "-d", "-P", "-F", "#{session_id}",
              "-s", session, "-x", str(args.cols), "-y", str(args.rows), wrapped],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            capture_output=True,
         )
         if res.returncode != 0:
             sys.stderr.write(res.stderr.decode("utf-8", errors="replace"))

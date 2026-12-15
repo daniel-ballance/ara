@@ -93,7 +93,7 @@ def _assert_canonical_value(val: Any, *, path: str) -> None:
         _assert_canonical_value(v, path=f"{path}.{k}")
 
 
-def _assert_canonical_components(components: Sequence[Mapping[str, Any]]) -> None:
+def assert_canonical_components(components: Sequence[Mapping[str, Any]]) -> None:
     for idx, comp in enumerate(components):
         cid = comp.get("id")
         if not isinstance(cid, str) or not cid.strip():

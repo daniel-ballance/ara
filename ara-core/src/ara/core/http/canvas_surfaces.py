@@ -23,6 +23,10 @@ from ara.core.http.models import (
     SurfacePromoteRequest,
     SurfaceRestoreRequest,
 )
+from ara.core.http.responses import (
+    ThreadSurfacesProjectionResponse,
+    model_json_response,
+)
 
 
 if TYPE_CHECKING:
@@ -31,9 +35,8 @@ if TYPE_CHECKING:
 
 async def get_thread_surfaces(request: Request, *, runtime: AraRuntime) -> JSONResponse:
     thread_id = thread_id_param(request)
-    return JSONResponse(
-        runtime.get_surface_state(thread_id, create_cache=False).to_client_projection()
-    )
+    projection = runtime.get_surface_state(thread_id, create_cache=False).to_client_projection()
+    return model_json_response(ThreadSurfacesProjectionResponse.model_validate(projection))
 
 async def promote_thread_surface(request: Request, *, runtime: AraRuntime) -> JSONResponse:
     thread_id = thread_id_param(request, require_json=True)

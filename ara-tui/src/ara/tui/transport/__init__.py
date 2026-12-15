@@ -7,13 +7,13 @@
 from ara.tui.transport.http import HttpAGUITransport
 from ara.tui.transport.local import InProcessAGUITransport
 from ara.tui.transport.protocol import AGUITransport, UnsubscribeFn
-from ara.tui.transport.sse import _RemoteHistoryRecorder, iter_sse_events
+from ara.tui.transport.sse import RemoteHistoryRecorder, iter_sse_events
 
 __all__ = [
     "AGUITransport",
     "HttpAGUITransport",
     "InProcessAGUITransport",
     "UnsubscribeFn",
-    "_RemoteHistoryRecorder",
+    "RemoteHistoryRecorder",
     "iter_sse_events",
 ]

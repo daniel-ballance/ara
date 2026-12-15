@@ -175,6 +175,21 @@
         "ara-core/src/ara/core/codrive/mirroring.py",
         "ara-core/src/ara/core/sessions.py"
       ]
+    },
+    {
+      "name": "bots-wake",
+      "sync_commit": "b8d9061",
+      "tla_dir": "bots_wake",
+      "commands": [
+        "./verification/run-tla.sh bots_wake",
+        "uv run pytest -q ara-core/tests/test_bots_properties.py ara-core/tests/test_bots_and_peers.py ara-core/tests/test_slack_bridge.py"
+      ],
+      "covered": [
+        "ara-core/src/ara/core/bots/peers.py",
+        "ara-core/src/ara/core/bots/routines.py",
+        "ara-core/src/ara/core/bots/hub_service.py",
+        "ara-core/src/ara/core/slack/bridge.py"
+      ]
     }
   ]
 }

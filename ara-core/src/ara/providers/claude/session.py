@@ -5,7 +5,7 @@ import logging
 import tempfile
 from collections.abc import AsyncIterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import anyio
 # PEP 810 (Python 3.15): defer heavy `claude_agent_sdk` / `fastmcp` imports until a
@@ -264,18 +264,18 @@ class ClaudeSession:
                     plugins=[],
                     strict_mcp_config=True,
                     verbatim_prompts=True,
-                    system_prompt=self._system_prompt_option(instructions),  # type: ignore[arg-type]
+                    system_prompt=cast(Any, self._system_prompt_option(instructions)),
                     # Allow ONLY Ara's FastMCP tools plus explicitly enabled native tools.
                     permission_mode="bypassPermissions",
                     allowed_tools=[f"{self.bridge.mcp_tool_prefix()}*", *native_tools],
-                    mcp_servers={self.bridge.server_name: self.bridge.mcp_http_config},  # type: ignore[dict-item]
+                    mcp_servers=cast(Any, {self.bridge.server_name: self.bridge.mcp_http_config}),
                     include_partial_messages=True,
                     # Disable Claude Code's on-disk session files instead of attaching
                     # `InMemorySessionStore()` (which mirrors sessions in RAM indefinitely).
                     extra_args={"no-session-persistence": None},
                     env=sdk_env(),
-                    effort=effort,  # type: ignore[arg-type]
-                    thinking=thinking,  # type: ignore[arg-type]
+                    effort=cast(Any, effort),
+                    thinking=cast(Any, thinking),
                 )
                 self._client = ClaudeSDKClient(options=options)
                 with measure_step(span, "sdk_connect"):

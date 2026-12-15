@@ -9,15 +9,18 @@ import errno
 import os
 import stat
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+_fcntl: Any
 try:
-    import fcntl
+    import fcntl as _fcntl
 except ImportError:  # pragma: no cover — Windows fallback
-    fcntl = None  # type: ignore[assignment]
+    _fcntl = None
+
+fcntl: Any = _fcntl
 
 
 def atomic_write_bytes(
@@ -71,7 +74,7 @@ def atomic_write_text(
 
 
 @contextmanager
-def file_lock(lock_path: Path, *, exclusive: bool = True, best_effort: bool = False) -> Iterator[None]:
+def file_lock(lock_path: Path, *, exclusive: bool = True, best_effort: bool = False) -> Generator[None]:
     """Acquire a POSIX advisory `fcntl.flock` on `lock_path` (no-op on platforms without `fcntl`).
 
     When `best_effort=True`, filesystems that reject `flock` (e.g. unsupported network mounts)

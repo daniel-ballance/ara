@@ -134,8 +134,8 @@ def test_tui_model_picker_switches_model_live(tmp_path: Path) -> None:
         runtime._context_window = 200_000
         return ref
 
-    runtime.discover_models = fake_discover  # type: ignore[method-assign]
-    runtime.set_model = fake_set_model  # type: ignore[method-assign]
+    runtime.discover_models = fake_discover
+    runtime.set_model = fake_set_model
 
     transport = InProcessAGUITransport(runtime=runtime)
     app = AraTuiApp(

@@ -6,7 +6,7 @@ import re
 import time
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from rich.markup import escape
 from textual import events
@@ -158,14 +158,14 @@ class PromptTextArea(TextArea):
     keymap *before* keys reach this widget (`ara.tui.keymap` / `KeymapController`).
     """
 
-    def __init__(self, **kwargs: object) -> None:
+    def __init__(self, **kwargs: Any) -> None:
         super().__init__(
             placeholder="Ask anything",
             soft_wrap=True,
             show_line_numbers=False,
             highlight_cursor_line=False,
             compact=True,
-            **kwargs,  # type: ignore[arg-type]
+            **kwargs,
         )
         self._history: list[str] = []
         self._history_index: int | None = None
@@ -254,7 +254,7 @@ class PromptTextArea(TextArea):
         self._last_folded = None
         self.insert(pasted)
 
-    def _on_paste(self, event: events.Paste) -> None:
+    async def _on_paste(self, event: events.Paste) -> None:
         pasted = event.text or ""
         # Empty bracketed paste is sent by several terminals when pasting an image/screenshot.
         if not pasted:
@@ -280,7 +280,7 @@ class PromptTextArea(TextArea):
 
         self._last_folded = None
 
-    def _on_mouse_down(self, event: events.MouseDown) -> None:
+    async def _on_mouse_down(self, event: events.MouseDown) -> None:
         if event.button == 3:
             event.prevent_default()
             event.stop()
@@ -289,10 +289,16 @@ class PromptTextArea(TextArea):
             return
 
     async def _on_key(self, event: events.Key) -> None:
-        if self.suggestions_open and self.text == self.suggestion_text and event.key in ("up", "down", "tab", "enter", "escape"):
+        if self.suggestions_open and self.text == self.suggestion_text and (
+            event.key == "up"
+            or event.key == "down"
+            or event.key == "tab"
+            or event.key == "enter"
+            or event.key == "escape"
+        ):
             event.prevent_default()
             event.stop()
-            self.post_message(ComposerKeyNavigation(event.key))  # type: ignore[arg-type]
+            self.post_message(ComposerKeyNavigation(event.key))
             return
 
         # OS paste shortcuts: read screenshots, files, or text directly from the OS clipboard.
@@ -423,8 +429,13 @@ class ComposerContextMenu(Vertical):
         btn_id = event.button.id or ""
         action_raw = btn_id.removeprefix("ctx-")
         self.close_menu()
-        if action_raw in ("paste", "copy", "cut", "clear_attachments"):
-            self.post_message(ContextMenuActionSelected(action_raw))  # type: ignore[arg-type]
+        if (
+            action_raw == "paste"
+            or action_raw == "copy"
+            or action_raw == "cut"
+            or action_raw == "clear_attachments"
+        ):
+            self.post_message(ContextMenuActionSelected(action_raw))
 
     def on_key(self, event: events.Key) -> None:
         if not self._is_open:

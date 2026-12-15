@@ -1017,7 +1017,7 @@ async def test_scoped_extension_updates_and_button_admission_are_atomic(tmp_path
 @pytest.mark.anyio
 async def test_mcp_task_ids_with_special_characters_still_notify_and_wake(tmp_path):
     from types import SimpleNamespace
-    from ara.core.mcp_plugin import _MCPState
+    from ara.core.mcp_plugin import MCPState
 
     calls = []
 
@@ -1036,7 +1036,7 @@ async def test_mcp_task_ids_with_special_characters_still_notify_and_wake(tmp_pa
         async def send_prompt(self, text, **kwargs):
             calls.append(("wake", text))
 
-    mcp = _MCPState(Host(), [], untrusted_project_file=False)
+    mcp = MCPState(Host(), [], untrusted_project_file=False)
     mcp.connections["service"] = SimpleNamespace(config=SimpleNamespace(auto_wake=True))
     await mcp._deliver_task_completion(
         server_name="service", corr="job:1\nfoo", status="completed",

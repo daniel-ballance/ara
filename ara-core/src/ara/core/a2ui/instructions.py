@@ -1,6 +1,6 @@
 """Shared model guidance for using a negotiated renderer over A2UI."""
 
-_A2UI_DESIGN_AND_CATALOG_RULES = (
+A2UI_DESIGN_AND_CATALOG_RULES = (
     "Discover the connected interface before composing a surface.\n"
     "- Call `search_ui_components(query?, category?)` by intent. Use only the components and "
     "functions available on this turn. If nothing suitable is available, answer in text.\n"

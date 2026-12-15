@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import stat
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -31,7 +31,7 @@ def user_canvases_dir() -> Path:
 
 
 @contextmanager
-def open_template_directory(path: Path, *, create: bool = False) -> Iterator[int]:
+def open_template_directory(path: Path, *, create: bool = False) -> Generator[int]:
     """Walk from an anchored directory descriptor and refuse symlinks at every step."""
     absolute = Path(os.path.abspath(path))
     fd = os.open(absolute.anchor, _DIRECTORY_FLAGS)

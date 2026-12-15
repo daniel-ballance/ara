@@ -146,15 +146,15 @@ class ToolCallItem(BaseModel):
                             (ln.strip() for ln in val.splitlines() if ln.strip()),
                             "",
                         )
-                        return _truncate(first_line, 72)
+                        return truncate_text(first_line, 72)
                 compact = ", ".join(
-                    f"{k}={_truncate(str(v), 24)}" for k, v in list(parsed.items())[:3]
+                    f"{k}={truncate_text(str(v), 24)}" for k, v in list(parsed.items())[:3]
                 )
                 if compact:
-                    return _truncate(compact, 72)
+                    return truncate_text(compact, 72)
         raw = self.args_raw.strip()
         if raw:
-            return _truncate(raw.splitlines()[0], 72)
+            return truncate_text(raw.splitlines()[0], 72)
         return ""
 
 
@@ -351,7 +351,7 @@ def summarize_input_content(
     return "\n\n".join(texts), summaries
 
 
-def _truncate(text: str, limit: int) -> str:
+def truncate_text(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return f"{text[: limit - 1]}…"

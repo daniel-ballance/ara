@@ -16,7 +16,7 @@ from ara.agent_spec import (
     construct_agent_from_spec,
     spec_is_hard_read_only,
 )
-from ara.core.runtime.profiles import _collect_agent_tool_names, _is_hard_read_only_agent
+from ara.core.runtime.profiles import collect_agent_tool_names, is_hard_read_only_agent
 from ara.main import load_agent
 
 
@@ -27,7 +27,7 @@ def test_nested_harness_capabilities_keep_workspace_policy(tmp_path):
     agent = construct_agent_from_spec(bound, model=TestModel(), binding=binding)
     prefixed = next(c for c in agent.root_capability.capabilities if isinstance(c, PrefixTools))
     assert "uploads/**" in prefixed.wrapped.read_only_patterns
-    names = _collect_agent_tool_names(agent)
+    names = collect_agent_tool_names(agent)
     assert "project_read_file" in names and "read_file" not in names
     assert spec.capabilities[0].kwargs["capability"] == "FileSystem"
 
@@ -48,7 +48,7 @@ def test_nested_capabilities_agree_on_read_only_policy(tools, shell, expected):
     spec = AgentSpec(capabilities=[{"PrefixTools": {"prefix": "project", "capability": c}} for c in entries])
     agent = construct_agent_from_spec(spec, model=TestModel())
     assert spec_is_hard_read_only(spec) is expected
-    assert _is_hard_read_only_agent(agent) is expected
+    assert is_hard_read_only_agent(agent) is expected
 
 
 def test_spec_cannot_request_import_targets():

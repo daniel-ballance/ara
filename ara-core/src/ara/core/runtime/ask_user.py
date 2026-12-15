@@ -13,7 +13,7 @@ from pydantic_ai_harness.permissions import PermissionDecision, PermissionReques
 
 from ara.core.protocol import ASK_USER_EVENT_NAME, ASK_USER_RESOLVED_EVENT_NAME
 from ara.core.runtime.types import (
-    _ACTIVE_STREAM_VAR,
+    ACTIVE_STREAM_VAR,
     AskUserOption,
     AskUserPrompt,
     AskUserQuestion,
@@ -94,7 +94,7 @@ class AskUserBroker:
         end_wait = turn.begin_human_wait() if turn is not None else None
 
         def _emit_ask(ev: BaseEvent) -> None:
-            stream = _ACTIVE_STREAM_VAR.get()
+            stream = ACTIVE_STREAM_VAR.get()
             if stream is not None and (stream[0] is None or thread_id == stream[0]):
                 stream[1].put_nowait(ev)
                 return

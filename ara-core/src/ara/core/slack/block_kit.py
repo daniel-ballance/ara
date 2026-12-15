@@ -164,7 +164,8 @@ def live_board_url(public_base_url: str | None, *, bot_id: str, board_id: str) -
 
 def _format_datagrid_summary(props: dict[str, Any], data_model: dict[str, Any]) -> str:
     title = _as_text(props.get("title"), data_model) or "Table"
-    columns = props.get("columns") if isinstance(props.get("columns"), list) else []
+    raw_columns = props.get("columns")
+    columns: list[Any] = raw_columns if isinstance(raw_columns, list) else []
     rows = _resolve_value(props.get("rows"), data_model)
     if not isinstance(rows, list):
         rows = []
@@ -293,7 +294,8 @@ class _SurfaceCompiler:
                     _, child_props = _component_kind_and_props(child_raw)
                     label = _as_text(child_props.get("text") or child_props.get("value"), self.data_model)
             label = label or comp_id
-            action = props.get("action") if isinstance(props.get("action"), dict) else {}
+            raw_action = props.get("action")
+            action: dict[str, Any] = raw_action if isinstance(raw_action, dict) else {}
             action_name = str(action.get("name") or props.get("actionId") or comp_id)
             btn: dict[str, Any] = {
                 "type": "button",
@@ -390,7 +392,8 @@ def compile_a2ui_to_blocks(
         if len(result.blocks) >= budget:
             break
         surface_id = str(surface.get("surfaceId") or surface.get("id") or "surface")
-        data_model = surface.get("dataModel") if isinstance(surface.get("dataModel"), dict) else {}
+        raw_dm = surface.get("dataModel")
+        data_model: dict[str, Any] = raw_dm if isinstance(raw_dm, dict) else {}
         raw_components = surface.get("components")
         comp_map: dict[str, dict[str, Any]] = {}
         root_id = str(surface.get("rootId") or surface.get("root") or "root")

@@ -61,8 +61,16 @@ def _normalize_level(raw: str | None) -> LogLevel:
     upper = (raw or "INFO").strip().upper()
     if upper == "WARNING":
         return "WARN"
-    if upper in _VALID_LEVELS:
-        return upper  # type: ignore[return-value]
+    if upper == "TRACE":
+        return "TRACE"
+    if upper == "DEBUG":
+        return "DEBUG"
+    if upper == "INFO":
+        return "INFO"
+    if upper == "WARN":
+        return "WARN"
+    if upper == "ERROR":
+        return "ERROR"
     return "INFO"
 
 

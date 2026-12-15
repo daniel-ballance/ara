@@ -18,12 +18,12 @@ from textual.widgets import Button, Checkbox, Input, Markdown, Rule, Static, Tex
 
 from ara.tui.terminal import sanitize_terminal
 from ara.tui.widgets.a2ui.icons import (
-    _ICON_GLYPHS,
-    _extract_node_text,
-    _plain_text,
-    _safe_float,
-    _safe_widget_id,
-    _unwrap,
+    ICON_GLYPHS,
+    extract_node_text,
+    plain_text,
+    safe_float,
+    safe_widget_id,
+    unwrap_value,
 )
 
 if TYPE_CHECKING:
@@ -83,7 +83,7 @@ def format_slider_bar(val: float, min_v: float, max_v: float, *, width: int = 16
 
 def _render_show(node: ComponentNode, ctx: RenderContext) -> Widget:
     ctx.surface._has_conditional_nodes = True
-    show_child = bool(_unwrap(node.props.get("when")))
+    show_child = bool(unwrap_value(node.props.get("when")))
     target = node.props.get("child") if show_child else node.props.get("fallback")
     if isinstance(target, ComponentNode):
         return ctx.render_child(target, "s")
@@ -105,7 +105,7 @@ def _render_row(node: ComponentNode, ctx: RenderContext) -> Widget:
 
 
 def _render_list(node: ComponentNode, ctx: RenderContext) -> Widget:
-    direction = str(_unwrap(node.props.get("direction")) or "vertical")
+    direction = str(unwrap_value(node.props.get("direction")) or "vertical")
     inner = ctx.render_children(node.props.get("children"))
     if direction == "horizontal":
         return Horizontal(*inner, classes="a2ui-row a2ui-list")
@@ -113,17 +113,17 @@ def _render_list(node: ComponentNode, ctx: RenderContext) -> Widget:
 
 
 def _render_divider(node: ComponentNode, _ctx: RenderContext) -> Widget:
-    axis = str(_unwrap(node.props.get("axis")) or "horizontal")
+    axis = str(unwrap_value(node.props.get("axis")) or "horizontal")
     return Rule(orientation="vertical" if axis == "vertical" else "horizontal", classes="a2ui-divider")
 
 
 def _render_text(node: ComponentNode, ctx: RenderContext) -> Widget:
-    raw_text = sanitize_terminal(str(_unwrap(node.props.get("text")) or ""))
-    variant = str(_unwrap(node.props.get("variant")) or "body")
+    raw_text = sanitize_terminal(str(unwrap_value(node.props.get("text")) or ""))
+    variant = str(unwrap_value(node.props.get("variant")) or "body")
     is_caption = variant == "caption"
     cls = "a2ui-text a2ui-caption" if is_caption else "a2ui-md"
     if is_caption and not any(tok in raw_text for tok in ("**", "`", "|", "\n", "# ")):
-        w: Widget = Static(_plain_text(raw_text, style="dim"), classes=cls)
+        w: Widget = Static(plain_text(raw_text, style="dim"), classes=cls)
     else:
         w = Markdown(raw_text, classes=cls)
     ctx.surface._bound_text_widgets.append((w, node, is_caption))
@@ -131,30 +131,30 @@ def _render_text(node: ComponentNode, ctx: RenderContext) -> Widget:
 
 
 def _render_icon(node: ComponentNode, _ctx: RenderContext) -> Widget:
-    name_val = _unwrap(node.props.get("name"))
-    glyph = _ICON_GLYPHS.get(name_val, f"[{name_val}]") if isinstance(name_val, str) else "◈"
-    return Static(_plain_text(glyph), classes="a2ui-icon")
+    name_val = unwrap_value(node.props.get("name"))
+    glyph = ICON_GLYPHS.get(name_val, f"[{name_val}]") if isinstance(name_val, str) else "◈"
+    return Static(plain_text(glyph), classes="a2ui-icon")
 
 
 def _render_image(node: ComponentNode, _ctx: RenderContext) -> Widget:
-    url = str(_unwrap(node.props.get("url")) or "")
-    desc = str(_unwrap(node.props.get("description")) or url or "Image")
+    url = str(unwrap_value(node.props.get("url")) or "")
+    desc = str(unwrap_value(node.props.get("description")) or url or "Image")
     return Static(
-        _plain_text(f"🖼 {desc} ({url})" if url and desc != url else f"🖼 {desc}", style="dim"),
+        plain_text(f"🖼 {desc} ({url})" if url and desc != url else f"🖼 {desc}", style="dim"),
         classes="a2ui-media",
     )
 
 
 def _render_video(node: ComponentNode, _ctx: RenderContext) -> Widget:
-    url = str(_unwrap(node.props.get("url")) or "")
-    return Static(_plain_text(f"🎬 Video: {url}", style="dim"), classes="a2ui-media")
+    url = str(unwrap_value(node.props.get("url")) or "")
+    return Static(plain_text(f"🎬 Video: {url}", style="dim"), classes="a2ui-media")
 
 
 def _render_audio_player(node: ComponentNode, _ctx: RenderContext) -> Widget:
-    url = str(_unwrap(node.props.get("url")) or "")
-    desc = str(_unwrap(node.props.get("description")) or url or "Audio")
+    url = str(unwrap_value(node.props.get("url")) or "")
+    desc = str(unwrap_value(node.props.get("description")) or url or "Audio")
     return Static(
-        _plain_text(f"🔊 {desc}" + (f" ({url})" if url and desc != url else ""), style="dim"),
+        plain_text(f"🔊 {desc}" + (f" ({url})" if url and desc != url else ""), style="dim"),
         classes="a2ui-media",
     )
 
@@ -163,14 +163,14 @@ def _render_button(node: ComponentNode, ctx: RenderContext) -> Widget:
     surf = ctx.surface
     child_node = node.props.get("child")
     label = (
-        _extract_node_text(child_node if isinstance(child_node, ComponentNode) else None)
+        extract_node_text(child_node if isinstance(child_node, ComponentNode) else None)
         or node.component_id
     )
-    variant = str(_unwrap(node.props.get("variant")) or "default")
+    variant = str(unwrap_value(node.props.get("variant")) or "default")
     action_fn = node.props.get("action")
     raw_action = surf._raw_button_action(node)
     open_url = surf._extract_open_url(node, raw_action)
-    btn_id = _safe_widget_id(f"a2ui-btn-{surf._item.id}-{ctx.path}")
+    btn_id = safe_widget_id(f"a2ui-btn-{surf._item.id}-{ctx.path}")
     # Auto-generated component IDs can be reused for a different button when an extension rebuilds its surface.
     surf._track_focus(btn_id, node, _canonical_json(raw_action))
     surf._action_callbacks[btn_id] = (
@@ -180,7 +180,7 @@ def _render_button(node: ComponentNode, ctx: RenderContext) -> Widget:
         raw_action,
     )
     btn = Button(
-        _plain_text(label),
+        plain_text(label),
         id=btn_id,
         classes=f"a2ui-button chip-btn a2ui-btn-{variant}",
         compact=True,
@@ -192,18 +192,18 @@ def _render_button(node: ComponentNode, ctx: RenderContext) -> Widget:
 
 def _render_text_field(node: ComponentNode, ctx: RenderContext) -> Widget:
     surf = ctx.surface
-    label = str(_unwrap(node.props.get("label")) or "")
-    placeholder = sanitize_terminal(str(_unwrap(node.props.get("placeholder")) or ""))
-    variant = str(_unwrap(node.props.get("variant")) or "shortText")
+    label = str(unwrap_value(node.props.get("label")) or "")
+    placeholder = sanitize_terminal(str(unwrap_value(node.props.get("placeholder")) or ""))
+    variant = str(unwrap_value(node.props.get("variant")) or "shortText")
     binding = node.props.get("value")
-    value = _unwrap(binding)
+    value = unwrap_value(binding)
     current = sanitize_terminal(str(value)) if value is not None else ""
-    input_id = _safe_widget_id(f"a2ui-in-{surf._item.id}-{ctx.path}")
+    input_id = safe_widget_id(f"a2ui-in-{surf._item.id}-{ctx.path}")
     surf._track_focus(input_id, node)
     surf._input_bindings[input_id] = (binding, variant)
     widgets: list[Widget] = []
     if label:
-        widgets.append(Static(_plain_text(label, style="dim"), classes="a2ui-field-label"))
+        widgets.append(Static(plain_text(label, style="dim"), classes="a2ui-field-label"))
     if variant == "longText":
         widgets.append(TextArea(current, id=input_id, classes="a2ui-textarea"))
     else:
@@ -222,14 +222,14 @@ def _render_text_field(node: ComponentNode, ctx: RenderContext) -> Widget:
 
 def _render_checkbox(node: ComponentNode, ctx: RenderContext) -> Widget:
     surf = ctx.surface
-    label = str(_unwrap(node.props.get("label")) or "")
+    label = str(unwrap_value(node.props.get("label")) or "")
     binding = node.props.get("value")
-    checked = bool(_unwrap(binding))
-    cb_id = _safe_widget_id(f"a2ui-cb-{surf._item.id}-{ctx.path}")
+    checked = bool(unwrap_value(binding))
+    cb_id = safe_widget_id(f"a2ui-cb-{surf._item.id}-{ctx.path}")
     surf._track_focus(cb_id, node)
     surf._input_bindings[cb_id] = (binding, "checkbox")
     return Vertical(
-        Checkbox(_plain_text(label), value=checked, id=cb_id, classes="a2ui-checkbox"),
+        Checkbox(plain_text(label), value=checked, id=cb_id, classes="a2ui-checkbox"),
         surf._validation_widget(node),
         classes="a2ui-field",
     )
@@ -237,28 +237,28 @@ def _render_checkbox(node: ComponentNode, ctx: RenderContext) -> Widget:
 
 def _render_choice_picker(node: ComponentNode, ctx: RenderContext) -> Widget:
     surf = ctx.surface
-    label = str(_unwrap(node.props.get("label")) or "")
-    variant = str(_unwrap(node.props.get("variant")) or "mutuallyExclusive")
+    label = str(unwrap_value(node.props.get("label")) or "")
+    variant = str(unwrap_value(node.props.get("variant")) or "mutuallyExclusive")
     options = node.props.get("options") or []
     binding = node.props.get("value")
-    raw_selected = _unwrap(binding)
+    raw_selected = unwrap_value(binding)
     selected = list(raw_selected) if isinstance(raw_selected, list) else []
     widgets: list[Widget] = []
     if label:
-        widgets.append(Static(_plain_text(label, style="bold"), classes="a2ui-choice-prompt"))
+        widgets.append(Static(plain_text(label, style="bold"), classes="a2ui-choice-prompt"))
     buttons: list[Widget] = []
     group_entries: list[tuple[Button, str, str]] = []
     for idx, opt in enumerate(options):
         if not isinstance(opt, dict):
             continue
-        opt_label = str(_unwrap(opt.get("label")) or opt.get("value") or f"Option {idx + 1}")
+        opt_label = str(unwrap_value(opt.get("label")) or opt.get("value") or f"Option {idx + 1}")
         opt_val = str(opt.get("value") or opt_label)
         is_sel = opt_val in selected
         mark = "● " if (is_sel and variant == "mutuallyExclusive") else ("✓ " if is_sel else "○ ")
-        btn_id = _safe_widget_id(f"a2ui-cp-{surf._item.id}-{ctx.path}-{idx}")
+        btn_id = safe_widget_id(f"a2ui-cp-{surf._item.id}-{ctx.path}-{idx}")
         surf._track_focus(btn_id, node, opt_val)
         btn = Button(
-            _plain_text(f"{mark}{opt_label}"),
+            plain_text(f"{mark}{opt_label}"),
             id=btn_id,
             classes="a2ui-button chip-btn" + (" a2ui-selected" if is_sel else ""),
             compact=True,
@@ -274,16 +274,16 @@ def _render_choice_picker(node: ComponentNode, ctx: RenderContext) -> Widget:
 
 def _render_slider(node: ComponentNode, ctx: RenderContext) -> Widget:
     surf = ctx.surface
-    label = str(_unwrap(node.props.get("label")) or "")
-    min_v = _safe_float(_unwrap(node.props.get("min")), 0.0)
-    max_v = max(_safe_float(_unwrap(node.props.get("max")), 100.0), min_v + 1e-9)
-    steps_count = _safe_float(_unwrap(node.props.get("steps")), 0.0)
+    label = str(unwrap_value(node.props.get("label")) or "")
+    min_v = safe_float(unwrap_value(node.props.get("min")), 0.0)
+    max_v = max(safe_float(unwrap_value(node.props.get("max")), 100.0), min_v + 1e-9)
+    steps_count = safe_float(unwrap_value(node.props.get("steps")), 0.0)
     # Per A2UI v1.0 Basic Catalog: `steps` is the number of discrete divisions.
     step_delta = (max_v - min_v) / steps_count if steps_count >= 1.0 else max((max_v - min_v) / 10.0, 0.1)
     binding = node.props.get("value")
-    val = _safe_float(_unwrap(binding), min_v)
-    dec_id = _safe_widget_id(f"a2ui-sl-dec-{surf._item.id}-{ctx.path}")
-    inc_id = _safe_widget_id(f"a2ui-sl-inc-{surf._item.id}-{ctx.path}")
+    val = safe_float(unwrap_value(binding), min_v)
+    dec_id = safe_widget_id(f"a2ui-sl-dec-{surf._item.id}-{ctx.path}")
+    inc_id = safe_widget_id(f"a2ui-sl-inc-{surf._item.id}-{ctx.path}")
     surf._track_focus(dec_id, node, "decrease")
     surf._track_focus(inc_id, node, "increase")
     bar_widget = Static(format_slider_bar(val, min_v, max_v), classes="a2ui-progress")
@@ -291,33 +291,33 @@ def _render_slider(node: ComponentNode, ctx: RenderContext) -> Widget:
     surf._slider_meta[inc_id] = (binding, min_v, max_v, step_delta, bar_widget)
     row = Horizontal(
         bar_widget,
-        Button(_plain_text("−"), id=dec_id, classes="a2ui-button chip-btn", compact=True),
-        Button(_plain_text("+"), id=inc_id, classes="a2ui-button chip-btn", compact=True),
+        Button(plain_text("−"), id=dec_id, classes="a2ui-button chip-btn", compact=True),
+        Button(plain_text("+"), id=inc_id, classes="a2ui-button chip-btn", compact=True),
         classes="a2ui-row a2ui-slider",
     )
-    widgets = [Static(_plain_text(label), classes="a2ui-field-label")] if label else []
+    widgets = [Static(plain_text(label), classes="a2ui-field-label")] if label else []
     return Vertical(*widgets, row, surf._validation_widget(node), classes="a2ui-field")
 
 
 def _render_datetime_input(node: ComponentNode, ctx: RenderContext) -> Widget:
     surf = ctx.surface
-    label = str(_unwrap(node.props.get("label")) or "")
-    enable_date = bool(_unwrap(node.props.get("enableDate")))
-    enable_time = bool(_unwrap(node.props.get("enableTime")))
+    label = str(unwrap_value(node.props.get("label")) or "")
+    enable_date = bool(unwrap_value(node.props.get("enableDate")))
+    enable_time = bool(unwrap_value(node.props.get("enableTime")))
     placeholder = (
         "YYYY-MM-DDTHH:MM"
         if (enable_date and enable_time)
         else ("HH:MM" if enable_time else "YYYY-MM-DD")
     )
     binding = node.props.get("value")
-    value = _unwrap(binding)
+    value = unwrap_value(binding)
     current = sanitize_terminal(str(value)) if value is not None else ""
-    input_id = _safe_widget_id(f"a2ui-dt-{surf._item.id}-{ctx.path}")
+    input_id = safe_widget_id(f"a2ui-dt-{surf._item.id}-{ctx.path}")
     surf._track_focus(input_id, node)
     surf._input_bindings[input_id] = (binding, "datetime")
     widgets: list[Widget] = []
     if label:
-        widgets.append(Static(_plain_text(label, style="dim"), classes="a2ui-field-label"))
+        widgets.append(Static(plain_text(label, style="dim"), classes="a2ui-field-label"))
     widgets.append(Input(value=current, placeholder=placeholder, id=input_id, classes="a2ui-input"))
     widgets.append(surf._validation_widget(node))
     return Vertical(*widgets, classes="a2ui-field")
@@ -334,14 +334,14 @@ def _render_tabs(node: ComponentNode, ctx: RenderContext) -> Widget:
     for idx, tab in enumerate(tabs):
         if not isinstance(tab, dict):
             continue
-        title = str(_unwrap(tab.get("title")) or f"Tab {idx + 1}")
-        btn_id = _safe_widget_id(f"a2ui-tab-{surf._item.id}-{ctx.path}-{idx}")
+        title = str(unwrap_value(tab.get("title")) or f"Tab {idx + 1}")
+        btn_id = safe_widget_id(f"a2ui-tab-{surf._item.id}-{ctx.path}-{idx}")
         tab_child = tab.get("child")
         surf._track_focus(btn_id, node, tab_child.component_id if isinstance(tab_child, ComponentNode) else title)
         surf._tab_buttons[btn_id] = (ctx.path, idx)
         tab_buttons.append(
             Button(
-                _plain_text(f"▸ {title}" if idx == active_idx else title),
+                plain_text(f"▸ {title}" if idx == active_idx else title),
                 id=btn_id,
                 classes="a2ui-button chip-btn" + (" a2ui-selected" if idx == active_idx else ""),
                 compact=True,
@@ -363,15 +363,15 @@ def _render_modal(node: ComponentNode, ctx: RenderContext) -> Widget:
     content_node = node.props.get("content")
     is_open = surf._modal_open.get(ctx.path, False)
     trigger_label = (
-        _extract_node_text(trigger_node if isinstance(trigger_node, ComponentNode) else None)
+        extract_node_text(trigger_node if isinstance(trigger_node, ComponentNode) else None)
         or "Open"
     )
-    toggle_id = _safe_widget_id(f"a2ui-modal-{surf._item.id}-{ctx.path}")
+    toggle_id = safe_widget_id(f"a2ui-modal-{surf._item.id}-{ctx.path}")
     surf._track_focus(toggle_id, node)
     surf._modal_buttons[toggle_id] = ctx.path
     widgets: list[Widget] = [
         Button(
-            _plain_text(f"▾ {trigger_label}" if is_open else f"▸ {trigger_label}"),
+            plain_text(f"▾ {trigger_label}" if is_open else f"▸ {trigger_label}"),
             id=toggle_id,
             classes="a2ui-button chip-btn",
             compact=True,
@@ -388,11 +388,11 @@ def _render_modal(node: ComponentNode, ctx: RenderContext) -> Widget:
 
 
 def _render_metric(node: ComponentNode, _ctx: RenderContext) -> Widget:
-    label = sanitize_terminal(str(_unwrap(node.props.get("label")) or ""))
-    val = sanitize_terminal(str(_unwrap(node.props.get("value")) or ""))
-    delta = sanitize_terminal(str(_unwrap(node.props.get("delta")) or ""))
-    caption = sanitize_terminal(str(_unwrap(node.props.get("caption")) or ""))
-    spark_raw = _unwrap(node.props.get("sparkline"))
+    label = sanitize_terminal(str(unwrap_value(node.props.get("label")) or ""))
+    val = sanitize_terminal(str(unwrap_value(node.props.get("value")) or ""))
+    delta = sanitize_terminal(str(unwrap_value(node.props.get("delta")) or ""))
+    caption = sanitize_terminal(str(unwrap_value(node.props.get("caption")) or ""))
+    spark_raw = unwrap_value(node.props.get("sparkline"))
     spark_txt = ""
     if isinstance(spark_raw, list):
         nums = [float(x) for x in spark_raw if isinstance(x, (int, float))]
@@ -416,11 +416,11 @@ def _render_metric(node: ComponentNode, _ctx: RenderContext) -> Widget:
 
 
 def _render_segmented_bar(node: ComponentNode, _ctx: RenderContext) -> Widget:
-    title = sanitize_terminal(str(_unwrap(node.props.get("title")) or ""))
-    segs = _unwrap(node.props.get("segments"))
-    unit = sanitize_terminal(str(_unwrap(node.props.get("unit")) or ""))
-    threshold = _unwrap(node.props.get("threshold"))
-    thresh_lbl = sanitize_terminal(str(_unwrap(node.props.get("thresholdLabel")) or ""))
+    title = sanitize_terminal(str(unwrap_value(node.props.get("title")) or ""))
+    segs = unwrap_value(node.props.get("segments"))
+    unit = sanitize_terminal(str(unwrap_value(node.props.get("unit")) or ""))
+    threshold = unwrap_value(node.props.get("threshold"))
+    thresh_lbl = sanitize_terminal(str(unwrap_value(node.props.get("thresholdLabel")) or ""))
     suffix = f" {unit}" if unit else ""
     lines: list[str] = [title] if title else []
     if isinstance(segs, list) and segs:
@@ -429,7 +429,7 @@ def _render_segmented_bar(node: ComponentNode, _ctx: RenderContext) -> Widget:
             for s in segs
             if isinstance(s, Mapping) and isinstance(s.get("value"), (int, float))
         ]
-        total_v = _safe_float(_unwrap(node.props.get("total")), sum(v for _, v in vals) or 1.0)
+        total_v = safe_float(unwrap_value(node.props.get("total")), sum(v for _, v in vals) or 1.0)
         total_v = max(total_v, sum(v for _, v in vals) or 1.0)
         width = 28
         glyphs = "█▓▒░"
@@ -446,13 +446,13 @@ def _render_segmented_bar(node: ComponentNode, _ctx: RenderContext) -> Widget:
         lines.append(
             "  ".join(f"{lbl}: {v:g}{suffix} ({(v / total_v) * 100:.1f}%)" for lbl, v in vals)
         )
-    return Static(_plain_text("\n".join(lines) or "(empty bar)"), classes="a2ui-card")
+    return Static(plain_text("\n".join(lines) or "(empty bar)"), classes="a2ui-card")
 
 
 def _render_table(node: ComponentNode, _ctx: RenderContext) -> Widget:
-    title = sanitize_terminal(str(_unwrap(node.props.get("title")) or ""))
-    cols = _unwrap(node.props.get("columns"))
-    rows = _unwrap(node.props.get("rows"))
+    title = sanitize_terminal(str(unwrap_value(node.props.get("title")) or ""))
+    cols = unwrap_value(node.props.get("columns"))
+    rows = unwrap_value(node.props.get("rows"))
     rich_tbl = RichTable(title=title or None, expand=True, box=None, padding=(0, 1))
     col_specs: list[tuple[str, str]] = []
     if isinstance(cols, list):
@@ -482,21 +482,21 @@ def _render_table(node: ComponentNode, _ctx: RenderContext) -> Widget:
 
 
 def _render_code_block(node: ComponentNode, _ctx: RenderContext) -> Widget:
-    code = sanitize_terminal(str(_unwrap(node.props.get("code")) or ""))
-    lang = sanitize_terminal(str(_unwrap(node.props.get("language")) or "text"))
-    fname = sanitize_terminal(str(_unwrap(node.props.get("filename")) or ""))
+    code = sanitize_terminal(str(unwrap_value(node.props.get("code")) or ""))
+    lang = sanitize_terminal(str(unwrap_value(node.props.get("language")) or "text"))
+    fname = sanitize_terminal(str(unwrap_value(node.props.get("filename")) or ""))
     syn = Syntax(code, lang or "text", theme="ansi_dark", word_wrap=True)
     if fname:
-        return Vertical(Static(_plain_text(fname, style="bold dim")), Static(syn), classes="a2ui-card")
+        return Vertical(Static(plain_text(fname, style="bold dim")), Static(syn), classes="a2ui-card")
     return Static(syn, classes="a2ui-card")
 
 
 def _render_chart(node: ComponentNode, _ctx: RenderContext) -> Widget:
-    title = sanitize_terminal(str(_unwrap(node.props.get("title")) or ""))
-    chart_type = sanitize_terminal(str(_unwrap(node.props.get("chartType")) or "bar"))
-    x_key = str(_unwrap(node.props.get("xKey")) or "x")
-    series_raw = _unwrap(node.props.get("series"))
-    data_raw = _unwrap(node.props.get("data"))
+    title = sanitize_terminal(str(unwrap_value(node.props.get("title")) or ""))
+    chart_type = sanitize_terminal(str(unwrap_value(node.props.get("chartType")) or "bar"))
+    x_key = str(unwrap_value(node.props.get("xKey")) or "x")
+    series_raw = unwrap_value(node.props.get("series"))
+    data_raw = unwrap_value(node.props.get("data"))
     first_key = (
         str(series_raw[0].get("key"))
         if isinstance(series_raw, list) and series_raw and isinstance(series_raw[0], Mapping)
@@ -513,13 +513,13 @@ def _render_chart(node: ComponentNode, _ctx: RenderContext) -> Widget:
         for lbl, v in pts:
             n = max(1 if v > 0 else 0, round((abs(v) / hi) * 20))
             lines.append(f"  {lbl:<18.18} {'█' * n} {v:g}")
-    return Static(_plain_text("\n".join(lines)), classes="a2ui-card")
+    return Static(plain_text("\n".join(lines)), classes="a2ui-card")
 
 
 def _render_geomap(node: ComponentNode, _ctx: RenderContext) -> Widget:
-    title = sanitize_terminal(str(_unwrap(node.props.get("title")) or ""))
-    scope = sanitize_terminal(str(_unwrap(node.props.get("scope")) or "us-states"))
-    data_raw = _unwrap(node.props.get("data"))
+    title = sanitize_terminal(str(unwrap_value(node.props.get("title")) or ""))
+    scope = sanitize_terminal(str(unwrap_value(node.props.get("scope")) or "us-states"))
+    data_raw = unwrap_value(node.props.get("data"))
     lines = [f"{title} ({scope} map)" if title else f"GeoMap ({scope})"]
     if isinstance(data_raw, list):
         for item in data_raw[:12]:
@@ -531,19 +531,19 @@ def _render_geomap(node: ComponentNode, _ctx: RenderContext) -> Widget:
                 lines.append(f"  {rid}: {detail}")
         if len(data_raw) > 12:
             lines.append(f"  … and {len(data_raw) - 12} more regions (open Ara Web for interactive map)")
-    return Static(_plain_text("\n".join(lines)), classes="a2ui-card")
+    return Static(plain_text("\n".join(lines)), classes="a2ui-card")
 
 
 def _render_diagram(node: ComponentNode, _ctx: RenderContext) -> Widget:
-    title = sanitize_terminal(str(_unwrap(node.props.get("title")) or ""))
-    src = sanitize_terminal(str(_unwrap(node.props.get("source")) or ""))
-    caption = sanitize_terminal(str(_unwrap(node.props.get("caption")) or ""))
+    title = sanitize_terminal(str(unwrap_value(node.props.get("title")) or ""))
+    src = sanitize_terminal(str(unwrap_value(node.props.get("source")) or ""))
+    caption = sanitize_terminal(str(unwrap_value(node.props.get("caption")) or ""))
     parts: list[Widget] = []
     if title:
-        parts.append(Static(_plain_text(title, style="bold")))
+        parts.append(Static(plain_text(title, style="bold")))
     parts.append(Static(Syntax(src, "text", theme="ansi_dark", word_wrap=True)))
     if caption:
-        parts.append(Static(_plain_text(caption, style="dim")))
+        parts.append(Static(plain_text(caption, style="dim")))
     return Vertical(*parts, classes="a2ui-card")
 
 
@@ -551,7 +551,7 @@ def render_fallback_component(node: ComponentNode) -> Widget:
     payload = {
         "id": node.component_id,
         "component": node.type,
-        "props": {k: str(_unwrap(v)) for k, v in node.props.items()},
+        "props": {k: str(unwrap_value(v)) for k, v in node.props.items()},
     }
     return Static(
         Syntax(

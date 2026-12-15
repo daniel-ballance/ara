@@ -782,7 +782,7 @@ async def test_perf_hub_probes_live_workers_without_waking_stopped_projects(tmp_
                 pytest.fail("Performance polling started an HTTP or Hub proxy span")
 
             with monkeypatch.context() as patch:
-                patch.setattr(telemetry._STATE, "otel_active", True)
+                patch.setattr(telemetry.STATE, "otel_active", True)
                 patch.setattr(telemetry, "start_active_span", forbidden)
                 patch.setattr("ara.core.hub.start_active_span", forbidden)
                 primary_perf = await client.get(primary_url, headers=headers)

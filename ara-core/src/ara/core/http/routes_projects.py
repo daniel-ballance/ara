@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from typing import Any
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -16,10 +17,10 @@ from starlette.types import ASGIApp
 from ara.core.http.common import ApiError, ServerContext, api_endpoint, map_errors, parse_json_body
 from ara.core.http.mcp_admin import validate_mcp_admin_request
 from ara.core.http.models import AddProjectRequest, PatchProjectRequest
-from ara.core.http.routes_runtime import _agent_choices
+from ara.core.http.routes_runtime import agent_choices
 
 
-def _authorize_bot_proxy(request: Request, project_id: str, bot_service: object | None) -> None:
+def _authorize_bot_proxy(request: Request, project_id: str, bot_service: Any | None) -> None:
     if not project_id.startswith("bot-") or bot_service is None:
         return
     from ara.core.http.routes_bots import resolve_http_identity
@@ -131,7 +132,7 @@ def build_project_routes(ctx: ServerContext) -> list[Route]:
                 return JSONResponse({"detail": "Project not found."}, status_code=404)
             workspace = Path(project.path)
             if subpath == "agents":
-                return await asyncio.to_thread(_agent_choices, None if project.is_scratch else workspace)
+                return await asyncio.to_thread(agent_choices, None if project.is_scratch else workspace)
             return await context_response(
                 request, subpath.removeprefix("context").lstrip("/"),
                 lambda thread_id, create: resolve_context_location(

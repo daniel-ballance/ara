@@ -1,7 +1,7 @@
 import type { A2UIComponentDef, A2UISurfaceState } from '@ara/ui/a2ui';
 import type { SurfaceRecord } from '@ara/ui/protocol/canvas';
 
-export interface McpAppTileMeta {
+interface McpAppTileMeta {
   serverName: string;
   resourceUri: string;
 }
@@ -30,7 +30,7 @@ function classifyTileRole(components: A2UIComponentDef[]): 'master' | 'detail' {
   return 'detail';
 }
 
-export function surfaceRecordToMountedTile(rec: SurfaceRecord): MountedTile | null {
+function surfaceRecordToMountedTile(rec: SurfaceRecord): MountedTile | null {
   if (rec.placement === 'removed') return null;
 
   if (rec.payload.kind === 'mcp-app') {

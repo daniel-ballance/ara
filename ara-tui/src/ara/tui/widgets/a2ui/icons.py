@@ -14,9 +14,9 @@ from ara.tui.terminal import sanitize_terminal
 if TYPE_CHECKING:
     from a2ui.core.resolution import ComponentNode
 
-_SAFE_ID_RE = re.compile(r"[^a-zA-Z0-9_-]+")
+SAFE_ID_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 
-_ICON_GLYPHS: dict[str, str] = {
+ICON_GLYPHS: dict[str, str] = {
     "accountCircle": "◉",
     "add": "+",
     "arrowBack": "←",
@@ -79,21 +79,21 @@ _ICON_GLYPHS: dict[str, str] = {
 }
 
 
-def _safe_widget_id(raw: str) -> str:
-    cleaned = _SAFE_ID_RE.sub("-", raw).strip("-")
+def safe_widget_id(raw: str) -> str:
+    cleaned = SAFE_ID_RE.sub("-", raw).strip("-")
     if not cleaned or cleaned[0].isdigit():
         cleaned = f"w-{cleaned}"
     return cleaned
 
 
-def _unwrap(val: Any) -> Any:
+def unwrap_value(val: Any) -> Any:
     """Unwrap an `a2ui-core` `ResolvedBinding` / `WritableBinding` to its plain value."""
     if hasattr(val, "value") and not isinstance(val, (dict, list, str, bytes, int, float, bool)):
         return val.value
     return val
 
 
-def _safe_float(val: Any, default: float) -> float:
+def safe_float(val: Any, default: float) -> float:
     if isinstance(val, bool) or val is None:
         return default
     try:
@@ -103,7 +103,7 @@ def _safe_float(val: Any, default: float) -> float:
         return default
 
 
-def _safe_open_url(raw: Any) -> str | None:
+def safe_open_url(raw: Any) -> str | None:
     if not isinstance(raw, str):
         return None
     trimmed = raw.strip()
@@ -115,31 +115,31 @@ def _safe_open_url(raw: Any) -> str | None:
     return None
 
 
-def _plain_text(value: str, *, style: str = "") -> Text:
+def plain_text(value: str, *, style: str = "") -> Text:
     return Text(sanitize_terminal(value), style=style)
 
 
-def _extract_node_text(node: ComponentNode | None, *, depth: int = 0) -> str:
+def extract_node_text(node: ComponentNode | None, *, depth: int = 0) -> str:
     """Extract a concise plain-text label from a Button/Modal trigger component node."""
     if node is None or depth > 8:
         return ""
     if node.type == "Text":
-        return str(_unwrap(node.props.get("text")) or "").strip()
+        return str(unwrap_value(node.props.get("text")) or "").strip()
     if node.type == "Icon":
-        name = _unwrap(node.props.get("name"))
+        name = unwrap_value(node.props.get("name"))
         if isinstance(name, str):
-            return _ICON_GLYPHS.get(name, name)
+            return ICON_GLYPHS.get(name, name)
         return "◈"
     if node.type in ("Row", "Column"):
         children = node.props.get("children")
         if isinstance(children, list):
             parts = [
-                _extract_node_text(c, depth=depth + 1)
+                extract_node_text(c, depth=depth + 1)
                 for c in children
                 if hasattr(c, "type") and hasattr(c, "props")
             ]
             return " ".join(p for p in parts if p)
     child = node.props.get("child")
     if hasattr(child, "type") and hasattr(child, "props"):
-        return _extract_node_text(child, depth=depth + 1)
+        return extract_node_text(child, depth=depth + 1)
     return ""

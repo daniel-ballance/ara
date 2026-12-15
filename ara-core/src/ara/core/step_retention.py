@@ -2,7 +2,7 @@
 
 import os
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import closing, contextmanager
 from pathlib import Path
 
@@ -10,7 +10,7 @@ from ara.core.sessions import SessionStore, validate_session_id
 
 
 @contextmanager
-def idle_session(store: SessionStore, session_id: str) -> Iterator[None]:
+def idle_session(store: SessionStore, session_id: str) -> Generator[None]:
     """Exclude live turns in other processes using the same lock as RunRecovery."""
     path = store.sessions_dir / f".{validate_session_id(session_id)}.run.lock"
     path.parent.mkdir(parents=True, exist_ok=True)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 import logging
 import time
 from collections.abc import Awaitable, Callable
@@ -23,6 +24,7 @@ logger = logging.getLogger("ara.core.bots.routines")
 
 def _parse_cron_field(expr: str, *, minimum: int, maximum: int, sunday_seven: bool = False) -> set[int]:
     values: set[int] = set()
+    parse_max = 7 if sunday_seven else maximum
     for part in expr.split(","):
         token = part.strip()
         if not token:
@@ -42,14 +44,10 @@ def _parse_cron_field(expr: str, *, minimum: int, maximum: int, sunday_seven: bo
             start, end = int(raw_start), int(raw_end)
         else:
             start = end = int(base)
-        if sunday_seven:
-            if start == 7:
-                start = 0
-            if end == 7:
-                end = 0
-        if start < minimum or end > maximum or start > end:
-            raise ValueError(f"Cron value out of range [{minimum}, {maximum}]: {token!r}")
-        values.update(range(start, end + 1, step))
+        if start < minimum or end > parse_max or start > end:
+            raise ValueError(f"Cron value out of range [{minimum}, {parse_max}]: {token!r}")
+        for value in range(start, end + 1, step):
+            values.add(0 if (sunday_seven and value == 7) else value)
     if not values:
         raise ValueError(f"No values parsed from cron field {expr!r}")
     return values
@@ -86,17 +84,21 @@ class CronSchedule:
 
     def next_after(self, after_ts: float, *, timezone_name: str = "UTC") -> float:
         tz = _resolve_zone(timezone_name)
-        dt = datetime.fromtimestamp(after_ts, tz=tz).replace(second=0, microsecond=0) + timedelta(minutes=1)
-        limit = dt + timedelta(days=366)
-        while dt <= limit:
-            if dt.month not in self.months:
-                next_month = dt.month + 1
-                next_year = dt.year + (1 if next_month > 12 else 0)
-                dt = dt.replace(year=next_year, month=1 if next_month > 12 else next_month, day=1, hour=0, minute=0)
+        # Step real UTC instants so nonexistent DST spring-forward local times are never matched
+        # and ambiguous fall-back times (`fold == 1`) never fire twice.
+        cur_utc = datetime.fromtimestamp(after_ts, tz=UTC).replace(second=0, microsecond=0) + timedelta(minutes=1)
+        limit_utc = cur_utc + timedelta(days=366)
+        while cur_utc <= limit_utc:
+            local_dt = cur_utc.astimezone(tz)
+            if local_dt.month not in self.months:
+                if local_dt.day <= 26:
+                    cur_utc += timedelta(hours=12)
+                else:
+                    cur_utc += timedelta(hours=1)
                 continue
-            if self.matches(dt):
-                return dt.astimezone(UTC).timestamp()
-            dt += timedelta(minutes=1)
+            if local_dt.fold == 0 and self.matches(local_dt):
+                return cur_utc.timestamp()
+            cur_utc += timedelta(minutes=1)
         raise ValueError(f"Cron expression {self.expression!r} has no match within 366 days.")
 
 
@@ -136,7 +138,7 @@ class RoutineStore:
     def _path_for(self, bot: BotProfile) -> Path:
         return self._registry.routines_path(bot)
 
-    def _read_unlocked(self, bot: BotProfile) -> list[RoutineSpec]:
+    def _read_unlocked(self, bot: BotProfile) -> builtins.list[RoutineSpec]:
         path = self._path_for(bot)
         if not path.is_file():
             return []
@@ -145,11 +147,11 @@ class RoutineStore:
         except Exception:
             return []
 
-    def _write_unlocked(self, bot: BotProfile, routines: list[RoutineSpec]) -> None:
+    def _write_unlocked(self, bot: BotProfile, routines: builtins.list[RoutineSpec]) -> None:
         payload = _RoutinesFile(routines=routines).model_dump_json(indent=2) + "\n"
         atomic_write_text(self._path_for(bot), payload, mode=0o600)
 
-    def list(self, bot: BotProfile) -> list[RoutineSpec]:
+    def list(self, bot: BotProfile) -> builtins.list[RoutineSpec]:
         with self._lock:
             return self._read_unlocked(bot)
 
@@ -297,11 +299,17 @@ class RoutineScheduler:
         return triggered
 
     async def run_now(self, bot: BotProfile, routine_id: str) -> str:
-        """Execute a routine immediately and update its persisted execution status."""
+        """Execute a routine immediately (never overlapping an in-flight run) and persist status."""
         routine = next((r for r in self._store.list(bot) if r.id == routine_id), None)
         if routine is None:
             raise FileNotFoundError(f"Routine not found: {routine_id}")
-        return await self._execute_one(bot, routine)
+        if routine.id in self._in_flight:
+            raise RuntimeError(f"Routine {routine.id} is already running.")
+        self._in_flight.add(routine.id)
+        try:
+            return await self._execute_one(bot, routine)
+        finally:
+            self._in_flight.discard(routine.id)
 
     def _spawn_routine(self, bot: BotProfile, routine: RoutineSpec) -> None:
         self._in_flight.add(routine.id)

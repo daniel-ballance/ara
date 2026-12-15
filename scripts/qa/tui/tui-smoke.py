@@ -53,7 +53,7 @@ CANVAS_STATUS_RE = re.compile(r"follow:\s*(?:on|off)\s*·")
 def _repo_root() -> Path:
     res = subprocess.run(
         ["git", "-C", str(SCRIPT_DIR), "rev-parse", "--show-toplevel"],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+        capture_output=True, text=True, check=False,
     )
     if res.returncode == 0 and res.stdout.strip():
         return Path(res.stdout.strip())
@@ -69,7 +69,7 @@ def _check_server_health(url: str, token: str) -> dict[str, Any]:
 
 
 def _run_json_cmd(cmd: list[str], *, env: dict[str, str] | None = None) -> tuple[int, dict[str, Any], str]:
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False, env=env)
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False, env=env)
     try:
         parsed = json.loads(res.stdout) if res.stdout.strip() else {}
     except json.JSONDecodeError:
@@ -133,7 +133,7 @@ def _create_sentinel(
         )
         subprocess.run(
             ["ssh", *SSH_OPTS, host, remote_py],
-            input=payload, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            input=payload, check=True, capture_output=True,
         )
         return rscript, rlog, rdir, renv
 
@@ -166,7 +166,7 @@ def _sentinel_count(mode: str, host: str, log_path: str) -> int:
         res = subprocess.run(
             ["ssh", *SSH_OPTS, host, remote_cmd],
             input=b'[ -f "$1" ] && wc -l < "$1" || echo 0\n',
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+            capture_output=True, check=False,
         )
         txt = res.stdout.decode("utf-8", errors="replace").strip()
         return int(txt) if txt.isdigit() else 0
@@ -210,7 +210,7 @@ def _register_remote_temp_dir(run_dir: Path, host: str, rdir: str) -> None:
 def _tmux_call(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(OMARCHY_TMUX_PY), *args],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=check,
+        capture_output=True, text=True, check=check,
     )
 
 
@@ -262,7 +262,7 @@ def _run_tier_a1_cua_check(
         # Capture baseline Ghostty compositor frame before input.
         r_shot0 = subprocess.run(
             [str(OMARCHY_CUA_SH), "--host", host, "shot", str(run_dir), win_name, "01-ghostty-ready"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+            capture_output=True, text=True, check=False,
         )
         shot0_path = Path(r_shot0.stdout.strip().splitlines()[-1]) if r_shot0.stdout.strip() else None
         raw0 = shot0_path.read_bytes() if (r_shot0.returncode == 0 and shot0_path and shot0_path.is_file()) else b""
@@ -275,11 +275,11 @@ def _run_tier_a1_cua_check(
 
         r_type = subprocess.run(
             [str(OMARCHY_CUA_SH), "--host", host, "type", str(run_dir), win_name, "ara-a1-smoke"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+            capture_output=True, text=True, check=False,
         )
         r_keys_open = subprocess.run(
             [str(OMARCHY_CUA_SH), "--host", host, "keys", str(run_dir), win_name, "ctrl+g"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+            capture_output=True, text=True, check=False,
         )
         if r_type.returncode != 0 or r_keys_open.returncode != 0:
             detail["error"] = f"Tier A1 input failed: type={r_type.stderr.strip()} keys={r_keys_open.stderr.strip()}"
@@ -290,7 +290,7 @@ def _run_tier_a1_cua_check(
         # Capture Ghostty compositor frame after typing + opening Canvas with Ctrl+G.
         r_shot1 = subprocess.run(
             [str(OMARCHY_CUA_SH), "--host", host, "shot", str(run_dir), win_name, "02-ghostty-canvas"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+            capture_output=True, text=True, check=False,
         )
         shot1_path = Path(r_shot1.stdout.strip().splitlines()[-1]) if r_shot1.stdout.strip() else None
         raw1 = shot1_path.read_bytes() if (r_shot1.returncode == 0 and shot1_path and shot1_path.is_file()) else b""
@@ -303,7 +303,7 @@ def _run_tier_a1_cua_check(
         # Close Canvas cleanly inside Ghostty.
         subprocess.run(
             [str(OMARCHY_CUA_SH), "--host", host, "keys", str(run_dir), win_name, "ctrl+g"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+            capture_output=True, text=True, check=False,
         )
 
         if not detail["capture_ok"]:
@@ -432,7 +432,7 @@ def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
         if need_ssh:
             tun = subprocess.run(
                 [str(OMARCHY_HOST_SH), "--host", args.host, "tunnel", "start", str(run_dir), str(local_port)],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+                capture_output=True, text=True, check=False,
                 env=dict(os.environ, ARA_QA_TOKEN=args.token),
             )
             if tun.returncode != 0 or not tun.stdout.strip():

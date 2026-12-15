@@ -177,9 +177,13 @@ async def refresh_credentials(
     token_url: str | None = None,
 ) -> XCredentials:
     """Exchange `credentials.refresh_token` for a fresh set of `XCredentials`."""
-    settings = XProviderSettings() if (token_url is None or client_id is None) else None
-    resolved_token_url = token_url or f"{settings.auth_url}/oauth2/token"  # type: ignore[union-attr]
-    resolved_client_id = client_id or settings.client_id  # type: ignore[union-attr]
+    if token_url is None or client_id is None:
+        settings = XProviderSettings()
+        resolved_token_url = token_url or f"{settings.auth_url}/oauth2/token"
+        resolved_client_id = client_id or settings.client_id
+    else:
+        resolved_token_url = token_url
+        resolved_client_id = client_id
     data = await post_token_request(
         resolved_token_url,
         {

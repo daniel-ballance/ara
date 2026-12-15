@@ -7,6 +7,7 @@ import tempfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Annotated
 
 import typer
 from pydantic import ValidationError
@@ -24,14 +25,14 @@ app = typer.Typer(add_completion=False, pretty_exceptions_enable=False)
 
 @app.command()
 def run(
-    output: Path | None = typer.Option(None, help="Write a versioned JSON report."),
-    compare: Path | None = typer.Option(None, help="Compare against a prior JSON report."),
-    fail_on_regression: bool = typer.Option(False, help="Exit 1 when a regression exceeds its threshold."),
-    repeat: int = typer.Option(5, min=1),
-    threshold_pct: float = typer.Option(15.0, min=0),
-    min_delta_ms: float = typer.Option(5.0, min=0),
-    max_bundle_growth_kb: float = typer.Option(8.0, min=0),
-    skip_web: bool = typer.Option(False, help="Run only Python workloads."),
+    output: Annotated[Path | None, typer.Option(help="Write a versioned JSON report.")] = None,
+    compare: Annotated[Path | None, typer.Option(help="Compare against a prior JSON report.")] = None,
+    fail_on_regression: Annotated[bool, typer.Option(help="Exit 1 when a regression exceeds its threshold.")] = False,
+    repeat: Annotated[int, typer.Option(min=1)] = 5,
+    threshold_pct: Annotated[float, typer.Option(min=0)] = 15.0,
+    min_delta_ms: Annotated[float, typer.Option(min=0)] = 5.0,
+    max_bundle_growth_kb: Annotated[float, typer.Option(min=0)] = 8.0,
+    skip_web: Annotated[bool, typer.Option(help="Run only Python workloads.")] = False,
 ) -> None:
     """Measure Ara startup, session storage, streaming, and web rendering offline."""
     console = Console()

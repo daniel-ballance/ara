@@ -11,6 +11,7 @@ import json
 import os
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 lazy from pydantic_ai.messages import (
     BinaryContent,
@@ -19,7 +20,6 @@ lazy from pydantic_ai.messages import (
     ModelRequest,
     ModelResponse,
     RetryFeedbackPart,
-    RetryPromptPart,
     SystemPromptPart,
     TextPart,
     ToolCallPart,
@@ -48,14 +48,18 @@ class ToolResultPayload:
     tool_call_id: str | None = None
 
 
-def serialize_tool_return(part: ToolReturnPart | RetryPromptPart) -> ToolResultPayload:
-    """Convert a Pydantic AI `ToolReturnPart` or `RetryPromptPart` into plain text."""
-    if isinstance(part, RetryPromptPart):
+def _is_legacy_retry_prompt(part: Any) -> bool:
+    return getattr(part, "part_kind", None) == "retry-prompt"
+
+
+def serialize_tool_return(part: Any) -> ToolResultPayload:
+    """Convert a Pydantic AI `ToolReturnPart` or legacy `RetryPromptPart` into plain text."""
+    if _is_legacy_retry_prompt(part):
         return ToolResultPayload(
-            tool_name=part.tool_name or "",
+            tool_name=getattr(part, "tool_name", None) or "",
             content=f"Tool call retry requested:\n{part.model_response()}",
             is_error=True,
-            tool_call_id=part.tool_call_id,
+            tool_call_id=getattr(part, "tool_call_id", None),
         )
 
     content = part.content
@@ -156,7 +160,7 @@ def extract_latest_tool_returns(messages: Sequence[ModelMessage]) -> list[ToolRe
         return []
     payloads: list[ToolResultPayload] = []
     for part in messages[-1].parts:
-        if isinstance(part, (ToolReturnPart, RetryPromptPart)) and part.tool_name:
+        if (isinstance(part, ToolReturnPart) or _is_legacy_retry_prompt(part)) and getattr(part, "tool_name", None):
             payloads.append(serialize_tool_return(part))
     return payloads
 
@@ -169,8 +173,12 @@ def extract_latest_user_prompt(messages: Sequence[ModelMessage]) -> str:
     for part in messages[-1].parts:
         if isinstance(part, UserPromptPart):
             texts.append(format_user_part(part))
-        elif isinstance(part, (RetryPromptPart, RetryFeedbackPart)):
+        elif isinstance(part, RetryFeedbackPart):
             texts.append(part.model_response())
+        elif _is_legacy_retry_prompt(part):
+            model_resp = getattr(part, "model_response", None)
+            if callable(model_resp):
+                texts.append(str(model_resp()))
     return "\n\n".join(t for t in texts if t)
 
 
@@ -189,7 +197,7 @@ def serialize_history_seed(messages: Sequence[ModelMessage]) -> str:
             for part in msg.parts:
                 if isinstance(part, UserPromptPart):
                     lines.append(f"User: {format_user_part(part)}")
-                elif isinstance(part, (ToolReturnPart, RetryPromptPart)):
+                elif isinstance(part, ToolReturnPart) or _is_legacy_retry_prompt(part):
                     payload = serialize_tool_return(part)
                     lines.append(f"ToolResult({payload.tool_name}): {payload.content}")
                 elif isinstance(part, RetryFeedbackPart):

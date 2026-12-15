@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -69,7 +69,7 @@ def test_workbench_integrates_with_pydantic_ai_codemode_and_return_schemas() -> 
         toolset = MCPToolset(mcp, id="workbench", max_retries=1, include_return_schema=True)
 
         async with toolset:
-            tools = await toolset.get_tools(ctx=None)  # type: ignore[arg-type]
+            tools = await toolset.get_tools(ctx=cast(Any, None))
             list_def = tools["list_notes"].tool_def
             assert list_def.return_schema is not None
             assert list_def.metadata is not None

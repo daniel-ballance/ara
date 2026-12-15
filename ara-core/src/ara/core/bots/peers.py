@@ -58,6 +58,7 @@ class HubPeerBus:
         self._audit: deque[PeerWakeAudit] = deque(maxlen=200)
         self._wake_tasks: set[asyncio.Task[None]] = set()
         self._waking_bots: set[str] = set()
+        self._pending_rewake: dict[str, tuple[str, PeerMessage, int]] = {}
         self._closed = False
 
     def set_wake_runner(self, runner: WakeRunner | None) -> None:
@@ -198,8 +199,6 @@ class HubPeerBus:
     ) -> tuple[bool, Any]:
         if delivery.status == "refused":
             return False, "refused"
-        if inbox.running or recipient.id in self._waking_bots:
-            return False, "already_running"
         policy = recipient.wake_policy
         if policy.mode == "disabled":
             return False, "disabled_policy"
@@ -207,11 +206,19 @@ class HubPeerBus:
             return False, "manual_policy"
         if hop_count >= policy.max_hops:
             return False, "hop_limit"
-        if not self._check_rate_limit(sender.id, recipient):
-            return False, "rate_limited"
         if self._wake_runner is None or self._closed:
             return False, "no_runner"
+        if inbox.running or recipient.id in self._waking_bots:
+            # Record a pending re-wake so a message arriving after take_inbox() cannot be stranded.
+            self._pending_rewake[recipient.id] = (sender.id, message, hop_count)
+            return False, "already_running"
+        if not self._check_rate_limit(sender.id, recipient):
+            return False, "rate_limited"
 
+        self._spawn_wake_task(recipient, message, hop_count)
+        return True, "woke"
+
+    def _spawn_wake_task(self, recipient: BotProfile, message: PeerMessage, hop_count: int) -> None:
         self._waking_bots.add(recipient.id)
         task = asyncio.create_task(
             self._run_wake(recipient, message, hop_count),
@@ -219,7 +226,6 @@ class HubPeerBus:
         )
         self._wake_tasks.add(task)
         task.add_done_callback(self._wake_tasks.discard)
-        return True, "woke"
 
     async def _run_wake(self, recipient: BotProfile, message: PeerMessage, hop_count: int) -> None:
         runner = self._wake_runner
@@ -232,6 +238,17 @@ class HubPeerBus:
             logger.exception("Auto-wake turn failed for peer bot %s", recipient.handle)
         finally:
             self._waking_bots.discard(recipient.id)
+            pending = self._pending_rewake.pop(recipient.id, None)
+            if pending is not None and not self._closed and self._wake_runner is not None:
+                sender_id, next_msg, next_hop = pending
+                fresh = self._registry.get(recipient.id)
+                if fresh is not None and fresh.wake_policy.mode == "auto" and next_hop < fresh.wake_policy.max_hops:
+                    try:
+                        has_unread = bool(await self.inbox_for(fresh).pending())
+                    except Exception:
+                        has_unread = False
+                    if has_unread and self._check_rate_limit(sender_id, fresh):
+                        self._spawn_wake_task(fresh, next_msg, next_hop)
 
     async def take_inbox(self, handle_or_id: str, *, run_id: str) -> list[PeerMessage]:
         bot = self._registry.get(handle_or_id)
@@ -258,6 +275,7 @@ class HubPeerBus:
 
     async def close(self) -> None:
         self._closed = True
+        self._pending_rewake.clear()
         if self._wake_tasks:
             for task in list(self._wake_tasks):
                 task.cancel()

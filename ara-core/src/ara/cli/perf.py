@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Annotated
 
 import typer
-from rich.table import Table
+from rich.table import Column, Table
 
 from ara.cli.app import app, console
 
@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from ara.perf_summary import PerfReport
 
 
-def _perf_value(value: float | int | None) -> str:
+def perf_value(value: float | int | None) -> str:
     if value is None:
         return "—"
     return str(value) if isinstance(value, int) else f"{value:.1f}"
@@ -42,7 +42,7 @@ def _show_laminar_sql(sql: str, *, url: str | None, api_key: str | None, json_ou
         typer.echo(json.dumps(rows, indent=2, ensure_ascii=False))
     elif rows:
         columns = list(dict.fromkeys(key for row in rows for key in row))
-        table = Table(*(Text(column) for column in columns), title="Laminar SQL")
+        table = Table(*(Column(header=Text(column)) for column in columns), title="Laminar SQL")
         for row in rows:
             table.add_row(*(Text(json.dumps(row[column], ensure_ascii=False)) if column in row else Text("—")
                             for column in columns))
@@ -156,7 +156,7 @@ def _print_perf_report(report: PerfReport) -> None:
         overview.append(f"Collection: {enabled} · Active turns: {report.snapshot.active_turns}")
     if report.memory is not None:
         overview.append(
-            f"RSS: {_perf_value(report.memory.rss_mb)} MiB · Peak: {_perf_value(report.memory.peak_rss_mb)} MiB"
+            f"RSS: {perf_value(report.memory.rss_mb)} MiB · Peak: {perf_value(report.memory.peak_rss_mb)} MiB"
         )
     turns = report.summary.turns
     overview.append(f"Turns: {turns.count} · Legacy: {turns.legacy_count}")
@@ -167,7 +167,7 @@ def _print_perf_report(report: PerfReport) -> None:
         table = Table("Metric", "n", "P50", "P95", "Max", "Mean", title=title)
         for name, metric in metrics.items():
             table.add_row(
-                Text(name), str(metric.n), *(_perf_value(v) for v in (metric.p50, metric.p95, metric.max, metric.mean)),
+                Text(name), str(metric.n), *(perf_value(v) for v in (metric.p50, metric.p95, metric.max, metric.mean)),
             )
         console.print(table)
 
@@ -180,7 +180,7 @@ def _print_perf_report(report: PerfReport) -> None:
             targets.add_row(
                 Text(target.service), Text(target.agent if target.agent is not None else "—"),
                 Text(target.model if target.model is not None else "—"), str(target.count),
-                _perf_value(duration.p95 if duration else None), _perf_value(ttft.p95 if ttft else None),
+                perf_value(duration.p95 if duration else None), perf_value(ttft.p95 if ttft else None),
             )
         console.print(targets)
     if report.summary.slowest:
@@ -192,7 +192,7 @@ def _print_perf_report(report: PerfReport) -> None:
                 if separator and build_trace_url(prefix, turn.trace_id) == turn.trace_url:
                     link = Text("Open trace", style=Style(link=turn.trace_url))
             slowest.add_row(
-                _perf_value(turn.duration_ms), Text(f"{turn.service} / {turn.agent or '—'} / {turn.model or '—'}"),
+                perf_value(turn.duration_ms), Text(f"{turn.service} / {turn.agent or '—'} / {turn.model or '—'}"),
                 Text(turn.thread_id or "—"), Text(turn.run_id or "—"), link,
             )
         console.print(slowest)
@@ -209,7 +209,7 @@ def _print_perf_report(report: PerfReport) -> None:
         workers = Table("Project", "Status", "Active Turns", "Measured Turns", title="Workers")
         for worker in report.workers:
             workers.add_row(
-                Text(worker.project_id), worker.status, _perf_value(worker.active_turns),
-                _perf_value(worker.turns.count if worker.turns is not None else None),
+                Text(worker.project_id), worker.status, perf_value(worker.active_turns),
+                perf_value(worker.turns.count if worker.turns is not None else None),
             )
         console.print(workers)

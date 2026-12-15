@@ -229,7 +229,7 @@ def extract_static_tool_names(loaded: LoadedExtension) -> list[str]:
             ts = cap.get_toolset()
         except Exception:
             continue
-        names.extend(_toolset_static_names(ts))
+        names.extend(toolset_static_names(ts))
     # Also inspect raw static `ext._uses` before start() runs.
     if not loaded.resolved_uses:
         for item in loaded.extension._uses:
@@ -238,23 +238,22 @@ def extract_static_tool_names(loaded: LoadedExtension) -> list[str]:
                     ts = item.get_toolset()
                 except Exception:
                     continue
-                names.extend(_toolset_static_names(ts))
+                names.extend(toolset_static_names(ts))
     return names
 
 
-_extract_static_tool_names = extract_static_tool_names
 
 
-def _toolset_static_names(toolset: Any) -> list[str]:
+def toolset_static_names(toolset: Any) -> list[str]:
     if isinstance(toolset, FunctionToolset):
         return list(toolset.tools.keys())
     inner = getattr(toolset, "toolsets", None)
     if isinstance(inner, Sequence):
         out: list[str] = []
         for child in inner:
-            out.extend(_toolset_static_names(child))
+            out.extend(toolset_static_names(child))
         return out
     wrapped = getattr(toolset, "wrapped", None)
     if wrapped is not None:
-        return _toolset_static_names(wrapped)
+        return toolset_static_names(wrapped)
     return []

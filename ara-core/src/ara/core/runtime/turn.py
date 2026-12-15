@@ -41,10 +41,10 @@ from ara.core.a2ui.custom_components import active_custom_ui_components
 from ara.core.plugins import bind_active_hosts
 from ara.core.protocol import USER_SUBMITTED_EVENT_NAME, ThreadStatus
 from ara.core.runtime.agui import (
-    _TURN_NON_PROGRESS_EVENTS,
+    TURN_NON_PROGRESS_EVENTS,
     AraAGUIAdapter,
-    _classify_run_error,
-    _finish_turn,
+    classify_run_error,
+    finish_turn,
     build_resume_entries,
     cancelled_run_history,
 )
@@ -220,7 +220,7 @@ class TurnRunner:
             message_history=t.history_arg,
             conversation_id=t.thread_id,
             model=t.run_model,
-            model_settings=rt._build_run_model_settings(t.run_effort, use_default=False),
+            model_settings=cast(Any, rt._build_run_model_settings(t.run_effort, use_default=False)),
             cancellation_token=t.token,
             capabilities=capabilities or None,
             workspace=workspace,
@@ -490,7 +490,7 @@ class TurnRunner:
         """Per-event bookkeeping: first event/token timing, output capture, tool calls, outcomes."""
         timing, span = t.timing, t.span
         if timing is not None and timing.first_event_ms is None and not isinstance(
-            agui_event, _TURN_NON_PROGRESS_EVENTS
+            agui_event, TURN_NON_PROGRESS_EVENTS
         ):
             elapsed = timing.mark_first_event()
             if span is not None:
@@ -516,7 +516,7 @@ class TurnRunner:
     def _report_exception(self, t: TurnState, exc: Exception) -> None:
         rt = self._rt
         t.error = True
-        err_type, err_code, http_status = _classify_run_error(str(exc), exc=exc)
+        err_type, err_code, http_status = classify_run_error(str(exc), exc=exc)
         record_span_error(t.span, str(exc), error_type=err_type or type(exc).__name__)
         err_detail = f"Core turn raised {type(exc).__name__}"
         if http_status is not None and not content_enabled():
@@ -603,7 +603,7 @@ class TurnRunner:
             # when the turn's save did not (errors, or nothing was saved).
             if outcome != "interrupt" and t.stamped_outcome != run_outcome:
                 rt._sessions.record_run_lifecycle(thread_id, run_outcome)
-        _finish_turn(
+        finish_turn(
             rt._perf, t.timing, t.span, outcome,
             started_at=t.started_at, run_id=run_id, model=t.run_model_label,
         )

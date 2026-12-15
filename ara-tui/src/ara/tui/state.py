@@ -9,7 +9,7 @@ unit-tested in isolation.
 from __future__ import annotations
 
 from copy import deepcopy
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from ag_ui import core as ag
@@ -87,11 +87,13 @@ class TranscriptState(CanvasStateMixin):
         return [self._append(item)]
 
     def add_notice(self, text: str, *, level: str = "info", item_id: str | None = None) -> list[m.UIAction]:
-        normalized = level if level in ("info", "warning", "error") else "info"
+        normalized: Literal["info", "warning", "error"] = (
+            level if level in ("info", "warning", "error") else "info"
+        )
         item = m.NoticeItem(
             id=item_id or f"notice-{uuid4().hex[:10]}",
             text=text,
-            level=normalized,  # type: ignore[arg-type]
+            level=normalized,
         )
         return [self._append(item)]
 
@@ -296,9 +298,9 @@ class TranscriptState(CanvasStateMixin):
                         m.UpdateItemAction(item_id=existing.id, item=existing, done=True, render_body=True)
                     )
             elif getattr(msg, "activity_type", None) == A2UI_ACTIVITY_TYPE and isinstance(
-                getattr(msg, "content", None), dict
+                msg_content := getattr(msg, "content", None), dict
             ):
-                actions.extend(self._handle_a2ui_snapshot(msg.id, msg.content, replace=True))  # type: ignore[arg-type]
+                actions.extend(self._handle_a2ui_snapshot(msg.id, msg_content, replace=True))
         return actions
 
     def _append(self, item: m.TranscriptItem) -> m.AppendItemAction:
@@ -369,8 +371,9 @@ class TranscriptState(CanvasStateMixin):
             item = m.ToolCallItem(id=event.tool_call_id, name="tool")
             actions.append(self._append(item))
         item.args_complete = True
-        item.result = event.content
-        item.status = "error" if _looks_like_tool_error(event.content) else "done"
+        result_text = event.content if isinstance(event.content, str) else str(event.content)
+        item.result = result_text
+        item.status = "error" if _looks_like_tool_error(result_text) else "done"
         actions.append(m.UpdateItemAction(item_id=item.id, item=item, done=True, render_body=True))
         return actions
 
@@ -435,20 +438,23 @@ class TranscriptState(CanvasStateMixin):
         content = event.content if isinstance(event.content, dict) else {"value": event.content}
 
         if activity_type == "mcp-apps":
+            raw_tool_input = content.get("toolInput")
+            raw_result = content.get("result")
             item = m.McpAppItem(
                 id=event.message_id,
                 resource_uri=str(content.get("resourceUri") or content.get("resource_uri") or "ui://app"),
-                tool_input=content.get("toolInput") if isinstance(content.get("toolInput"), dict) else {},
-                result=content.get("result") if isinstance(content.get("result"), dict) else {},
+                tool_input=raw_tool_input if isinstance(raw_tool_input, dict) else {},
+                result=raw_result if isinstance(raw_result, dict) else {},
                 server_id=str(content["serverId"]) if content.get("serverId") else None,
             )
-            return self._upsert_item(item, replace=event.replace)
+            return self._upsert_item(item, replace=bool(event.replace))
 
         if activity_type == A2UI_ACTIVITY_TYPE:
-            return self._handle_a2ui_snapshot(event.message_id, content, replace=event.replace)
+            return self._handle_a2ui_snapshot(event.message_id, content, replace=bool(event.replace))
 
         if activity_type == STATUS_ACTIVITY_TYPE:
-            raw_chips = content.get("chips") if isinstance(content.get("chips"), list) else []
+            raw_chips_val = content.get("chips")
+            raw_chips = raw_chips_val if isinstance(raw_chips_val, list) else []
             chips = tuple(StatusChip.model_validate(c) for c in raw_chips if isinstance(c, dict))
             self.status_chips = chips
             return [m.StatusChipsUpdatedAction(chips=chips)]

@@ -367,6 +367,7 @@ class SurfaceActions:
             handler_mutated=bool(handler_mutated),
         )
 
+        result: dict[str, Any]
         if start_run:
             started = rt.start_thread_run(
                 thread_id, prompt=prompt_text, queue_mode="steer",

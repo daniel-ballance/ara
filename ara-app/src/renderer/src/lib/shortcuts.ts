@@ -1,10 +1,21 @@
-import type { AraAppStore } from './appStore.svelte';
+import type { Workspace } from './scopeRoutes';
+
+export interface ShortcutStore {
+  omnibarOpen: boolean;
+  connectionsOpen: boolean;
+  workspace: Workspace | null;
+  templates: ReadonlyArray<{ name: string }>;
+  openNewChat(): void;
+  openModule(moduleId: string): void | Promise<void>;
+  toggleCopilot(): void;
+  toggleAudit(): void;
+}
 
 function hasOpenModalDialog(): boolean {
   return Boolean(typeof document !== 'undefined' && document.querySelector('dialog[open]'));
 }
 
-export function handleDesktopShortcut(e: KeyboardEvent, store: AraAppStore): boolean {
+export function handleDesktopShortcut(e: KeyboardEvent, store: ShortcutStore): boolean {
   if (e.isComposing || e.altKey || !(e.metaKey || e.ctrlKey)) return false;
   const key = e.key.toLowerCase();
 

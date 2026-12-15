@@ -19,7 +19,7 @@ UIComponentCategory = Literal[
 
 
 @dataclass(frozen=True, slots=True)
-class _ComponentDoc:
+class ComponentDoc:
     name: str
     category: UIComponentCategory
     catalog: str
@@ -44,9 +44,9 @@ CONTROL_NAMES = frozenset({"Show", "ActionForm", "DataGrid", "RecordView", "LogS
 DEFAULT_VISUALS = VISUALS.get("components", {})
 
 
-def _default_doc(name: str, schema: dict[str, Any]) -> _ComponentDoc:
+def _default_doc(name: str, schema: dict[str, Any]) -> ComponentDoc:
     examples = schema.get("examples") or [None]
-    return _ComponentDoc(
+    return ComponentDoc(
         name=name,
         category=schema.get("x-ara-category", schema.get("category", "data")),
         catalog="ara" if name in CONTROL_NAMES or name in DEFAULT_VISUALS else "basic",
@@ -57,8 +57,8 @@ def _default_doc(name: str, schema: dict[str, Any]) -> _ComponentDoc:
     )
 
 
-_COMPONENT_DOCS = tuple(
+COMPONENT_DOCS = tuple(
     _default_doc(name, schema)
     for name, schema in {**dict.fromkeys(sorted(CONTROL_NAMES), {}), **COMPONENTS, **DEFAULT_VISUALS}.items()
 )
-BUILTIN_COMPONENT_NAMES = tuple(doc.name for doc in _COMPONENT_DOCS)
+BUILTIN_COMPONENT_NAMES = tuple(doc.name for doc in COMPONENT_DOCS)

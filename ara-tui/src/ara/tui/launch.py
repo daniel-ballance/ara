@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from ara.settings import get_settings, load_dotenv_into_environ
 from ara.telemetry import configure_telemetry, shutdown_telemetry
@@ -49,7 +49,7 @@ def launch_tui(
         raise ValueError(
             f"Invalid permission mode {raw_mode!r}; expected full, auto, or read-only."
         )
-    resolved_mode = cast("PermissionMode", raw_mode)
+    resolved_mode = raw_mode
 
     workspace_dir = Path.cwd().resolve()
     configure_telemetry(

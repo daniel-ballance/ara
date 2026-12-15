@@ -62,7 +62,7 @@ async def serve_asgi(app: Any, *, startup_timeout: float = 5.0) -> AsyncIterator
         server = uvicorn.Server(
             uvicorn.Config(app, host="127.0.0.1", port=port, log_level="critical", lifespan="on")
         )
-        server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+        server.install_signal_handlers = lambda: None
         serve_task = asyncio.create_task(server.serve(sockets=[sock]))
         try:
             async with asyncio.timeout(startup_timeout):

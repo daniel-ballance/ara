@@ -8,7 +8,7 @@ require HTTP access so core CLI commands stay fast and optional-extra free.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
 
 import httpx2
@@ -41,7 +41,7 @@ async def managed_async_http_client(
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
     connect_timeout: float = DEFAULT_CONNECT_TIMEOUT_SECONDS,
     headers: Mapping[str, str] | None = None,
-) -> AsyncIterator[httpx2.AsyncClient]:
+) -> AsyncGenerator[httpx2.AsyncClient]:
     """Yield `existing` unchanged if provided, otherwise manage a fresh `httpx2.AsyncClient`."""
     if existing is not None:
         yield existing

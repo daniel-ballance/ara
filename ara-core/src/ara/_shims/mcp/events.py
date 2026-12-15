@@ -327,7 +327,8 @@ class MCPTaskEventBridge(WrapperToolset[Any]):
             result = await wait_for_external_event(
                 f"mcp_task:{corr_id}", ask=submit, timeout=timedelta(seconds=self.wait_timeout),
             )
-            job.settle(str(result.get("status", "completed")))
+            status = str(result.get("status", "completed")) if isinstance(result, dict) else "completed"
+            job.settle(status)
             return result
         except BaseException as exc:
             job.settle("cancelled" if isinstance(exc, asyncio.CancelledError) else "failed", exc)

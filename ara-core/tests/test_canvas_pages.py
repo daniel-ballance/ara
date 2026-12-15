@@ -111,7 +111,9 @@ def test_render_and_promote_auto_create_pages_and_restore_preserves_page() -> No
     state, c_rest, restored = state.restore_surface(instance_id=t2.instance_id, undo_token=undo_tok)
     assert restored.page_id == "metrics"
     assert c_rest.reveal_page_id == "metrics"
-    assert t2.instance_id in state.layout.get_page("metrics").order  # type: ignore[union-attr]
+    metrics_page = state.layout.get_page("metrics")
+    assert metrics_page is not None
+    assert t2.instance_id in metrics_page.order
     _assert_layout_invariants(state)
 
 

@@ -34,7 +34,7 @@ def monotonic() -> float:
 
 
 # Active live command/action stream: `(thread_id_or_None, queue)`.
-_ACTIVE_STREAM_VAR: contextvars.ContextVar[
+ACTIVE_STREAM_VAR: contextvars.ContextVar[
     tuple[str | None, asyncio.Queue[BaseEvent | None]] | None
 ] = contextvars.ContextVar("ara_active_stream", default=None)
 

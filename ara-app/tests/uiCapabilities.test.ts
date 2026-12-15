@@ -2,7 +2,7 @@ import { ARA_CATALOG_ID, BASIC_CATALOG_ID } from '@ara/ui/protocol';
 import { describe, expect, it, vi } from 'vitest';
 import { validateApiPath } from '../src/main/transport';
 import { buildAppCapabilities, syncAppCapabilities } from '../src/renderer/src/lib/uiCapabilities';
-import type { AraAppBridge } from '../src/shared/ipc';
+import { createMockAraBridge } from './testBridge';
 
 describe('ara-app UI capability advertisement', () => {
   it('advertises OperationalSurface components including LogStream and excluding Icon', () => {
@@ -29,7 +29,7 @@ describe('ara-app UI capability advertisement', () => {
 
   it('PUTs capability manifest through the preload bridge', async () => {
     const request = vi.fn(async () => ({ ok: true, status: 200, data: { ok: true } }));
-    const bridge = { request } as unknown as AraAppBridge;
+    const bridge = createMockAraBridge({ request });
     await syncAppCapabilities(bridge, 'win-42');
     expect(request).toHaveBeenCalledWith({
       method: 'PUT',

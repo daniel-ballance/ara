@@ -26,7 +26,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, cast
 
 import acp
 from acp import Client, schema
@@ -197,6 +197,13 @@ class GoogleAIModel(BridgedAgentModel):
         )
 
 
+class _DiscoveryACPClient:
+    """Minimal concrete ACP client used during `session/new` model discovery."""
+
+    async def session_update(self, session_id: str, update: Any, **kwargs: Any) -> None:
+        del session_id, update, kwargs
+
+
 async def discover_models(
     provider: GoogleAIProvider | None = None,
     *,
@@ -212,7 +219,7 @@ async def discover_models(
         binary = prov.binary
         async with asyncio.timeout(timeout):
             async with acp.spawn_agent_process(
-                Client(),
+                cast(Client, _DiscoveryACPClient()),
                 str(binary.path),
                 *acp_command_args(prov),
                 env=subprocess_env(),

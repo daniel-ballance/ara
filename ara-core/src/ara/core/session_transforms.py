@@ -25,12 +25,15 @@ class TurnNode(BaseModel):
     preview: str
 
 
+def _is_legacy_retry_tool(part: Any) -> bool:
+    return getattr(part, "part_kind", None) == "retry-prompt" and getattr(part, "tool_name", None) is not None
+
+
 def sanitize_resumed_messages(messages: Sequence[ModelMessage]) -> list[ModelMessage]:
     """Close unanswered calls throughout a saved history, preserving user turn boundaries."""
     from pydantic_ai.messages import (
         SYNTHESIZED_TOOL_RETURN_METADATA_KEY,
         ModelRequest,
-        RetryPromptPart,
         ToolCallPart,
         ToolReturnPart,
     )
@@ -42,11 +45,13 @@ def sanitize_resumed_messages(messages: Sequence[ModelMessage]) -> list[ModelMes
     for index in reversed(range(len(messages))):
         message = messages[index]
         if isinstance(message, ModelRequest):
-            available.update(
-                part.tool_call_id for part in message.parts
-                if isinstance(part, ToolReturnPart)
-                or (isinstance(part, RetryPromptPart) and part.tool_name is not None)
-            )
+            for part in message.parts:
+                if isinstance(part, ToolReturnPart):
+                    available[part.tool_call_id] += 1
+                elif _is_legacy_retry_tool(part):
+                    call_id = getattr(part, "tool_call_id", None)
+                    if isinstance(call_id, str):
+                        available[call_id] += 1
             continue
         calls = [part for part in message.parts if isinstance(part, ToolCallPart)]
         for call in calls:
@@ -93,34 +98,35 @@ def derive_title_from_text(raw: str, *, max_chars: int = 80) -> str:
     return text[: max_chars - 1] + "…" if len(text) > max_chars else text
 
 
-def _derive_title(messages: Sequence[ModelMessage], *, max_chars: int = 80) -> str:
+def derive_title(messages: Sequence[ModelMessage], *, max_chars: int = 80) -> str:
     """Extract a concise single-line title from the first user prompt."""
     from pydantic_ai.messages import BinaryContent, ModelRequest, UserPromptPart
 
     for msg in messages:
-        if isinstance(msg, ModelRequest):
-            for part in msg.parts:
-                if isinstance(part, UserPromptPart):
-                    raw = part.content
-                    if isinstance(raw, str):
-                        text = derive_title_from_text(raw, max_chars=max_chars)
-                    else:
-                        text = derive_title_from_text(
-                            " ".join(str(x) for x in raw if isinstance(x, str)),
-                            max_chars=max_chars,
-                        )
-                        if not text:
-                            media_types = [
-                                getattr(x, "media_type", "")
-                                for x in raw
-                                if isinstance(x, BinaryContent) or hasattr(x, "media_type")
-                            ]
-                            if media_types:
-                                kind = "Image" if any(str(m).startswith("image/") for m in media_types) else "File"
-                                suffix = "attachments" if len(media_types) > 1 else "attachment"
-                                text = f"{kind} {suffix}"
-                    if text:
-                        return text
+        if not isinstance(msg, ModelRequest):
+            continue
+        for part in msg.parts:
+            if not isinstance(part, UserPromptPart):
+                continue
+            raw = part.content
+            if isinstance(raw, str):
+                text = derive_title_from_text(raw, max_chars=max_chars)
+            else:
+                text = derive_title_from_text(
+                    " ".join(str(x) for x in raw if isinstance(x, str)), max_chars=max_chars,
+                )
+                if not text:
+                    media_types = [
+                        getattr(x, "media_type", "")
+                        for x in raw
+                        if isinstance(x, BinaryContent) or hasattr(x, "media_type")
+                    ]
+                    if media_types:
+                        kind = "Image" if any(str(m).startswith("image/") for m in media_types) else "File"
+                        suffix = "attachments" if len(media_types) > 1 else "attachment"
+                        text = f"{kind} {suffix}"
+            if text:
+                return text
     return "(untitled session)"
 
 
@@ -142,7 +148,6 @@ def messages_to_agui_snapshot(messages: Sequence[ModelMessage]) -> MessagesSnaps
         ImageUrl,
         ModelRequest,
         ModelResponse,
-        RetryPromptPart,
         TextPart,
         ToolCallPart,
         ToolReturnPart,
@@ -189,18 +194,14 @@ def messages_to_agui_snapshot(messages: Sequence[ModelMessage]) -> MessagesSnaps
                             content=content,
                         )
                     )
-                elif isinstance(part, RetryPromptPart) and part.tool_name is not None:
-                    content = (
-                        part.content
-                        if isinstance(part.content, str)
-                        else to_json(part.content).decode("utf-8")
-                    )
+                elif _is_legacy_retry_tool(part):
+                    raw_content = getattr(part, "content", "")
+                    content = raw_content if isinstance(raw_content, str) else to_json(raw_content).decode("utf-8")
+                    retry_call_id = str(getattr(part, "tool_call_id", ""))
                     agui_messages.append(
                         ToolMessage(
-                            id=f"resume-retry-{idx}-{part.tool_call_id}",
-                            role="tool",
-                            tool_call_id=part.tool_call_id,
-                            content=f"Error: {content}",
+                            id=f"resume-retry-{idx}-{retry_call_id}", role="tool",
+                            tool_call_id=retry_call_id, content=f"Error: {content}",
                         )
                     )
             if has_multimodal and user_parts:
@@ -285,7 +286,7 @@ def slice_messages_through_turn(
     messages: Sequence[ModelMessage], turn_index: int
 ) -> list[ModelMessage]:
     """Return `messages` truncated cleanly through the end of `turn_index` (inclusive)."""
-    from pydantic_ai.messages import ModelRequest, RetryPromptPart, ToolReturnPart
+    from pydantic_ai.messages import ModelRequest, ToolReturnPart
 
     turns = list_user_turns(messages)
     if not turns:
@@ -301,8 +302,7 @@ def slice_messages_through_turn(
             # next user prompt. Keep the outputs when cutting at that boundary.
             results = [
                 part for part in boundary.parts
-                if isinstance(part, ToolReturnPart)
-                or (isinstance(part, RetryPromptPart) and part.tool_name is not None)
+                if isinstance(part, ToolReturnPart) or _is_legacy_retry_tool(part)
             ]
             if results:
                 sliced.append(ModelRequest(parts=results, timestamp=boundary.timestamp))

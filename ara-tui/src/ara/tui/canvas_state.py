@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from typing import Any
+from typing import Any, Literal
 
 from ara.core import build_create_surface
 from ara.core.protocol import BASIC_CATALOG_ID
@@ -29,22 +29,27 @@ def try_surface_record_to_item(rec: dict[str, Any]) -> A2UISurfaceItem | None:
 
 
 def _surface_record_to_item(rec: dict[str, Any]) -> A2UISurfaceItem:
-    payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
+    raw_payload = rec.get("payload")
+    payload: dict[str, Any] = raw_payload if isinstance(raw_payload, dict) else {}
     components = [c for c in (payload.get("components") or []) if isinstance(c, dict)]
+    raw_data_model = payload.get("dataModel")
+    raw_data = payload.get("data")
     data_model = (
-        payload.get("dataModel")
-        if isinstance(payload.get("dataModel"), dict)
-        else (payload.get("data") if isinstance(payload.get("data"), dict) else {})
+        raw_data_model
+        if isinstance(raw_data_model, dict)
+        else (raw_data if isinstance(raw_data, dict) else {})
     )
     catalog_id = str(payload.get("catalogId") or BASIC_CATALOG_ID)
     send_data_model = bool(payload.get("sendDataModel"))
     title = payload.get("title")
-    placement = str(rec.get("placement") or "inline")
-    if placement not in ("inline", "canvas", "removed"):
-        placement = "inline"
-    size = str(rec.get("size") or "normal")
-    if size not in ("compact", "normal", "wide"):
-        size = "normal"
+    raw_placement = str(rec.get("placement") or "inline")
+    placement: Literal["inline", "canvas", "removed"] = (
+        raw_placement if raw_placement in ("inline", "canvas", "removed") else "inline"
+    )
+    raw_size = str(rec.get("size") or "normal")
+    size: Literal["compact", "normal", "wide"] = (
+        raw_size if raw_size in ("compact", "normal", "wide") else "normal"
+    )
     instance_id = str(rec.get("instanceId") or "") or None
     surface_id = str(rec.get("surfaceId") or "") or None
     effective_sid = surface_id or instance_id or "surface"
@@ -62,6 +67,7 @@ def _surface_record_to_item(rec: dict[str, Any]) -> A2UISurfaceItem:
         )
     rev_raw = rec.get("contentRev")
     revision = int(rev_raw) if isinstance(rev_raw, int) and rev_raw > 0 else 1
+    raw_last = rec.get("lastInteraction")
     return A2UISurfaceItem(
         id=instance_id or effective_sid,
         catalog_id=catalog_id,
@@ -69,11 +75,11 @@ def _surface_record_to_item(rec: dict[str, Any]) -> A2UISurfaceItem:
         revision=revision,
         surface_id=effective_sid,
         instance_id=instance_id,
-        placement=placement,  # type: ignore[arg-type]
-        size=size,  # type: ignore[arg-type]
+        placement=placement,
+        size=size,
         stale=bool(rec.get("stale")),
         title=str(title) if title is not None else None,
-        last_interaction=rec.get("lastInteraction") if isinstance(rec.get("lastInteraction"), dict) else None,
+        last_interaction=raw_last if isinstance(raw_last, dict) else None,
     )
 
 

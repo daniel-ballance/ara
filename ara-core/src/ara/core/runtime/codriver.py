@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -108,7 +108,7 @@ _activity: ContextVar[_ActivityTarget | None] = ContextVar("ara_codriver_activit
 
 
 @contextmanager
-def codriver_activity(thread_id: str, scope_id: str) -> Iterator[None]:
+def codriver_activity(thread_id: str, scope_id: str) -> Generator[None]:
     target = _ActivityTarget(thread_id, scope_id)
     token = _activity.set(target)
     try:

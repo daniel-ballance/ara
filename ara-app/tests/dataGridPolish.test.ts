@@ -3,8 +3,7 @@ import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { safeCsvFilename, serializeRowsToCsv } from '@ara/ui/operational/format';
 import A2UIDataGrid from '@ara/ui/operational/grid';
-import type { AraAppStore } from '../src/renderer/src/lib/appStore.svelte';
-import { handleDesktopShortcut } from '../src/renderer/src/lib/shortcuts';
+import { handleDesktopShortcut, type ShortcutStore } from '../src/renderer/src/lib/shortcuts';
 
 const mounted: Array<{ target: HTMLElement; app: ReturnType<typeof mount> }> = [];
 
@@ -97,19 +96,19 @@ describe('DataGrid search, pagination, and safe CSV export', () => {
 
 describe('Desktop keyboard shortcuts', () => {
   it('dispatches global shortcuts and respects open modal dialogs', () => {
-    const store = {
+    const store: ShortcutStore = {
       omnibarOpen: false,
       connectionsOpen: false,
       workspace: { kind: 'module', moduleId: 'fleet-ops' },
       templates: [
-        { name: 'fleet-ops', title: 'Fleet Ops' },
-        { name: 'fleet-osquery', title: 'Fleet osquery' },
+        { name: 'fleet-ops' },
+        { name: 'fleet-osquery' },
       ],
       openNewChat: vi.fn(),
       openModule: vi.fn(),
       toggleCopilot: vi.fn(),
       toggleAudit: vi.fn(),
-    } as unknown as AraAppStore;
+    };
 
     const fire = (key: string, opts: { ctrlKey?: boolean; shiftKey?: boolean } = {}) => {
       const ev = new KeyboardEvent('keydown', { key, ctrlKey: true, ...opts, cancelable: true });

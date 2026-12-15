@@ -16,6 +16,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, cast
 
 from rich.console import Console
 
@@ -52,7 +53,7 @@ def _find_bundled_cli() -> Path | None:
     try:
         from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
 
-        found = SubprocessCLITransport._find_bundled_cli(object())  # type: ignore[arg-type]
+        found = SubprocessCLITransport._find_bundled_cli(cast(Any, object()))
         return Path(found) if found else None
     except Exception:
         return None

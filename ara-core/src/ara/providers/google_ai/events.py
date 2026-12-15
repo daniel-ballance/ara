@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from acp import Client, schema
+from acp import schema
 from pydantic_ai.messages import FinishReason
 from pydantic_ai.native_tools import WebSearchTool
 from pydantic_ai.usage import RequestUsage
@@ -135,7 +135,7 @@ def usage_from_acp(usage: Any | None) -> RequestUsage:
     )
 
 
-class AntigravityACPClient(Client):
+class AntigravityACPClient:
     """ACP `Client` translating Antigravity `session_update` & `request_permission` to Ara."""
 
     def __init__(self, *, session: AntigravityACPSession) -> None:
@@ -250,9 +250,9 @@ class AntigravityACPClient(Client):
 
     async def request_permission(
         self,
-        options: list[schema.PermissionOption],
         session_id: str,
         tool_call: schema.ToolCallUpdate,
+        options: list[schema.PermissionOption],
         **kwargs: Any,
     ) -> schema.RequestPermissionResponse:
         """Allow ONLY Ara's bridged MCP tools (plus native `search_web` when requested)."""

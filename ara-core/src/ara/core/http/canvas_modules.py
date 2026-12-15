@@ -24,6 +24,15 @@ from ara.core.http.models import (
     PageStatePatchRequest,
     SurfaceActionRequest,
 )
+from ara.core.http.responses import (
+    AutonomySnapshotResponse,
+    ModuleSurfacesResponse,
+    MountModuleResponse,
+    PageStatePatchResponse,
+    PageStateResponse,
+    ThreadSurfacesProjectionResponse,
+    model_json_response,
+)
 from ara.core.modules.state import module_scope_id
 
 if TYPE_CHECKING:
@@ -53,28 +62,33 @@ async def mount_module(request: Request, *, runtime: AraRuntime) -> JSONResponse
         if loaded.spec.recipes
         else []
     )
-    payload: dict[str, Any] = {
-        "ok": True,
-        "module": descriptor.to_wire(),
-        "tileCount": len(created),
-        "commit": commit.to_wire_value() if commit is not None else None,
-        "surfaces": runtime.get_surface_state(descriptor.scope_id).to_client_projection(),
-    }
-    if compatibility:
-        payload["compatibilityWarnings"] = compatibility
-    return JSONResponse(payload)
+    projection = ThreadSurfacesProjectionResponse.model_validate(
+        runtime.get_surface_state(descriptor.scope_id).to_client_projection()
+    )
+    response = MountModuleResponse(
+        module=descriptor.to_wire(),
+        tile_count=len(created),
+        commit=commit.to_wire_value() if commit is not None else None,
+        surfaces=projection,
+        compatibility_warnings=compatibility or None,
+    )
+    return JSONResponse(
+        {
+            **response.model_dump(mode="json", by_alias=True, exclude={"compatibility_warnings"}),
+            **({"compatibilityWarnings": response.compatibility_warnings} if response.compatibility_warnings else {}),
+        }
+    )
 
 
 async def get_module_surfaces(request: Request, *, runtime: AraRuntime) -> JSONResponse:
     scope_id = _resolve_scope(str(request.path_params["module_id"]))
     state = runtime.get_surface_state(scope_id, create_cache=False)
-    return JSONResponse(
-        {
-            "ok": True,
-            "scopeId": scope_id,
-            "surfaces": state.to_client_projection(),
-            "peers": [p.to_wire() for p in runtime._canvas_presence.peers(scope_id)],
-        }
+    return model_json_response(
+        ModuleSurfacesResponse(
+            scope_id=scope_id,
+            surfaces=ThreadSurfacesProjectionResponse.model_validate(state.to_client_projection()),
+            peers=[p.to_wire() for p in runtime._canvas_presence.peers(scope_id)],
+        )
     )
 
 
@@ -133,7 +147,9 @@ async def get_page_state(request: Request, *, runtime: AraRuntime) -> JSONRespon
     scope_id = str(request.path_params["scope_id"])
     view_id = str(request.path_params["view_id"])
     snap = runtime._modules.page_states.get(scope_id, view_id)
-    return JSONResponse({"ok": True, "pageState": snap.model_dump(mode="json", by_alias=True)})
+    return model_json_response(
+        PageStateResponse(page_state=snap.model_dump(mode="json", by_alias=True))
+    )
 
 
 async def patch_page_state(request: Request, *, runtime: AraRuntime) -> JSONResponse:
@@ -148,25 +164,28 @@ async def patch_page_state(request: Request, *, runtime: AraRuntime) -> JSONResp
             deletes=req.deletes,
             writer=req.writer,
         )
-    return JSONResponse(
-        {
-            "ok": True,
-            "pageState": snap.model_dump(mode="json", by_alias=True),
-            "delta": delta.model_dump(mode="json", by_alias=True),
-        }
+    return model_json_response(
+        PageStatePatchResponse(
+            page_state=snap.model_dump(mode="json", by_alias=True),
+            delta=delta.model_dump(mode="json", by_alias=True),
+        )
     )
 
 
 async def get_runtime_autonomy(request: Request, *, runtime: AraRuntime) -> JSONResponse:
     del request
-    return JSONResponse({"ok": True, **runtime._modules.autonomy.snapshot()})
+    return model_json_response(
+        AutonomySnapshotResponse.model_validate(runtime._modules.autonomy.snapshot())
+    )
 
 
 async def put_runtime_autonomy(request: Request, *, runtime: AraRuntime) -> JSONResponse:
     req = await parse_json_body(request, AutonomyModeRequest)
     with map_errors((PermissionError, 403), (ValueError, 400), ok=False):
         runtime._modules.autonomy.set_mode(req.mode)
-    return JSONResponse({"ok": True, **runtime._modules.autonomy.snapshot()})
+    return model_json_response(
+        AutonomySnapshotResponse.model_validate(runtime._modules.autonomy.snapshot())
+    )
 
 
 def canvas_modules_routes(ctx: ServerContext) -> list[Route]:

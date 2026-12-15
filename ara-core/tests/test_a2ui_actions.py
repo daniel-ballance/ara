@@ -429,9 +429,9 @@ def test_dispatch_model_surface_action_three_modes_and_inline_immutability(tmp_p
 
 
 def test_describe_ui_components_unwraps_all_basic_catalog_enums_and_types() -> None:
-    from ara.core.a2ui_catalog import _COMPONENT_DOCS
+    from ara.core.a2ui_catalog import COMPONENT_DOCS
 
-    res = describe_ui_components([d.name for d in _COMPONENT_DOCS])
+    res = describe_ui_components([d.name for d in COMPONENT_DOCS])
     assert res.ok
     assert res.unknown == []
     by_name = {c.name: c for c in res.components}

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import aclosing, nullcontext
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
@@ -243,7 +243,7 @@ class ThreadRuns:
         run_input: RunAgentInput | None = None,
         forwarded_props: dict[str, Any] | None = None,
         codriver: CoDriverContext | None = None,
-    ) -> AsyncIterator[BaseEvent]:
+    ) -> AsyncGenerator[BaseEvent]:
         """Run one turn through `AraAGUIAdapter` and yield AG-UI 1.0 `BaseEvent`s.
 
         Runs on distinct `thread_id`s execute concurrently; runs targeting the

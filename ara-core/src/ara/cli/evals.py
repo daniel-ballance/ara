@@ -11,7 +11,7 @@ from rich.markup import escape
 from rich.table import Table
 
 from ara.cli.app import app, console
-from ara.cli.perf import _perf_value
+from ara.cli.perf import perf_value
 
 lazy import asyncio
 
@@ -118,9 +118,9 @@ def run_evals(
                 Text(s.model),
                 pass_cell,
                 score_cell,
-                f"{s.latency_p50_ms} / {_perf_value(s.latency_p95_ms)} ms",
-                f"{_perf_value(s.ttft_p50_ms)} / {_perf_value(s.ttft_p95_ms)} ms (n={s.ttft_cases})",
-                f"{_perf_value(s.avg_tokens_per_sec)} (n={s.rate_cases})",
+                f"{s.latency_p50_ms} / {perf_value(s.latency_p95_ms)} ms",
+                f"{perf_value(s.ttft_p50_ms)} / {perf_value(s.ttft_p95_ms)} ms (n={s.ttft_cases})",
+                f"{perf_value(s.avg_tokens_per_sec)} (n={s.rate_cases})",
                 f"[{err_style}]{s.errors}[/{err_style}]",
             )
         console.print(table)
@@ -133,13 +133,13 @@ def run_evals(
             for result in report.results:
                 cases_table.add_row(
                     Text(result.case_id), Text(f"{result.agent} / {result.model}"),
-                    str(result.duration_ms), _perf_value(result.active_duration_ms),
-                    _perf_value(result.ttft_ms), _perf_value(result.first_event_ms),
-                    _perf_value(result.loop_lag_max_ms),
-                    " / ".join(_perf_value(value) for value in (
+                    str(result.duration_ms), perf_value(result.active_duration_ms),
+                    perf_value(result.ttft_ms), perf_value(result.first_event_ms),
+                    perf_value(result.loop_lag_max_ms),
+                    " / ".join(perf_value(value) for value in (
                         result.input_tokens, result.output_tokens, result.reasoning_tokens, result.total_tokens,
                     )),
-                    _perf_value(result.tokens_per_sec), _perf_value(result.tool_calls_count),
+                    perf_value(result.tokens_per_sec), perf_value(result.tool_calls_count),
                 )
             console.print(cases_table)
 

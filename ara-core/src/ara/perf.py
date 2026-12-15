@@ -8,7 +8,7 @@ import os
 import sys
 import time
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import Context, ContextVar
 from datetime import UTC, datetime
@@ -129,6 +129,7 @@ class TurnTiming:
         self._wait_started = 0.0
         self._wait_total = 0.0
         self._sample: TurnPerfSample | None = None
+        self._active_counter: Any = None
         self._closed = False
 
     @property
@@ -136,7 +137,7 @@ class TurnTiming:
         return self._closed
 
     @contextmanager
-    def activate(self) -> Iterator[None]:
+    def activate(self) -> Generator[None]:
         token = _TURN.set(self)
         try:
             yield
@@ -368,7 +369,7 @@ class RuntimePerf:
 
 
 @contextmanager
-def measure_step(span: Any, event: str, *, attribute: str | None = None) -> Iterator[None]:
+def measure_step(span: Any, event: str, *, attribute: str | None = None) -> Generator[None]:
     """Record the elapsed time of a provider startup step on its parent span."""
     if span is None:
         yield
@@ -386,7 +387,7 @@ def measure_step(span: Any, event: str, *, attribute: str | None = None) -> Iter
 @contextmanager
 def measure_operation(
     name: str, op_logger: logging.Logger, *, root_level: int = logging.DEBUG,
-) -> Iterator[dict[str, int | float] | None]:
+) -> Generator[dict[str, int | float] | None]:
     """Measure an operation and publish numeric fields when collection is enabled."""
     if not should_measure_op():
         yield None
@@ -428,7 +429,7 @@ def measure_operation(
 @contextmanager
 def measure_startup(
     name: str, op_logger: logging.Logger, *, attributes: dict[str, Any], **fields: Any,
-) -> Iterator[Any | None]:
+) -> Generator[Any | None]:
     if not should_measure_op():
         yield None
         return

@@ -1,6 +1,12 @@
 import type { A2UIActionMessage } from '@ara/ui/a2ui';
 import { CANVAS_COMMIT_EVENT_NAME, CANVAS_ACTIVITY_EVENT_NAME, SESSION_UPDATED_EVENT_NAME } from '@ara/ui/protocol';
-import type { CanvasActivityEvent, CanvasCommitValue, ThreadSurfacesProjection } from '@ara/ui/protocol/canvas';
+import type {
+  CanvasActivityEvent,
+  CanvasCommitValue,
+  ModuleSurfacesResponse,
+  MountModuleResponse,
+  ThreadSurfacesProjection,
+} from '@ara/ui/protocol/canvas';
 import type { AGUIEvent } from '@ara/ui/protocol/events';
 import type { AraAppBridge, AraBridgeStatus, AraStreamEvent, DeepLinkTarget } from '../../../shared/ipc';
 import { ActivityStore } from './activityStore.svelte';
@@ -21,16 +27,6 @@ import { extractLogStreamIds, normalizeMountedTiles, type MountedTile } from './
 import { syncAppCapabilities } from './uiCapabilities';
 
 export type { AuditEntryRecord, AutonomyMode, LayoutMode, LogBufferState, ModuleTemplateSummary } from './appTypes';
-
-type SurfacesResponse = ThreadSurfacesProjection | { surfaces?: ThreadSurfacesProjection };
-
-function unwrapProjection(data?: SurfacesResponse | null): ThreadSurfacesProjection | undefined {
-  if (!data || typeof data !== 'object') return undefined;
-  const nested = 'surfaces' in data ? data.surfaces : undefined;
-  if (Array.isArray(nested)) return data as ThreadSurfacesProjection;
-  if (nested && typeof nested === 'object') return nested;
-  return undefined;
-}
 
 export class AraAppStore {
   private readonly bridge: AraAppBridge;
@@ -353,14 +349,14 @@ export class AraAppStore {
     this.loading = true;
     try {
       const path = `/modules/${encodeURIComponent(moduleId)}`;
-      const result = await this.bridge.request<SurfacesResponse>({
+      const result = await this.bridge.request<MountModuleResponse>({
         method: 'POST', path: `${path}/mount`, body: { templateName: moduleId, waitForHydration: true },
       });
       if (navigation !== this.navigation) return;
       if (!result.ok) throw new Error(`Failed to mount ${moduleId}: ${result.error || `HTTP ${result.status}`}`);
       await this.page.load(moduleId, this.viewId);
       if (navigation !== this.navigation) return;
-      this.applyProjection(unwrapProjection(result.data));
+      this.applyProjection(result.data?.surfaces);
       const record = this.pageState.activeRecord;
       this.activeRecordId = typeof record === 'string' || typeof record === 'number' ? record : previousRecord;
       const restore: Record<string, unknown> = {};
@@ -446,11 +442,17 @@ export class AraAppStore {
   }
 
   async refreshSurfaces(): Promise<void> {
-    const routes = scopeRoutes(this.workspace);
-    if (!routes) return;
+    const workspace = this.workspace;
+    const routes = scopeRoutes(workspace);
+    if (!workspace || !routes) return;
     const navigation = this.navigation;
-    const result = await this.bridge.request<SurfacesResponse>({ path: routes.surfaces });
-    if (result.ok && navigation === this.navigation) this.applyProjection(unwrapProjection(result.data));
+    if (workspace.kind === 'module') {
+      const result = await this.bridge.request<ModuleSurfacesResponse>({ path: routes.surfaces });
+      if (result.ok && navigation === this.navigation) this.applyProjection(result.data?.surfaces);
+      return;
+    }
+    const result = await this.bridge.request<ThreadSurfacesProjection>({ path: routes.surfaces });
+    if (result.ok && navigation === this.navigation) this.applyProjection(result.data ?? undefined);
   }
 
   private applyProjection(projection?: ThreadSurfacesProjection): void {

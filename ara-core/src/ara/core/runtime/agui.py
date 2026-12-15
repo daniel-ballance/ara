@@ -1,5 +1,5 @@
 """AG-UI 1.0 adapter/stream subclasses, cancelled-run history repair, resume entries,
-run-error classification, and per-turn telemetry finalization (`_finish_turn`)."""
+run-error classification, and per-turn telemetry finalization (`finish_turn`)."""
 
 import logging
 import re
@@ -82,7 +82,7 @@ _HTTP_STATUS_RE = re.compile(
 _ERROR_TYPE_PREFIX_RE = re.compile(r"^\s*([A-Z][A-Za-z0-9_]*(?:Error|Exception|Timeout|Failure))\b")
 
 
-def _classify_run_error(
+def classify_run_error(
     message: str,
     *,
     code: str | None = None,
@@ -189,7 +189,7 @@ def build_resume_entries(decisions: Sequence[InterruptDecision]) -> list[ResumeE
     ]
 
 
-_TURN_NON_PROGRESS_EVENTS = (
+TURN_NON_PROGRESS_EVENTS = (
     RunStartedEvent, StateSnapshotEvent, MessagesSnapshotEvent,
     ActivitySnapshotEvent, ActivityDeltaEvent, CustomEvent,
 )
@@ -204,7 +204,7 @@ _TURN_SPAN_FIELDS = {
 }
 
 
-def _finish_turn(
+def finish_turn(
     perf: RuntimePerf, timing: TurnTiming | None, span: Any, outcome: Outcome, *,
     started_at: float, run_id: str, model: str,
 ) -> None:

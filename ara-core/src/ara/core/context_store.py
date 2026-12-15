@@ -9,13 +9,13 @@ import mimetypes
 import os
 import shutil
 import stat
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import RLock
-from typing import BinaryIO, Literal
+from typing import Any, BinaryIO, Literal
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
@@ -34,12 +34,12 @@ MAX_FILES = 100
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _REGULAR = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _RASTER_TYPES = {"image/png", "image/jpeg", "image/webp", "image/gif", "image/avif"}
-_write_lock = RLock()
+CONTEXT_WRITE_LOCK = RLock()
 _mirror_locks: WeakValueDictionary[Path, RLock] = WeakValueDictionary()
 
 
 def _mirror_lock(path: Path) -> RLock:
-    with _write_lock:
+    with CONTEXT_WRITE_LOCK:
         return _mirror_locks.setdefault(path, RLock())
 
 
@@ -91,10 +91,10 @@ def resolve_context_location(
             workspace, layout or resolve_project_state_layout(workspace, chats_worker=True), "legacy_scratch"
         )
     location = chat_location(thread_id)
-    if meta is not None and Path(meta.thread_workspace_dir).resolve() != location.workspace:
+    if meta is not None and meta.thread_workspace_dir is not None and Path(meta.thread_workspace_dir).resolve() != location.workspace:
         raise FileNotFoundError("Invalid chat workspace.")
     if create:
-        with _write_lock:
+        with CONTEXT_WRITE_LOCK:
             try:
                 existing = store.load_meta(thread_id, exact=True)
             except FileNotFoundError:
@@ -111,7 +111,7 @@ def resolve_context_location(
     return location
 
 
-def _safe_filename(name: str) -> str:
+def safe_context_filename(name: str) -> str:
     if (
         not name or name.startswith(".") or not name.strip() or len(os.fsencode(name)) > 240
         or "/" in name or "\\" in name or any(ord(c) < 32 or ord(c) == 127 for c in name)
@@ -130,7 +130,7 @@ class ContextFileEntry(BaseModel):
     preview_kind: Literal["markdown", "text", "code", "image", "download"]
 
 
-def _entry(name: str, info: os.stat_result) -> ContextFileEntry:
+def context_file_entry(name: str, info: os.stat_result) -> ContextFileEntry:
     mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
     ext = Path(name).suffix.lower()
     kind = "download"
@@ -164,7 +164,7 @@ def _directory_fd(path: Path) -> int:
 
 
 @contextmanager
-def _open_directory(root: Path) -> Iterator[int]:
+def open_context_directory(root: Path) -> Generator[int]:
     fd = _directory_fd(root)
     try:
         yield fd
@@ -172,7 +172,7 @@ def _open_directory(root: Path) -> Iterator[int]:
         os.close(fd)
 
 
-def _inventory(root: Path, *, depth: int = 0, maximum: int = 500) -> list[ContextFileEntry]:
+def list_context_inventory(root: Path, *, depth: int = 0, maximum: int = 500) -> list[ContextFileEntry]:
     entries: list[ContextFileEntry] = []
 
     def visit(fd: int, prefix: str, remaining: int) -> None:
@@ -182,11 +182,11 @@ def _inventory(root: Path, *, depth: int = 0, maximum: int = 500) -> list[Contex
             if len(entries) >= maximum:
                 return
             try:
-                _safe_filename(item.name)
+                safe_context_filename(item.name)
                 info = os.stat(item.name, dir_fd=fd, follow_symlinks=False)
                 name = prefix + item.name
                 if stat.S_ISREG(info.st_mode):
-                    entries.append(_entry(name, info))
+                    entries.append(context_file_entry(name, info))
                 elif remaining and stat.S_ISDIR(info.st_mode):
                     child = os.open(item.name, _DIRECTORY, dir_fd=fd)
                     try:
@@ -197,19 +197,19 @@ def _inventory(root: Path, *, depth: int = 0, maximum: int = 500) -> list[Contex
                 continue
 
     try:
-        with _open_directory(root) as fd:
+        with open_context_directory(root) as fd:
             visit(fd, "", depth)
     except OSError:
         pass
     return entries
 
 
-def _open_file(root: Path, name: str, *, nested: bool) -> tuple[int, os.stat_result]:
+def open_context_file(root: Path, name: str, *, nested: bool) -> tuple[int, os.stat_result]:
     parts = name.split("/") if nested else [name]
     if len(parts) > 9:
         raise FileNotFoundError(name)
     for part in parts:
-        _safe_filename(part)
+        safe_context_filename(part)
     parent = _directory_fd(root)
     try:
         for part in parts[:-1]:
@@ -229,9 +229,9 @@ def _open_file(root: Path, name: str, *, nested: bool) -> tuple[int, os.stat_res
         os.close(parent)
 
 
-def _instructions(layout: StateLayout) -> tuple[str, str]:
+def read_context_instructions(layout: StateLayout) -> tuple[str, str]:
     try:
-        fd, _ = _open_file(layout.state_dir, "instructions.md", nested=False)
+        fd, _ = open_context_file(layout.state_dir, "instructions.md", nested=False)
     except FileNotFoundError:
         return "", "empty"
     with os.fdopen(fd, "rb") as stream:
@@ -273,7 +273,7 @@ def _load_mirror_manifest(canonical_dir: Path) -> _MirrorManifest | None:
     try:
         manifest = _MirrorManifest.model_validate_json(path.read_text(encoding="utf-8"))
         for name in manifest.file_ids:
-            _safe_filename(name)
+            safe_context_filename(name)
         return manifest
     except Exception:
         return None
@@ -338,7 +338,6 @@ def remove_readonly_tree(path: Path) -> None:
         os.close(parent_fd)
 
 
-_remove_readonly = remove_readonly_tree
 
 
 def _open_or_create_mirror_dir(workspace_uploads_dir: Path) -> tuple[int, bool] | None:
@@ -370,7 +369,7 @@ def _open_or_create_mirror_dir(workspace_uploads_dir: Path) -> tuple[int, bool] 
 
 
 def _mirror_file_matches(
-    dir_fd: int, name: str, source: BinaryIO, source_size: int, expected_id: _FileIdentity,
+    dir_fd: int, name: str, source: Any, source_size: int, expected_id: _FileIdentity,
 ) -> bool:
     try:
         dest_fd = os.open(name, _REGULAR, dir_fd=dir_fd)
@@ -451,7 +450,7 @@ def _sync_mirror_file(
         if not stat.S_ISREG(existing.st_mode) or existing.st_nlink != 1 or _identity(existing) != previous_id:
             return None
     try:
-        fd, info = _open_file(canonical_dir, name, nested=False)
+        fd, info = open_context_file(canonical_dir, name, nested=False)
     except OSError:
         return None
     with os.fdopen(fd, "rb") as source:
@@ -491,7 +490,7 @@ def sync_uploads_mirror(canonical_dir: Path, workspace_uploads_dir: Path) -> Non
     """Repair the read-only uploads mirror while preserving pre-existing user entries."""
     with _mirror_lock(workspace_uploads_dir):
         manifest = _load_mirror_manifest(canonical_dir)
-        names = {entry.name for entry in _inventory(canonical_dir)}
+        names = {entry.name for entry in list_context_inventory(canonical_dir)}
         if manifest is not None and not manifest.owned_dir and not names and not manifest.file_ids:
             return
         opened = _open_or_create_mirror_dir(workspace_uploads_dir)
@@ -517,16 +516,16 @@ def sync_uploads_mirror(canonical_dir: Path, workspace_uploads_dir: Path) -> Non
 class WorkspaceContextCapability(AbstractCapability):
     layout: StateLayout
     instructions: str = ""
-    id: str = field(default="ara_workspace_context", kw_only=True)
+    id: str | None = field(default="ara_workspace_context", kw_only=True)
 
     async def for_run(self, ctx):
         instructions_error: str | None = None
         try:
-            content, _ = await asyncio.to_thread(_instructions, self.layout)
+            content, _ = await asyncio.to_thread(read_context_instructions, self.layout)
         except (OSError, UnicodeDecodeError, ValueError, OverflowError) as exc:
             content = ""
             instructions_error = f"Note: could not load workspace instructions ({exc})."
-        uploads = await asyncio.to_thread(_inventory, self.layout.canonical_uploads_dir)
+        uploads = await asyncio.to_thread(list_context_inventory, self.layout.canonical_uploads_dir)
         lines = [
             "Persistent reference files are in uploads/ (read-only). Place generated deliverables in artifacts/.",
         ]
@@ -562,7 +561,7 @@ def copy_chat_context(source: ContextLocation, target: ContextLocation) -> None:
             or not ((root / name).is_dir() or (root / name).is_file())
         }
 
-    with _write_lock:
+    with CONTEXT_WRITE_LOCK:
         shutil.copytree(source.workspace, target.workspace, dirs_exist_ok=True, ignore=ignore)
         target.workspace.chmod(0o700)
         if source.layout.instructions_file.is_file() and not source.layout.instructions_file.is_symlink():
@@ -576,8 +575,8 @@ def copy_chat_context(source: ContextLocation, target: ContextLocation) -> None:
                 backup_sqlite(source_db, target_db)
         uploads = target.layout.canonical_uploads_dir
         uploads.mkdir(mode=0o700, exist_ok=True)
-        for entry in _inventory(source.layout.canonical_uploads_dir):
-            fd, _ = _open_file(source.layout.canonical_uploads_dir, entry.name, nested=False)
+        for entry in list_context_inventory(source.layout.canonical_uploads_dir):
+            fd, _ = open_context_file(source.layout.canonical_uploads_dir, entry.name, nested=False)
             destination = uploads / entry.name
             with os.fdopen(fd, "rb") as incoming, destination.open("wb") as outgoing:
                 shutil.copyfileobj(incoming, outgoing)

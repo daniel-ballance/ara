@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import socket
 import sys
 from collections.abc import AsyncIterator
 from contextlib import chdir
@@ -128,20 +129,78 @@ def demo_runtime(workspace: Path) -> AraRuntime:
     )
 
 
-def main(port: int) -> None:
-    if not 1 <= port <= 65535:
-        raise SystemExit("Set DEMO_PORT to a port between 1 and 65535.")
+class _ReadyUvicornServer(uvicorn.Server):
+    """Write a JSON ready file once Uvicorn has bound its listening socket and run lifespan."""
+
+    def __init__(self, config: uvicorn.Config, ready_file: Path | None, bound_port: int) -> None:
+        super().__init__(config)
+        self._ready_file = ready_file
+        self._bound_port = bound_port
+
+    async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+        await super().startup(sockets=sockets)
+        if self._ready_file is not None:
+            payload = json.dumps({
+                "url": f"http://127.0.0.1:{self._bound_port}",
+                "port": self._bound_port,
+            })
+            self._ready_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._ready_file.with_name(f".{self._ready_file.name}.tmp.{os.getpid()}")
+            tmp.write_text(payload + "\n", encoding="utf-8")
+            tmp.replace(self._ready_file)
+
+
+def _parse_cli_args(argv: list[str]) -> tuple[int, Path | None]:
+    port = 8765
+    ready_file: Path | None = None
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--port":
+            if i + 1 >= len(argv) or not argv[i + 1].isdecimal():
+                raise SystemExit("--port requires a non-negative integer (0 for ephemeral).")
+            port = int(argv[i + 1])
+            i += 2
+        elif arg == "--ready-file":
+            if i + 1 >= len(argv):
+                raise SystemExit("--ready-file requires a path.")
+            ready_file = Path(argv[i + 1]).resolve()
+            i += 2
+        elif arg.isdecimal() and i == 0:
+            port = int(arg)
+            i += 1
+        else:
+            raise SystemExit(f"Usage: {Path(__file__).name} [PORT | --port PORT] [--ready-file PATH]")
+    if not 0 <= port <= 65535:
+        raise SystemExit("Set DEMO_PORT / --port to a port between 0 and 65535.")
+    return port, ready_file
+
+
+def main(port: int, *, ready_file: Path | None = None) -> None:
+    if not 0 <= port <= 65535:
+        raise SystemExit("Set DEMO_PORT to a port between 0 and 65535.")
     with TemporaryDirectory(prefix="ara-demo-") as temp, chdir(temp):
         # The demo is a separate process. Keep trust, settings and user extensions disposable.
         os.environ.clear()
         os.environ.update(HOME=temp, ARA_CONFIG_DIR=str(Path(temp) / "config"), PYDANTIC_AI_NO_BANNER="1")
         runtime = demo_runtime(Path(temp) / "Workbench")
-        print(f"Open http://127.0.0.1:{port}/ and send catalog, show donut, show ticker or workbench.", flush=True)
-        uvicorn.run(create_agui_app(runtime), host="127.0.0.1", port=port, access_log=False)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", port))
+        sock.listen(128)
+        bound_port = int(sock.getsockname()[1])
+        print(
+            f"Open http://127.0.0.1:{bound_port}/ and send catalog, show donut, show ticker or workbench.",
+            flush=True,
+        )
+        config = uvicorn.Config(create_agui_app(runtime), host="127.0.0.1", port=bound_port, access_log=False)
+        server = _ReadyUvicornServer(config, ready_file=ready_file, bound_port=bound_port)
+        try:
+            server.run(sockets=[sock])
+        finally:
+            sock.close()
 
 
 if __name__ == "__main__":
-    port = sys.argv[1] if len(sys.argv) > 1 else "8765"
-    if not port.isdecimal():
-        raise SystemExit("DEMO_PORT must be a number.")
-    main(int(port))
+    cli_port, cli_ready = _parse_cli_args(sys.argv[1:])
+    main(cli_port, ready_file=cli_ready)

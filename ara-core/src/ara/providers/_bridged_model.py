@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from types import TracebackType
 from typing import Any
 
 from pydantic_ai.exceptions import UserError
@@ -70,13 +71,20 @@ class BridgedAgentModel(Model):
         """Agentic CLI harnesses cannot enforce Pydantic AI native-tool restricting settings."""
         return native_tool.restricting_settings
 
-    async def __aexit__(self, *_: object) -> None:
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: TracebackType | None = None,
+    ) -> bool | None:
+        del exc_type, exc_val, exc_tb
         async with self._step_lock:
             try:
                 await self._session.reset()
             finally:
                 self._prompt_owner = None
                 self._prompt_run_id = None
+        return None
 
     def _build_streamed_response(
         self, model_request_parameters: ModelRequestParameters
@@ -110,7 +118,7 @@ class BridgedAgentModel(Model):
         model_settings: ModelSettings | None,
         model_request_parameters: ModelRequestParameters,
         run_context: RunContext[Any] | None = None,
-    ) -> AsyncIterator[StreamedResponse]:
+    ) -> AsyncGenerator[StreamedResponse]:
         check_allow_model_requests()
         owner = asyncio.current_task()
         run_id = run_context.run_id if run_context is not None else (messages[-1].run_id if messages else None)

@@ -173,7 +173,7 @@ def _line(seconds: int, **fields) -> bytes:
 
 def test_bounded_jsonl_scan_handles_rotation_and_out_of_order_records(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("ARA_CONFIG_DIR", str(tmp_path / "config"))
-    monkeypatch.setattr("ara.telemetry._STATE.log_file", None)
+    monkeypatch.setattr("ara.telemetry.STATE.log_file", None)
     path = tmp_path / "ara.jsonl"
     path.write_bytes(
         _line(42, model="other") + _line(20, perf_schema_version=1, ttft_ms=0) + _line(2)

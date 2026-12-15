@@ -1,6 +1,6 @@
 import { BASIC_CATALOG_ID } from '../protocol';
 import { isPlainObject, clonePlain, setJsonPointer, DANGEROUS_KEYS } from './pointers';
-import { type A2UIComponentDef, type A2UICreateSurfacePayload, type A2UIUpdateComponentsPayload, type A2UIUpdateDataModelPayload, type A2UIDeleteSurfacePayload, type A2UISurfaceState } from '../protocol/surface';
+import { type A2UIComponentDef, type A2UISurfaceState } from '../protocol/surface';
 
 function createComponentMap(
   source?: Record<string, A2UIComponentDef>,
@@ -99,7 +99,7 @@ export function applyA2UIOperations(
     if (!isPlainObject(rawOp)) continue;
 
     if (isPlainObject(rawOp.createSurface)) {
-      const cs = rawOp.createSurface as unknown as A2UICreateSurfacePayload;
+      const cs = rawOp.createSurface;
       if (typeof cs.surfaceId === 'string' && cs.surfaceId && cs.surfaceId !== surfaceId) {
         continue;
       }
@@ -134,7 +134,7 @@ export function applyA2UIOperations(
 
     if (isPlainObject(rawOp.updateComponents)) {
       if (state.deleted) continue;
-      const uc = rawOp.updateComponents as unknown as A2UIUpdateComponentsPayload;
+      const uc = rawOp.updateComponents;
       if (typeof uc.surfaceId === 'string' && uc.surfaceId && uc.surfaceId !== surfaceId) {
         continue;
       }
@@ -156,7 +156,7 @@ export function applyA2UIOperations(
 
     if (isPlainObject(rawOp.updateDataModel)) {
       if (state.deleted) continue;
-      const ud = rawOp.updateDataModel as unknown as A2UIUpdateDataModelPayload;
+      const ud = rawOp.updateDataModel;
       if (typeof ud.surfaceId === 'string' && ud.surfaceId && ud.surfaceId !== surfaceId) {
         continue;
       }
@@ -166,7 +166,7 @@ export function applyA2UIOperations(
     }
 
     if (isPlainObject(rawOp.deleteSurface)) {
-      const ds = rawOp.deleteSurface as unknown as A2UIDeleteSurfacePayload;
+      const ds = rawOp.deleteSurface;
       if (typeof ds.surfaceId === 'string' && ds.surfaceId && ds.surfaceId !== surfaceId) {
         continue;
       }

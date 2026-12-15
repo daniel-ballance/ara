@@ -8,11 +8,11 @@ import tempfile
 from collections.abc import Sequence
 from contextlib import AsyncExitStack
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import acp
 import anyio
-from acp import schema
+from acp import Client, schema
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.messages import ModelMessage
 from pydantic_ai.models import ModelRequestParameters
@@ -269,7 +269,7 @@ class AntigravityACPSession:
                 with measure_step(span, "process_spawn"):
                     conn, _proc = await stack.enter_async_context(
                         acp.spawn_agent_process(
-                            client,
+                            cast(Client, client),
                             str(binary.path),
                             *acp_command_args(self._provider),
                             env=subprocess_env(),

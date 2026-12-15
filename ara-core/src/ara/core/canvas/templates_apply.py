@@ -181,9 +181,14 @@ def _prepare_tiles(
             seen_in_batch.add(cleaned_id)
 
             raw_size = str(raw.get("size") or "normal")
-            if raw_size not in ("compact", "normal", "wide"):
+            if raw_size == "compact":
+                tile_size: TileSize = "compact"
+            elif raw_size == "normal":
+                tile_size = "normal"
+            elif raw_size == "wide":
+                tile_size = "wide"
+            else:
                 raise CanvasError("invalid_size", f"Invalid tile size {raw_size!r}.")
-            tile_size: TileSize = raw_size  # type: ignore[assignment]
 
             payload, button_actions = build_validated_a2ui_payload(
                 cleaned_id,

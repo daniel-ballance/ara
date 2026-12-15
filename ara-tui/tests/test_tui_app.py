@@ -717,8 +717,8 @@ def test_tui_a2ui_p0_command_isolation_markup_safety_checks_and_1op_replace(
         async def _trap_slash(cmd: str) -> None:
             slash_ran.append(cmd)
 
-        app._run_inline_shell = _trap_shell  # type: ignore[method-assign]
-        app.execute_slash_command = _trap_slash  # type: ignore[method-assign]
+        app._run_inline_shell = _trap_shell
+        app.execute_slash_command = _trap_slash
 
         async with app.run_test(size=(104, 34)) as pilot:
             await app._submit_user_input("Show card")

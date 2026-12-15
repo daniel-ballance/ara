@@ -1,4 +1,4 @@
-"""Persistent per-server MCP 2.0 connection owner task (`_ServerConnection`).
+"""Persistent per-server MCP 2.0 connection owner task (`ServerConnection`).
 
 Zero eager `fastmcp` imports.
 """
@@ -25,7 +25,7 @@ from ara.telemetry import current_thread_id, log_event
 if TYPE_CHECKING:
     import httpx2
 
-    from ara.core.mcp_plugin import _MCPState
+    from ara.core.mcp_plugin import MCPState
 
 logger = logging.getLogger("ara.mcp.plugin")
 
@@ -80,9 +80,14 @@ def _setup_error(exc: Exception, default: McpErrorCode) -> _ConnectionSetupError
 
 
 def _mcp_http_client(
-    *, headers: dict[str, str] | None = None, auth: httpx2.Auth | None = None,
-    timeout: httpx2.Timeout | None = None, follow_redirects: bool = True,
-    protect_credentials: bool, report_http_status: Callable[[int], None], **_options: Any,
+    headers: dict[str, str] | None = None,
+    timeout: httpx2.Timeout | None = None,
+    auth: httpx2.Auth | None = None,
+    *,
+    follow_redirects: bool = True,
+    protect_credentials: bool,
+    report_http_status: Callable[[int], None],
+    **_options: Any,
 ) -> httpx2.AsyncClient:
     import httpx2
 
@@ -103,7 +108,7 @@ def _mcp_http_client(
     return client
 
 
-class _ServerConnection:
+class ServerConnection:
     """Manages one persistent `fastmcp.Client` + SEP-3415 subscribers in a dedicated owner task.
 
     Entering and closing the `AsyncExitStack` inside the same clean-context task
@@ -114,7 +119,7 @@ class _ServerConnection:
     def __init__(
         self,
         config: MCPServerConfig,
-        state: _MCPState,
+        state: MCPState,
         *,
         prefix_tools: bool = False,
     ) -> None:
@@ -174,6 +179,9 @@ class _ServerConnection:
             return str(self._setup_failure)
         code = self.error_code
         return _ERROR_DETAILS[code] if code else None
+
+    def record_failure(self, detail: str, code: McpErrorCode = "tool_discovery_failed") -> None:
+        self._setup_failure = _ConnectionSetupError(code, detail)
 
     def raw_tool_name(self, exposed_name: str) -> str:
         """Strip this server's tool prefix when multi-server prefixing is enabled."""

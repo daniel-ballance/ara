@@ -114,10 +114,13 @@ if run_stage 1; then
   echo "STAGE 1: CODE TESTS"
   echo "================================================================"
   uv run -- python3 scripts/hygiene-check.py
-  uv run ruff check ara-core ara-tui ara-mcp
+  uv run ruff check ara-core ara-tui ara-mcp examples scripts benchmarks
+  uv run ty check ara-core/src ara-tui/src ara-mcp/src --error-on-warning
+  pnpm --filter @ara/ui run lint
   pnpm --filter ara-web run lint
   pnpm --filter ara-web run deadcode
   pnpm --filter ara-app run lint
+  pnpm --filter ara-app run deadcode
   uv run pytest -q
   pnpm --filter ara-web run check
   pnpm --filter ara-web test
@@ -143,19 +146,21 @@ if run_stage 2; then
     exit "$SYNC_RC"
   fi
   ./verification/run-tla.sh
-  uv run pytest -q \
-    ara-core/tests/test_sessions_properties.py \
-    ara-core/tests/test_canvas.py \
-    ara-core/tests/test_canvas_codrive_properties.py \
-    ara-core/tests/test_canvas_codrive_replay.py \
-    ara-core/tests/test_canvas_template_properties.py \
-    ara-core/tests/test_canvas_template_storage.py \
-    ara-core/tests/test_extensions_properties.py
-  (cd ara-web && npm test -- \
-    src/lib/stores/reducer.property.test.ts \
-    src/lib/stores/canvasCoDrive.property.test.ts \
-    src/lib/stores/canvasConfirmation.test.ts \
-    src/lib/threadLifecycle.property.test.ts)
+  # Execute the exact property/invariant commands registered in verification/manifest.json.
+  python3 - <<'PY'
+import json, subprocess, sys
+manifest = json.load(open("verification/manifest.json", encoding="utf-8"))
+seen = set()
+for area in manifest.get("areas", []):
+    for cmd in area.get("commands", []):
+        if cmd.startswith("./verification/run-tla.sh") or cmd in seen:
+            continue
+        seen.add(cmd)
+        print(f"+ {cmd}", flush=True)
+        res = subprocess.run(cmd, shell=True)
+        if res.returncode != 0:
+            sys.exit(res.returncode)
+PY
   S2="PASS (${SYNC_NOTE})"
 fi
 

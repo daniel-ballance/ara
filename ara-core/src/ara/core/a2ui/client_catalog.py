@@ -15,7 +15,7 @@ import hashlib
 import json
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cached_property
@@ -438,7 +438,7 @@ def current_client_ui_capabilities() -> ClientUICapabilities | None:
 @contextmanager
 def active_client_ui_capabilities(
     capabilities: ClientUICapabilities | None,
-) -> Iterator[None]:
+) -> Generator[None]:
     """Bind connected client UI capabilities for dynamic catalog discovery and validation."""
     token = _ACTIVE_CLIENT_UI_CAPABILITIES.set(capabilities)
     try:

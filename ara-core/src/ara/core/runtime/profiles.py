@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from ara.core.session import AraRuntime
 
 
-def _iter_capabilities_recursive(cap: Any) -> list[Any]:
+def iter_capabilities_recursive(cap: Any) -> list[Any]:
     """Flatten nested `CombinedCapability` trees so safety checks cannot miss nested `Shell`."""
     if cap is None:
         return []
@@ -27,7 +27,7 @@ def _iter_capabilities_recursive(cap: Any) -> list[Any]:
     if isinstance(nested, Sequence):
         out: list[Any] = []
         for child in nested:
-            out.extend(_iter_capabilities_recursive(child))
+            out.extend(iter_capabilities_recursive(child))
         return out
     return [cap]
 
@@ -40,11 +40,11 @@ def _unwrap_prefix(cap: Any) -> tuple[str, Any]:
     return prefix, cap
 
 
-def _is_hard_read_only_agent(agent: Agent[Any, Any]) -> bool:
+def is_hard_read_only_agent(agent: Agent[Any, Any]) -> bool:
     """Return True when `agent` is a read-only spec (FileSystem(read_only=True) and no Shell)."""
     root_cap = getattr(agent, "root_capability", None)
     has_ro_fs = False
-    for cap in _iter_capabilities_recursive(root_cap):
+    for cap in iter_capabilities_recursive(root_cap):
         _, cap = _unwrap_prefix(cap)
         name = (
             cap.get_serialization_name()
@@ -69,7 +69,7 @@ def _is_hard_read_only_agent(agent: Agent[Any, Any]) -> bool:
     return has_ro_fs
 
 
-def _collect_agent_tool_names(agent: Agent[Any, Any]) -> set[str]:
+def collect_agent_tool_names(agent: Agent[Any, Any]) -> set[str]:
     """Collect statically declared tool names on `agent` for extension collision validation."""
     names: set[str] = set()
     # SHIM(pydantic-ai): Inspect private `_function_toolset` for static tool-name collision checks.
@@ -78,7 +78,7 @@ def _collect_agent_tool_names(agent: Agent[Any, Any]) -> set[str]:
     if fn_ts is not None and isinstance(getattr(fn_ts, "tools", None), dict):
         names.update(fn_ts.tools.keys())
     root_cap = getattr(agent, "root_capability", None)
-    for cap in _iter_capabilities_recursive(root_cap):
+    for cap in iter_capabilities_recursive(root_cap):
         prefix, cap = _unwrap_prefix(cap)
         raw_tools = getattr(cap, "tools", None)
         if isinstance(raw_tools, Sequence) and not isinstance(raw_tools, (str, bytes)):
@@ -104,7 +104,7 @@ class ThreadProfiles:
 
     @staticmethod
     def make_profile(name, spec_path, agent, *, allow_extensions=None) -> AgentProfile:
-        readonly = _is_hard_read_only_agent(agent)
+        readonly = is_hard_read_only_agent(agent)
         model = agent.model
         label = f"{model.system}:{model.model_name}" if isinstance(model, Model) else model
         settings = agent.model_settings or {}
@@ -112,7 +112,7 @@ class ThreadProfiles:
         return AgentProfile(
             name, spec_path, agent, readonly,
             not readonly if allow_extensions is None else allow_extensions,
-            frozenset(_collect_agent_tool_names(agent)), label, effort,
+            frozenset(collect_agent_tool_names(agent)), label, effort,
         )
 
     def owned_session(self, thread_id: str, *, exact: bool = True) -> SessionSummary | None:

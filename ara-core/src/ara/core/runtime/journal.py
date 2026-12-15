@@ -6,7 +6,7 @@ import asyncio
 import inspect
 from collections import deque
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from ag_ui.core import BaseEvent, CustomEvent
 
@@ -33,7 +33,7 @@ class EventJournal:
         return self._next_seq
 
     def serialize_agui_event(self, event: BaseEvent) -> dict[str, Any]:
-        return cast(dict[str, Any], event.model_dump(mode="json", by_alias=True, exclude_none=True))
+        return event.model_dump(mode="json", by_alias=True, exclude_none=True)
 
     def record_journal_event(
         self,
@@ -241,10 +241,10 @@ class EventJournal:
         Returns True when at least one listener accepted the wakeup (listeners may
         return `False` explicitly to indicate the thread did not match their filter).
         """
-        from ara.telemetry import _THREAD_ID_VAR
+        from ara.telemetry import THREAD_ID_VAR
 
         rt = self._rt
-        target_thread = thread_id or _THREAD_ID_VAR.get() or rt._thread_id
+        target_thread = thread_id or THREAD_ID_VAR.get() or rt._thread_id
         delivered = False
         for cb in list(rt._wakeup_listeners):
             try:

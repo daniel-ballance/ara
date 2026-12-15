@@ -28,7 +28,7 @@ class Case(FrozenModel):
     gated: bool = True
 
     @model_validator(mode="after")
-    def validate_quantiles(self) -> "Case":
+    def validate_quantiles(self) -> Case:
         if not self.minimum <= self.p50 <= self.p95 <= self.maximum:
             raise ValueError("Unordered timing quantiles")
         if self.gated and self.unit not in ("ms", "events/s"):
@@ -39,7 +39,7 @@ class Case(FrozenModel):
     def from_values(
         cls, name: str, unit: Literal["ms", "events/s", "ratio", "bytes"],
         values: list[float], *, gated: bool = True,
-    ) -> "Case":
+    ) -> Case:
         ordered = sorted(values)
         return cls(
             name=name, unit=unit, minimum=ordered[0], p50=median(ordered),
@@ -99,7 +99,7 @@ class BenchReport(FrozenModel):
         return value
 
     @model_validator(mode="after")
-    def validate_names(self) -> "BenchReport":
+    def validate_names(self) -> BenchReport:
         for label, names in (
             ("case", [case.name for case in self.cases]),
             ("asset", [asset.path for asset in self.assets]),

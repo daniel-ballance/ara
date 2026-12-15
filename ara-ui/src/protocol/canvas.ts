@@ -164,6 +164,35 @@ export interface ThreadSurfacesProjection {
   surfaces: SurfaceRecord[];
 }
 
+export interface ModuleSurfacesResponse {
+  ok: true;
+  scopeId: string;
+  surfaces: ThreadSurfacesProjection;
+  peers: CanvasPresencePeer[];
+}
+
+export interface MountModuleResponse {
+  ok: true;
+  module: Record<string, unknown>;
+  tileCount: number;
+  commit: CanvasCommitValue | null;
+  surfaces: ThreadSurfacesProjection;
+  compatibilityWarnings?: Array<Record<string, unknown>>;
+}
+
+/** Extract a `ThreadSurfacesProjection` from either a bare `/threads/{id}/surfaces` reply or a module envelope. */
+export function extractSurfacesProjection(
+  raw: ThreadSurfacesProjection | ModuleSurfacesResponse | MountModuleResponse | Record<string, unknown> | null | undefined,
+): ThreadSurfacesProjection | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const surfaces = (raw as { surfaces?: unknown }).surfaces;
+  if (Array.isArray(surfaces)) return raw as ThreadSurfacesProjection;
+  if (surfaces && typeof surfaces === 'object' && Array.isArray((surfaces as { surfaces?: unknown }).surfaces)) {
+    return surfaces as ThreadSurfacesProjection;
+  }
+  return undefined;
+}
+
 export interface CanvasCommitValue {
   version: number;
   threadId: string;
@@ -186,6 +215,17 @@ export interface CanvasCommitValue {
   surface?: SurfaceRecord | null;
   surfaces?: SurfaceRecord[] | null;
   layout: CanvasLayout;
+}
+
+export function isCanvasCommitValue(val: unknown): val is CanvasCommitValue {
+  if (typeof val !== 'object' || val === null || Array.isArray(val)) return false;
+  const rec = val as Record<string, unknown>;
+  return (
+    typeof rec.canvasRev === 'number' &&
+    typeof rec.op === 'string' &&
+    typeof rec.layout === 'object' &&
+    rec.layout !== null
+  );
 }
 
 export interface CanvasTemplateSummary {

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from ara.core.mcp_config import MCPServerConfig
-from ara.core.mcp_connection import _ServerConnection
+from ara.core.mcp_connection import ServerConnection
 
 
 @pytest.mark.anyio
@@ -26,7 +26,7 @@ async def test_stdio_server_exits_on_reconnect_and_close(tmp_path):
     )
     config = MCPServerConfig(name="lifecycle", command=sys.executable, args=[str(server), str(marker)])
     state = SimpleNamespace(host=SimpleNamespace(can_ask_user=True), schedule_status_refresh=lambda: None)
-    conn = _ServerConnection(config, state)
+    conn = ServerConnection(config, state)
     try:
         assert await conn.ensure_connected(), conn.last_error
         assert conn.tool_count == 1

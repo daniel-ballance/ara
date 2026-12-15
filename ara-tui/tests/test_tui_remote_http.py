@@ -341,7 +341,7 @@ def test_http_server_sessions_and_models_endpoints_roundtrip(tmp_path: Path) -> 
                 runtime._context_window = None
                 return ref
 
-            runtime.set_model = fake_set  # type: ignore[method-assign]
+            runtime.set_model = fake_set
             transport._remote_context_window = 128_000
             switched = await transport.switch_model("chatgpt:gpt-6.2-sol")
             assert switched == "chatgpt:gpt-6.2-sol"

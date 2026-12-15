@@ -119,7 +119,7 @@ class PageStateDelta(BaseModel):
     deletes: list[str] = Field(default_factory=list)
 
 
-PageStateChangeHook = Callable[[PageStateSnapshot, PageStateDelta, list[str]], None]
+PageStateChangeHook = Callable[[PageStateSnapshot, PageStateDelta, list[str]], Any]
 
 
 class PageStateStore:

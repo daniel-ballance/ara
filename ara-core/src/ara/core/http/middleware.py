@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from starlette.responses import JSONResponse
 
-from ara.core.http.web_shell import _is_public_web_shell_path
+from ara.core.http.web_shell import is_public_web_shell_path
 
 if TYPE_CHECKING:
     from ara.core.http.common import ServerContext
@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 ASGIApp = Callable[..., Any]
 
 
-class _BearerAuthMiddleware:
+class BearerAuthMiddleware:
     """Pure ASGI Bearer token guard (SSE-safe, byte-level constant-time comparison, RFC 7235)."""
 
     def __init__(
@@ -46,7 +46,7 @@ class _BearerAuthMiddleware:
             is_public_static = (
                 self._allow_public_web_shell
                 and method in ("GET", "HEAD")
-                and _is_public_web_shell_path(path)
+                and is_public_web_shell_path(path)
             )
             if not is_public_static and not (self._allow_preflight and method == "OPTIONS"):
                 raw_auth = b""
@@ -87,7 +87,7 @@ def owned_threads_middleware(app: ASGIApp, ctx: ServerContext) -> ASGIApp:
     return owned_threads
 
 
-class _PrimaryProjectPrefixStripper:
+class PrimaryProjectPrefixStripper:
     """Route `/p/{primary_id}/*` directly into the in-process primary runtime."""
 
     def __init__(self, inner: Any, primary_id: str) -> None:

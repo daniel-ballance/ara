@@ -12,6 +12,7 @@ stays fast.
 
 from __future__ import annotations
 
+import builtins
 import logging
 import os
 import re
@@ -29,7 +30,7 @@ from pydantic_core import from_json
 
 from ara.core.session_transforms import (
     TurnNode,
-    _derive_title,
+    derive_title,
     derive_title_from_text,
     export_session_html,
     list_user_turns,
@@ -269,7 +270,7 @@ class SessionStore:
             resolved_workspace = (
                 existing.workspace_dir if existing is not None else str(workspace_dir.resolve())
             )
-            derived_title = _derive_title(messages) if messages else ""
+            derived_title = derive_title(messages) if messages else ""
             resolved_title = (
                 title.strip()
                 if title and title.strip()
@@ -280,51 +281,50 @@ class SessionStore:
                 tuple(getattr(existing, field) for field in _ACTIVE_STEP_FIELDS)
                 if existing and not clear_active_step else (None, None, None)
             )
-            summary = SessionSummary(
-                session_id=session_id,
-                workspace_dir=resolved_workspace,
-                agent_name=agent_name,
-                model=model,
-                reasoning_effort=reasoning_effort,
-                title=resolved_title,
-                message_count=len(messages),
-                pinned=pinned if pinned is not None else (existing.pinned if existing else False),
-                archived=(
-                    archived if archived is not None else (existing.archived if existing else False)
-                ),
-                parent_session_id=(
+            summary_data: dict[str, Any] = {
+                "session_id": session_id,
+                "workspace_dir": resolved_workspace,
+                "agent_name": agent_name,
+                "model": model,
+                "reasoning_effort": reasoning_effort,
+                "title": resolved_title,
+                "message_count": len(messages),
+                "pinned": pinned if pinned is not None else (existing.pinned if existing else False),
+                "archived": archived if archived is not None else (existing.archived if existing else False),
+                "parent_session_id": (
                     parent_session_id
                     if parent_session_id is not None
                     else (existing.parent_session_id if existing else None)
                 ),
-                parent_turn_index=(
+                "parent_turn_index": (
                     parent_turn_index
                     if parent_turn_index is not None
                     else (existing.parent_turn_index if existing else None)
                 ),
-                project_id=(
-                    project_id
-                    if project_id is not None
-                    else (existing.project_id if existing else None)
+                "project_id": (
+                    project_id if project_id is not None else (existing.project_id if existing else None)
                 ),
-                thread_workspace_dir=thread_workspace_dir or (existing.thread_workspace_dir if existing else None),
-                recovery_notice=(
-                    existing.recovery_notice if existing else None
-                ) if recovery_notice is _UNSET else recovery_notice,
+                "thread_workspace_dir": (
+                    thread_workspace_dir or (existing.thread_workspace_dir if existing else None)
+                ),
+                "recovery_notice": (
+                    (existing.recovery_notice if existing else None)
+                    if recovery_notice is _UNSET
+                    else recovery_notice
+                ),
                 **dict(zip(_ACTIVE_STEP_FIELDS, step_values, strict=True)),
-                worktree_path=(
+                "worktree_path": (
                     worktree_path
                     if worktree_path is not None
                     else (existing.worktree_path if existing else None)
                 ),
-                branch=branch if branch is not None else (existing.branch if existing else None),
-                created_at=created_at,
-                updated_at=now,
-                **{
-                    **({name: getattr(existing, name) for name in _LIFECYCLE_FIELDS} if existing else {}),
-                    **{name: value for name, value in (lifecycle or {}).items() if name in _LIFECYCLE_FIELDS},
-                },
-            )
+                "branch": branch if branch is not None else (existing.branch if existing else None),
+                "created_at": created_at,
+                "updated_at": now,
+                **({name: getattr(existing, name) for name in _LIFECYCLE_FIELDS} if existing else {}),
+                **{name: value for name, value in (lifecycle or {}).items() if name in _LIFECYCLE_FIELDS},
+            }
+            summary = SessionSummary.model_validate(summary_data)
 
             meta_bytes = _SessionMetaRecord(summary=summary).model_dump_json().encode("utf-8")
             if messages:
@@ -403,7 +403,7 @@ class SessionStore:
             lifecycle={"last_run_status": run_outcome, "last_run_completed_at": datetime.now(UTC)},
         )
 
-    def load_model_surfaces(self, session_id: str) -> list[dict[str, Any]] | None:
+    def load_model_surfaces(self, session_id: str) -> builtins.list[dict[str, Any]] | None:
         """Read the optional surface checkpoint without deserializing model history."""
         path = self.session_path(session_id)
         try:
@@ -433,7 +433,7 @@ class SessionStore:
 
     def load(
         self, session_id: str, *, sanitize: bool = True
-    ) -> tuple[SessionSummary, list[ModelMessage]]:
+    ) -> tuple[SessionSummary, builtins.list[ModelMessage]]:
         """Load one session by exact ID or unambiguous ID prefix.
 
         When `sanitize=True` (default), dangling open tool calls are closed with
@@ -542,7 +542,7 @@ class SessionStore:
         query: str | None = None,
         include_archived: bool = True,
         limit: int = 50,
-    ) -> list[SessionSummary]:
+    ) -> builtins.list[SessionSummary]:
         """List saved sessions newest-first, optionally filtered by workspace or text query."""
         directory = self.sessions_dir
         if not directory.is_dir():
@@ -575,7 +575,7 @@ class SessionStore:
         new_session_id: str | None = None,
         title: str | None = None,
         turn_index: int | None = None,
-    ) -> tuple[SessionSummary, list[ModelMessage]]:
+    ) -> tuple[SessionSummary, builtins.list[ModelMessage]]:
         """Duplicate an existing persisted session (and its Canvas sidecar) into a new session ID."""
         source_meta, messages = self.load(session_id)
         if turn_index is not None:
@@ -672,7 +672,7 @@ __all__ = [
     "SessionStore",
     "SessionSummary",
     "TurnNode",
-    "_derive_title",
+    "derive_title",
     "_validate_session_id",
     "derive_title_from_text",
     "export_session_html",

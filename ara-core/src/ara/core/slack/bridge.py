@@ -148,7 +148,8 @@ class SlackBotBridge:
             if isinstance(event, dict):
                 await self.handle_event(event)
         elif env_type == "interactive":
-            await self.handle_interactive(payload)
+            envelope_id = str(envelope.get("envelope_id") or "")
+            await self.handle_interactive(payload, envelope_id=envelope_id)
 
     async def handle_event(self, event: dict[str, Any]) -> None:
         ev_type = str(event.get("type") or "")
@@ -215,21 +216,31 @@ class SlackBotBridge:
                 channel=channel, thread_ts=reply_ts, thread_id=thread_id, prompt=prompt
             )
 
-    async def handle_interactive(self, payload: dict[str, Any]) -> None:
+    async def handle_interactive(self, payload: dict[str, Any], *, envelope_id: str = "") -> None:
         if payload.get("type") != "block_actions":
             return
+        slack_uid = str((payload.get("user") or {}).get("id") or "")
+        if not slack_uid or not self._is_slack_user_allowed(slack_uid):
+            return
+        dedup_token = envelope_id or str(payload.get("trigger_id") or "")
+        if dedup_token and self._is_duplicate_event(f"interactive:{dedup_token}"):
+            return
         channel = str((payload.get("channel") or {}).get("id") or "")
-        msg = payload.get("message") if isinstance(payload.get("message"), dict) else {}
+        raw_msg = payload.get("message")
+        msg: dict[str, Any] = raw_msg if isinstance(raw_msg, dict) else {}
         msg_ts = str(msg.get("ts") or "")
         thread_ts = str(msg.get("thread_ts") or msg_ts)
-        slack_uid = str((payload.get("user") or {}).get("id") or "")
         user = self._users.resolve_by_slack_user_id(slack_uid)
         actor = user.display_name if user else slack_uid
 
         for action in payload.get("actions") or ():
             if not isinstance(action, dict):
                 continue
-            parsed = parse_slack_action_id(str(action.get("action_id") or ""))
+            action_id = str(action.get("action_id") or "")
+            action_ts = str(action.get("action_ts") or "")
+            if not dedup_token and action_ts and self._is_duplicate_event(f"action:{action_id}:{action_ts}"):
+                continue
+            parsed = parse_slack_action_id(action_id)
             if not parsed:
                 continue
             if parsed["kind"] == "interrupt":
@@ -253,26 +264,28 @@ class SlackBotBridge:
         decision = parsed["decision"]
         thread_id = parsed["thread_id"]
         interrupt_id = parsed["interrupt_id"]
-        if channel and msg_ts:
-            label = "Approved" if decision == "approve" else ("Denied" if decision == "deny" else f"Selected `{decision}`")
-            await self.web.chat_update(
+        lock = self._thread_locks.setdefault(thread_id, asyncio.Lock())
+        async with lock:
+            if channel and msg_ts:
+                label = "Approved" if decision == "approve" else ("Denied" if decision == "deny" else f"Selected `{decision}`")
+                await self.web.chat_update(
+                    channel=channel,
+                    ts=msg_ts,
+                    text=f"{label} by {actor}",
+                    blocks=[{"type": "context", "elements": [{"type": "mrkdwn", "text": f"*{label}* by {actor}"}]}],
+                )
+            resume_entry = {
+                "id": interrupt_id,
+                "approved": decision != "deny",
+                "decision": decision,
+            }
+            await self._run_and_relay(
                 channel=channel,
-                ts=msg_ts,
-                text=f"{label} by {actor}",
-                blocks=[{"type": "context", "elements": [{"type": "mrkdwn", "text": f"*{label}* by {actor}"}]}],
+                thread_ts=thread_ts,
+                thread_id=thread_id,
+                prompt="",
+                resume=[resume_entry],
             )
-        resume_entry = {
-            "id": interrupt_id,
-            "approved": decision != "deny",
-            "decision": decision,
-        }
-        await self._run_and_relay(
-            channel=channel,
-            thread_ts=thread_ts,
-            thread_id=thread_id,
-            prompt="",
-            resume=[resume_entry],
-        )
 
     async def _resolve_a2ui_action(
         self,
@@ -377,7 +390,8 @@ class SlackBotBridge:
         for item in interrupts:
             int_id = str(item.get("id") or uuid4().hex[:8])
             reason = str(item.get("reason") or "Approval required")
-            payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+            raw_payload = item.get("payload")
+            payload: dict[str, Any] = raw_payload if isinstance(raw_payload, dict) else {}
             summary = str(payload.get("summary") or payload.get("question") or reason)
             raw_opts = payload.get("options") if isinstance(payload.get("options"), list) else None
             opts = (

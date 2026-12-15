@@ -212,7 +212,7 @@ def test_py_yaml_code_mode_drops_superseded_tools_and_spills_to_read_file(
                 )
             }
         elif state["turn"] == 2:
-            for part in messages[-1].parts:  # type: ignore[attr-defined]
+            for part in getattr(messages[-1], "parts", ()):
                 if isinstance(part, ToolReturnPart):
                     state["spill_text"] = str(part.content)
             match = re.search(r"read_file\(path='([^']+)'\)", str(state["spill_text"]))
@@ -228,7 +228,7 @@ def test_py_yaml_code_mode_drops_superseded_tools_and_spills_to_read_file(
             }
         else:
             last_return = ""
-            for part in messages[-1].parts:  # type: ignore[attr-defined]
+            for part in getattr(messages[-1], "parts", ()):
                 if isinstance(part, ToolReturnPart):
                     last_return = str(part.content)
             assert "xxxxxx" in last_return

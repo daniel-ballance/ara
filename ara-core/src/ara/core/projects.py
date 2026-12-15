@@ -7,6 +7,7 @@ across multiple repositories plus an always-available Scratch workspace.
 
 from __future__ import annotations
 
+import builtins
 import hashlib
 import os
 import time
@@ -131,7 +132,7 @@ class ProjectRegistry:
             git_branch=None,
         )
 
-    def _read_all(self) -> list[Project]:
+    def _read_all(self) -> builtins.list[Project]:
         if not self._path.is_file():
             return []
         try:
@@ -141,7 +142,7 @@ class ProjectRegistry:
         except Exception:
             return []
 
-    def _write_all(self, projects: list[Project]) -> None:
+    def _write_all(self, projects: builtins.list[Project]) -> None:
         payload = _RegistryFile(
             projects=[p for p in projects if not p.is_scratch and p.id != SCRATCH_PROJECT_ID]
         ).model_dump_json(indent=2)
@@ -195,7 +196,7 @@ class ProjectRegistry:
         self._write_all(projects)
         return proj
 
-    def list(self, *, primary_id: str | None = None) -> list[Project]:
+    def list(self, *, primary_id: str | None = None) -> builtins.list[Project]:
         """Return `[Scratch, ...registered_projects]` with fresh git branch metadata."""
         saved = self._read_all()
         hydrated = [self._hydrate_git(p, primary_id=primary_id) for p in saved]

@@ -10,7 +10,7 @@
 //   node web.mjs --list-devices
 //
 // Library (custom multi-step scenarios):
-//   import { openAra, sendPrompt, waitRunning, waitIdle, checkpoint, setOrientation, finish } from '<skill>/scripts/web.mjs';
+//   import { openAra, sendPrompt, waitRunning, waitIdle, checkpoint, setOrientation, finish } from './web.mjs';
 //
 // Engines: Apple devices default to real WebKit (Safari's engine), run in a container by
 // pw-webkit.sh because Fedora can't run Playwright's WebKit natively. Desktop rows use Chromium.

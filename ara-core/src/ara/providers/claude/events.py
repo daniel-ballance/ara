@@ -21,7 +21,7 @@ from pydantic_ai.profiles.anthropic import (
     resolve_anthropic_effort,
     resolve_anthropic_thinking_display,
 )
-from pydantic_ai.settings import ModelSettings, ThinkingEffort, ThinkingLevel
+from pydantic_ai.settings import ModelSettings, ThinkingLevel
 from pydantic_ai.usage import RequestUsage
 
 # Claude Code built-in tools we safely expose when requested via Pydantic AI
@@ -201,7 +201,7 @@ def resolve_claude_settings(
         resolved_effort = _normalize_explicit_effort(explicit_effort)
     elif isinstance(unified_thinking, str) and supports_effort:
         resolved_effort = resolve_anthropic_effort(
-            cast(ThinkingEffort, unified_thinking),
+            unified_thinking,
             supports_xhigh=supports_xhigh,
             supports_max=supports_max,
         )

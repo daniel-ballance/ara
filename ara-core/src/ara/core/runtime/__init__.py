@@ -7,7 +7,7 @@ object bound to that runtime (or as pure functions/data), and never imports a UI
 
 - `types`             — leaf data types (queue entries, journal records, AskUser payloads, `monotonic`)
 - `delegate`          — typed one-line `AraRuntime` -> collaborator method forwarding
-- `agui`              — AG-UI adapter/stream, cancelled-run repair, resume entries, `_finish_turn`
+- `agui`              — AG-UI adapter/stream, cancelled-run repair, resume entries, `finish_turn`
 - `journal`           — sequenced replay journal, thread status, event/wakeup/reload listeners
 - `queue`             — per-thread prompt queue and mid-run steering hook
 - `host`              — `RuntimeHost` extension host (+ MCP tool-call observer)

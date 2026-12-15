@@ -9,7 +9,7 @@ import asyncio
 import re
 from typing import Any
 
-from ara.telemetry.logging import _STATE
+from ara.telemetry.logging import STATE
 from ara.telemetry.otel import (
     extract_trace_context,
     record_span_cancelled,
@@ -81,9 +81,6 @@ def normalize_http_method(method: str) -> str:
     return method if method in _HTTP_METHODS else "_OTHER"
 
 
-_normalize_http_route = normalize_http_route
-_skip_http_route = skip_http_route
-_normalize_http_method = normalize_http_method
 
 
 class OTelASGIMiddleware:
@@ -93,7 +90,7 @@ class OTelASGIMiddleware:
         self.app = app
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-        if scope.get("type") != "http" or not _STATE.otel_active:
+        if scope.get("type") != "http" or not STATE.otel_active:
             await self.app(scope, receive, send)
             return
 

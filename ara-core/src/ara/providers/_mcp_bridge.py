@@ -28,7 +28,7 @@ from collections.abc import Sequence
 from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 import uvicorn
 from fastmcp import FastMCP
@@ -232,13 +232,13 @@ class FastMCPToolBridge:
             port=self._port,
             log_level="critical",
             lifespan="on",
-            timeout_graceful_shutdown=2.0,
+            timeout_graceful_shutdown=2,
         )
         self._server = uvicorn.Server(config)
         # SHIM(uvicorn): Prevent uvicorn from installing process-wide SIGINT/SIGTERM
         # handlers that conflict with Ara's terminal signal handling.
         # Remove when: `uvicorn.Config` supports disabling signal handler installation.
-        self._server.capture_signals = nullcontext  # type: ignore[method-assign]
+        cast(Any, self._server).capture_signals = nullcontext
         self._serve_task = asyncio.create_task(self._server.serve(sockets=[sock]))
 
         while not self._server.started:

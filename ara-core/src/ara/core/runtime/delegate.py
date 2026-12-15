@@ -18,8 +18,9 @@ class delegate[**P, R]:
 
     def __init__(self, collaborator: str, method: Callable[Concatenate[Any, P], R]) -> None:
         self._collaborator = collaborator
-        self._method = method.__name__
-        self.__name__ = method.__name__
+        method_name = str(getattr(method, "__name__", ""))
+        self._method = method_name
+        self.__name__ = method_name
         self.__doc__ = method.__doc__
 
     def __set_name__(self, owner: type, name: str) -> None:

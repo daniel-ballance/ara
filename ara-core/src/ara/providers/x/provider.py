@@ -132,9 +132,13 @@ class XProvider(OAuthCredentialsProvider[XCredentials]):
         assert openai_client is None or base_url is None, (
             "Cannot provide both `openai_client` and `base_url`"
         )
-        settings = XProviderSettings() if (base_url is None or client_id is None) else None
-        self._base_url = (base_url or settings.base_url).rstrip("/")  # type: ignore[union-attr]
-        self._client_id = client_id or settings.client_id  # type: ignore[union-attr]
+        if base_url is None or client_id is None:
+            settings = XProviderSettings()
+            self._base_url = (base_url or settings.base_url).rstrip("/")
+            self._client_id = client_id or settings.client_id
+        else:
+            self._base_url = base_url.rstrip("/")
+            self._client_id = client_id
         self._token_url = token_url
         super().__init__(
             credentials,

@@ -102,12 +102,12 @@ async def listen_background_events(
                 if (
                     getattr(event, "type", None) == "CUSTOM"
                     and getattr(event, "name", None) == WAKEUP_EVENT_NAME
-                    and isinstance(getattr(event, "value", None), dict)
+                    and isinstance(ev_value := getattr(event, "value", None), dict)
                 ):
-                    target_tid = event.value.get("thread_id")
+                    target_tid = ev_value.get("thread_id")
                     if target_tid and target_tid != get_thread_id():
                         continue
-                    prompt = str(event.value.get("prompt") or "").strip()
+                    prompt = str(ev_value.get("prompt") or "").strip()
                     if prompt:
                         on_wakeup(prompt)
                     continue
@@ -156,7 +156,7 @@ async def stream_sse_post(
 ) -> AsyncIterator[BaseEvent]:
     """Stream an HTTP POST SSE endpoint with OTel span, history recording, and cancel support."""
     queue: asyncio.Queue[BaseEvent | None] = asyncio.Queue()
-    recorder = _RemoteHistoryRecorder(messages)
+    recorder = RemoteHistoryRecorder(messages)
     started = asyncio.Event()
     path_label = urlsplit(url).path or "/ag-ui"
 
@@ -246,7 +246,7 @@ async def stream_sse_post(
             on_task_end(reader_task)
 
 
-class _RemoteHistoryRecorder:
+class RemoteHistoryRecorder:
     """Tracks AG-UI messages (assistant text, tool calls, tool results, snapshots) for stateless HTTP servers."""
 
     def __init__(self, messages: list[Any]) -> None:

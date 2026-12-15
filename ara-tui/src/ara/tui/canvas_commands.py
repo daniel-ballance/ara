@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from ara.tui.canvas_layout import CANVAS_LAYOUTS
-from ara.tui.transport.protocol import CanvasLayoutMode
 from ara.tui.widgets.pickers import InlinePickerPanel, PickerOption
 
 if TYPE_CHECKING:
@@ -27,7 +26,7 @@ async def execute_canvas_command(canvas: CanvasController, arguments: str) -> bo
             await canvas.notice(f"Canvas follow: {'on' if canvas.follow_agent else 'off'}", level="info")
     elif command == "layout":
         if value in CANVAS_LAYOUTS:
-            await canvas.layout.set_mode(cast(CanvasLayoutMode, value))
+            await canvas.layout.set_mode(value)
         elif value:
             await canvas.notice("Usage: /canvas layout [chat-first|canvas-first|auto]", level="warning")
             return True

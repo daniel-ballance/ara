@@ -27,7 +27,7 @@ lazy from ara.core.a2ui.custom_components import (
 lazy from ara.core.a2ui.extended_components import build_extended_component_apis
 lazy from ara.core.a2ui.operational_components import build_operational_component_apis
 lazy from ara.core.a2ui.schema_summary import summarize_schema_props
-from ara.core.a2ui_docs import BUILTIN_COMPONENT_NAMES, _COMPONENT_DOCS, ComponentFidelity, UIComponentCategory, _ComponentDoc
+from ara.core.a2ui_docs import BUILTIN_COMPONENT_NAMES, COMPONENT_DOCS, ComponentFidelity, UIComponentCategory, ComponentDoc
 from ara.core.protocol import ARA_CATALOG_ID, BASIC_CATALOG_ID
 
 __all__ = [
@@ -40,7 +40,7 @@ __all__ = [
     "UIComponentDetail",
     "UIComponentMatch",
     "UIComponentSearchResult",
-    "_COMPONENT_DOCS",
+    "COMPONENT_DOCS",
     "describe_ui_components",
     "get_ara_catalog",
     "get_base_ara_catalog",
@@ -50,7 +50,7 @@ __all__ = [
     "uses_extended_components",
 ]
 
-EXTENDED_COMPONENT_NAMES: frozenset[str] = frozenset(doc.name for doc in _COMPONENT_DOCS if doc.catalog == "ara")
+EXTENDED_COMPONENT_NAMES: frozenset[str] = frozenset(doc.name for doc in COMPONENT_DOCS if doc.catalog == "ara")
 
 EXTENDED_FUNCTION_NAMES: frozenset[str] = frozenset(
     {
@@ -182,7 +182,7 @@ def get_base_ara_catalog(*, include_defaults: bool = False) -> Any:
     """Build the shared catalog. Only pre-negotiation clients need bundled visual schemas."""
     from ara.core.a2ui import get_basic_catalog
 
-    basic = get_basic_catalog()
+    basic: Any = get_basic_catalog()
     return basic.derive(
         catalog_id=ARA_CATALOG_ID,
         components=[
@@ -332,9 +332,9 @@ def resolve_catalog_id(
 
 
 # ── Progressive Component Discovery Registry ─────────────────────────────────
-# `_COMPONENT_DOCS` (static data) lives in `ara.core.a2ui_docs` and is re-exported here.
+# `COMPONENT_DOCS` (static data) lives in `ara.core.a2ui_docs` and is re-exported here.
 
-_DOCS_BY_LOWER: dict[str, _ComponentDoc] = {doc.name.lower(): doc for doc in _COMPONENT_DOCS}
+_DOCS_BY_LOWER: dict[str, ComponentDoc] = {doc.name.lower(): doc for doc in COMPONENT_DOCS}
 
 
 class UIComponentMatch(BaseModel):
@@ -392,10 +392,10 @@ def _custom_component_docs(
     extra_components: Mapping[str, CustomUIComponentSpec] | None = None,
     *,
     client_capabilities: ClientUICapabilities | None = None,
-) -> list[_ComponentDoc]:
+) -> list[ComponentDoc]:
     extras = _resolve_extra_components(extra_components, client_capabilities=client_capabilities)
     inline = client_capabilities.negotiated.inline_specs if client_capabilities and client_capabilities.negotiated else {}
-    docs: list[_ComponentDoc] = []
+    docs: list[ComponentDoc] = []
     for name in sorted(inline.keys() | extras.keys()):
         if name in extras:
             spec, label = extras[name], _custom_catalog_label(extras[name].extension_name)
@@ -403,7 +403,7 @@ def _custom_component_docs(
             spec, label = inline[name], "client:inline"
         category = spec.category or "data"
         docs.append(
-            _ComponentDoc(
+            ComponentDoc(
                 name=spec.name,
                 category=category,
                 catalog=label,
@@ -425,7 +425,7 @@ def _merge_notes(base_notes: str, client_notes: str) -> str | None:
 def _discovery_docs(
     extra_components: Mapping[str, CustomUIComponentSpec] | None,
     caps: ClientUICapabilities | None,
-) -> dict[str, _ComponentDoc]:
+) -> dict[str, ComponentDoc]:
     """Use the active interface's descriptions, search terms and examples for this turn."""
     docs = dict(_DOCS_BY_LOWER)
     for doc in _custom_component_docs(extra_components, client_capabilities=caps):
@@ -464,7 +464,7 @@ def search_ui_components(
     tokens = [tok for tok in query.lower().replace(",", " ").replace("-", " ").split() if tok]
     all_docs = _discovery_docs(extra_components, caps).values()
 
-    scored: list[tuple[int, int, int, _ComponentDoc, ComponentFidelity]] = []
+    scored: list[tuple[int, int, int, ComponentDoc, ComponentFidelity]] = []
     for idx, doc in enumerate(all_docs):
         lower = doc.name.lower()
         if has_filter and lower not in supported_lower:

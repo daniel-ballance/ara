@@ -1,5 +1,6 @@
 """Per-run Dynamic Canvas `CanvasCapability` and its typed tool result schemas."""
 
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -11,7 +12,7 @@ from pydantic_ai.tools import ToolAnnotations
 from pydantic_ai.toolsets import FunctionToolset
 
 from ara.core.a2ui.events import CanvasCommitEvent
-from ara.core.a2ui.instructions import _A2UI_DESIGN_AND_CATALOG_RULES
+from ara.core.a2ui.instructions import A2UI_DESIGN_AND_CATALOG_RULES
 from ara.core.a2ui.tool_results import (
     CanvasPageToolResult,
     CanvasReadResult,
@@ -79,11 +80,11 @@ def _build_canvas_instructions() -> str:
         "- In `update_surface`, pass `components` to upsert components by `id`, `remove_component_ids` "
         "to delete non-root components, `data_model` to replace the dataModel, or `data_model_path` "
         "+ `data_model_value` (`null` deletes the path).\n"
-        f"{_A2UI_DESIGN_AND_CATALOG_RULES}"
+        f"{A2UI_DESIGN_AND_CATALOG_RULES}"
     )
 
 
-_CANVAS_INSTRUCTIONS = _build_canvas_instructions()
+CANVAS_INSTRUCTIONS = _build_canvas_instructions()
 
 
 class CanvasToolBackend(Protocol):
@@ -99,31 +100,32 @@ class CanvasToolBackend(Protocol):
 
     def manifest(self) -> str: ...
 
-    async def render(self, **kwargs: Any) -> tuple[SurfaceToolResult, CanvasCommit | None]: ...
-
-    async def update(self, **kwargs: Any) -> tuple[SurfaceToolResult, CanvasCommit | None]: ...
-
-    async def promote(self, **kwargs: Any) -> tuple[SurfaceToolResult, CanvasCommit | None]: ...
-
-    async def arrange(self, **kwargs: Any) -> tuple[CanvasToolResult, CanvasCommit | None]: ...
-
-    async def remove(self, **kwargs: Any) -> tuple[SurfaceToolResult, CanvasCommit | None]: ...
-
-    async def read(self, **kwargs: Any) -> CanvasReadResult: ...
-
-    async def test_action(self, **kwargs: Any) -> SurfaceActionTestResult: ...
-
-    async def manage_pages(self, **kwargs: Any) -> tuple[CanvasPageToolResult, CanvasCommit | None]: ...
-
-    async def search_templates(self, **kwargs: Any) -> CanvasTemplateSearchResult: ...
-
-    async def describe_template(self, **kwargs: Any) -> CanvasTemplateDescribeResult: ...
-
-    async def apply_template(self, **kwargs: Any) -> tuple[CanvasTemplateApplyResult, CanvasCommit | None]: ...
-
-    async def save_template(self, **kwargs: Any) -> CanvasTemplateSaveResult: ...
-
-    async def run_recipe(self, **kwargs: Any) -> QueryRecipeRunResult: ...
+    @property
+    def render(self) -> Callable[..., Awaitable[tuple[SurfaceToolResult, CanvasCommit | None]]]: ...
+    @property
+    def update(self) -> Callable[..., Awaitable[tuple[SurfaceToolResult, CanvasCommit | None]]]: ...
+    @property
+    def promote(self) -> Callable[..., Awaitable[tuple[SurfaceToolResult, CanvasCommit | None]]]: ...
+    @property
+    def arrange(self) -> Callable[..., Awaitable[tuple[CanvasToolResult, CanvasCommit | None]]]: ...
+    @property
+    def remove(self) -> Callable[..., Awaitable[tuple[SurfaceToolResult, CanvasCommit | None]]]: ...
+    @property
+    def read(self) -> Callable[..., Awaitable[CanvasReadResult]]: ...
+    @property
+    def test_action(self) -> Callable[..., Awaitable[SurfaceActionTestResult]]: ...
+    @property
+    def manage_pages(self) -> Callable[..., Awaitable[tuple[CanvasPageToolResult, CanvasCommit | None]]]: ...
+    @property
+    def search_templates(self) -> Callable[..., Awaitable[CanvasTemplateSearchResult]]: ...
+    @property
+    def describe_template(self) -> Callable[..., Awaitable[CanvasTemplateDescribeResult]]: ...
+    @property
+    def apply_template(self) -> Callable[..., Awaitable[tuple[CanvasTemplateApplyResult, CanvasCommit | None]]]: ...
+    @property
+    def save_template(self) -> Callable[..., Awaitable[CanvasTemplateSaveResult]]: ...
+    @property
+    def run_recipe(self) -> Callable[..., Awaitable[QueryRecipeRunResult]]: ...
 
 
 def _backend_view(method: str) -> Any:
@@ -142,7 +144,7 @@ class CanvasCapability(AbstractCapability[Any]):
     thread_id: str
     backend: CanvasToolBackend
     allow_save_templates: bool = True
-    id: str = "ara_canvas"
+    id: str | None = "ara_canvas"
     include_instructions: bool = True
     _toolset: FunctionToolset[Any] = field(init=False, repr=False)
 
@@ -523,7 +525,7 @@ class CanvasCapability(AbstractCapability[Any]):
         if not self.include_instructions:
             return None
         return [
-            InstructionPart(_CANVAS_INSTRUCTIONS, dynamic=False, name="ara_a2ui_static"),
+            InstructionPart(CANVAS_INSTRUCTIONS, dynamic=False, name="ara_a2ui_static"),
             self._dynamic_manifest,
         ]
 

@@ -371,7 +371,7 @@
     font-size: 0.56rem;
   }
 
-  :is(.composer-dock, .timeline-viewport).hydrating { visibility: hidden; }
+  :is(.composer-dock, .timeline-stage).hydrating { visibility: hidden; }
 
   /* Cold load: chrome driven by /health and the restored thread (hub quick strip, search + thread
    * list, footer actions, header breadcrumb + actions) stays invisible until the first hydrated

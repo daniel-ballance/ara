@@ -19,9 +19,9 @@ from pydantic import BaseModel, Field
 
 from ara.settings import TelemetrySettings, get_settings
 
-_THREAD_ID_VAR: ContextVar[str | None] = ContextVar("ara_thread_id", default=None)
+THREAD_ID_VAR: ContextVar[str | None] = ContextVar("ara_thread_id", default=None)
 
-_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # URL userinfo credentials (`https://user:pass@host`)
     (re.compile(r"(://)[^/\s:@]+:[^@\s]+@"), r"\1[REDACTED]@"),
     # Authorization header
@@ -46,7 +46,7 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
 )
 
-_ALLOWED_LOG_EXTRA_KEYS: frozenset[str] = frozenset(
+ALLOWED_LOG_EXTRA_KEYS: frozenset[str] = frozenset(
     {
         "agent",
         "command",
@@ -126,7 +126,7 @@ _ALLOWED_LOG_EXTRA_KEYS: frozenset[str] = frozenset(
     }
 )
 
-_OTEL_DIAGNOSTIC_LOGGERS: tuple[str, ...] = (
+OTEL_DIAGNOSTIC_LOGGERS: tuple[str, ...] = (
     "opentelemetry",
     "urllib3",
 )
@@ -147,7 +147,7 @@ class LogEntry(BaseModel):
     fields: dict[str, Any] = Field(default_factory=dict)
 
 
-class _TelemetryRuntimeState:
+class TelemetryRuntimeState:
     """Single process-level owner for active logging handlers and OTel providers."""
 
     def __init__(self) -> None:
@@ -169,25 +169,25 @@ class _TelemetryRuntimeState:
         self.tracer_provider: Any | None = None
         self.logger_provider: Any | None = None
         self.meter_provider: Any | None = None
-        self._saved_ara_logger: tuple[list[logging.Handler], list[logging.Filter], bool, int] | None = None
+        self._saved_ara_logger: tuple[list[logging.Handler], list[Any], bool, int] | None = None
         self._saved_diag_loggers: dict[str, tuple[list[logging.Handler], bool, int]] = {}
 
 
-_STATE = _TelemetryRuntimeState()
+STATE = TelemetryRuntimeState()
 
 
 def current_thread_id() -> str | None:
     """Return the active thread/session ID bound to the current async context, if any."""
-    return _THREAD_ID_VAR.get()
+    return THREAD_ID_VAR.get()
 
 
 def set_thread_id_context(thread_id: str | None) -> Token[str | None]:
-    return _THREAD_ID_VAR.set(thread_id)
+    return THREAD_ID_VAR.set(thread_id)
 
 
 def reset_thread_id_context(token: Token[str | None]) -> None:
     try:
-        _THREAD_ID_VAR.reset(token)
+        THREAD_ID_VAR.reset(token)
     except ValueError:
         pass
 
@@ -195,7 +195,7 @@ def reset_thread_id_context(token: Token[str | None]) -> None:
 def sanitize_text(text: str, *, max_chars: int | None = 1000) -> str:
     """Redact common credential patterns and optionally limit the resulting text."""
     cleaned = text
-    for pattern, repl in _SECRET_PATTERNS:
+    for pattern, repl in SECRET_PATTERNS:
         cleaned = pattern.sub(repl, cleaned)
     if max_chars is not None and len(cleaned) > max_chars:
         cleaned = cleaned[: max_chars - 1] + "…"
@@ -208,7 +208,7 @@ def sanitize_fields(raw: Mapping[str, Any] | None) -> dict[str, Any]:
         return {}
     out: dict[str, Any] = {}
     for key, val in raw.items():
-        if key not in _ALLOWED_LOG_EXTRA_KEYS or val is None:
+        if key not in ALLOWED_LOG_EXTRA_KEYS or val is None:
             continue
         if isinstance(val, str):
             out[key] = sanitize_text(val, max_chars=240)
@@ -219,7 +219,7 @@ def sanitize_fields(raw: Mapping[str, Any] | None) -> dict[str, Any]:
     return out
 
 
-def _infer_layer(logger_name: str) -> str:
+def infer_layer(logger_name: str) -> str:
     if logger_name.startswith("ara.tui"):
         return "tui"
     if logger_name.startswith("ara.core"):
@@ -236,7 +236,7 @@ def _infer_layer(logger_name: str) -> str:
 
 
 def _active_trace_and_span_ids() -> tuple[str | None, str | None]:
-    if not _STATE.otel_active:
+    if not STATE.otel_active:
         return None, None
     try:
         from opentelemetry import trace
@@ -249,7 +249,7 @@ def _active_trace_and_span_ids() -> tuple[str | None, str | None]:
     return None, None
 
 
-class _SecureRotatingFileHandler(RotatingFileHandler):
+class SecureRotatingFileHandler(RotatingFileHandler):
     """`RotatingFileHandler` that enforces `0700` dir and `0600` file perms on open and rollover."""
 
     def _open(self) -> Any:
@@ -284,7 +284,7 @@ class _SecureRotatingFileHandler(RotatingFileHandler):
                 pass
 
 
-class _SanitizingLogFilter(logging.Filter):
+class SanitizingLogFilter(logging.Filter):
     """Pre-fan-out filter redacting message, exception info, and fields before ANY handler runs."""
 
     def __init__(self, *, service_name: str) -> None:
@@ -295,7 +295,7 @@ class _SanitizingLogFilter(logging.Filter):
         msg = sanitize_text(record.getMessage())
         if record.exc_info and record.exc_info[1] is not None:
             exc = record.exc_info[1]
-            if _STATE.include_content:
+            if STATE.include_content:
                 msg = f"{msg} ({type(exc).__name__}: {sanitize_text(str(exc), max_chars=240)})"
             else:
                 msg = f"{msg} ({type(exc).__name__})"
@@ -309,9 +309,9 @@ class _SanitizingLogFilter(logging.Filter):
         safe_fields = sanitize_fields(raw_fields if isinstance(raw_fields, Mapping) else None)
         # Replace raw dict with sanitized dict AND expose flat `ara.*` attrs for OTLP log handler.
         record.ara_fields = safe_fields
-        record.ara_layer = _infer_layer(record.name)
+        record.ara_layer = infer_layer(record.name)
         record.ara_service = self._service_name
-        thread_id = _THREAD_ID_VAR.get()
+        thread_id = THREAD_ID_VAR.get()
         if thread_id:
             record.ara_thread_id = thread_id
         for k, v in safe_fields.items():
@@ -319,7 +319,7 @@ class _SanitizingLogFilter(logging.Filter):
         return True
 
 
-class _JsonlFormatter(logging.Formatter):
+class JsonlFormatter(logging.Formatter):
     """Formats pre-sanitized `logging.LogRecord`s into `LogEntry` JSONL lines."""
 
     def __init__(self, *, service_name: str) -> None:
@@ -334,12 +334,12 @@ class _JsonlFormatter(logging.Formatter):
             ts=datetime.fromtimestamp(record.created, tz=UTC),
             level=record.levelname,
             logger=record.name,
-            layer=_infer_layer(record.name),
+            layer=infer_layer(record.name),
             service=self._service_name,
             msg=sanitize_text(record.getMessage()),
             trace_id=trace_id,
             span_id=span_id,
-            thread_id=_THREAD_ID_VAR.get(),
+            thread_id=THREAD_ID_VAR.get(),
             fields=safe_fields,
         )
         return entry.model_dump_json(exclude_none=True)
@@ -359,14 +359,14 @@ def safe_log_name(value: str) -> str:
     return "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in value)
 
 
-def _resolve_log_path(service_name: str, settings: TelemetrySettings) -> Path:
+def resolve_log_path(service_name: str, settings: TelemetrySettings) -> Path:
     if settings.log_file is not None:
         return settings.log_file.expanduser()
     safe_svc = safe_log_name(service_name)
     return get_settings().resolved_config_dir / "logs" / f"{safe_svc or 'ara'}.jsonl"
 
 
-def _iter_lines_reverse(path: Path, *, chunk_size: int = 16384) -> Iterator[str]:
+def iter_lines_reverse(path: Path, *, chunk_size: int = 16384) -> Iterator[str]:
     """Yield lines from `path` in reverse order without reading multi-MB files all at once."""
     with path.open("rb") as fh:
         fh.seek(0, os.SEEK_END)
@@ -430,9 +430,9 @@ def discover_log_files(
             cfg_log = settings.telemetry.log_file.expanduser()
             add_with_backups(cfg_log)
             add_dir(cfg_log.parent)
-        if _STATE.log_file is not None:
-            add_with_backups(_STATE.log_file)
-            add_dir(_STATE.log_file.parent)
+        if STATE.log_file is not None:
+            add_with_backups(STATE.log_file)
+            add_dir(STATE.log_file.parent)
         target_dir = log_dir or (settings.resolved_config_dir / "logs")
         add_dir(target_dir)
     return list(files)
@@ -458,7 +458,7 @@ def read_recent_logs(
     for path in files:
         matched_in_file = 0
         try:
-            for raw_line in _iter_lines_reverse(path):
+            for raw_line in iter_lines_reverse(path):
                 cleaned = raw_line.strip()
                 if not cleaned:
                     continue

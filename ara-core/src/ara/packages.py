@@ -683,10 +683,10 @@ target = Path(payload["target_path"]) if payload.get("target_path") else None
 base_tools = set()
 try:
     from ara.main import load_agent
-    from ara.core.session import _collect_agent_tool_names
+    from ara.core.session import collect_agent_tool_names
     ara_yaml = BUILTIN_AGENTS_DIR / "ara.yaml"
     if ara_yaml.is_file():
-        base_tools = _collect_agent_tool_names(load_agent(ara_yaml))
+        base_tools = collect_agent_tool_names(load_agent(ara_yaml))
 except Exception:
     base_tools = set()
 

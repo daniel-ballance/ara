@@ -6,7 +6,7 @@ import fcntl
 import os
 import secrets
 import stat
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -32,7 +32,7 @@ def _scope_path(scope: TemplateScope, workspace_dir: Path | None) -> Path:
 
 
 @contextmanager
-def _locked_scope(path: Path, *, create: bool) -> Iterator[int]:
+def _locked_scope(path: Path, *, create: bool) -> Generator[int]:
     try:
         with open_template_directory(path, create=create) as directory:
             fcntl.flock(directory, fcntl.LOCK_EX)

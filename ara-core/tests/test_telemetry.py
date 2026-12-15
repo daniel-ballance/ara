@@ -29,8 +29,8 @@ from ara.core.session import AraRuntime
 from ara.main import load_agent
 from ara.settings import TelemetrySettings
 from ara.telemetry import (
-    _SecureRotatingFileHandler,
-    _parse_otlp_headers,
+    SecureRotatingFileHandler,
+    parse_otlp_headers,
     configure_telemetry,
     log_event,
     read_recent_logs,
@@ -268,7 +268,7 @@ def test_review_regressions_redaction_otlp_logs_cli_markup_rollover_and_env_coer
     assert cfg.log_level == "DEBUG"
     assert cfg.resolved_viewer_url is None
     assert "tok123" not in repr(cfg)
-    assert _parse_otlp_headers(cfg.headers) == {"Authorization": "Bearer tok123"}
+    assert parse_otlp_headers(cfg.headers) == {"Authorization": "Bearer tok123"}
 
     # 2. Tighter secret redaction shapes (JSON, URL userinfo, Google API key, JWT, token=)
     for secret, sample in (
@@ -349,7 +349,7 @@ def test_review_regressions_redaction_otlp_logs_cli_markup_rollover_and_env_coer
 
     # 5. Rollover preserves 0600 on both active file and rotated `.1` backup
     rot_path = tmp_path / "rot" / "ara.jsonl"
-    handler = _SecureRotatingFileHandler(str(rot_path), maxBytes=64, backupCount=2, encoding="utf-8")
+    handler = SecureRotatingFileHandler(str(rot_path), maxBytes=64, backupCount=2, encoding="utf-8")
     try:
         for i in range(6):
             rec = logging.LogRecord("ara.rot", logging.INFO, "", 0, f"line-{i}-" + ("x" * 40), (), None)
@@ -500,9 +500,9 @@ def test_fastmcp_tool_bridge_suppresses_internal_loopback_spans(
     ("/some/path/with/private/data", "/*"),
 ])
 def test_http_route_grammar(path, expected) -> None:
-    from ara.telemetry import _normalize_http_route
+    from ara.telemetry import normalize_http_route
 
-    assert _normalize_http_route(path) == expected
+    assert normalize_http_route(path) == expected
 
 
 @pytest.mark.anyio

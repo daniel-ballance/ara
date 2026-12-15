@@ -11,10 +11,10 @@ from __future__ import annotations
 
 import asyncio
 import functools
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Mapping
 from contextlib import aclosing, contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 
 from ag_ui.encoder import EventEncoder
 from pydantic import BaseModel, ValidationError
@@ -89,7 +89,7 @@ def api_endpoint(fn: Callable[[Request], Awaitable[Any]]) -> Callable[[Request],
 def map_errors(
     *pairs: tuple[type[BaseException] | tuple[type[BaseException], ...], int],
     **extra: Any,
-) -> Iterator[None]:
+) -> Generator[None]:
     """Translate exceptions to `ApiError.detail(status, str(exc), **extra)` (first match wins)."""
     try:
         yield
@@ -123,7 +123,7 @@ def canvas_error_response(exc: CanvasError, **statuses: Any) -> JSONResponse:
 @contextmanager
 def canvas_errors(
     *, not_found: int = 404, default: int = 409, codes: Mapping[str, int] | None = None
-) -> Iterator[None]:
+) -> Generator[None]:
     """Raise `canvas_error_response(...)` as an `ApiError` for any `CanvasError`."""
     from ara.core.canvas import CanvasError
 
@@ -169,6 +169,26 @@ def thread_id_param(request: Request, *, require_json: bool = False) -> str:
         return validate_session_id(raw_id)
     except ValueError as exc:
         raise ApiError.detail(400, str(exc)) from exc
+
+
+@overload
+async def parse_json_body[M: BaseModel](
+    request: Request,
+    model: type[M],
+    *,
+    optional: Literal[False] = False,
+    include_context: bool = True,
+) -> M: ...
+
+
+@overload
+async def parse_json_body[M: BaseModel](
+    request: Request,
+    model: type[M],
+    *,
+    optional: Literal[True],
+    include_context: bool = True,
+) -> M | None: ...
 
 
 async def parse_json_body[M: BaseModel](
@@ -227,12 +247,16 @@ async def wait_with_keepalive[T](
     request: Request,
     shutdown_event: asyncio.Event,
     keepalive_seconds: float,
-) -> AsyncIterator[tuple[bool, T | None]]:
+) -> AsyncGenerator[tuple[bool, T | None]]:
     """Yield `(True, item)` per item or `(False, None)` per keepalive tick until shutdown/disconnect."""
+
+    async def _run_get() -> T:
+        return await get()
+
     while not shutdown_event.is_set():
         if await request.is_disconnected():
             break
-        get_task = asyncio.create_task(get())
+        get_task = asyncio.create_task(_run_get())
         stop_task = asyncio.create_task(shutdown_event.wait())
         try:
             done, pending = await asyncio.wait(

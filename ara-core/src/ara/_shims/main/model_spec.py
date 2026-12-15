@@ -9,6 +9,7 @@ Remove when: `pydantic_ai` supports global custom provider registration and
 per-model `settings` in `ModelFallback` / `FileUnderstanding` / `Advisor` YAML specs.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -31,7 +32,7 @@ def build_model_fallback_type() -> type[AbstractCapability[Any]]:
         @classmethod
         def from_spec(
             cls,
-            models: str | dict[str, Any] | list[str | dict[str, Any]],
+            models: str | dict[str, Any] | Sequence[str | dict[str, Any]],
             *,
             settings: dict[str, Any] | None = None,
             **kwargs: Any,
@@ -100,8 +101,8 @@ def build_advisor_type() -> type[AbstractCapability[Any]]:
         @classmethod
         def from_spec(
             cls,
-            *,
             model: str | dict[str, Any],
+            *,
             settings: dict[str, Any] | None = None,
             **kwargs: Any,
         ) -> harness.Advisor:

@@ -147,6 +147,18 @@
     return attachBackdropLightDismiss(dialogEl);
   });
 
+  function hiddenUntilFound(node: HTMLElement, hidden: boolean) {
+    const sync = (isHidden: boolean) => {
+      if (isHidden) {
+        node.setAttribute('hidden', 'until-found');
+      } else {
+        node.removeAttribute('hidden');
+      }
+    };
+    sync(hidden);
+    return { update: sync };
+  }
+
   // Sync hidden="until-found" find-in-page matches to the active tab.
   $effect(() => {
     const cleanups: Array<() => void> = [];
@@ -301,7 +313,7 @@
       id="settings-panel-general"
       aria-labelledby="settings-tab-general"
       class="settings-panel"
-      hidden={activeTab !== 'general' ? ('until-found' as unknown as boolean) : undefined}
+      use:hiddenUntilFound={activeTab !== 'general'}
     >
       <GeneralPanel
         {authRequired}
@@ -324,7 +336,7 @@
       id="settings-panel-appearance"
       aria-labelledby="settings-tab-appearance"
       class="settings-panel"
-      hidden={activeTab !== 'appearance' ? ('until-found' as unknown as boolean) : undefined}
+      use:hiddenUntilFound={activeTab !== 'appearance'}
     >
       <AppearancePanel
         {theme}
@@ -349,7 +361,7 @@
       id="settings-panel-plugins"
       aria-labelledby="settings-tab-plugins"
       class="settings-panel"
-      hidden={activeTab !== 'plugins' ? ('until-found' as unknown as boolean) : undefined}
+      use:hiddenUntilFound={activeTab !== 'plugins'}
     >
       <PluginsPanel
         {onTrustWorkspace}
@@ -377,7 +389,7 @@
       id="settings-panel-mcp"
       aria-labelledby="settings-tab-mcp"
       class="settings-panel"
-      hidden={activeTab !== 'mcp' ? ('until-found' as unknown as boolean) : undefined}
+      use:hiddenUntilFound={activeTab !== 'mcp'}
     >
       <McpPanel
         {onReloadPlugins}
