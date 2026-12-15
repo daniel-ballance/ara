@@ -90,7 +90,7 @@ def test_perf_cli_sql_and_existing_local_options(monkeypatch: pytest.MonkeyPatch
 
     monkeypatch.setattr("ara.telemetry.laminar_sql.query_laminar_sql", query)
     runner = CliRunner()
-    help_result = runner.invoke(cli_app, ["perf", "--help"])
+    help_result = runner.invoke(cli_app, ["perf", "--help"], env={"NO_COLOR": "1", "TERM": "dumb"})
     assert help_result.exit_code == 0 and "--sql" in help_result.output
     result = runner.invoke(cli_app, ["perf", "--sql", "SELECT 1 AS count", "--json"])
     assert result.exit_code == 0 and json.loads(result.output) == [{"count": 1}]
