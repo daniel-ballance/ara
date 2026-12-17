@@ -1,0 +1,131 @@
+[python]
+source_roots = [
+  "ara-core/src",
+  "ara-tui/src",
+  "ara-mcp/src",
+  "ara-ui/src",
+]
+test_roots = [
+  "ara-core/tests",
+  "ara-tui/tests",
+  "ara-mcp/tests",
+]
+shim_paths = ["ara-core/src/ara/_shims"]
+exclude_paths = [
+  ".git",
+  ".hg",
+  ".mypy_cache",
+  ".nox",
+  ".pytest_cache",
+  ".qa-runs",
+  ".ruff_cache",
+  ".tox",
+  ".venv",
+  "__pycache__",
+  "ara-app/dist-electron",
+  "ara-app/out",
+  "ara-web/dist",
+  "artifacts",
+  "build",
+  "dist",
+  "migrations",
+  "mutants",
+  "node_modules",
+  "target",
+  "venv",
+]
+allowed_tool_configs = [
+  ".pre-commit-config.yaml",
+  "ara-core/pyproject.toml",
+  "ara-mcp/pyproject.toml",
+  "ara-tui/pyproject.toml",
+  "ara-ui/pyproject.toml",
+  "pyproject.toml",
+  "sgconfig.yml",
+  "slop-guard.toml",
+  "tach.toml",
+  "waivers.toml",
+]
+protected_paths = [
+  ".github",
+  "ara-core/pyproject.toml",
+  "ara-mcp/pyproject.toml",
+  "ara-tui/pyproject.toml",
+  "ara-ui/pyproject.toml",
+  "pyproject.toml",
+  "scripts/hygiene-check.py",
+  "slop-guard.toml",
+  "uv.lock",
+  "waivers.toml",
+]
+max_file_loc = 350
+max_test_file_loc = 600
+max_function_loc = 60
+max_nesting_depth = 4
+max_public_methods = 12
+
+[ts]
+source_roots = [
+  "ara-ui/src",
+  "ara-web/src",
+  "ara-app/src",
+]
+test_roots = [
+  "ara-app/tests",
+]
+react = false
+exclude_paths = [
+  ".git",
+  ".hg",
+  ".qa-runs",
+  ".venv",
+  "ara-app/dist-electron",
+  "ara-app/out",
+  "ara-web/dist",
+  "artifacts",
+  "build",
+  "coverage",
+  "dist",
+  "node_modules",
+  "reports",
+  ".stryker-tmp",
+]
+allowed_tool_configs = [
+  "ara-app/knip.json",
+  "ara-app/package.json",
+  "ara-app/tsconfig.json",
+  "ara-app/tsconfig.node.json",
+  "ara-app/vitest.config.ts",
+  "ara-ui/package.json",
+  "ara-web/knip.json",
+  "ara-web/package.json",
+  "ara-web/tsconfig.json",
+  "ara-web/vite.config.ts",
+  "ara-web/vitest.bench.config.ts",
+  "package.json",
+  "slop-guard.toml",
+  "waivers.toml",
+]
+protected_paths = [
+  ".github",
+  "ara-app/knip.json",
+  "ara-app/package.json",
+  "ara-app/tsconfig.json",
+  "ara-app/tsconfig.node.json",
+  "ara-app/vitest.config.ts",
+  "ara-ui/package.json",
+  "ara-web/knip.json",
+  "ara-web/package.json",
+  "ara-web/tsconfig.json",
+  "ara-web/vite.config.ts",
+  "package.json",
+  "pnpm-lock.yaml",
+  "pnpm-workspace.yaml",
+  "slop-guard.toml",
+  "waivers.toml",
+]
+max_file_loc = 350
+max_test_file_loc = 600
+max_function_loc = 60
+max_nesting_depth = 4
+max_public_methods = 12

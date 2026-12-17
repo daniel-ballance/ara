@@ -1,0 +1,17 @@
+# Protect slop-guard policy, waivers, lockfiles, CI workflows, and quarantined shims.
+/.github/ @daniel-ballance
+/slop-guard.toml @daniel-ballance
+/waivers.toml @daniel-ballance
+/pyproject.toml @daniel-ballance
+/uv.lock @daniel-ballance
+/package.json @daniel-ballance
+/pnpm-workspace.yaml @daniel-ballance
+/pnpm-lock.yaml @daniel-ballance
+/ara-core/pyproject.toml @daniel-ballance
+/ara-tui/pyproject.toml @daniel-ballance
+/ara-mcp/pyproject.toml @daniel-ballance
+/ara-ui/pyproject.toml @daniel-ballance
+/ara-ui/package.json @daniel-ballance
+/ara-web/package.json @daniel-ballance
+/ara-app/package.json @daniel-ballance
+/ara-core/src/ara/_shims/ @daniel-ballance
