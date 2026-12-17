@@ -1,0 +1,80 @@
+name: slop-guard
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  guardrails:
+    name: Polyglot slop-guard (Python + TypeScript/Svelte)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+
+      - name: Resolve immutable ratchet base and policy refs
+        id: refs
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE}" ]; then
+            base_ref="${PR_BASE}"
+            if git cat-file -e "${PR_BASE}:slop-guard.toml" 2>/dev/null; then
+              policy_ref="${PR_BASE}"
+              protect_configs="true"
+            else
+              policy_ref="${HEAD_SHA}"
+              protect_configs="false"
+            fi
+          elif [ -n "${PUSH_BEFORE}" ] && [ "${PUSH_BEFORE}" != "0000000000000000000000000000000000000000" ]; then
+            base_ref="${PUSH_BEFORE}"
+            policy_ref="${HEAD_SHA}"
+            protect_configs="false"
+          else
+            base_ref=""
+            policy_ref="${HEAD_SHA}"
+            protect_configs="false"
+          fi
+          {
+            echo "base-ref=${base_ref}"
+            echo "policy-ref=${policy_ref}"
+            echo "protect-configs=${protect_configs}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Run isolated Python slop-guard
+        uses: daniel-ballance/slop-guard@abc26aaa577d0a17653c937bc291f396dab2623f
+        with:
+          python-version: "3.15"
+          path: "."
+          base-ref: ${{ steps.refs.outputs.base-ref }}
+          policy-ref: ${{ steps.refs.outputs.policy-ref }}
+          protect-configs: ${{ steps.refs.outputs.protect-configs }}
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+        with:
+          version: "12.29.0"
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "26"
+
+      - name: Run isolated TypeScript/Svelte slop-guard
+        uses: daniel-ballance/slop-guard/ts@abc26aaa577d0a17653c937bc291f396dab2623f
+        with:
+          path: "."
+          base-ref: ${{ steps.refs.outputs.base-ref }}
+          policy-ref: ${{ steps.refs.outputs.policy-ref }}
+          protect-configs: ${{ steps.refs.outputs.protect-configs }}
